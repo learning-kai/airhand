@@ -1,0 +1,357 @@
+//! Tailscale 风格生日悖论（Birthday Paradox）多端口打洞引擎。
+//!
+//! 专治「随机对称型 NAT（NAT4）↔ 端口受限型 NAT（NAT3）」这一传统 ICE/单端口打洞几乎无解的硬骨头：
+//! * **阶段 1（0–1.2s）** 仍走零额外 socket 的常规 Disco Ping/Pong + `prflx` 发现（IPv6 / 局域网 / Tailscale / NAT1-3 秒通）；
+//! * 仅当阶段 1 未收到任何 Disco 响应且对端存在公网 IPv4 时，才自动启动本阶段：
+//!   1. **主 socket 端口喷射**：从主 `PunchSocket` 向对端公网 IP 的 `1200` 个随机端口发 36 字节 Disco Ping（分两波温和限速，总流量 ~43 KB），打开本端 NAT3 洞口；
+//!   2. **辅助 socket 池**：绑定 `128` 个轻量 IPv4 临时 UDP socket（不扩大内核缓冲，仅 ~500 KB 内存），向对端已知公网 `IP:port` 发 Disco Ping，在本端随机 NAT4 上打开 `128` 个外部端口洞口；
+//!   3. 依据生日悖论数学：$1 - e^{-128 \times 1200 / 64512} \approx 90.7\%$ 单轮命中（两轮 $>99\%$）！
+//!   4. 一旦任一辅助 socket 收到合法 Disco Ping/Pong：立刻销毁其余 `127` 个临时 socket，将胜出 socket 扩容至 8 MiB 缓冲并封装成带 DPI 伪装的独立 `quinn::Endpoint`，直接在已验证通畅的洞口上完成双向 mTLS QUIC 直连！
+
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use quinn::{Connection, Endpoint, EndpointConfig, RecvStream};
+use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
+use tracing::{debug, info};
+
+use super::disco::{self, DecodedDisco};
+use super::socket::{self, Punch};
+use super::tls::{self, Cert, SERVER_NAME};
+use super::{canonical, stun};
+
+/// 生日悖论探测参数（生产默认值与测试可覆盖配置）
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Config {
+    pub aux_sockets: usize,
+    pub spray_ports_per_wave: usize,
+    pub spray_waves: usize,
+    pub port_min: u16,
+    pub port_max: u16,
+    /// 测试中模拟本地回环 NAT4/NAT3 时允许对非公网 IPv4 运行
+    #[allow(dead_code)]
+    pub allow_non_public: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            aux_sockets: 128,
+            spray_ports_per_wave: 600,
+            spray_waves: 2,
+            port_min: 1024,
+            port_max: 65535,
+            allow_non_public: false,
+        }
+    }
+}
+
+const AUX_BATCH_SIZE: usize = 16;
+const AUX_BATCH_PACING: Duration = Duration::from_millis(15);
+const AUX_KEEPALIVE: Duration = Duration::from_millis(1200);
+const SPRAY_BATCH_SIZE: usize = 16;
+const SPRAY_BATCH_PACING: Duration = Duration::from_millis(20);
+const SPRAY_WAVE_GAP: Duration = Duration::from_millis(350);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// 挑选适合生日悖论多端口探测的对端公网 IPv4 地址（仅针对 IPv4 NAT；IPv6/LAN/Tailscale 不需要）
+pub(crate) fn target_public_v4(addrs: &[SocketAddr], allow_non_public: bool) -> Option<SocketAddr> {
+    addrs.iter().copied().find(|a| {
+        a.is_ipv4() && a.port() != 0 && (allow_non_public || stun::is_public_v4(a.ip()))
+    })
+}
+
+/// 从主 `PunchSocket` 向 `peer_pub.ip()` 的随机端口温和喷射 36 字节 Disco Ping：
+/// 当对端处于随机 NAT4 并开了 128 个辅 socket、本端处于 NAT3 时，此处喷射负责打开本端 NAT3 洞口并撞击对端辅 socket。
+pub(crate) async fn spray_main_socket(
+    punch: Punch,
+    peer_pub: SocketAddr,
+    host_cert: [u8; 32],
+    round: u32,
+    from_host: bool,
+    cfg: Config,
+) {
+    let mut used = HashSet::with_capacity(cfg.spray_ports_per_wave * cfg.spray_waves + 1);
+    used.insert(peer_pub.port());
+    let span = u32::from(cfg.port_max.saturating_sub(cfg.port_min)) + 1;
+
+    for wave in 0..cfg.spray_waves {
+        if wave > 0 {
+            tokio::time::sleep(SPRAY_WAVE_GAP).await;
+        }
+        let target_count = cfg.spray_ports_per_wave.min(span.saturating_sub(1) as usize);
+        let mut ports = Vec::with_capacity(target_count);
+        let mut tries = 0usize;
+        while ports.len() < target_count && tries < target_count * 4 {
+            tries += 1;
+            let p = rand::random_range(cfg.port_min..=cfg.port_max);
+            if used.insert(p) {
+                ports.push(p);
+            }
+        }
+        debug!(
+            %peer_pub,
+            wave = wave + 1,
+            probes = ports.len(),
+            from_host,
+            "birthday paradox port spray wave started"
+        );
+        for chunk in ports.chunks(SPRAY_BATCH_SIZE) {
+            for &port in chunk {
+                let dst = SocketAddr::new(peer_pub.ip(), port);
+                punch.send_disco_ping(dst, &host_cert, round, from_host, false);
+            }
+            tokio::time::sleep(SPRAY_BATCH_PACING).await;
+        }
+    }
+}
+
+struct AuxWinner {
+    socket: UdpSocket,
+    peer: SocketAddr,
+    decoded: DecodedDisco,
+}
+
+/// 打开 `cfg.aux_sockets` 个轻量 IPv4 临时 UDP socket，向 `peer_pub` 发 Disco Ping 并等待任意一个命中回包。
+/// 一旦命中，立刻丢弃 `JoinSet` 释放其余全部临时 socket。
+async fn race_aux_sockets(
+    peer_pub: SocketAddr,
+    host_cert: [u8; 32],
+    round: u32,
+    is_host: bool,
+    cfg: Config,
+) -> Option<AuxWinner> {
+    let mut sockets = Vec::with_capacity(cfg.aux_sockets);
+    for _ in 0..cfg.aux_sockets {
+        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+            Ok(s) => sockets.push(s),
+            Err(_) => break,
+        }
+    }
+    if sockets.is_empty() {
+        return None;
+    }
+    debug!(
+        %peer_pub,
+        bound = sockets.len(),
+        is_host,
+        "birthday paradox auxiliary socket pool active"
+    );
+
+    let mut tasks = JoinSet::new();
+    for (idx, sock) in sockets.into_iter().enumerate() {
+        let initial_delay = AUX_BATCH_PACING * (idx / AUX_BATCH_SIZE) as u32;
+        tasks.spawn(async move {
+            if !initial_delay.is_zero() {
+                tokio::time::sleep(initial_delay).await;
+            }
+            let ping = disco::encode_ping(&host_cert, round, is_host, true, disco::random_tx_id());
+            let _ = sock.send_to(&ping, peer_pub).await;
+
+            let mut buf = [0u8; 256];
+            let mut keepalive = tokio::time::interval(AUX_KEEPALIVE);
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // 跳过第 0 次立即触发
+            keepalive.tick().await;
+
+            loop {
+                tokio::select! {
+                    recv = sock.recv_from(&mut buf) => {
+                        let Ok((n, from)) = recv else {
+                            return None;
+                        };
+                        if let Some(decoded) = disco::try_decode(&buf[..n])
+                            && decoded.verify(&host_cert, round, is_host)
+                        {
+                            return Some(AuxWinner {
+                                socket: sock,
+                                peer: canonical(from),
+                                decoded,
+                            });
+                        }
+                    }
+                    _ = keepalive.tick() => {
+                        let ping = disco::encode_ping(
+                            &host_cert,
+                            round,
+                            is_host,
+                            true,
+                            disco::random_tx_id(),
+                        );
+                        let _ = sock.send_to(&ping, peer_pub).await;
+                    }
+                }
+            }
+        });
+    }
+
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(Some(winner)) = res {
+            // 立刻丢弃其余所有临时 socket，释放文件描述符
+            drop(tasks);
+            return Some(winner);
+        }
+    }
+    None
+}
+
+/// 控制端生日悖论突破：
+/// 并发执行「主 socket 端口喷射」+「辅助 socket 池竞速」；若辅助 socket 命中，原地升级为带 DPI 伪装的 QUIC 连接。
+pub(crate) async fn run_controller(
+    main_punch: Punch,
+    peer_pub: SocketAddr,
+    cert: &Cert,
+    host_cert: [u8; 32],
+    round: u32,
+    cfg: Config,
+) -> Result<(Connection, Endpoint)> {
+    let spray = spray_main_socket(main_punch, peer_pub, host_cert, round, false, cfg);
+    let aux = race_aux_sockets(peer_pub, host_cert, round, false, cfg);
+
+    // 喷射任务与辅 socket 竞速并发执行；即使喷射先结束也继续等待辅 socket 命中直至外层超时
+    let winner = tokio::select! {
+        w = aux => w,
+        () = async {
+            spray.await;
+            std::future::pending::<()>().await
+        } => unreachable!(),
+    }
+    .ok_or_else(|| anyhow!("birthday paradox auxiliary pool exited without match"))?;
+
+    let local_aux = winner.socket.local_addr().ok();
+    info!(
+        peer = %winner.peer,
+        ?local_aux,
+        round,
+        "birthday paradox matched on controller auxiliary socket, upgrading to masked QUIC"
+    );
+
+    let std_sock = winner
+        .socket
+        .into_std()
+        .context("can't convert winning controller aux socket")?;
+    let initial_mask = winner.decoded.supports_mask.then_some(winner.peer);
+    let (wrapped, aux_punch, runtime) = socket::wrap_std(std_sock, initial_mask)
+        .context("can't wrap winning controller aux socket")?;
+    let aux_endpoint =
+        Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
+            .context("can't create birthday controller endpoint")?;
+
+    // 先连发 2 帧 Disco Pong 确保对端 NAT 洞口鲜活且知晓本端胜出端口
+    for _ in 0..2 {
+        aux_punch.send_disco_pong(
+            winner.peer,
+            &host_cert,
+            round,
+            false,
+            true,
+            winner.decoded.tx_id,
+            Some(winner.peer),
+        );
+    }
+
+    let client_cfg = tls::client_config(cert, host_cert)?;
+    let conn = tokio::time::timeout(
+        HANDOFF_TIMEOUT,
+        aux_endpoint.connect_with(client_cfg, winner.peer, SERVER_NAME)?,
+    )
+    .await
+    .map_err(|_| anyhow!("birthday auxiliary QUIC handshake timed out"))??;
+
+    Ok((conn, aux_endpoint))
+}
+
+/// 被控端生日悖论突破：
+/// 并发执行「主 socket 端口喷射」+「辅助 socket 池竞速」；若辅助 socket 命中，
+/// 原地升级为带 DPI 伪装的服务端 `quinn::Endpoint`，主动发 Disco Pong 通知控制端 `prflx` 地址并接受其直连。
+pub(crate) async fn run_host(
+    main_punch: Punch,
+    peer_pub: SocketAddr,
+    cert: &Cert,
+    controller_cert: [u8; 32],
+    round: u32,
+    cfg: Config,
+) -> Result<(Connection, RecvStream, Endpoint)> {
+    let host_cert = cert.fingerprint;
+    let spray = spray_main_socket(main_punch, peer_pub, host_cert, round, true, cfg);
+    let aux = race_aux_sockets(peer_pub, host_cert, round, true, cfg);
+
+    let winner = tokio::select! {
+        w = aux => w,
+        () = async {
+            spray.await;
+            std::future::pending::<()>().await
+        } => unreachable!(),
+    }
+    .ok_or_else(|| anyhow!("birthday paradox auxiliary pool exited without match"))?;
+
+    let local_aux = winner.socket.local_addr().ok();
+    info!(
+        peer = %winner.peer,
+        ?local_aux,
+        round,
+        "birthday paradox matched on host auxiliary socket, accepting masked QUIC"
+    );
+
+    let std_sock = winner
+        .socket
+        .into_std()
+        .context("can't convert winning host aux socket")?;
+    let initial_mask = winner.decoded.supports_mask.then_some(winner.peer);
+    let (wrapped, aux_punch, runtime) = socket::wrap_std(std_sock, initial_mask)
+        .context("can't wrap winning host aux socket")?;
+    let server_cfg = tls::server_config(cert)?;
+    let aux_endpoint = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        Some(server_cfg),
+        wrapped,
+        runtime,
+    )
+    .context("can't create birthday host endpoint")?;
+
+    // 建好服务端 Endpoint 之后再连续发 Disco Pong 通知控制端本端辅 socket 的公网 prflx 映射，避免任何建连竞态
+    let tx_id = winner.decoded.tx_id;
+    let peer = winner.peer;
+    let announce = async move {
+        for delay_ms in [0u64, 50, 120, 250, 450, 800, 1200, 1800] {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            aux_punch.send_disco_pong(peer, &host_cert, round, true, true, tx_id, Some(peer));
+        }
+        std::future::pending::<()>().await
+    };
+
+    let accept = async {
+        while let Some(incoming) = aux_endpoint.accept().await {
+            let Ok(connecting) = incoming.accept() else {
+                continue;
+            };
+            let Ok(conn) = connecting.await else {
+                continue;
+            };
+            if tls::peer_fingerprint(&conn) != Some(controller_cert) {
+                conn.close(0u32.into(), b"unexpected peer");
+                continue;
+            }
+            if let Ok(first) = conn.accept_uni().await {
+                return Ok((conn, first));
+            }
+        }
+        Err(anyhow!("birthday host endpoint closed before accepting peer"))
+    };
+
+    let (conn, first) = tokio::time::timeout(HANDOFF_TIMEOUT, async {
+        tokio::select! {
+            res = accept => res,
+            () = announce => unreachable!(),
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("birthday host accept timed out"))??;
+
+    Ok((conn, first, aux_endpoint))
+}

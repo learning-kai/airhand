@@ -22,15 +22,16 @@ const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
 /// 实测可用的国内双栈 + 多线 STUN（IPv4/IPv6 自动双栈探测）
 const STUN_SERVERS: &[(&str, u16)] = &[
-    ("stun.hitv.com", 3478),       // 电信双栈 IPv4 + IPv6 (240e:...)
-    ("stun.miwifi.com", 3478),     // 联通 IPv4
-    ("stun.douyucdn.cn", 18000),   // 电信/多线 IPv4
-    ("stun.cloudflare.com", 3478), // 双栈 IPv4 + IPv6 兜底
+    ("stun.hitv.com", 3478),          // 电信双栈 IPv4 + IPv6（实测 ~39ms）
+    ("stun.douyucdn.cn", 18000),      // 多线 IPv4（实测 ~21ms）
+    ("stun.chat.bilibili.com", 3478), // 国内多线 IPv4（实测 ~38ms）
+    ("stun.cloudflare.com", 3478),    // 全球双栈 IPv4 + IPv6 兜底
+    ("stun.miwifi.com", 3478),        // 联通 IPv4 备用
 ];
 
-const DNS_TIMEOUT: Duration = Duration::from_millis(800);
+const DNS_TIMEOUT: Duration = Duration::from_millis(1200);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
-const RETRANSMIT_AT: Duration = Duration::from_millis(350);
+const RETRANSMIT_AT: Duration = Duration::from_millis(300);
 
 const MAX_PORT_PREDICTIONS: usize = 8;
 const MAX_POOL_PREDICTIONS: usize = 12;
@@ -43,6 +44,8 @@ pub(super) struct ProbeResult {
     pub public_v4: Vec<SocketAddr>,
     /// 基于顺序对称 NAT / 多出口 IP 池预测出的额外 IPv4 候选
     pub predicted_v4: Vec<SocketAddr>,
+    /// 检测到非顺序随机对称型 NAT（同 IP 跨目标映射端口跳跃 > 16）：可提前触发 Birthday Paradox 多端口打洞
+    pub hard_symmetric: bool,
 }
 
 /// 构造 20 字节 RFC 5389 STUN Binding Request
@@ -341,6 +344,8 @@ pub(super) fn classify_and_predict(mapped: &[SocketAddr], observed: SocketAddr) 
                     added += 1;
                 }
             }
+        } else if min_diff > 16 {
+            out.hard_symmetric = true;
         }
     }
 
@@ -460,5 +465,14 @@ mod tests {
         let res2 = classify_and_predict(&pool, "203.0.113.42:5712".parse().unwrap());
         assert!(res2.predicted_v4.contains(&"192.0.2.4:5712".parse().unwrap()));
         assert!(res2.predicted_v4.contains(&"203.0.113.43:5712".parse().unwrap()));
+        assert!(!res2.hard_symmetric);
+
+        // Random Hard Symmetric NAT4: non-sequential large port jumps (33587 vs 51922)
+        let hard = vec![
+            "198.51.100.9:33587".parse().unwrap(),
+            "198.51.100.9:51922".parse().unwrap(),
+        ];
+        let res3 = classify_and_predict(&hard, "198.51.100.9:41877".parse().unwrap());
+        assert!(res3.hard_symmetric);
     }
 }

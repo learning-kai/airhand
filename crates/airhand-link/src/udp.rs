@@ -43,6 +43,13 @@ pub fn bind(addr: SocketAddr, dual: bool) -> io::Result<UdpSocket> {
     Ok(s.into())
 }
 
+/// 扩大一个已绑定的标准 UDP socket 的收发缓冲区（供 Birthday Paradox 胜出辅 socket 升级为高带宽直连通道使用）
+pub fn enlarge_socket(s: &UdpSocket) {
+    let sock = socket2::SockRef::from(s);
+    enlarge(|n| sock.set_recv_buffer_size(n));
+    enlarge(|n| sock.set_send_buffer_size(n));
+}
+
 /// 从 [`BUFFER`] 开始试，设不上就减半
 fn enlarge(set: impl Fn(usize) -> io::Result<()>) {
     let mut n = BUFFER;

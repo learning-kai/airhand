@@ -205,9 +205,10 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     ctrl.flow
         .set_target(settings.bitrate_kbps, settings.adaptive);
     let mut reported_error: Option<String> = None;
-    // 补画质：还要补几次、最早什么时候补
+    // 补画质：还要补几次、最早什么时候补、上一帧是否是静态补画质帧
     let mut refine_left = 0u8;
     let mut refine_due = Instant::now();
+    let mut last_was_refine = false;
     info!(stream, screen, ?settings, "encoding pipeline started");
 
     // 控制通道的队列满了（网络跟不上）就等着，直到管线被停下
@@ -238,6 +239,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
                 last_frame = None;
                 refine_left = 0;
+                last_was_refine = false;
             }
             sub.set_fps(settings.fps);
             pacer.set_fps(settings.fps);
@@ -328,10 +330,14 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             }
         }
 
-        // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻
-        let wait = pacer.wait(Instant::now());
-        if !wait.is_zero() {
-            capture::sleep_precise(wait);
+        // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻。
+        // 若上一帧仅为静止补画质帧而此刻刚出现真实新画面（例如键盘打字刚落屏），跳过等待立即编码，省去 12–25ms 回显延迟
+        let fresh_ready = fs > frame_seq;
+        if !(fresh_ready && last_was_refine) {
+            let wait = pacer.wait(Instant::now());
+            if !wait.is_zero() {
+                capture::sleep_precise(wait);
+            }
         }
         // 在途控制：网络跟不上时在这里等待（期间新的画面会覆盖旧画面，不会排队）
         while !ctrl
@@ -411,8 +417,10 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         if fresh || force {
             refine_left = REFINE_FRAMES;
             refine_due = started + REFINE_AFTER;
+            last_was_refine = false;
         } else {
             refine_left = refine_left.saturating_sub(1);
+            last_was_refine = true;
         }
         match e.encode(&frame, force) {
             Ok(Some(ef)) => {

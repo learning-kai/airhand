@@ -27,6 +27,7 @@ object Native {
     @JvmStatic external fun ctlCall(handle: Long, json: String): String
     @JvmStatic external fun ctlPollSession(handle: Long, sid: Int, timeoutMs: Int): ByteArray?
     @JvmStatic external fun ctlAck(handle: Long, sid: Int, seq: Int)
+    @JvmStatic external fun ctlKey(handle: Long, sid: Int, code: String, down: Boolean)
 
     // ── 被控端 ──
     @JvmStatic external fun hostStart(configJson: String): Long

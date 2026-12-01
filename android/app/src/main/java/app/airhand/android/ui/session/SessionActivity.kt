@@ -84,6 +84,9 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private var autoRotate = true
     private var manualLandscape: Boolean? = null
 
+    override val isLive: Boolean
+        get() = session?.phase?.value == RemoteSession.Phase.Live
+
     override val keyboard = KeyboardController(
         swapCtrlCommand = { session?.let { it.os == OsKind.MAC && it.swapCtrlCommand.value } == true },
         capturePhysicalEsc = { app.settings.value.capturePhysicalEsc },

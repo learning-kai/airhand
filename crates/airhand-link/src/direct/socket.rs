@@ -1,36 +1,223 @@
-//! 连中转用的 UDP socket：quinn 照常用它收发；打洞时从**同一个** socket 发几个字节（同一个本地端口，
+//! 连中转用的 UDP socket：quinn 照常用它收发；打洞时从**同一个** socket 发探测包（同一个本地端口，
 //! 也就是服务器看到的那个 NAT 映射），对方的 NAT 才认得出来、放行之后的直连。
 //!
-//! socket 是双栈的（IPv6，同时收发 IPv4）：中转走哪种地址都行，直连也能两种地址都试（见 [`super::candidates`]）。
-//! 系统不让开双栈的（关掉了 IPv6）退回按中转的地址族开。收发缓冲区调大了（见 [`crate::udp`]）。
+//! 除基础收发外，本包装层统一提供四项零依赖传输增强：
+//! 1. **ECN 黑洞规避**：始终清零出站 `ecn: None`，防止老旧网关/校园网丢弃带 `ECT(0)` 的 QUIC Initial；
+//! 2. **双向 QUIC Long Header DPI 伪装（中转 + P2P 直连通用）**：收包侧始终自动解开 `obfs` 掩码并记住对端，
+//!    发包侧仅对已启用伪装的目标（中转或 P2P 对端）的 Long Header 握手包加掩码；进入 1-RTT 后走零锁快路径；
+//! 3. **同 socket 双栈 STUN 探测**（见 [`super::stun`]）；
+//! 4. **抗 DPI 认证 Disco Ping / Pong 与 Peer-Reflexive (`prflx`) 发现**（见 [`super::disco`]）：
+//!    收到合法 Disco Ping 时在 `poll_recv` 内微秒级原地秒回 Pong 并上报真实来源 `src_addr`。
 
 use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-/// 打洞包：几个字节，第一个字节是 0。不是 QUIC 包（QUIC 的短包头后面至少还有 8 字节的连接 ID），
-/// 对方的 quinn 收到了直接丢掉，也不会回一个无状态重置
-const PUNCH: [u8; 4] = [0, b'a', b'h', b'p'];
+use super::disco::{self, DiscoEvent, DiscoKind};
 
-/// 包了一层的 socket：除了打洞、同 socket 双栈 STUN 探测、ECN 黑洞规避与可选中转握手伪装，其余原样交给 quinn
+/// 兼容旧版客户端的 4 字节打洞包（首字节 0，旧版 quinn 静默丢弃且不回 Stateless Reset）
+const LEGACY_PUNCH: [u8; 4] = [0, b'a', b'h', b'p'];
+
+/// 已识别伪装对端的缓存有效期（握手通常 <2s，60s 足以覆盖整轮握手与重传）
+const MASK_PEER_TTL: Duration = Duration::from_secs(60);
+const MAX_MASKED_PEERS: usize = 256;
+
+struct DiscoSession {
+    id: u64,
+    host_cert: [u8; 32],
+    round: u32,
+    is_host: bool,
+    tx: mpsc::UnboundedSender<DiscoEvent>,
+}
+
+impl std::fmt::Debug for DiscoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoSession")
+            .field("id", &self.id)
+            .field("round", &self.round)
+            .field("is_host", &self.is_host)
+            .finish()
+    }
+}
+
+/// 注销 Disco 会话的 RAII 守卫：离开作用域自动清理并恢复零开销路径
+pub(crate) struct DiscoGuard {
+    socket: Arc<PunchSocket>,
+    id: u64,
+}
+
+impl Drop for DiscoGuard {
+    fn drop(&mut self) {
+        let mut sessions = self.socket.disco_sessions.lock().unwrap();
+        sessions.retain(|s| s.id != self.id);
+        self.socket
+            .disco_active
+            .store(sessions.len(), Ordering::Relaxed);
+    }
+}
+
+/// 包了一层的 socket：ECN 清理 + 中转/P2P 双向 DPI 伪装 + 同 socket STUN + 认证 Disco Ping/Pong
 #[derive(Debug)]
 struct PunchSocket {
     inner: Arc<dyn AsyncUdpSocket>,
-    /// 启用中转握手伪装时保存规范化后的服务器地址（仅对该地址的 Long Header 握手包伪装，不影响 1-RTT 与直连打洞）
-    mask_target: Option<SocketAddr>,
+    /// 若连中转时命中了校园网 DPI 回退，此处记录中转服务器规范化地址（永久有效，不因 TTL 过期）
+    relay_masked: Option<SocketAddr>,
+    /// 需要对 QUIC Long Header 启用伪装的 P2P 对端地址表（收到对端伪装包、Disco 协商或主动标记时写入）
+    masked_peers: Mutex<HashMap<SocketAddr, Instant>>,
     stun_active: AtomicUsize,
     stun_waiters: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
+    disco_active: AtomicUsize,
+    disco_sessions: Mutex<Vec<DiscoSession>>,
     /// 测试用：只往这个地址发，发给别处的悄悄丢掉（模拟直连断了）
     #[cfg(feature = "test-hooks")]
     only_to: Mutex<Option<SocketAddr>>,
+}
+
+impl PunchSocket {
+    fn remember_masked(&self, peer: SocketAddr) {
+        let peer = crate::obfs::canonical_addr(peer);
+        if self.relay_masked == Some(peer) {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.masked_peers.lock().unwrap();
+        if map.len() >= MAX_MASKED_PEERS {
+            map.retain(|_, seen| now.duration_since(*seen) < MASK_PEER_TTL);
+        }
+        map.insert(peer, now);
+    }
+
+    fn should_mask(&self, dest: SocketAddr) -> bool {
+        let dest = crate::obfs::canonical_addr(dest);
+        if self.relay_masked == Some(dest) {
+            return true;
+        }
+        let map = self.masked_peers.lock().unwrap();
+        map.get(&dest)
+            .is_some_and(|seen| seen.elapsed() < MASK_PEER_TTL)
+    }
+
+    fn blocked_by_test_hook(&self, dest: SocketAddr) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.only_to
+                .lock()
+                .unwrap()
+                .is_some_and(|a| super::canonical(a) != super::canonical(dest))
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            let _ = dest;
+            false
+        }
+    }
+
+    /// 处理单帧合法 Disco 包：命中活跃会话时立即原地回传 Pong（若为 Ping）并上报事件
+    fn handle_disco(&self, pkt: &[u8], raw_from: SocketAddr) -> bool {
+        let Some(decoded) = disco::try_decode(pkt) else {
+            return false;
+        };
+        let peer = crate::obfs::canonical_addr(raw_from);
+        let mut reply: Option<Vec<u8>> = None;
+        let mut matched = false;
+
+        {
+            let sessions = self.disco_sessions.lock().unwrap();
+            for s in sessions.iter() {
+                if !decoded.verify(&s.host_cert, s.round, s.is_host) {
+                    continue;
+                }
+                matched = true;
+                match decoded.kind {
+                    DiscoKind::Ping => {
+                        if reply.is_none() {
+                            reply = Some(disco::encode_pong(
+                                &s.host_cert,
+                                s.round,
+                                s.is_host,
+                                false,
+                                decoded.tx_id,
+                                Some(peer),
+                            ));
+                        }
+                        let _ = s.tx.send(DiscoEvent::Ping {
+                            from: peer,
+                            supports_mask: decoded.supports_mask,
+                            from_aux: decoded.from_aux,
+                        });
+                    }
+                    DiscoKind::Pong => {
+                        let _ = s.tx.send(DiscoEvent::Pong {
+                            from: peer,
+                            observed: decoded.observed,
+                            supports_mask: decoded.supports_mask,
+                            from_aux: decoded.from_aux,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !matched {
+            return false;
+        }
+
+        if decoded.supports_mask {
+            self.remember_masked(peer);
+        }
+
+        if let Some(pong) = reply
+            && !self.blocked_by_test_hook(raw_from)
+        {
+            let _ = self.inner.try_send(&Transmit {
+                destination: raw_from,
+                ecn: None,
+                contents: &pong,
+                segment_size: None,
+                src_ip: None,
+            });
+        }
+        true
+    }
+}
+
+/// GRO 合并收包缓冲区的安全解掩码：
+/// 绝大多数 GRO 槽位均为 1-RTT 媒体包（首分片解掩码在 ~5ns 返回 `None` 并零拷贝直通）；
+/// 若恰好合并了多帧等长伪装握手包，逐分片原地解开并同步收缩 `stride`。
+fn unmask_gro_slot(buf: &mut [u8], len: usize, stride: usize) -> Option<(usize, usize)> {
+    if stride <= crate::obfs::OVERHEAD || stride >= len {
+        return None;
+    }
+    // 快筛第一个分片：普通 1-RTT 视频包直接返回 None
+    if (buf[0] & 0xc0) != 0x40 {
+        return None;
+    }
+    let first_plain = crate::obfs::unmask_in_place(&mut buf[..stride])?;
+    let mut write_pos = first_plain;
+    let mut read_pos = stride;
+    while read_pos < len {
+        let end = (read_pos + stride).min(len);
+        let chunk_len = end - read_pos;
+        let plain_len =
+            if let Some(p) = crate::obfs::unmask_in_place(&mut buf[read_pos..end]) {
+                p
+            } else {
+                chunk_len
+            };
+        buf.copy_within(read_pos..read_pos + plain_len, write_pos);
+        write_pos += plain_len;
+        read_pos = end;
+    }
+    Some((write_pos, first_plain))
 }
 
 impl AsyncUdpSocket for PunchSocket {
@@ -39,28 +226,26 @@ impl AsyncUdpSocket for PunchSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        #[cfg(feature = "test-hooks")]
-        if self
-            .only_to
-            .lock()
-            .unwrap()
-            .is_some_and(|a| super::canonical(a) != super::canonical(transmit.destination))
-        {
+        if self.blocked_by_test_hook(transmit.destination) {
             return Ok(());
         }
-        // 规避校园网/老旧网关对 QUIC Initial ECT(0) 的 ECN 黑洞丢包：始终清零 outgoing ECN 位
-        if self
-            .mask_target
-            .is_some_and(|t| t == crate::obfs::canonical_addr(transmit.destination))
-        {
-            if let Some(seg) = transmit
-                .segment_size
-                .filter(|&s| s > 0 && s < transmit.contents.len())
-            {
-                let mut sent_masked = false;
+        // 热路径优化：先判断本次发包是否包含任何 QUIC Long Header；
+        // 进入 1-RTT 后 99.99% 的视频/音频/输入包直接跳过锁与掩码，完整保留 GSO 与零拷贝
+        let seg = transmit
+            .segment_size
+            .filter(|&s| s > 0 && s < transmit.contents.len());
+        let has_long_header = match seg {
+            Some(s) => transmit
+                .contents
+                .chunks(s)
+                .any(crate::obfs::is_long_header),
+            None => crate::obfs::is_long_header(transmit.contents),
+        };
+
+        if has_long_header && self.should_mask(transmit.destination) {
+            if let Some(seg) = seg {
                 for chunk in transmit.contents.chunks(seg) {
                     if crate::obfs::is_long_header(chunk) {
-                        sent_masked = true;
                         let masked = crate::obfs::mask_long_header(chunk);
                         self.inner.try_send(&Transmit {
                             destination: transmit.destination,
@@ -69,7 +254,7 @@ impl AsyncUdpSocket for PunchSocket {
                             segment_size: None,
                             src_ip: transmit.src_ip,
                         })?;
-                    } else if sent_masked {
+                    } else {
                         self.inner.try_send(&Transmit {
                             destination: transmit.destination,
                             ecn: None,
@@ -77,19 +262,10 @@ impl AsyncUdpSocket for PunchSocket {
                             segment_size: None,
                             src_ip: transmit.src_ip,
                         })?;
-                    } else {
-                        // 整批均为 1-RTT：保留原始 GSO，零额外开销
-                        return self.inner.try_send(&Transmit {
-                            destination: transmit.destination,
-                            ecn: None,
-                            contents: transmit.contents,
-                            segment_size: transmit.segment_size,
-                            src_ip: transmit.src_ip,
-                        });
                     }
                 }
                 return Ok(());
-            } else if crate::obfs::is_long_header(transmit.contents) {
+            } else {
                 let masked = crate::obfs::mask_long_header(transmit.contents);
                 return self.inner.try_send(&Transmit {
                     destination: transmit.destination,
@@ -100,6 +276,8 @@ impl AsyncUdpSocket for PunchSocket {
                 });
             }
         }
+
+        // 规避校园网/老旧网关对 QUIC Initial ECT(0) 的 ECN 黑洞丢包：始终清零 outgoing ECN 位
         self.inner.try_send(&Transmit {
             destination: transmit.destination,
             ecn: None,
@@ -116,10 +294,7 @@ impl AsyncUdpSocket for PunchSocket {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let stun_on = self.stun_active.load(Ordering::Relaxed) > 0;
-        // 无 STUN 探测且未开启握手伪装时走零锁零拷贝快路径
-        if !stun_on && self.mask_target.is_none() {
-            return self.inner.poll_recv(cx, bufs, meta);
-        }
+        let disco_on = self.disco_active.load(Ordering::Relaxed) > 0;
 
         loop {
             let count = match self.inner.poll_recv(cx, bufs, meta) {
@@ -133,30 +308,58 @@ impl AsyncUdpSocket for PunchSocket {
             let mut kept = 0usize;
             for i in 0..count {
                 let mut len = meta[i].len.min(bufs[i].len());
-                if self.mask_target.is_some()
-                    && let Some(plain_len) = crate::obfs::unmask_in_place(&mut bufs[i][..len])
-                {
-                    meta[i].len = plain_len;
-                    len = plain_len;
-                }
-                if stun_on
-                    && let Some((tx_id, mapped)) =
-                        super::stun::parse_binding_response(&bufs[i][..len])
-                {
-                    let matched = {
-                        let mut waiters = self.stun_waiters.lock().unwrap();
-                        if let Some(tx) = waiters.remove(&tx_id) {
-                            self.stun_active.store(waiters.len(), Ordering::Relaxed);
-                            let _ = tx.send(mapped);
-                            true
-                        } else {
-                            false
+                let stride = meta[i].stride;
+
+                if stride > 0 && stride < len {
+                    // GRO 多包合并路径：1-RTT 媒体包纳秒级原样放行
+                    if let Some((new_len, new_stride)) = unmask_gro_slot(&mut bufs[i], len, stride)
+                    {
+                        meta[i].len = new_len;
+                        meta[i].stride = new_stride;
+                        len = new_len;
+                        self.remember_masked(meta[i].addr);
+                    }
+                } else {
+                    // 单包路径：
+                    // 1) 自动解开中转或 P2P 对端的 QUIC Long Header 伪装并登记该对端（双向兼容）
+                    if let Some(plain_len) = crate::obfs::unmask_in_place(&mut bufs[i][..len]) {
+                        meta[i].len = plain_len;
+                        if meta[i].stride > plain_len || meta[i].stride == 0 {
+                            meta[i].stride = plain_len;
                         }
-                    };
-                    if matched {
+                        len = plain_len;
+                        self.remember_masked(meta[i].addr);
+                    }
+
+                    // 2) 拦截并处理认证 Disco Ping/Pong（仅在打洞窗口内启用，1 条位运算过滤所有 1-RTT 包）
+                    if disco_on
+                        && disco::looks_like_disco(&bufs[i][..len])
+                        && self.handle_disco(&bufs[i][..len], meta[i].addr)
+                    {
                         continue;
                     }
+
+                    // 3) 拦截同 socket STUN Binding Response
+                    if stun_on
+                        && let Some((tx_id, mapped)) =
+                            super::stun::parse_binding_response(&bufs[i][..len])
+                    {
+                        let matched = {
+                            let mut waiters = self.stun_waiters.lock().unwrap();
+                            if let Some(tx) = waiters.remove(&tx_id) {
+                                self.stun_active.store(waiters.len(), Ordering::Relaxed);
+                                let _ = tx.send(mapped);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if matched {
+                            continue;
+                        }
+                    }
                 }
+
                 if kept != i {
                     let copy_len = len.min(bufs[kept].len());
                     let (left, right) = bufs.split_at_mut(i);
@@ -190,17 +393,47 @@ impl AsyncUdpSocket for PunchSocket {
     }
 }
 
-/// 从连中转的那个 socket 发打洞包 / 同 socket 双栈 STUN 探测包
+/// 从连中转（或 Birthday 胜出）的 socket 发打洞包 / Disco Ping-Pong / 同 socket 双栈 STUN 探测包
 #[derive(Clone, Debug)]
 pub struct Punch(Arc<PunchSocket>);
 
 impl Punch {
-    /// 往 `to` 发一个打洞包（打开本端 NAT 上通往它的映射）。发不出去就算了：过一会儿还会再发
+    /// 往 `to` 发兼容旧版的 4 字节打洞包
+    #[allow(dead_code)]
     pub(crate) fn send(&self, to: SocketAddr) {
-        self.send_raw(to, &PUNCH);
+        self.send_raw(to, &LEGACY_PUNCH);
     }
 
-    /// 往 `to` 发原始 UDP 载荷（用于打洞包和同 socket RFC 5389 STUN 探测）
+    /// 往 `to` 发一帧带端到端认证与 DPI 伪装的 Disco Ping
+    pub(crate) fn send_disco_ping(
+        &self,
+        to: SocketAddr,
+        host_cert: &[u8; 32],
+        round: u32,
+        from_host: bool,
+        from_aux: bool,
+    ) {
+        let pkt = disco::encode_ping(host_cert, round, from_host, from_aux, disco::random_tx_id());
+        self.send_raw(to, &pkt);
+    }
+
+    /// 往 `to` 发一帧带端到端认证与 DPI 伪装的 Disco Pong（用于辅 socket 胜出后主动宣告 `prflx` 洞口）
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_disco_pong(
+        &self,
+        to: SocketAddr,
+        host_cert: &[u8; 32],
+        round: u32,
+        from_host: bool,
+        from_aux: bool,
+        tx_id: [u8; 8],
+        observed: Option<SocketAddr>,
+    ) {
+        let pkt = disco::encode_pong(host_cert, round, from_host, from_aux, tx_id, observed);
+        self.send_raw(to, &pkt);
+    }
+
+    /// 往 `to` 发原始 UDP 载荷（用于 Disco、打洞包和同 socket RFC 5389 STUN 探测）
     pub(crate) fn send_raw(&self, to: SocketAddr, contents: &[u8]) {
         // 双栈的 socket 只认 IPv6 的地址（IPv4 写成映射地址），quinn 自己发的包也是这样
         let to = match (to, self.0.local_addr()) {
@@ -216,6 +449,46 @@ impl Punch {
             segment_size: None,
             src_ip: None,
         });
+    }
+
+    /// 为指定 P2P 对端地址开启 QUIC Long Header DPI 伪装（收到 Disco 确认或已知本端处于校园网 DPI 时调用）
+    pub(crate) fn enable_mask_for(&self, peer: SocketAddr) {
+        self.0.remember_masked(peer);
+    }
+
+    /// 连中转时是否触发了 DPI 伪装回退（为 true 说明当前出口网络明确拦截明文 QUIC Initial）
+    pub(crate) fn relay_is_masked(&self) -> bool {
+        self.0.relay_masked.is_some()
+    }
+
+    /// 注册一轮 Disco 双向探测会话；返回实时事件流与 RAII 注销守卫
+    pub(crate) fn register_disco(
+        &self,
+        host_cert: [u8; 32],
+        round: u32,
+        is_host: bool,
+    ) -> (mpsc::UnboundedReceiver<DiscoEvent>, DiscoGuard) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut sessions = self.0.disco_sessions.lock().unwrap();
+            sessions.push(DiscoSession {
+                id,
+                host_cert,
+                round,
+                is_host,
+                tx,
+            });
+            self.0.disco_active.store(sessions.len(), Ordering::Relaxed);
+        }
+        (
+            rx,
+            DiscoGuard {
+                socket: self.0.clone(),
+                id,
+            },
+        )
     }
 
     /// 注册一个 STUN 事务 ID 等待反射结果
@@ -254,8 +527,6 @@ pub(crate) fn bind(peer: SocketAddr) -> io::Result<Bound> {
 
 /// 同 [`bind`]；`mask_relay` 为 true 时对发往 `peer` 的 QUIC Long Header 握手包启用无特征掩码以绕过校园网 DPI
 pub(crate) fn bind_with_mask(peer: SocketAddr, mask_relay: bool) -> io::Result<Bound> {
-    let runtime =
-        quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
     let socket = crate::udp::bind((Ipv6Addr::UNSPECIFIED, 0).into(), true).or_else(|_| {
         let any: SocketAddr = if peer.is_ipv6() {
             (Ipv6Addr::UNSPECIFIED, 0).into()
@@ -264,13 +535,57 @@ pub(crate) fn bind_with_mask(peer: SocketAddr, mask_relay: bool) -> io::Result<B
         };
         crate::udp::bind(any, false)
     })?;
+    wrap_socket(socket, mask_relay.then(|| crate::obfs::canonical_addr(peer)), None)
+}
+
+/// 将已绑定好的标准 UDP socket（例如 Birthday Paradox 胜出的辅 socket）包装成带 ECN/DPI 伪装与 Disco 的 `quinn` socket
+pub(crate) fn wrap_std(
+    socket: std::net::UdpSocket,
+    initial_masked_peer: Option<SocketAddr>,
+) -> io::Result<Bound> {
+    crate::udp::enlarge_socket(&socket);
+    wrap_socket(socket, None, initial_masked_peer)
+}
+
+fn wrap_socket(
+    socket: std::net::UdpSocket,
+    relay_masked: Option<SocketAddr>,
+    initial_masked_peer: Option<SocketAddr>,
+) -> io::Result<Bound> {
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
+    let mut initial_map = HashMap::new();
+    if let Some(peer) = initial_masked_peer {
+        initial_map.insert(crate::obfs::canonical_addr(peer), Instant::now());
+    }
     let socket = Arc::new(PunchSocket {
         inner: runtime.wrap_udp_socket(socket)?,
-        mask_target: mask_relay.then(|| crate::obfs::canonical_addr(peer)),
+        relay_masked,
+        masked_peers: Mutex::new(initial_map),
         stun_active: AtomicUsize::new(0),
         stun_waiters: Mutex::default(),
+        disco_active: AtomicUsize::new(0),
+        disco_sessions: Mutex::default(),
         #[cfg(feature = "test-hooks")]
         only_to: Default::default(),
     });
     Ok((socket.clone(), Punch(socket), runtime))
+}
+
+#[cfg(test)]
+pub(crate) fn wrap_async_for_test(
+    inner: Arc<dyn AsyncUdpSocket>,
+) -> (Arc<dyn AsyncUdpSocket>, Punch) {
+    let socket = Arc::new(PunchSocket {
+        inner,
+        relay_masked: None,
+        masked_peers: Mutex::default(),
+        stun_active: AtomicUsize::new(0),
+        stun_waiters: Mutex::default(),
+        disco_active: AtomicUsize::new(0),
+        disco_sessions: Mutex::default(),
+        #[cfg(feature = "test-hooks")]
+        only_to: Default::default(),
+    });
+    (socket.clone(), Punch(socket))
 }

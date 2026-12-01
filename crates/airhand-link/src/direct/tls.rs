@@ -67,6 +67,14 @@ impl Cert {
             key: PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
         })
     }
+
+    pub(crate) fn clone_cert(&self) -> Self {
+        Self {
+            der: self.der.clone(),
+            key: self.key.clone_key(),
+            fingerprint: self.fingerprint,
+        }
+    }
 }
 
 /// 被控端：接受控制端连过来的直连（放在连中转的那个 endpoint 上）。控制端必须出示证书，是谁握手之后按指纹认

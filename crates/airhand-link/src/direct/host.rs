@@ -1,16 +1,17 @@
 //! 被控端的直连（见 [`super`] 的模块说明）。
 //!
-//! * [`DirectHub`]：被控端和服务器的一条连接上一个。在连中转的 endpoint 上接受控制端连过来的直连，按控制端证书的指纹
-//!   交给那个会话（有会话在发候选地址时才接受：被控端不是一台随便能连的服务器）；
-//! * [`run`]：每个会话一个任务。会话开始之后发一轮候选地址（[`HostMsg::Direct`]，带着本端证书的指纹），等控制端回答
-//!   （带着它的指纹）、打洞、等它连过来（它可能从好几个地址都连上了：用它开了流的那一条，见 [`chosen`]）；
-//!   通了之后接到会话的 [`Paths`] 上，每 [`PROBE_EVERY`] 在两条路上各探测一次（`HostDatagram::Probe`），
-//!   按 [`Selector`] 换路；断了过一会儿再来一轮。
+//! * [`DirectHub`]：被控端和服务器的一条连接上一个。在连中转的 endpoint 上接受控制端连过来的直连（自动兼容明文与
+//!   DPI 伪装 QUIC Long Header），按控制端证书指纹交给对应会话；
+//! * [`run`]：每个会话一个任务。先在主 `PunchSocket` 上注册抗 DPI 认证 Disco 会话，再发候选地址（[`HostMsg::Direct`]），
+//!   收到控制端回答后并发执行：
+//!   1. 阶段 1 双向 Disco Ping/Pong + 实时 `prflx` 地址学习；
+//!   2. 若阶段 1 静默且对端存在公网 IPv4，自动启动阶段 2 Birthday Paradox 多端口打洞与辅助 `quinn::Endpoint` 接管；
+//!   3. 通了之后接到会话的 [`Paths`] 上，按 [`Selector`] 无感切到高带宽直连。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use airhand_proto::SessionLane;
 use airhand_proto::session::{DirectOffer, HostDatagram, HostMsg};
@@ -21,6 +22,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use super::birthday;
+use super::disco::DiscoEvent;
 use super::select::{PROBE_EVERY, Selector, Switch};
 use super::tls::{self, Cert};
 use super::{Punch, Via, candidates, usable};
@@ -34,11 +37,14 @@ use crate::tasks::OwnedTask;
 const MAX_ARRIVING: usize = 32;
 /// 发了候选地址之后最多等控制端的回答这么久
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-/// 收到控制端的回答之后最多等它连过来这么久；连过来的连接最多等它的回答这么久（回答和连接谁先到都可能）
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-/// 打洞包每隔这么久发一轮，发这么多轮（首轮 0ms+40ms 双连发抢先打开 NAT3 洞口）
+/// 收到控制端的回答之后最多等它连过来这么久（覆盖阶段 1 Disco + 阶段 2 Birthday Paradox + QUIC 握手）
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
+/// 未收到 Disco 时启动阶段 2 生日悖论的延迟（已检测到硬对称 NAT 时提前触发）
+const BIRTHDAY_DELAY_NORMAL: Duration = Duration::from_millis(1200);
+const BIRTHDAY_DELAY_HARD_NAT: Duration = Duration::from_millis(400);
+/// Disco Ping 每隔这么久发一轮，发这么多轮（首轮 0ms+40ms 双连发抢先打开 NAT3 洞口）
 const PUNCH_EVERY: Duration = Duration::from_millis(100);
-const PUNCHES: usize = 45;
+const PUNCHES: usize = 60;
 /// 直连断了之后过这么久再来一轮
 const RETRY_AFTER_LOSS: Duration = Duration::from_secs(2);
 /// 打不通时持续后台静默指数退避重试（绝不永久放弃，网络切换或 NAT 变化后可自动无感升级为直连）
@@ -79,7 +85,7 @@ pub struct HostLink {
 }
 
 /// 一个会话在发候选地址（[`DirectHub::offering`]），丢掉时不再算
-struct Offering(Arc<DirectHub>);
+pub(super) struct Offering(Arc<DirectHub>);
 
 impl Drop for Offering {
     fn drop(&mut self) {
@@ -88,7 +94,7 @@ impl Drop for Offering {
 }
 
 /// 一个会话在等证书指纹是这个的控制端连过来（[`DirectHub::expect`]），丢掉时不再等
-struct Expecting(Arc<DirectHub>, [u8; 32]);
+pub(super) struct Expecting(Arc<DirectHub>, [u8; 32]);
 
 impl Drop for Expecting {
     fn drop(&mut self) {
@@ -118,16 +124,29 @@ impl DirectHub {
         Ok((hub, task))
     }
 
-    fn offering(self: &Arc<Self>) -> Offering {
+    pub(super) fn offering(self: &Arc<Self>) -> Offering {
         self.state.lock().unwrap().offering += 1;
         Offering(self.clone())
     }
 
-    fn expect(self: &Arc<Self>, controller: [u8; 32]) -> (mpsc::Receiver<Connection>, Expecting) {
+    pub(super) fn expect(
+        self: &Arc<Self>,
+        controller: [u8; 32],
+    ) -> (mpsc::Receiver<Connection>, Expecting) {
         let (tx, rx) = mpsc::channel(4);
         self.state.lock().unwrap().expecting.insert(controller, tx);
         self.expected.notify_waiters();
         (rx, Expecting(self.clone(), controller))
+    }
+
+    #[cfg(test)]
+    pub(super) fn cert(&self) -> &Cert {
+        &self.cert
+    }
+
+    #[cfg(test)]
+    pub(super) fn punch(&self) -> &Punch {
+        &self.punch
     }
 
     async fn accept(self: Arc<Self>) {
@@ -198,34 +217,46 @@ pub(crate) async fn run(mut s: Session) {
     let mut failures: usize = 0;
     loop {
         round += 1;
+        let started = StdInstant::now();
         let hub = s.link.hub.clone();
         let ours = candidates(&hub.endpoint, &hub.punch, &hub.relay, s.link.observed, round).await;
-        debug!(
+        info!(
             session_id = s.session_id,
             round,
-            ?ours,
-            "offering a direct path"
+            ours = ?ours.addrs,
+            hard_symmetric = ours.hard_symmetric,
+            relay_masked = hub.punch.relay_is_masked(),
+            "offering a direct P2P path"
         );
-        // 先开始接受再发：控制端一收到就会连过来
+        // 先开始接受直连并注册 Disco 会话再发 offer：控制端一收到就会发 Disco Ping / 连过来
         let offering = hub.offering();
+        let (disco_rx, disco_guard) = hub.punch.register_disco(hub.cert.fingerprint, round, true);
         let offer = DirectOffer {
             round,
-            addrs: ours,
+            addrs: ours.addrs,
             cert: hub.cert.fingerprint,
         };
         if s.out.send(&HostMsg::Direct(offer)).is_err() {
             return;
         }
-        let conn = establish(&mut s, round).await;
+        let conn = establish(&mut s, round, ours.hard_symmetric, disco_rx).await;
+        drop(disco_guard);
         drop(offering);
         let used = match conn {
-            Some((conn, first)) => {
+            Some((conn, first, aux_endpoint)) => {
                 info!(
                     session_id = s.session_id,
+                    round,
                     peer = %conn.remote_address(),
+                    via_birthday = aux_endpoint.is_some(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
                     "direct path established"
                 );
-                serve(&mut s, conn, first).await
+                let ok = serve(&mut s, conn, first).await;
+                if let Some(ep) = aux_endpoint {
+                    ep.close(0u32.into(), b"closed");
+                }
+                ok
             }
             None => false,
         };
@@ -237,9 +268,10 @@ pub(crate) async fn run(mut s: Session) {
         // 没连上，或者连上了却用不了：静默指数退避后在后台继续尝试直连，绝不永久放弃
         let wait = RETRY_BACKOFF[failures.min(RETRY_BACKOFF.len() - 1)];
         failures = failures.saturating_add(1);
-        debug!(
+        info!(
             session_id = s.session_id,
             round,
+            elapsed_ms = started.elapsed().as_millis() as u64,
             retry_in_secs = wait.as_secs(),
             "no direct path this round, retrying in background"
         );
@@ -247,8 +279,13 @@ pub(crate) async fn run(mut s: Session) {
     }
 }
 
-/// 等控制端回答这一轮、打洞、等它连过来。返回它用的那条连接和它在上面开的第一条流（见 [`chosen`]）
-async fn establish(s: &mut Session, round: u32) -> Option<(Connection, RecvStream)> {
+/// 等控制端回答这一轮、执行 Disco 双向打洞与阶段 2 生日悖论突破、等控制端连过来。
+async fn establish(
+    s: &mut Session,
+    round: u32,
+    hard_symmetric: bool,
+    disco_rx: mpsc::UnboundedReceiver<DiscoEvent>,
+) -> Option<(Connection, RecvStream, Option<Endpoint>)> {
     let answer = tokio::time::timeout(ANSWER_TIMEOUT, async {
         loop {
             let a = s.answers.recv().await?;
@@ -261,28 +298,154 @@ async fn establish(s: &mut Session, round: u32) -> Option<(Connection, RecvStrea
     .ok()
     .flatten()?;
     let hub = s.link.hub.clone();
-    let (mut arrived, _expecting) = hub.expect(answer.cert);
     let addrs = usable(&answer.addrs, &hub.endpoint);
-    debug!(session_id = s.session_id, ?addrs, "punching");
-    // 往控制端的地址发打洞包（首轮 0ms+40ms 双连发抢开 NAT 洞口，控制端的握手包才进得来），同时等它连过来
-    let punch = async {
-        for i in 0..PUNCHES {
-            for a in &addrs {
-                hub.punch.send(*a);
-            }
-            let delay = if i == 0 {
-                Duration::from_millis(40)
-            } else {
-                PUNCH_EVERY
-            };
-            tokio::time::sleep(delay).await;
-        }
-        std::future::pending::<()>().await;
+    info!(
+        session_id = s.session_id,
+        round,
+        theirs = ?addrs,
+        "received peer direct answer, starting Disco punch"
+    );
+    punch_and_accept(
+        &hub,
+        answer.cert,
+        round,
+        &addrs,
+        hard_symmetric,
+        disco_rx,
+        birthday::Config::default(),
+    )
+    .await
+}
+
+/// 被控端核心打洞与接管流程（同时供生产会话与真实 NAT/DPI 仿真集成测试复用）
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn punch_and_accept(
+    hub: &Arc<DirectHub>,
+    controller_cert: [u8; 32],
+    round: u32,
+    addrs: &[SocketAddr],
+    hard_symmetric: bool,
+    mut disco_rx: mpsc::UnboundedReceiver<DiscoEvent>,
+    birthday_cfg: birthday::Config,
+) -> Option<(Connection, RecvStream, Option<Endpoint>)> {
+    let (mut arrived, _expecting) = hub.expect(controller_cert);
+    let host_cert = hub.cert.fingerprint;
+    let peer_pub = birthday::target_public_v4(addrs, birthday_cfg.allow_non_public);
+    let birthday_delay = if hard_symmetric {
+        BIRTHDAY_DELAY_HARD_NAT
+    } else {
+        BIRTHDAY_DELAY_NORMAL
     };
+
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        tokio::select! {
-            () = punch => None,
-            c = chosen(&mut arrived) => c,
+        // 立刻发首轮认证 Disco Ping（0ms），抢先撕开被控端 NAT3/防火墙洞口
+        for &a in addrs {
+            hub.punch.send_disco_ping(a, &host_cert, round, true, false);
+        }
+
+        let mut punch_targets: Vec<SocketAddr> = addrs.to_vec();
+        let mut known_set: HashSet<SocketAddr> = addrs.iter().copied().collect();
+        let mut disco_seen = false;
+        let mut birthday_started = false;
+        let mut punch_count: usize = 1;
+        let mut birthday_task: JoinSet<Result<(Connection, RecvStream, Endpoint)>> = JoinSet::new();
+
+        let punch_sleep = tokio::time::sleep(Duration::from_millis(40));
+        tokio::pin!(punch_sleep);
+        let birthday_sleep = tokio::time::sleep(birthday_delay);
+        tokio::pin!(birthday_sleep);
+        let chosen_fut = chosen(&mut arrived);
+        tokio::pin!(chosen_fut);
+
+        loop {
+            tokio::select! {
+                res = &mut chosen_fut => {
+                    return res.map(|(conn, first)| (conn, first, None));
+                }
+
+                Some(done) = birthday_task.join_next(), if !birthday_task.is_empty() => {
+                    match done {
+                        Ok(Ok((conn, first, aux_ep))) => {
+                            return Some((conn, first, Some(aux_ep)));
+                        }
+                        Ok(Err(e)) => {
+                            debug!(round, "birthday host task ended: {e:#}");
+                        }
+                        Err(e) => {
+                            debug!(round, "birthday host task panicked/cancelled: {e}");
+                        }
+                    }
+                }
+
+                Some(ev) = disco_rx.recv() => {
+                    let (peer, supports_mask, from_aux, kind_label) = match ev {
+                        DiscoEvent::Ping { from, supports_mask, from_aux } => {
+                            (from, supports_mask, from_aux, "ping")
+                        }
+                        DiscoEvent::Pong { from, supports_mask, from_aux, .. } => {
+                            (from, supports_mask, from_aux, "pong")
+                        }
+                    };
+                    let is_prflx = known_set.insert(peer);
+                    if is_prflx {
+                        punch_targets.push(peer);
+                    }
+                    if !disco_seen || is_prflx || from_aux {
+                        info!(
+                            round,
+                            %peer,
+                            kind = kind_label,
+                            supports_mask,
+                            from_aux,
+                            prflx = is_prflx,
+                            "host verified P2P pinhole via Disco"
+                        );
+                    }
+                    disco_seen = true;
+                    if supports_mask {
+                        hub.punch.enable_mask_for(peer);
+                    }
+                    // 对新发现的 prflx 立即补发一帧 Disco Ping 巩固双向洞口
+                    if is_prflx {
+                        hub.punch.send_disco_ping(peer, &host_cert, round, true, false);
+                    }
+                }
+
+                _ = &mut punch_sleep, if punch_count < PUNCHES => {
+                    punch_count += 1;
+                    for &a in &punch_targets {
+                        hub.punch.send_disco_ping(a, &host_cert, round, true, false);
+                    }
+                    punch_sleep
+                        .as_mut()
+                        .reset(Instant::now() + PUNCH_EVERY);
+                }
+
+                _ = &mut birthday_sleep, if !birthday_started => {
+                    birthday_started = true;
+                    if !disco_seen && let Some(target_v4) = peer_pub {
+                        info!(
+                            round,
+                            target = %target_v4,
+                            hard_symmetric,
+                            "Stage 1 Disco quiet, starting Stage 2 Birthday Paradox NAT4 punch on host"
+                        );
+                        let p = hub.punch.clone();
+                        let c = hub.cert.clone_cert();
+                        birthday_task.spawn(async move {
+                            birthday::run_host(
+                                p,
+                                target_v4,
+                                &c,
+                                controller_cert,
+                                round,
+                                birthday_cfg,
+                            )
+                            .await
+                        });
+                    }
+                }
+            }
         }
     })
     .await

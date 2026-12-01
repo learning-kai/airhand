@@ -83,9 +83,13 @@ object Input {
 
 /**
  * 把输入事件合并后发出去：连续的绝对移动只保留最后一个、相对移动加起来，最多每 4 ms 发一批（适配 120/144Hz 高刷屏）。
- * 发送在单独的高优先级线程上，触摸与外接键鼠处理不会被 JNI 调用拖慢。
+ * 发送在单独的高优先级线程上，触摸与外接键鼠处理不会被 JNI 调用拖慢；
+ * 按键/点击等 `now=true` 事件插队至消息队头优先刷出，单个按键事件直通零 JSON 的 JNI 快路径。
  */
-class InputSender(private val deliver: (JSONArray) -> Unit) {
+class InputSender(
+    private val deliver: (JSONArray) -> Unit,
+    private val deliverKey: ((code: String, down: Boolean) -> Unit)? = null,
+) {
     private val thread = HandlerThread("airhand-input", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
     private val lock = Any()
@@ -99,7 +103,7 @@ class InputSender(private val deliver: (JSONArray) -> Unit) {
             for (e in events) Input.append(pending, e)
             if (now) {
                 handler.removeCallbacks(flushTask)
-                handler.post(flushTask)
+                handler.postAtFrontOfQueue(flushTask)
                 scheduled = true
             } else if (!scheduled) {
                 scheduled = true
@@ -118,6 +122,14 @@ class InputSender(private val deliver: (JSONArray) -> Unit) {
             b
         }
         if (batch.isEmpty()) return
+        val fastKey = deliverKey
+        if (fastKey != null && batch.size == 1) {
+            val single = batch[0] as? JSONObject
+            if (single != null && single.optString("type") == "key") {
+                fastKey(single.getString("code"), single.getBoolean("down"))
+                return
+            }
+        }
         val a = JSONArray()
         batch.forEach { a.put(it) }
         deliver(a)

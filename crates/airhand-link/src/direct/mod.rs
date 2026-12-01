@@ -17,7 +17,9 @@
 //! 直连断了（换了网络、NAT 的映射变了）会话照常在中转上继续：控制通道中转上本来就有完整的一份，
 //! 画面由被控端改回中转、编一个关键帧。之后被控端再发一轮候选地址，通了就接着用。
 
+mod birthday;
 pub mod controller;
+mod disco;
 pub mod host;
 mod interfaces;
 pub mod select;
@@ -44,11 +46,24 @@ const PUBLIC_V6: SocketAddr = SocketAddr::new(
     IpAddr::V6(Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1)),
     53,
 );
+/// Tailscale MagicDNS（UDP connect 仅查内核路由表不发包；Android 11+ getifaddrs 受 SELinux 限制时仍能自动发现本机 100.x / fd7a:: 地址）
+const TAILSCALE_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)), 53);
+const TAILSCALE_V6: SocketAddr = SocketAddr::new(
+    IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x0053)),
+    53,
+);
+
+/// 候选地址收集结果（附带 NAT 诊断信号以加速阶段 2 生日悖论触发）
+#[derive(Debug, Clone)]
+pub(crate) struct Gathered {
+    pub addrs: Vec<SocketAddr>,
+    pub hard_symmetric: bool,
+}
 
 /// 每轮交换的候选地址按穿透成功率从高到低排布（最多 [`MAX_DIRECT_ADDRS`] 个）：
 /// 1. 公网 IPv6（STUN 双栈反射 + 路由出口）：绕开 CGNAT / NAT4，直连首选；
 /// 2. 经 UPnP IGD 映射的 Full Cone 公网 IPv4、中转服务器观测地址、多线国内 STUN 反射 IPv4；
-/// 3. 路由出口、Tailscale 等 Mesh 组网地址与物理局域网网卡（过滤代理 TUN 与容器虚拟网卡）；
+/// 3. Tailscale Mesh 路由出口（兼容 Android 11+ SELinux）、默认路由出口与物理局域网网卡；
 /// 4. 顺序对称型 NAT 端口步长预测与多出口 IP 池邻近地址预测（仅在检测到对应 NAT 规律时附加）。
 pub(crate) async fn candidates(
     endpoint: &Endpoint,
@@ -56,17 +71,24 @@ pub(crate) async fn candidates(
     relay: &Connection,
     observed: SocketAddr,
     round: u32,
-) -> Vec<SocketAddr> {
+) -> Gathered {
     let observed = canonical(observed);
     let Ok(local) = endpoint.local_addr() else {
-        return vec![observed];
+        return Gathered {
+            addrs: vec![observed],
+            hard_symmetric: false,
+        };
     };
     let relay_addr = canonical(relay.remote_address());
     let is_loopback = relay_addr.ip().is_loopback() || observed.ip().is_loopback();
 
     // 并发执行双栈 STUN 探测、UPnP IGD 端口映射、活动网卡枚举（本地回环测试跳过外部网络探测）
     let (stun_res, upnp_addr, ifaces) = if is_loopback {
-        (stun::ProbeResult::default(), None, interfaces::enumerate().await)
+        (
+            stun::ProbeResult::default(),
+            None,
+            interfaces::enumerate().await,
+        )
     } else {
         tokio::join!(
             stun::probe(punch, endpoint, observed),
@@ -78,7 +100,11 @@ pub(crate) async fn candidates(
     let mut out = Vec::with_capacity(MAX_DIRECT_ADDRS);
     let mut push_unique = |a: SocketAddr| {
         let a = canonical(a);
-        if a.port() != 0 && usable_ip(a.ip()) && !(a.is_ipv6() && local.is_ipv4()) && !out.contains(&a) {
+        if a.port() != 0
+            && usable_ip(a.ip())
+            && !(a.is_ipv6() && local.is_ipv4())
+            && !out.contains(&a)
+        {
             out.push(a);
         }
     };
@@ -108,7 +134,25 @@ pub(crate) async fn candidates(
         push_unique(*a);
     }
 
-    // 3. 系统默认路由出口地址（避开海外目标，减少代理 TUN 干扰）
+    // 3. Tailscale Mesh 隧道地址（Android 11+ 无 getifaddrs 权限也能通过路由表零发包发现）
+    if !is_loopback {
+        if let Some(IpAddr::V4(v4)) = route_ip(TAILSCALE_V4) {
+            let o = v4.octets();
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                push_unique(SocketAddr::new(IpAddr::V4(v4), local.port()));
+            }
+        }
+        if local.is_ipv6()
+            && let Some(IpAddr::V6(v6)) = route_ip(TAILSCALE_V6)
+        {
+            let seg = v6.segments();
+            if seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0 {
+                push_unique(SocketAddr::new(IpAddr::V6(v6), local.port()));
+            }
+        }
+    }
+
+    // 4. 系统默认路由出口地址（避开海外目标，减少代理 TUN 干扰）
     for to in [relay_addr, PUBLIC_V4, PUBLIC_V6] {
         if to.is_ipv6() && local.is_ipv4() {
             continue;
@@ -118,14 +162,14 @@ pub(crate) async fn candidates(
         }
     }
 
-    // 4. 活动网卡补全（为 NAT 预测候选保留少量槽位，同时优先保留公网 IPv6 / Tailscale / 物理 LAN）
+    // 5. 活动网卡补全（为 NAT 预测候选保留少量槽位，同时优先保留公网 IPv6 / Tailscale / 物理 LAN）
     let reserve = stun_res.predicted_v4.len().min(12);
     out.truncate(MAX_DIRECT_ADDRS.saturating_sub(reserve));
     if let Some(ifaces) = ifaces {
         interfaces::append_with_reserve(&mut out, local, round, &ifaces, reserve);
     }
 
-    // 5. 附加对称 NAT / 多出口 IP 池预测候选到剩余槽位
+    // 6. 附加对称 NAT / 多出口 IP 池预测候选到剩余槽位
     for a in stun_res.predicted_v4 {
         if out.len() >= MAX_DIRECT_ADDRS {
             break;
@@ -137,10 +181,13 @@ pub(crate) async fn candidates(
     }
 
     out.truncate(MAX_DIRECT_ADDRS);
-    out
+    Gathered {
+        addrs: out,
+        hard_symmetric: stun_res.hard_symmetric,
+    }
 }
 
-/// 往 `to` 去时本机用哪个地址：UDP 的 connect 不发包，只是选好路由。没有路由、只有链路本地地址时为 `None`
+/// 问路由用的本机出口 IP：UDP 的 connect 不发包，只是选好路由。没有路由、只有链路本地地址时为 `None`
 fn route_ip(to: SocketAddr) -> Option<IpAddr> {
     let bind: SocketAddr = if to.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -186,6 +233,10 @@ pub(crate) fn usable(theirs: &[SocketAddr], endpoint: &Endpoint) -> Vec<SocketAd
         .filter(|a| seen.insert(*a))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod integration_tests;
 
 #[cfg(test)]
 mod tests {

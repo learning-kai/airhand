@@ -210,17 +210,37 @@ impl WinInjector {
     }
 }
 
-/// 注入线程（第一次使用时启动，随进程退出）
+/// 注入线程（第一次使用时启动，随进程退出）：
+/// 1. 提升线程调度优先级，避免高码率编码或游戏高负载抢占键鼠注入；
+/// 2. 每 250ms 复核一次输入桌面，避免每次按键都执行 OpenInputDesktop + 双次 UTF-16 堆分配；
+///    若恰好遇上 UAC/锁屏桌面切换导致 SendInput 返回 0，立刻切桌面并重试，兼顾零延迟与安全桌面完整性。
 static INJECTOR: LazyLock<mpsc::Sender<Vec<INPUT>>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Vec<INPUT>>();
     std::thread::Builder::new()
         .name("airhand-input".into())
         .spawn(move || {
+            crate::host::capture::raise_priority();
+            let mut last_follow = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
             while let Ok(batch) = rx.recv() {
-                crate::host::desktop::follow();
-                crate::host::dpi_aware(|| unsafe {
-                    SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
+                if batch.is_empty() {
+                    continue;
+                }
+                if last_follow.elapsed() >= std::time::Duration::from_millis(250) {
+                    crate::host::desktop::follow();
+                    last_follow = std::time::Instant::now();
+                }
+                let sent = crate::host::dpi_aware(|| unsafe {
+                    SendInput(&batch, std::mem::size_of::<INPUT>() as i32)
                 });
+                if sent == 0 {
+                    crate::host::desktop::follow();
+                    last_follow = std::time::Instant::now();
+                    crate::host::dpi_aware(|| unsafe {
+                        SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
+                    });
+                }
             }
         })
         .expect("spawn input thread");

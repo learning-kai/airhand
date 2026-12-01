@@ -65,6 +65,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
         fun onInput(events: List<Any>, now: Boolean)
         fun onToggleKeyboard()
+        val isLive: Boolean
         val keyboard: KeyboardController
     }
 
@@ -843,8 +844,16 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (interactive) requestFocus()
+    }
+
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && interactive && !hasFocus()) {
+            requestFocus()
+        }
         if (hasWindowFocus && showPending && keyboardWanted) {
             showPending = false
             post { doShowKeyboard() }
@@ -891,13 +900,18 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     private val imeBypass = ImeBypass()
 
     /**
-     * 输入法之前：Ctrl / Alt / ⌘ 组合键、物理 Esc / 返回键拦截、以及命中自定义映射（或正按着映射出来的修饰键）的按键先发，
-     * 抬起跟着按下走（见 [ImeBypass]），避免输入法拦截或把物理 Esc 当成收起输入法/退出软件。
+     * 输入法之前：
+     * 1. 未弹出本机软键盘（`!keyboardWanted`）时，外接物理键盘的全部按键直接绕过 Android 输入法 Binder IPC，
+     *    以零延迟直通远端系统（远端 Windows/macOS/Linux 自带输入法与快捷键，彻底消除平板本地输入法拦截/组字卡顿）；
+     * 2. 弹出本机软键盘时，仍优先拦截 Ctrl / Alt / ⌘ 组合键、物理 Esc / 返回键及自定义底层映射，其余键留给本机输入法。
+     * 抬起严格跟着按下走（见 [ImeBypass]），避免切换状态时按键卡住。
      */
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
         if (!down && event.action != KeyEvent.ACTION_UP) return super.onKeyPreIme(keyCode, event)
-        val shortcut = event.isCtrlPressed || event.isMetaPressed || event.isAltPressed ||
+        val physicalDirect = host.isLive && !keyboardWanted && event.device?.isVirtual == false
+        val shortcut = physicalDirect ||
+            event.isCtrlPressed || event.isMetaPressed || event.isAltPressed ||
             keyCode in SHORTCUT_MODIFIERS ||
             host.keyboard.shouldInterceptPhysical(event) ||
             host.keyboard.hasHeldShortcutModifier()

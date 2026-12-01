@@ -14,7 +14,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tracing::debug;
 
 const SSDP_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900));
-const SSDP_TIMEOUT: Duration = Duration::from_millis(900);
+const SSDP_TIMEOUT: Duration = Duration::from_millis(500);
 const HTTP_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_XML_BYTES: usize = 128 * 1024;
 const CACHE_HIT_TTL: Duration = Duration::from_secs(900); // 成功映射在 15 分钟内复用

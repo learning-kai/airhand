@@ -183,6 +183,14 @@ impl Ctl {
         let _ = self.svc.ack(sid, 0, seq);
     }
 
+    /// 键盘按键极速直通通道（绕过 JSON 序列化/反序列化，降低外接键盘端到端输入延迟）
+    pub fn key(&self, sid: u32, code: String, down: bool) {
+        let _ = self.svc.command(Command::Input {
+            sid,
+            events: vec![airhand_proto::session::InputEvent::Key { code, down }],
+        });
+    }
+
     /// 界面采集、编码好的一个麦克风声音包（`airhand_proto::media` 的声音包：头 + Opus）。
     /// 先用 `mic` 命令打开；没打开、包不对、网络跟不上时丢掉
     pub fn mic(&self, sid: u32, packet: &[u8]) {

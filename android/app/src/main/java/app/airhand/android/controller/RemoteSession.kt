@@ -207,9 +207,18 @@ class RemoteSession(
     private var sentAudio = false
     @Volatile private var audio: AudioPlayer? = null
     private var audioToken = 0L
-    private val sender = InputSender { events ->
-        if (!viewOnly) command { Commands.input(it, events) }
-    }
+    private val sender = InputSender(
+        deliver = { events ->
+            if (!viewOnly) command { Commands.input(it, events) }
+        },
+        deliverKey = { code, down ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlKey(h, s, code, down)
+            }
+        },
+    )
 
     fun start() {
         // 等的被控端上线了 / 与服务器重新连上了：叫醒等待中的连接线程
@@ -223,7 +232,10 @@ class RemoteSession(
                 was = it
             }
         }
-        thread(name = "airhand-session") { run() }
+        thread(name = "airhand-session") {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+            run()
+        }
     }
 
     // ───────────────────────────── 连接 ─────────────────────────────

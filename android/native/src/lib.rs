@@ -214,6 +214,24 @@ pub extern "system" fn Java_app_airhand_android_core_Native_ctlAck(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_ctlKey(
+    mut env: JNIEnv,
+    _: JClass,
+    h: jlong,
+    sid: jint,
+    code: JString,
+    down: jboolean,
+) {
+    let Some(c) = ctl(h) else {
+        return;
+    };
+    let Some(code) = get_string(&mut env, &code) else {
+        return;
+    };
+    guard((), || c.key(sid as u32, code, down == JNI_TRUE));
+}
+
 // ───────────────────────────── 剪贴板里的文件（见 files） ─────────────────────────────
 
 /// 列出对方复制的文件里的目录（`path` 是 JSON 数组）：`{"entries":[...]}` 或 `{"error":"..."}`。阻塞的
