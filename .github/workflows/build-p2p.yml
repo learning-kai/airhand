@@ -29,7 +29,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-p2p-${{ github.ref_name }}
@@ -48,6 +48,8 @@ jobs:
     name: Validate Inputs
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -74,6 +76,8 @@ jobs:
     needs: prepare
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       OPT_SERVER: ${{ vars.AIRHAND_SERVER }}
@@ -133,6 +137,8 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       AIRHAND_ABIS: ${{ inputs.android_abis }}
