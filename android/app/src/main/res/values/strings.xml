@@ -594,4 +594,23 @@
     <string name="tv_scale_fit">Fit</string>
     <string name="tv_scale_fill">Fill (crop edges)</string>
     <string name="tv_scale_stretch">Stretch</string>
+
+    <!-- Ultra low latency, FEC, HDR10, macOS trackpad -->
+    <string name="hud_fec">FEC</string>
+    <string name="hud_raw_loss">Raw loss</string>
+    <string name="hud_hdr">HDR</string>
+    <string name="quality_hdr">HDR10 (10-bit)</string>
+    <string name="quality_hdr_desc">Stream native 10-bit BT.2020 PQ when the Windows host has HDR enabled (requires HEVC or AV1)</string>
+    <string name="trackpad_section">Trackpad</string>
+    <string name="trackpad_sensitivity">Pointer sensitivity</string>
+    <string name="three_finger_drag">Three-finger drag</string>
+    <string name="three_finger_drag_desc">macOS-style drag with 3 fingers and 300ms relay window; turn off for 3-finger swipe gestures</string>
+    <string name="pinch_remote_zoom">Pinch zooms remote content</string>
+    <string name="pinch_remote_zoom_desc">Send Ctrl + wheel to zoom apps on the host; turn off to zoom the local viewport</string>
+    <string name="g_three_drag">3-finger drag</string>
+    <string name="g_three_drag_desc">Hold left button and drag (with 300ms relay)</string>
+    <string name="g_four_swipe">4-finger swipe</string>
+    <string name="g_four_swipe_desc">Up: Task View · Down: Desktop · Left/Right: Switch desktop</string>
+    <string name="g_four_tap">4-finger tap</string>
+    <string name="g_four_tap_desc">Toggle keyboard</string>
 </resources>

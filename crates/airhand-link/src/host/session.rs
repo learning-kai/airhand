@@ -119,6 +119,12 @@ pub trait MicSink: Send + Sync + 'static {
     fn packet(&self, packet: Vec<u8>);
 }
 
+/// `datagram::INPUT` 极速直通注入接口（[`Platform::input_sink`]）：在读任务里收到输入数据报后
+/// 直接投递至注入线程，绕过会话主循环（即使正在换显示器或重建编码器也不卡顿键鼠）。
+pub trait InputSink: Send + Sync + 'static {
+    fn inject(&self, events: Vec<InputEvent>);
+}
+
 use super::{Admission, Gate, Incoming};
 
 /// 控制端每秒都会发 Ping，这么久没有任何消息说明对方已失联
@@ -174,7 +180,7 @@ pub fn resolve_view(view: &[StreamView], displays: usize, max: u8) -> Vec<Stream
     out
 }
 
-/// 会话怎么开始：控制端在握手里给的画质、要不要声音、看哪几个显示器、要不要防窥模式
+/// 会话怎么开始：控制端在握手里给的画质、要不要声音、看哪几个显示器、要不要防窥模式、能力位
 #[derive(Debug, Clone, PartialEq)]
 pub struct Start {
     /// 做过范围校验
@@ -184,6 +190,8 @@ pub struct Start {
     pub view: Vec<StreamView>,
     /// 一开始就要防窥模式（重连时控制端带上的，见 `airhand_proto::session` 的"防窥模式"）
     pub privacy: bool,
+    /// 控制端声明的增量能力位（[`airhand_proto::session::CAP_HDR10`] 等）
+    pub caps: u32,
 }
 
 /// 交给平台的发送端（[`serve`] 的 `platform` 拿到它们）
@@ -217,6 +225,11 @@ pub trait Platform: Send {
     /// 控制端麦克风的声音交给谁。会话一开始取一次，和画面确认一样在读任务里就交给它。
     /// 默认没有（收到的丢掉）：这个平台不接麦克风
     fn mic(&self) -> Option<Arc<dyn MicSink>> {
+        None
+    }
+
+    /// `datagram::INPUT` 极速直通注入接口（读任务直接投递，绕过主循环队列）。默认 `None` 时退回 `Request::Input`
+    fn input_sink(&self) -> Option<Arc<dyn InputSink>> {
         None
     }
 
@@ -322,6 +335,9 @@ async fn drive<P: Platform>(
     if let Some(mic) = platform.mic() {
         incoming.set_mic(mic);
     }
+    if let Some(sink) = platform.input_sink() {
+        incoming.set_input_sink(sink);
+    }
     // 不等确认就开始（见模块说明）
     platform
         .start(Start {
@@ -329,6 +345,7 @@ async fn drive<P: Platform>(
             audio: admitted.audio,
             view: admitted.view.clone(),
             privacy: admitted.privacy,
+            caps: admitted.caps,
         })
         .await?;
     info!(session_id, "session started");
@@ -491,6 +508,7 @@ mod tests {
             audio: true,
             view: Vec::new(),
             privacy: false,
+            caps: 0,
         }
     }
 
@@ -664,6 +682,7 @@ mod tests {
                     audio: true,
                     view: Vec::new(),
                     privacy: false,
+                    caps: 0,
                 }),
                 Call::Request(Request::Input(click())),
                 Call::Request(Request::Settings(fast().sanitized())),

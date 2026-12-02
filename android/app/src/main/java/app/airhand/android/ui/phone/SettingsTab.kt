@@ -222,6 +222,9 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
             when (current) {
                 SettingsCategory.VIDEO -> {
                     Item(Icons.Outlined.HighQuality, stringResource(R.string.default_quality), presetName(Preset.of(s.preset))) { dialog = "preset" }
+                    Toggle(Icons.Outlined.HighQuality, stringResource(R.string.quality_hdr), stringResource(R.string.quality_hdr_desc), s.hdr) { v ->
+                        app.updateSettings { it.copy(hdr = v) }
+                    }
                     Toggle(Icons.Outlined.Speed, stringResource(R.string.show_stats), stringResource(R.string.show_stats_desc), s.showStats) { v ->
                         app.updateSettings { it.copy(showStats = v) }
                     }
@@ -244,6 +247,14 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
                     Item(Icons.Outlined.Gesture, stringResource(R.string.touch_mode), touchModeName(s.touchMode)) { dialog = "mode" }
                     Toggle(Icons.Outlined.Mouse, stringResource(R.string.local_cursor), stringResource(R.string.local_cursor_desc), s.localCursor) { v ->
                         app.updateSettings { it.copy(localCursor = v) }
+                    }
+                    SectionTitle(stringResource(R.string.trackpad_section))
+                    Item(Icons.Outlined.Speed, stringResource(R.string.trackpad_sensitivity), stringResource(R.string.percent, s.trackpadSensitivity)) { dialog = "trackpadSensitivity" }
+                    Toggle(Icons.Outlined.TouchApp, stringResource(R.string.three_finger_drag), stringResource(R.string.three_finger_drag_desc), s.threeFingerDrag) { v ->
+                        app.updateSettings { it.copy(threeFingerDrag = v) }
+                    }
+                    Toggle(Icons.Outlined.Gesture, stringResource(R.string.pinch_remote_zoom), stringResource(R.string.pinch_remote_zoom_desc), s.pinchRemoteZoom) { v ->
+                        app.updateSettings { it.copy(pinchRemoteZoom = v) }
                     }
                     SectionTitle(stringResource(R.string.scroll_section_mouse))
                     Item(Icons.Outlined.Speed, stringResource(R.string.wheel_speed), stringResource(R.string.percent, s.wheelSpeed)) { dialog = "wheelSpeed" }
@@ -483,6 +494,18 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
             onSelect = { m ->
                 dialog = null
                 app.updateSettings { it.copy(wheelMode = m) }
+            },
+        )
+        "trackpadSensitivity" -> PercentSliderDialog(
+            title = stringResource(R.string.trackpad_sensitivity),
+            initial = s.trackpadSensitivity,
+            min = Settings.TRACKPAD_SENS_MIN,
+            max = Settings.TRACKPAD_SENS_MAX,
+            step = Settings.TRACKPAD_SENS_STEP,
+            onDismiss = { dialog = null },
+            onSave = { p ->
+                dialog = null
+                app.updateSettings { it.copy(trackpadSensitivity = p) }
             },
         )
         "touchScrollSpeed" -> PercentSliderDialog(

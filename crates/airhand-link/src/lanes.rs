@@ -45,6 +45,10 @@ pub type LaneStreams = mpsc::UnboundedReceiver<LaneStream>;
 const AUDIO_QUEUE: usize = 16;
 /// 控制数据报（确认每秒可能有上百个，直连通着时每个来两份，还有两条路上的探测和回声）
 const CONTROL_QUEUE: usize = 64;
+/// 键鼠高优数据报信箱（120/240Hz 触控/外接鼠标高频采样 + 双路竞速）
+const INPUT_QUEUE: usize = 256;
+/// 视频 FEC 分片数据报信箱（120fps 高码率突发分片）
+const VIDEO_FEC_QUEUE: usize = 512;
 /// 读会话头最多等这么久
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// 会话还没登记就先到了的流（中转转过来的时候，本端还没处理完服务器的回答）：最多留这么多条、这么久
@@ -58,6 +62,8 @@ pub struct Feed {
     lanes: [mpsc::UnboundedSender<LaneStream>; SessionLane::COUNT],
     audio: mpsc::Sender<Bytes>,
     control: mpsc::Sender<(Via, Bytes)>,
+    input: mpsc::Sender<Bytes>,
+    video_fec: mpsc::Sender<(Via, Bytes)>,
 }
 
 /// 一个会话收的一端（见模块说明）
@@ -73,6 +79,10 @@ pub struct Inbox {
     /// 控制数据报（同上）和它从哪条路来（探测要从同一条路弹回去）。直连通着时 Ping、Pong、确认两条路各来一份，
     /// 后到的那份解密时被当成重放丢掉
     pub datagrams: mpsc::Receiver<(Via, Bytes)>,
+    /// 高频无阻塞键鼠输入数据报（`datagram::INPUT`，还是密文）
+    pub input: mpsc::Receiver<Bytes>,
+    /// 视频 RS-FEC 分片数据报（`datagram::VIDEO_FEC`，还是密文）和来源路径
+    pub video_fec: mpsc::Receiver<(Via, Bytes)>,
     /// 直连上来的流、数据报也放进来
     pub feed: Feed,
 }
@@ -94,6 +104,8 @@ impl Inbox {
             .collect();
         let (audio_tx, audio) = mpsc::channel(AUDIO_QUEUE);
         let (datagrams_tx, datagrams) = mpsc::channel(CONTROL_QUEUE);
+        let (input_tx, input) = mpsc::channel(INPUT_QUEUE);
+        let (video_fec_tx, video_fec) = mpsc::channel(VIDEO_FEC_QUEUE);
         Self {
             control,
             video,
@@ -101,10 +113,14 @@ impl Inbox {
             files,
             audio,
             datagrams,
+            input,
+            video_fec,
             feed: Feed {
                 lanes,
                 audio: audio_tx,
                 control: datagrams_tx,
+                input: input_tx,
+                video_fec: video_fec_tx,
             },
         }
     }
@@ -133,6 +149,12 @@ impl Feed {
             }
             Some(datagram::CONTROL) => {
                 let _ = self.control.try_send((via, d));
+            }
+            Some(datagram::INPUT) => {
+                let _ = self.input.try_send(d);
+            }
+            Some(datagram::VIDEO_FEC) => {
+                let _ = self.video_fec.try_send((via, d));
             }
             _ => {}
         }

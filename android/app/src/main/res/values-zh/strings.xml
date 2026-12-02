@@ -587,4 +587,23 @@
     <string name="tv_scale_fit">完整显示</string>
     <string name="tv_scale_fill">铺满（裁掉边缘）</string>
     <string name="tv_scale_stretch">拉伸全屏</string>
+
+    <!-- 超低延迟、FEC、HDR10 与类 macOS 触控板 -->
+    <string name="hud_fec">FEC 恢复</string>
+    <string name="hud_raw_loss">原始丢包</string>
+    <string name="hud_hdr">HDR</string>
+    <string name="quality_hdr">HDR10（10-bit）</string>
+    <string name="quality_hdr_desc">Windows 被控端开启 HDR 时直传 10-bit BT.2020 PQ 画面（需 HEVC 或 AV1）</string>
+    <string name="trackpad_section">触控板</string>
+    <string name="trackpad_sensitivity">指针灵敏度</string>
+    <string name="three_finger_drag">三指拖移</string>
+    <string name="three_finger_drag_desc">类 macOS 三指拖动（带 300ms 接力窗口，单指轻点即松）；关闭后改为三指滑动切窗口</string>
+    <string name="pinch_remote_zoom">双指捏合缩放远端内容</string>
+    <string name="pinch_remote_zoom_desc">向对方发送 Ctrl + 精密滚轮缩放网页/文档；关闭时缩放本机画面</string>
+    <string name="g_three_drag">三指拖动</string>
+    <string name="g_three_drag_desc">按住左键拖移（支持 300ms 接力）</string>
+    <string name="g_four_swipe">四指滑动</string>
+    <string name="g_four_swipe_desc">上滑任务视图 · 下滑桌面 · 左右切虚拟桌面</string>
+    <string name="g_four_tap">四指轻点</string>
+    <string name="g_four_tap_desc">打开 / 收起键盘</string>
 </resources>

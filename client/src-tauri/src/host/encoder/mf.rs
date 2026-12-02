@@ -967,7 +967,13 @@ impl MfEncoder {
                     data = v;
                 }
             }
-            Ok(EncodedFrame { data, key, ltr })
+            Ok(EncodedFrame {
+                data,
+                key,
+                ltr,
+                avg_qp: None,
+                color: None,
+            })
         }
     }
 }

@@ -14,6 +14,7 @@
 //! 画面、声音走哪条路由它按两条路上的探测决定（控制端的回声在读任务里转给它）。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,8 @@ use airhand_proto::datagram;
 use airhand_proto::framing;
 use airhand_proto::handshake::{Confirm, PublicKey};
 use airhand_proto::session::{
-    ControllerDatagram, ControllerMsg, DirectOffer, HostDatagram, InputEvent, MAX_CLIPBOARD_TEXT,
-    QualitySettings, StreamView,
+    CAP_VIDEO_FEC, ControllerDatagram, ControllerMsg, DirectOffer, HostDatagram, InputEvent,
+    MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
 };
 use airhand_proto::{MAX_STREAMS, SessionLane};
 use anyhow::{Context, Result, anyhow};
@@ -33,11 +34,12 @@ use tracing::{debug, info, warn};
 use super::Incoming;
 use super::clock::InputClock;
 use super::queue::{self, Outbox};
-use super::session::{Acks, MicSink, Request};
-use super::write::{FrameStreams, Writers, write_all};
+use super::session::{Acks, InputSink, MicSink, Request};
+use super::write::{FecSender, FrameStreams, Writers, write_all};
 use crate::audio::Unbundler;
 use crate::direct;
 use crate::files::Files;
+use crate::input_fast::InputDatagramReceiver;
 use crate::lanes::{Via, first_stream, open_lane};
 use crate::merge::Merge;
 use crate::paths::{DatagramSender, Paths};
@@ -132,6 +134,11 @@ impl ControllerReceiver {
         let _ = self.express.mic.set(mic);
     }
 
+    /// `datagram::INPUT` 极速直通注入接口（绕过会话主循环直接进平台输入线程）
+    pub fn set_input_sink(&self, sink: Arc<dyn InputSink>) {
+        let _ = self.express.input_sink.set(sink);
+    }
+
     /// 多久没收到控制端的任何消息了（包括读任务自己处理掉的 Ping、确认）
     pub fn silent_for(&self) -> Duration {
         self.express.heard.lock().unwrap().elapsed()
@@ -143,19 +150,23 @@ impl ControllerReceiver {
 /// * Ping：马上回 Pong（会话的主循环忙着的时候也回：控制端不会把它当成失联）；
 /// * 画面确认：马上交给平台的 [`Acks`]（帧流：确认了的帧流不用管了）；
 /// * 等不到帧了（帧流）：马上交给平台的 [`Acks`]，平台要恢复的话放弃之后的帧流；
-/// * 帧流的接收报告直接交给平台的码率控制。
-/// * 和画面有关的都带着是第几路（见 `airhand_proto::session` 的"多屏"），各交各的；没有的路不管；
+/// * 帧流的接收报告直接交给平台的码率控制，并更新每路 FEC 原始丢包率；
 /// * 控制端麦克风的声音包：马上交给平台的 [`MicSink`]；
+/// * `datagram::INPUT` 键鼠输入：若平台提供 [`InputSink`] 则直接投递注入线程并回发 `InputAck`；
 /// * 任何消息都记下收到的时刻，会话据此发现失联（[`super::PEER_TIMEOUT`]）。
 #[derive(Clone)]
 pub(crate) struct Express {
     pong: Arc<dyn Fn(u64) + Send + Sync>,
+    input_ack: Arc<dyn Fn(u32) + Send + Sync>,
     acks: Arc<OnceLock<Arc<dyn Acks>>>,
     mic: Arc<OnceLock<Arc<dyn MicSink>>>,
+    input_sink: Arc<OnceLock<Arc<dyn InputSink>>>,
     /// 上次收到控制端消息的时刻（tokio 的时钟：测试里可以拨）
     heard: Arc<Mutex<tokio::time::Instant>>,
     /// 每一路在途的帧流
     frames: Vec<Arc<FrameStreams>>,
+    /// 每一路 FEC 原始分片丢包率（`f32::to_bits()`）
+    raw_loss: Vec<Arc<AtomicU32>>,
 }
 
 impl Express {
@@ -163,17 +174,44 @@ impl Express {
     pub(crate) fn new(pong: impl Fn(u64) + Send + Sync + 'static) -> Self {
         Self {
             pong: Arc::new(pong),
+            input_ack: Arc::new(|_| {}),
             acks: Arc::default(),
             mic: Arc::default(),
+            input_sink: Arc::default(),
             heard: Arc::new(Mutex::new(tokio::time::Instant::now())),
             frames: Vec::new(),
+            raw_loss: Vec::new(),
         }
+    }
+
+    fn with_input_ack(mut self, f: impl Fn(u32) + Send + Sync + 'static) -> Self {
+        self.input_ack = Arc::new(f);
+        self
     }
 
     /// 画面用帧流（每一路一个）：确认了的帧流不用管了，等不到的帧放弃
     fn with_frames(mut self, frames: Vec<Arc<FrameStreams>>) -> Self {
         self.frames = frames;
         self
+    }
+
+    fn with_raw_loss(mut self, raw_loss: Vec<Arc<AtomicU32>>) -> Self {
+        self.raw_loss = raw_loss;
+        self
+    }
+
+    pub(crate) fn input_ack(&self, ack_seq: u32) {
+        (self.input_ack)(ack_seq);
+    }
+
+    /// 若平台注册了直通注入接口则立即注入并返回 `None`，否则交还给调用方走 `Request::Input`
+    pub(crate) fn inject_input(&self, events: Vec<InputEvent>) -> Option<Vec<InputEvent>> {
+        if let Some(sink) = self.input_sink.get() {
+            sink.inject(events);
+            None
+        } else {
+            Some(events)
+        }
     }
 
     /// 控制端麦克风的一个声音包（还没有人收时丢掉）
@@ -211,6 +249,19 @@ impl Express {
                 }
             }
             ControllerDatagram::Report { report, stream } => {
+                let raw_total = report.raw_shards_recv.saturating_add(report.raw_shards_lost);
+                if raw_total > 0
+                    && let Some(slot) = self.raw_loss.get(stream as usize)
+                {
+                    let sample = report.raw_shards_lost as f32 / raw_total as f32;
+                    let prev = f32::from_bits(slot.load(Ordering::Relaxed));
+                    let smoothed = if prev == 0.0 {
+                        sample
+                    } else {
+                        prev * 0.5 + sample * 0.5
+                    };
+                    slot.store(smoothed.to_bits(), Ordering::Relaxed);
+                }
                 if let Some(acks) = self.acks.get() {
                     acks.feedback(stream, report);
                 }
@@ -317,6 +368,8 @@ pub struct Admitted {
     pub view: Vec<StreamView>,
     /// 开始时要不要防窥模式（见 `airhand_proto::session` 的"防窥模式"）
     pub privacy: bool,
+    /// 控制端声明的增量能力位（[`airhand_proto::session::CAP_INPUT_DATAGRAM`] 等）
+    pub caps: u32,
 }
 
 impl HostStreams {
@@ -359,18 +412,22 @@ impl HostStreams {
                 .take(MAX_STREAMS as usize)
                 .collect(),
             privacy: r.intro.privacy,
+            caps: r.intro.caps,
         };
         info!(
             session_id,
             admission = ?admitted.admission,
             controller = %secure::hex(&admitted.key),
             safety = %admitted.safety,
+            caps = admitted.caps,
             "end-to-end session established"
         );
         let mut secured = r.secured;
         let bulk_send = open_lane(conn, session_id, SessionLane::Bulk).await?;
         let frames: Vec<Arc<FrameStreams>> =
             (0..secured.video.len()).map(|_| Arc::default()).collect();
+        let raw_loss: Vec<Arc<AtomicU32>> =
+            (0..secured.video.len()).map(|_| Arc::new(AtomicU32::new(0))).collect();
         let (out, ctl_rx, bulk_rx) = queue::channel();
         let (video_tx, video): (Vec<_>, Vec<_>) = std::mem::take(&mut secured.video)
             .into_iter()
@@ -383,12 +440,18 @@ impl HostStreams {
         let (audio_tx, audio_rx) = mpsc::channel(audio_queue);
         // 两条路：直连通了由直连任务接上，画面、声音走哪条也由它决定（没有直连时一直是中转）
         let paths = Paths::new(conn.clone());
+        let fec = FecSender {
+            enabled: admitted.caps & CAP_VIDEO_FEC != 0,
+            sealer: Arc::new(Mutex::new(secured.video_fec.sealer)),
+            raw_loss: raw_loss.clone(),
+        };
         let writer = OwnedTask(tokio::spawn(write_all(Writers {
             session_id,
             paths: paths.clone(),
             control: (send, ctl_rx, r.sealer),
             bulk: (bulk_send, bulk_rx, secured.bulk.sealer),
             video,
+            fec,
             audio: (audio_rx, secured.audio.sealer),
         })));
         // 读任务：读一帧不是取消安全的，单独放在一个任务里，通过信箱交给会话。
@@ -404,8 +467,11 @@ impl HostStreams {
         let (confirm_tx, confirm_rx) = oneshot::channel();
         let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
         let pong = datagrams.clone();
-        let express =
-            Express::new(move |t| pong.send(&HostDatagram::Pong { t })).with_frames(frames);
+        let input_ack = datagrams.clone();
+        let express = Express::new(move |t| pong.send(&HostDatagram::Pong { t }))
+            .with_input_ack(move |ack_seq| input_ack.send(&HostDatagram::InputAck { ack_seq }))
+            .with_frames(frames)
+            .with_raw_loss(raw_loss);
         let incoming = ControllerReceiver::new(control_rx, bulk_rx, confirm_rx, express.clone());
         let (answers_tx, answers) = mpsc::channel(4);
         let (echoes_tx, echoes) = mpsc::channel(ECHO_QUEUE);
@@ -440,6 +506,7 @@ impl HostStreams {
             files: Some(files.clone()),
             datagrams: (inbox.datagrams, secured.datagrams.opener),
             mic: (inbox.audio, secured.audio.opener),
+            input: (inbox.input, secured.input.opener),
             express,
             confirm: confirm_tx,
             control_tx,
@@ -530,6 +597,8 @@ struct Readers {
     datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
     /// 控制端麦克风的声音数据报（整个数据报，还是密文）和它们的解密端
     mic: (mpsc::Receiver<Bytes>, Opener),
+    /// 零阻塞键鼠数据报（`datagram::INPUT`）和它们的解密端
+    input: (mpsc::Receiver<Bytes>, Opener),
     express: Express,
     /// 解开了控制端的确认
     confirm: oneshot::Sender<()>,
@@ -541,9 +610,9 @@ struct Readers {
     echoes: mpsc::Sender<(Via, u64)>,
 }
 
-/// 读控制端的控制通道（第一帧是确认）、大块通道、控制数据报和声音数据报：Ping、确认、麦克风的声音就地处理
-/// （[`Express`]），直连的回答、探测的回声交给直连任务，其它的换成请求交给会话。四样各读各的：会话的主循环慢了
-/// （请求的信箱满了），Pong、确认和声音照样不等
+/// 读控制端的控制通道（第一帧是确认）、大块通道、控制数据报、声音数据报和键鼠输入数据报：
+/// Ping、确认、麦克风声音、极速键鼠就地处理（[`Express`]），直连的回答、探测的回声交给直连任务，
+/// 其它的换成请求交给会话。各通道完全独立：会话主循环慢了也不阻塞键鼠、Pong 与确认。
 async fn read_all(r: Readers) -> Result<()> {
     let Readers {
         session_id,
@@ -552,6 +621,7 @@ async fn read_all(r: Readers) -> Result<()> {
         files,
         datagrams: (mut datagrams, mut opener),
         mic: (mut mic_rx, mut mic_opener),
+        input: (mut input_rx, mut input_opener),
         express,
         confirm,
         control_tx,
@@ -599,6 +669,48 @@ async fn read_all(r: Readers) -> Result<()> {
             unbundler.unbundle(&plain, &mut packets);
             for p in packets.drain(..) {
                 express.mic(p);
+            }
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    // 零阻塞键鼠输入数据报（datagram::INPUT）：就地解密、按序号去重保序、立即回 InputAck 并直通注入线程
+    let input_control_tx = control_tx.clone();
+    let input_dgrams = async {
+        let mut rx_state = InputDatagramReceiver::default();
+        let mut released = false;
+        while let Some(d) = input_rx.recv().await {
+            let Some(sealed) = d.get(datagram::HEADER..) else {
+                continue;
+            };
+            let mut plain = sealed.to_vec();
+            if input_opener.open(&mut plain).is_err() {
+                continue;
+            }
+            express.heard();
+            let Some(decoded) = rx_state.receive(&plain) else {
+                continue;
+            };
+            if let Some(ack_seq) = decoded.ack_seq {
+                express.input_ack(ack_seq);
+            }
+            let stale = clock.lock().unwrap().stale(decoded.time_us, Instant::now());
+            let events = if !stale {
+                released = false;
+                decoded.events
+            } else if released {
+                continue;
+            } else {
+                warn!(session_id, "dropping input datagram that arrived too late");
+                released = true;
+                vec![InputEvent::ReleaseAll]
+            };
+            if events.is_empty() {
+                continue;
+            }
+            if let Some(fallback) = express.inject_input(events)
+                && input_control_tx.send(Request::Input(fallback)).await.is_err()
+            {
+                break;
             }
         }
         std::future::pending::<Result<()>>().await
@@ -691,6 +803,7 @@ async fn read_all(r: Readers) -> Result<()> {
         r = bulk => r,
         r = dgrams => r,
         r = mic => r,
+        r = input_dgrams => r,
     }
 }
 
@@ -865,6 +978,7 @@ mod tests {
             report: VideoReport {
                 frames: 30,
                 stalled: 3,
+                ..Default::default()
             },
             stream: 1,
         });
@@ -874,7 +988,8 @@ mod tests {
                 1,
                 VideoReport {
                     frames: 30,
-                    stalled: 3
+                    stalled: 3,
+                    ..Default::default()
                 }
             )]
         );
@@ -953,6 +1068,7 @@ mod tests {
         let bulk = Merge::new(SessionLane::Bulk, test_lane(true).1, frames);
         let (mic_tx, mic_rx) = mpsc::channel(16);
         let (_dgram_tx, dgram_rx) = mpsc::channel(1);
+        let (_input_tx, input_rx) = mpsc::channel(1);
         let express = Express::new(|_| {});
         let reader = tokio::spawn(read_all(Readers {
             session_id: 1,
@@ -961,6 +1077,7 @@ mod tests {
             files: None,
             datagrams: (dgram_rx, test_lane(false).1),
             mic: (mic_rx, test_lane(false).1),
+            input: (input_rx, test_lane(false).1),
             express: express.clone(),
             confirm: oneshot::channel().0,
             control_tx: mpsc::channel(1).0,
@@ -1045,6 +1162,7 @@ mod tests {
             let (confirm, mut confirmed) = oneshot::channel();
             let (_dgram_tx, dgram_rx) = mpsc::channel(1);
             let (_mic_tx, mic_rx) = mpsc::channel(1);
+            let (_input_tx, input_rx) = mpsc::channel(1);
             let reader = tokio::spawn(read_all(Readers {
                 session_id: 1,
                 control,
@@ -1052,6 +1170,7 @@ mod tests {
                 files: None,
                 datagrams: (dgram_rx, test_lane(false).1),
                 mic: (mic_rx, test_lane(false).1),
+                input: (input_rx, test_lane(false).1),
                 express: Express::new(|_| {}),
                 confirm,
                 control_tx,

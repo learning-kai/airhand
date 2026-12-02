@@ -68,6 +68,7 @@ fn settings() -> QualitySettings {
         codec: Codec::H265,
         // 不带时不把光标画进画面（Android 不带）
         draw_cursor: false,
+        hdr: false,
     }
 }
 
@@ -197,6 +198,7 @@ fn fixture() -> Value {
         height: 1080,
         capture_us,
         reference: None,
+        color: None,
     };
     let audio = AudioHeader {
         seq: 3,
@@ -212,6 +214,7 @@ fn fixture() -> Value {
         height: 720,
         capture_us: capture_us + 16_667,
         reference: None,
+        color: None,
     };
     // 带参考帧扩展的增量帧（协议 v10，头的长度是 30）：界面不用管它，照样按头的长度找负载
     let referenced = VideoHeader {
@@ -231,6 +234,7 @@ fn fixture() -> Value {
         height: 1024,
         capture_us: capture_us + 5_000,
         reference: None,
+        color: None,
     };
     let shape = CursorShape {
         width: 2,

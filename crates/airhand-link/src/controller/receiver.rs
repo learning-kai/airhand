@@ -30,6 +30,8 @@ pub enum FromHost {
     Control(HostMsg),
     /// 回应 Ping（`HostDatagram::Pong`）：`t` 是 Ping 里的时刻
     Pong(u64),
+    /// 键鼠数据报离散事件累积确认（`HostDatagram::InputAck`）
+    InputAck(u32),
     /// 第 `stream` 路的画面包（`airhand_proto::media` 格式：头 + 码流），解得了，原样交给界面。`arrived`：开始从网络上
     /// 到达的时刻（控制端的时钟，微秒，见 [`crate::wire::read_packet_timed`]），确认时带给被控端（见 `ControllerDatagram::Ack`）。
     /// `direct`：从直连来的
@@ -46,7 +48,7 @@ pub enum FromHost {
     Audio(Vec<u8>),
 }
 
-/// 控制端收被控端的各条通道、声音数据报和控制数据报。
+/// 控制端收被控端的各条通道、声音数据报、视频 FEC 数据报和控制数据报。
 ///
 /// 每条通道的流由 [`Merge`] 的读任务读（读任务活到流结束，取消 [`HostReceiver::recv`] 不会切断半帧），
 /// 这里只从几个互相独立的信箱里取：画面、剪贴板再多也挡不住控制消息和 Pong
@@ -57,12 +59,17 @@ pub struct HostReceiver {
     video: VideoLanes,
     /// 声音数据报（整个数据报，还是密文）和它的解密端
     audio: (mpsc::Receiver<Bytes>, Opener),
+    /// 视频 FEC 数据报（整个数据报，密文）和它的解密端
+    video_fec: (mpsc::Receiver<(Via, Bytes)>, Opener),
+    /// 解密后的 FEC 明文分片按路送进对应的 `Merge`
+    fec_out: Vec<mpsc::Sender<(Via, Vec<u8>, u64)>>,
     /// 控制数据报：从哪条路来、整个数据报，和它的解密端
     datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
     /// 弹回探测
     echo: DatagramSender,
     bulk_open: bool,
     audio_open: bool,
+    video_fec_open: bool,
     datagrams_open: bool,
     unbundler: Unbundler,
     /// 从声音数据报里拆出来、还没交出去的声音包
@@ -71,13 +78,16 @@ pub struct HostReceiver {
 
 impl HostReceiver {
     /// `control` / `bulk`：两条通道的接收端；`video`：画面的每一路（第 `i` 项是第 `i` 路）；
-    /// `audio` / `datagrams`：发给这个会话的声音、控制数据报和它们的解密端；
+    /// `audio` / `video_fec` / `datagrams`：发给这个会话的声音、视频 FEC、控制数据报和它们的解密端；
     /// `echo`：本端的控制数据报，探测从收到它的那条路弹回去
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         control: Merge,
         bulk: Merge,
         video: Vec<Merge>,
         audio: (mpsc::Receiver<Bytes>, Opener),
+        video_fec: (mpsc::Receiver<(Via, Bytes)>, Opener),
+        fec_out: Vec<mpsc::Sender<(Via, Vec<u8>, u64)>>,
         datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
         echo: DatagramSender,
     ) -> Self {
@@ -86,10 +96,13 @@ impl HostReceiver {
             bulk,
             video: VideoLanes::start(video),
             audio,
+            video_fec,
+            fec_out,
             datagrams,
             echo,
             bulk_open: true,
             audio_open: true,
+            video_fec_open: true,
             datagrams_open: true,
             unbundler: Unbundler::default(),
             audio_out: VecDeque::new(),
@@ -122,6 +135,9 @@ impl HostReceiver {
                 d = self.datagrams.0.recv(), if self.datagrams_open => match d {
                     Some((via, d)) => match open_datagram(&mut self.datagrams.1, &d) {
                         Some(HostDatagram::Pong { t }) => return Ok(FromHost::Pong(t)),
+                        Some(HostDatagram::InputAck { ack_seq }) => {
+                            return Ok(FromHost::InputAck(ack_seq));
+                        }
                         Some(HostDatagram::Probe { t }) => {
                             self.echo.send_on(via, &ControllerDatagram::Echo { t });
                         }
@@ -136,6 +152,13 @@ impl HostReceiver {
                 d = self.audio.0.recv(), if self.audio_open => match d {
                     Some(d) => self.open_audio(&d),
                     None => self.audio_open = false,
+                },
+                d = self.video_fec.0.recv(), if self.video_fec_open => match d {
+                    Some((via, d)) => self.open_video_fec(via, &d),
+                    None => {
+                        self.video_fec_open = false;
+                        self.fec_out.clear();
+                    }
                 },
                 v = self.video.rx.recv(), if self.video.open > 0 => match v {
                     Some((stream, f)) => match f? {
@@ -172,6 +195,24 @@ impl HostReceiver {
                 recovered,
                 "recovered audio packets that didn't arrive on their own"
             );
+        }
+    }
+
+    /// 视频 FEC 数据报：解开并按 `FecShardHeader::stream`（首字节）转交给对应路的 `Merge`
+    fn open_video_fec(&mut self, via: Via, d: &[u8]) {
+        let Some(sealed) = d.get(datagram::HEADER..) else {
+            return;
+        };
+        let mut plain = sealed.to_vec();
+        if let Err(e) = self.video_fec.1.open(&mut plain) {
+            debug!("dropped a video FEC datagram: {e:#}");
+            return;
+        }
+        let Some(&stream) = plain.first() else {
+            return;
+        };
+        if let Some(tx) = self.fec_out.get(stream as usize) {
+            let _ = tx.try_send((via, plain, crate::clock::now_us()));
         }
     }
 }

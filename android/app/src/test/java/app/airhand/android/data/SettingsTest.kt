@@ -79,4 +79,27 @@ class SettingsTest {
         assertEquals(rules, parsed.keyRemaps)
         assertEquals(custom, parsed)
     }
+
+    @Test
+    fun trackpadAndHdrPreferences() {
+        val def = Settings()
+        assertTrue(def.threeFingerDrag)
+        assertFalse(def.pinchRemoteZoom)
+        assertEquals(100, def.trackpadSensitivity)
+        assertFalse(def.hdr)
+        val parsedEmpty = Settings.parse(JSONObject())
+        assertTrue(parsedEmpty.threeFingerDrag)
+        assertFalse(parsedEmpty.pinchRemoteZoom)
+        assertEquals(100, parsedEmpty.trackpadSensitivity)
+        assertFalse(parsedEmpty.hdr)
+
+        val custom = Settings(
+            threeFingerDrag = false,
+            pinchRemoteZoom = true,
+            trackpadSensitivity = 140,
+            hdr = true,
+        )
+        assertEquals(custom, Settings.parse(custom.toJson()))
+        assertEquals(100, Settings.parse(JSONObject().put("trackpadSensitivity", 999)).trackpadSensitivity)
+    }
 }

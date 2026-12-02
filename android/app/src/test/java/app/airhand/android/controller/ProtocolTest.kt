@@ -178,4 +178,53 @@ class ProtocolTest {
         assertEquals(JSONObject.NULL, Resume.toJson("12"))
         assertNull(Resume.fromJson(JSONArray().put(1)))
     }
+
+    @Test
+    fun colorHdrExtensionDecodesCleanly() {
+        // 24B 定长头 + 14B EXT_COLOR_HDR TLV (type=2, len=12) + 3B 负载
+        val b = ByteArray(24 + 14 + 3)
+        b[0] = Media.VIDEO.toByte()
+        b[1] = 1 // keyframe
+        b[2] = Codec.H265.id.toByte()
+        b[3] = (24 + 14).toByte()
+        val bb = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(4, 42)
+        bb.putShort(8, 2560.toShort())
+        bb.putShort(10, 1440.toShort())
+        bb.putLong(16, 123456L)
+        b[24] = Media.EXT_COLOR_HDR.toByte()
+        b[25] = 12
+        b[26] = 10 // bit_depth
+        b[27] = 9  // BT.2020
+        b[28] = 16 // ST.2084 PQ
+        b[29] = 9  // BT.2020_NCL limited
+        bb.putShort(30, 1000.toShort())
+        bb.putShort(32, 400.toShort())
+        bb.putShort(34, 1000.toShort())
+        bb.putShort(36, 200.toShort())
+        b[38] = 0xAA.toByte(); b[39] = 0xBB.toByte(); b[40] = 0xCC.toByte()
+
+        val v = Media.video(b)!!
+        assertEquals(42, v.seq)
+        assertTrue(v.key)
+        assertEquals(Codec.H265, v.codec)
+        assertEquals(2560, v.width)
+        assertEquals(1440, v.height)
+        assertEquals(38, Media.payload(b))
+        val hdr = v.colorHdr!!
+        assertTrue(hdr.isHdr10)
+        assertEquals(10, hdr.bitDepth)
+        assertEquals(9, hdr.primaries)
+        assertEquals(16, hdr.transfer)
+        assertEquals(9, hdr.matrix)
+        assertEquals(false, hdr.fullRange)
+        assertEquals(1000, hdr.maxCll)
+        assertEquals(400, hdr.maxFall)
+        assertEquals(1000, hdr.maxMasteringNits)
+        assertEquals(200, hdr.sdrWhiteNits)
+
+        // Quality.hdr=false 不序列化 hdr 字段（向后兼容旧协议样例）；true 时才序列化
+        assertTrue(!Quality(60, 8000, 1080, true, Codec.H265, hdr = false).toJson().has("hdr"))
+        assertTrue(Quality(60, 8000, 1080, true, Codec.H265, hdr = true).toJson().getBoolean("hdr"))
+    }
 }

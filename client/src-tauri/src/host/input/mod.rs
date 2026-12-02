@@ -21,7 +21,7 @@ use airhand_proto::session::{DisplayInfo, InputEvent};
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{INJECTED, modifier_mask};
-pub use thread::InjectorThread;
+pub use thread::{InjectorThread, InputActivity};
 #[cfg(windows)]
 pub(crate) use windows::INJECTED;
 

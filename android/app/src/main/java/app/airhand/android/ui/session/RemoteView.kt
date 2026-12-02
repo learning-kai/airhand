@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -47,14 +48,14 @@ import kotlin.math.roundToInt
  * 显著降低高刷平板（120/144Hz）显示延迟；上面叠一层画指针、点按反馈和游戏按键。
  *
  * * 画面按比例缩放到视图里（[content] 是画面在视图里的位置），可以双指放大 / 移动；
- * * 触摸交给 [Gestures]；外接鼠标、键盘直接对应远端的鼠标、键盘；
+ * * 触摸交给 [Gestures]（消费全量 `MotionEvent.historySize` 采样 + Choreographer 120Hz 惯性驱动）；
+ * * 外接鼠标、键盘走零 JSON 原生快路径直接对应远端的鼠标、键盘；
  * * 被控端的光标隐藏了（游戏里转视角等）或者打开了锁定鼠标：发相对移动（[relative]）。
  *   外接鼠标这时被抓住（Android 8+ 的 pointer capture：系统指针隐藏、不会碰到屏幕边停下），
  *   发鼠标的原始移动量；触摸按画面大小换算成被控端的像素；
  * * 软键盘的输入经 [RemoteInputConnection] 交给 [KeyboardController]；
- * * 开着游戏按键（[setGame]）时，落在按钮上的手指归 [GameControls]，其余的手指照常交给 [Gestures]
- *   （[split]：左手按着摇杆、右手在空白处转视角，对 Gestures 来说只有一个手指）；编辑方案时（[editor]）
- *   触摸都交给 [LayoutEditor]，不发给对方。
+ * * 开着游戏按键（[setGame]）时，落在按钮上的手指归 [GameControls]，其余的手指照常交给 [Gestures]；
+ *   编辑方案时（[editor]）触摸都交给 [LayoutEditor]，不发给对方。
  */
 @SuppressLint("ViewConstructor")
 class RemoteView(context: Context, private val host: Host) : FrameLayout(context), SurfaceHolder.Callback {
@@ -66,6 +67,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
         fun onInput(events: List<Any>, now: Boolean)
         fun onKey(code: String, down: Boolean) = onInput(listOf(Input.key(code, down)), true)
+        fun onMouseMove(nx: Float, ny: Float) = onInput(listOf(Input.move(nx, ny)), false)
+        fun onMouseDelta(dx: Int, dy: Int) = onInput(listOf(Input.delta(dx, dy)), false)
+        fun onMouseButton(button: String, down: Boolean) = onInput(listOf(Input.button(button, down)), true)
+        fun onWheel(dx: Int, dy: Int) = onInput(listOf(Input.wheel(dx, dy)), false)
         fun onToggleKeyboard()
         val isLive: Boolean
         val keyboard: KeyboardController
@@ -78,7 +83,8 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     private var videoW = 0
     private var videoH = 0
     private val content = RectF()
-    private val density = resources.displayMetrics.density
+    private val metrics = resources.displayMetrics
+    private val density = metrics.density
 
     /** 只看画面（电视）：不处理触摸、不发送输入 */
     var interactive = true
@@ -99,51 +105,80 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
-    val gestures = Gestures(object : Gestures.Out {
-        override fun toRemote(x: Float, y: Float): Pair<Float, Float>? {
-            if (content.width() <= 0f || content.height() <= 0f) return null
-            return ((x - content.left) / content.width()).coerceIn(0f, 1f) to ((y - content.top) / content.height()).coerceIn(0f, 1f)
+    /** Choreographer VSync 驱动器：让触控板 120Hz/144Hz 惯性滚动严丝合缝贴合屏幕刷新节拍 */
+    private val frameDriver = object : Gestures.FrameDriver {
+        override fun postFrame(r: (frameTimeMs: Long) -> Unit): Any {
+            val cb = Choreographer.FrameCallback { frameTimeNanos -> r(frameTimeNanos / 1_000_000L) }
+            Choreographer.getInstance().postFrameCallback(cb)
+            return cb
         }
 
-        override fun contentSize() = content.width() to content.height()
-        override fun move(nx: Float, ny: Float) {
-            overlay.invalidate()
-            host.onInput(listOf(Input.move(nx, ny)), false)
+        override fun cancel(token: Any?) {
+            (token as? Choreographer.FrameCallback)?.let { Choreographer.getInstance().removeFrameCallback(it) }
         }
+    }
 
-        override fun delta(nx: Float, ny: Float) {
-            // 画面宽 / 高的几分之几 → 被控端的像素（不知道对方屏幕多大时按画面的大小）
-            val (w, h) = remoteSize ?: (videoW to videoH)
-            sendDelta(nx * w, ny * h)
-        }
+    val gestures = Gestures(
+        out = object : Gestures.Out {
+            override fun toRemote(x: Float, y: Float): Pair<Float, Float>? {
+                if (content.width() <= 0f || content.height() <= 0f) return null
+                return ((x - content.left) / content.width()).coerceIn(0f, 1f) to ((y - content.top) / content.height()).coerceIn(0f, 1f)
+            }
 
-        override fun button(button: String, down: Boolean) = host.onInput(listOf(Input.button(button, down)), true)
-        override fun wheel(dx: Int, dy: Int) = host.onInput(listOf(Input.wheel(dx, dy)), false)
-        override fun zoom(factor: Float, fx: Float, fy: Float) = zoomBy(factor, fx, fy)
-        override fun pan(dx: Float, dy: Float) = panBy(dx, dy)
-        override fun follow() = followCursor()
-        override fun haptic() {
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        }
+            override fun contentSize() = content.width() to content.height()
+            override fun move(nx: Float, ny: Float) {
+                overlay.invalidate()
+                host.onMouseMove(nx, ny)
+            }
 
-        override fun ripple(x: Float, y: Float) = overlay.ripple(x, y)
-        override fun toggleKeyboard() = host.onToggleKeyboard()
+            override fun delta(nx: Float, ny: Float) {
+                // 画面宽 / 高的几分之几 → 被控端的像素（不知道对方屏幕多大时按画面的大小）
+                val (w, h) = remoteSize ?: (videoW to videoH)
+                sendDelta(nx * w, ny * h)
+            }
 
-        // 按下 / 抬起马上发，移动和别的移动一起合并着发（4 ms 一批）
-        override fun touch(id: Int, phase: String, nx: Float, ny: Float) =
-            host.onInput(listOf(Input.touch(id, phase, nx, ny)), phase != Gestures.MOVE)
-    }, timers, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), density)
+            override fun button(button: String, down: Boolean) = host.onMouseButton(button, down)
+            override fun wheel(dx: Int, dy: Int) = host.onWheel(dx, dy)
+            override fun zoom(factor: Float, fx: Float, fy: Float) = zoomBy(factor, fx, fy)
+            override fun pan(dx: Float, dy: Float) = panBy(dx, dy)
+            override fun follow() = followCursor()
+            override fun haptic() {
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            }
+
+            override fun ripple(x: Float, y: Float) = overlay.ripple(x, y)
+            override fun toggleKeyboard() = host.onToggleKeyboard()
+            override fun key(code: String, down: Boolean) = host.onKey(code, down)
+            override fun chord(codes: List<String>) {
+                for (c in codes) host.onKey(c, true)
+                for (c in codes.asReversed()) host.onKey(c, false)
+            }
+
+            override fun touch(id: Int, phase: String, nx: Float, ny: Float) =
+                host.onInput(listOf(Input.touch(id, phase, nx, ny)), phase != Gestures.MOVE)
+        },
+        timers = timers,
+        slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
+        density = density,
+        xdpi = metrics.xdpi.takeIf { it > 72f } ?: (density * 160f),
+        ydpi = metrics.ydpi.takeIf { it > 72f } ?: (density * 160f),
+        frameDriver = frameDriver,
+    ).apply {
+        // ~16.5mm 接触直径视为手掌误触（仅在触控板模式下生效）
+        val dpi = max(metrics.xdpi, metrics.ydpi).takeIf { it > 72f } ?: (density * 160f)
+        palmMajorPx = dpi * 0.65f
+    }
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
     /** 游戏按钮可以放的地方：视图去掉刘海，留一点边（[updateGameArea]） */
     private val gameGeo = GameGeometry(density)
 
-    /** 游戏按键发出去的输入：按键直通零分配路径；点击马上发；转视角和别的相对移动一样换算、合并 */
+    /** 游戏按键发出去的输入：按键、鼠标点击、滚轮均直通零 JSON 快路径 */
     val game: GameControls = GameControls(object : GameControls.Out {
         override fun key(code: String, down: Boolean) = host.onKey(code, down)
-        override fun button(button: String, down: Boolean) = host.onInput(listOf(Input.button(button, down)), true)
-        override fun wheel(dy: Int) = host.onInput(listOf(Input.wheel(0, dy)), true)
+        override fun button(button: String, down: Boolean) = host.onMouseButton(button, down)
+        override fun wheel(dy: Int) = host.onWheel(0, dy)
         override fun look(dx: Float, dy: Float) = lookBy(dx, dy)
         override fun haptic() {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -476,7 +511,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         if (ix == 0 && iy == 0) return
         fracX -= ix
         fracY -= iy
-        host.onInput(listOf(Input.delta(ix, iy)), false)
+        host.onMouseDelta(ix, iy)
     }
 
     /** 游戏按键转视角：手指移动了多少像素，和触屏拖动一样按画面大小换算，再乘上灵敏度 */
@@ -613,7 +648,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun touch(e: MotionEvent) {
         val t = e.eventTime
-        fun pt(i: Int) = Gestures.P(e.getPointerId(i), e.getX(i), e.getY(i))
+        fun pt(i: Int) = Gestures.P(e.getPointerId(i), e.getX(i), e.getY(i), e.getTouchMajor(i))
         fun pts() = (0 until e.pointerCount).map { pt(it) }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -621,7 +656,17 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
                 overlay.invalidate()
             }
             MotionEvent.ACTION_POINTER_DOWN -> gestures.pointerDown(pt(e.actionIndex), pts(), t)
-            MotionEvent.ACTION_MOVE -> gestures.move(pts(), t)
+            MotionEvent.ACTION_MOVE -> {
+                // 消费全部历史触摸采样（120Hz/240Hz 高频采样板），显著提升慢速微操和物理速度估算精度
+                for (h in 0 until e.historySize) {
+                    val ht = e.getHistoricalEventTime(h)
+                    val hpts = (0 until e.pointerCount).map { i ->
+                        Gestures.P(e.getPointerId(i), e.getHistoricalX(i, h), e.getHistoricalY(i, h), e.getHistoricalTouchMajor(i, h))
+                    }
+                    gestures.move(hpts, ht)
+                }
+                gestures.move(pts(), t)
+            }
             MotionEvent.ACTION_POINTER_UP -> gestures.pointerUp(pt(e.actionIndex), e.pointerCount - 1, t)
             MotionEvent.ACTION_UP -> gestures.up(pt(e.actionIndex), t)
             MotionEvent.ACTION_CANCEL -> gestures.cancel()
@@ -637,7 +682,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
      */
     private fun split(e: MotionEvent) {
         val t = e.eventTime
-        fun pt(i: Int) = Gestures.P(e.getPointerId(i), e.getX(i), e.getY(i))
+        fun pt(i: Int) = Gestures.P(e.getPointerId(i), e.getX(i), e.getY(i), e.getTouchMajor(i))
         fun free() = (0 until e.pointerCount).map(::pt).filter { it.id in freeIds }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -658,6 +703,17 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                for (h in 0 until e.historySize) {
+                    val ht = e.getHistoricalEventTime(h)
+                    val hfree = ArrayList<Gestures.P>()
+                    for (i in 0 until e.pointerCount) {
+                        val id = e.getPointerId(i)
+                        if (id in freeIds) {
+                            hfree += Gestures.P(id, e.getHistoricalX(i, h), e.getHistoricalY(i, h), e.getHistoricalTouchMajor(i, h))
+                        }
+                    }
+                    if (hfree.isNotEmpty()) gestures.move(hfree, ht)
+                }
                 for (i in 0 until e.pointerCount) {
                     val id = e.getPointerId(i)
                     if (game.owns(id)) game.move(id, e.getX(i), e.getY(i))
@@ -764,7 +820,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     private val wheel = MouseWheel()
     private var smoothWheel = false
     private val smooth = SmoothWheel(timers) { dx, dy ->
-        host.onInput(listOf(Input.wheel(dx, dy)), false)
+        host.onWheel(dx, dy)
     }
 
     fun setWheel(reverse: Boolean, percent: Int, mode: WheelMode, smoothEnabled: Boolean) {
@@ -780,13 +836,20 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         gestures.touchScrollFling = fling
     }
 
+    fun setTrackpad(threeFingerDrag: Boolean, pinchRemoteZoom: Boolean, sensitivityPercent: Int, hostIsMac: Boolean) {
+        gestures.threeFingerDrag = threeFingerDrag
+        gestures.pinchRemoteZoom = pinchRemoteZoom
+        gestures.trackpadSensitivityPercent = sensitivityPercent
+        gestures.hostIsMac = hostIsMac
+    }
+
     private fun scroll(e: MotionEvent) {
         val (dx, dy) = wheel.steps(
             e.getAxisValue(MotionEvent.AXIS_HSCROLL),
             e.getAxisValue(MotionEvent.AXIS_VSCROLL),
             e.eventTime,
         ) ?: return
-        if (smoothWheel) smooth.add(dx, dy) else host.onInput(listOf(Input.wheel(dx, dy)), true)
+        if (smoothWheel) smooth.add(dx, dy) else host.onWheel(dx, dy)
     }
 
     private fun moveMouse(e: MotionEvent) {
@@ -806,7 +869,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         val ny = ((e.y - content.top) / content.height()).coerceIn(0f, 1f)
         gestures.setCursor(nx, ny)
         overlay.invalidate()
-        host.onInput(listOf(Input.move(nx, ny)), false)
+        host.onMouseMove(nx, ny)
     }
 
     /** 外接鼠标：位置一一对应（相对移动时发移动量），按键原样发过去 */
@@ -816,18 +879,18 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         return true
     }
 
-    /** 鼠标按键变了：发按下 / 松开 */
+    /** 鼠标按键变了：直接走零 JSON 原生快路径发按下 / 松开 */
     private fun mouseButtons(e: MotionEvent) {
         val now = if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) 0 else e.buttonState
         val changed = now xor mouseButtons
-        val events = ArrayList<Any>()
-        for ((bit, name) in MOUSE_BUTTONS) {
-            if (changed and bit != 0) events += Input.button(name, now and bit != 0)
-        }
         mouseButtons = now
-        if (events.isNotEmpty()) host.onInput(events, true)
-        // 松开最后一个键（照上面的方式发出去之后）：按着键期间光标出现了的，现在改回发位置
-        if (changed != 0) updateRelative()
+        if (changed != 0) {
+            for ((bit, name) in MOUSE_BUTTONS) {
+                if (changed and bit != 0) host.onMouseButton(name, now and bit != 0)
+            }
+            // 松开最后一个键（照上面的方式发出去之后）：按着键期间光标出现了的，现在改回发位置
+            updateRelative()
+        }
     }
 
     // ───────────────────────────── 键盘 ─────────────────────────────
@@ -909,6 +972,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         if (!isPhysicalKey(e)) return false
         if (e.keyCode in ALWAYS_LOCAL_KEYS) return false
         if (e.keyCode == KeyEvent.KEYCODE_BACK && !host.keyboard.shouldInterceptPhysical(e)) return false
+        if (e.action == KeyEvent.ACTION_DOWN) gestures.notifyKeyTyped(e.eventTime)
         return host.keyboard.key(e)
     }
 

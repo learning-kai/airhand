@@ -65,6 +65,7 @@ fn signal_and_handshake_layout() {
             audio: true,
             view: vec![],
             privacy: false,
+            caps: 0,
         },
         "8601625043615785181e190fa0190438f500f580",
     );
@@ -78,6 +79,7 @@ fn signal_and_handshake_layout() {
             audio: true,
             view: vec![],
             privacy: true,
+            caps: 0,
         },
         "8701625043615785181e190fa0190438f500f580f5",
     );
@@ -239,6 +241,7 @@ fn the_reference_extension_keeps_its_wire_encoding() {
         height: 4,
         capture_us: 1,
         reference: Some(0x0f),
+        color: None,
     };
     assert_eq!(
         hex(&h.encode()),
@@ -273,6 +276,7 @@ fn multi_display_formats_keep_their_wire_encoding() {
         height: 4,
         capture_us: 1,
         reference: None,
+        color: None,
     };
     assert_eq!(
         hex(&v.encode()),
@@ -370,6 +374,7 @@ fn stream_reports_and_quality_keep_their_wire_encoding() {
     let report = VideoReport {
         frames: 60,
         stalled: 2,
+        ..Default::default()
     };
     let first = ControllerDatagram::Report { report, stream: 0 };
     assert_eq!(hex(&framing::to_vec(&first)), "82048182183c02");

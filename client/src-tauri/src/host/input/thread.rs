@@ -12,10 +12,10 @@
 //! * 会话结束（[`InjectorThread`] 被丢掉）时排着的不再注入，松开所有按键后线程结束。很长的一段文字分成小段交给
 //!   注入器（[`TEXT_PIECE`]），每段之间看一眼会话是不是结束了：本机用户断开控制端之后，最多再输入一小段。
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
+use airhand_link::host::InputSink;
 use airhand_proto::session::{DisplayInfo, InputEvent};
 use tracing::warn;
 
@@ -62,15 +62,82 @@ struct Shared {
     queued: AtomicUsize,
     /// 会话结束了：排着的不再注入
     closed: AtomicBool,
+    /// 输入活动计数（供内容感知码率引擎 `ContentRate` 毫秒级唤醒恢复满码率）
+    activity: AtomicU64,
+}
+
+struct ExpressState {
+    tx: Mutex<Option<mpsc::Sender<Job>>>,
+    displays: RwLock<Vec<DisplayInfo>>,
+    dropping: AtomicBool,
+    shared: Arc<Shared>,
+}
+
+impl ExpressState {
+    fn submit(&self, events: Vec<InputEvent>, displays: &[DisplayInfo]) {
+        if displays.is_empty() || self.shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.shared.activity.fetch_add(1, Ordering::Relaxed);
+        let cost = cost(&events);
+        let queued = self.shared.queued.load(Ordering::Acquire);
+        let dropping = self.dropping.load(Ordering::Acquire);
+        let room = !dropping || queued == 0;
+        if !room || queued.saturating_add(cost) > MAX_QUEUED {
+            if !self.dropping.swap(true, Ordering::AcqRel) {
+                warn!(
+                    queued,
+                    "input arrives faster than it can be injected, dropping it until the backlog is gone"
+                );
+                self.send(Job::ReleaseAll);
+            }
+            return;
+        }
+        self.dropping.store(false, Ordering::Release);
+        self.shared.queued.fetch_add(cost, Ordering::AcqRel);
+        self.send(Job::Input {
+            events,
+            displays: displays.to_vec(),
+            cost,
+        });
+    }
+
+    fn send(&self, job: Job) {
+        let mut guard = self.tx.lock().unwrap();
+        if let Some(tx) = guard.as_ref()
+            && tx.send(job).is_err()
+        {
+            warn!("the input thread is gone, this controller's input will be ignored");
+            *guard = None;
+        }
+    }
+}
+
+/// 实现 `airhand_link::host::InputSink`，供读任务在收到 `datagram::INPUT` 时零拷贝直投注入线程。
+struct FastInputSink(Arc<ExpressState>);
+
+impl InputSink for FastInputSink {
+    fn inject(&self, events: Vec<InputEvent>) {
+        let displays = self.0.displays.read().unwrap().clone();
+        self.0.submit(events, &displays);
+    }
+}
+
+fn raise_input_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    #[cfg(not(windows))]
+    crate::host::capture::raise_priority();
 }
 
 /// 一个会话的注入线程（见模块说明）。丢掉时松开所有按键
 pub struct InjectorThread {
-    /// 线程起不来、或者意外结束了时为 `None`：之后的输入不再执行
-    tx: Option<mpsc::Sender<Job>>,
-    shared: Arc<Shared>,
-    /// 排满了，正在丢输入（已经排了一个"松开所有按键"）
-    dropping: bool,
+    state: Arc<ExpressState>,
 }
 
 impl InjectorThread {
@@ -84,80 +151,76 @@ impl InjectorThread {
         let shared = Arc::new(Shared {
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            activity: AtomicU64::new(0),
         });
         let sh = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("airhand-inject".into())
             .spawn(move || {
-                crate::host::capture::raise_priority();
+                raise_input_priority();
                 run(make(), rx, &sh);
             });
         if let Err(e) = &spawned {
             warn!("can't start the input thread, this controller's input will be ignored: {e}");
         }
         Self {
-            tx: spawned.is_ok().then_some(tx),
-            shared,
-            dropping: false,
+            state: Arc::new(ExpressState {
+                tx: Mutex::new(spawned.is_ok().then_some(tx)),
+                displays: RwLock::new(Vec::new()),
+                dropping: AtomicBool::new(false),
+                shared,
+            }),
         }
+    }
+
+    /// 更新当前各路画面对应的显示器列表，供 `datagram::INPUT` 极速直通路径坐标换算使用。
+    pub fn set_displays(&self, displays: Vec<DisplayInfo>) {
+        *self.state.displays.write().unwrap() = displays;
+    }
+
+    /// 返回给 `airhand_link::host::Platform::input_sink` 的直通注入句柄（绕过会话主循环）
+    pub fn sink(&self) -> Arc<dyn InputSink> {
+        Arc::new(FastInputSink(self.state.clone()))
+    }
+
+    /// 获取可跨线程共享的输入活动读取器
+    pub fn activity_reader(&self) -> InputActivity {
+        InputActivity(self.state.shared.clone())
     }
 
     /// 把一批输入排给注入线程，不等它注入。`displays`：现在每一路画面对应的显示器（第 `i` 项是第 `i` 路，
     /// 坐标换算用，见 [`display_for`]），不能是空的
     pub fn handle(&mut self, events: Vec<InputEvent>, displays: &[DisplayInfo]) {
-        if self.tx.is_none() || displays.is_empty() {
-            return;
-        }
-        let cost = cost(&events);
-        let queued = self.shared.queued.load(Ordering::Acquire);
-        // 排满过：排着的都注入完了才接着收
-        let room = !self.dropping || queued == 0;
-        if !room || queued.saturating_add(cost) > MAX_QUEUED {
-            if !self.dropping {
-                warn!(
-                    queued,
-                    "input arrives faster than it can be injected, dropping it until the backlog is gone"
-                );
-                self.dropping = true;
-                // 丢掉的里面可能有松开按键：排在前面的都注入完之后，松开所有按键
-                self.send(Job::ReleaseAll);
-            }
-            return;
-        }
-        self.dropping = false;
-        self.shared.queued.fetch_add(cost, Ordering::AcqRel);
-        self.send(Job::Input {
-            events,
-            displays: displays.to_vec(),
-            cost,
-        });
+        self.state.submit(events, displays);
     }
 
     /// 排在前面的输入都注入完之后，松开所有按着的键
     pub fn release_all(&mut self) {
-        self.send(Job::ReleaseAll);
+        self.state.send(Job::ReleaseAll);
     }
 
     /// 马上取消尚未注入的事件，并唤醒空闲线程。停止编码器之前就应调用。
     pub fn cancel(&mut self) {
-        self.shared.closed.store(true, Ordering::Release);
-        self.tx = None;
+        self.state.shared.closed.store(true, Ordering::Release);
+        *self.state.tx.lock().unwrap() = None;
     }
+}
 
-    fn send(&mut self, job: Job) {
-        if let Some(tx) = &self.tx
-            && tx.send(job).is_err()
-        {
-            warn!("the input thread is gone, this controller's input will be ignored");
-            self.tx = None;
-        }
+/// 跨线程无锁读取键鼠输入活动序号（每批键鼠注入自增 1），供 `ContentRate` 毫秒级恢复码率。
+#[derive(Clone)]
+pub struct InputActivity(Arc<Shared>);
+
+impl InputActivity {
+    pub fn seq(&self) -> u64 {
+        self.0.activity.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for InjectorThread {
     fn drop(&mut self) {
         // 排着的不再注入。发送端随之丢掉，线程醒来后松开所有按键、结束（不在这里等它：这里是会话的任务）
-        self.shared.closed.store(true, Ordering::Release);
+        self.state.shared.closed.store(true, Ordering::Release);
+        *self.state.tx.lock().unwrap() = None;
     }
 }
 

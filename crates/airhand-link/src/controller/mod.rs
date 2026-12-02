@@ -321,6 +321,8 @@ struct SessionHandle {
     tx: queue::Sender,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
+    /// 零阻塞键鼠数据报通道（对端支持 `CAP_INPUT_DATAGRAM` 时自动启用）
+    input_dgram: crate::input_fast::InputDatagramSender,
     task: AbortHandle,
     /// 桌面版：是否同步剪贴板
     clipboard: Option<Arc<AtomicBool>>,
@@ -551,6 +553,7 @@ impl ControllerService {
             }
             Frontend::Browser => (session::Mode::Browser, None),
         };
+        let input_dgram = link.input_dgram.clone();
         let io = session::SessionIo {
             control: link.control,
             bulk: (link.bulk.0, bulk_rx, link.bulk.1),
@@ -560,6 +563,7 @@ impl ControllerService {
             mode,
             arrivals: arrivals.clone(),
             feedback: feedback.clone(),
+            input_dgram: link.input_dgram,
             paths: link.paths,
             direct: session::Direct {
                 offers: offers_tx,
@@ -586,6 +590,7 @@ impl ControllerService {
             SessionHandle {
                 tx,
                 bulk: bulk_tx,
+                input_dgram,
                 task: handle.abort_handle(),
                 clipboard,
                 arrivals,
@@ -675,6 +680,48 @@ impl ControllerService {
         self.send(msg.0, msg.1)
     }
 
+    /// 零 JSON 鼠标绝对坐标直通（优先走 `datagram::INPUT`，旧被控端或文件剪贴板等待时自动回退控制流）
+    pub fn fast_mouse_move(&self, sid: u32, stream: u8, x: f32, y: f32) -> Result<(), Problem> {
+        self.fast_event(sid, InputEvent::MouseMove { x, y, stream })
+    }
+
+    /// 零 JSON 鼠标相对位移直通
+    pub fn fast_mouse_delta(&self, sid: u32, dx: i32, dy: i32) -> Result<(), Problem> {
+        self.fast_event(sid, InputEvent::MouseDelta { dx, dy })
+    }
+
+    /// 零 JSON 鼠标按键直通
+    pub fn fast_mouse_button(
+        &self,
+        sid: u32,
+        button: airhand_proto::session::MouseButton,
+        down: bool,
+    ) -> Result<(), Problem> {
+        self.fast_event(sid, InputEvent::MouseButton { button, down })
+    }
+
+    /// 零 JSON 滚轮直通
+    pub fn fast_wheel(&self, sid: u32, dx: i16, dy: i16) -> Result<(), Problem> {
+        self.fast_event(sid, InputEvent::Wheel { dx, dy })
+    }
+
+    /// 零 JSON 键盘按键直通
+    pub fn fast_key(&self, sid: u32, code: String, down: bool) -> Result<(), Problem> {
+        self.fast_event(sid, InputEvent::Key { code, down })
+    }
+
+    fn fast_event(&self, sid: u32, ev: InputEvent) -> Result<(), Problem> {
+        {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            let held = s.held.lock().unwrap();
+            if held.is_none() && !s.files.awaiting_ready() && s.input_dgram.try_send_event(&ev) {
+                return Ok(());
+            }
+        }
+        self.input(sid, queue::input(vec![ev]))
+    }
+
     fn send(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
@@ -694,6 +741,11 @@ impl ControllerService {
         }
         if !s.files.awaiting_ready() {
             drop(held);
+            if let ControllerMsg::Input { ref events, .. } = msg
+                && s.input_dgram.try_send_batch(events)
+            {
+                return Ok(());
+            }
             return s.tx.send(msg);
         }
         *held = Some(VecDeque::from([msg]));

@@ -133,6 +133,14 @@ data class Settings(
     val keyRemaps: List<KeyRemapRule> = emptyList(),
     /** 连接到支持的电脑（Windows / Mac）时自动打开防窥模式 */
     val autoPrivacy: Boolean = false,
+    /** 触控板模式启用 macOS 三指拖移（关闭后改为三指滑动手势） */
+    val threeFingerDrag: Boolean = true,
+    /** 触控板模式双指捏合发送远端 Ctrl+滚轮缩放（关闭时缩放本地画面） */
+    val pinchRemoteZoom: Boolean = false,
+    /** 触控板指针灵敏度倍率：百分比，50..200 */
+    val trackpadSensitivity: Int = 100,
+    /** 启用 10-bit HDR10 串流（被控端 Windows 开启 HDR 且本机屏幕支持时生效） */
+    val hdr: Boolean = false,
 ) {
     /** 为现在的服务器记下的指纹（换了服务器就不算） */
     val learnedFp: String? get() = trustedFp.takeIf { it.isNotBlank() && trustedServer.trim() == server.trim() }
@@ -171,6 +179,10 @@ data class Settings(
         .put("capturePhysicalEsc", capturePhysicalEsc)
         .put("keyRemaps", JSONArray(keyRemaps.map { it.toJson() }))
         .put("autoPrivacy", autoPrivacy)
+        .put("threeFingerDrag", threeFingerDrag)
+        .put("pinchRemoteZoom", pinchRemoteZoom)
+        .put("trackpadSensitivity", trackpadSensitivity)
+        .put("hdr", hdr)
 
     companion object {
         const val WHEEL_SPEED_MIN = 5
@@ -178,6 +190,9 @@ data class Settings(
         const val WHEEL_SPEED_STEP = 5
         const val TOUCH_SCROLL_MIN = 5
         const val TOUCH_SCROLL_STEP = 5
+        const val TRACKPAD_SENS_MIN = 50
+        const val TRACKPAD_SENS_MAX = 200
+        const val TRACKPAD_SENS_STEP = 10
 
         /** 存着的双指滑动速度认到多少（屏幕密度 5 的上限）；这台能设到多少见 Gestures.maxScrollPercent */
         const val TOUCH_SCROLL_MAX = 1000
@@ -223,6 +238,11 @@ data class Settings(
                 capturePhysicalEsc = o.optBoolean("capturePhysicalEsc", d.capturePhysicalEsc),
                 keyRemaps = remaps,
                 autoPrivacy = o.optBoolean("autoPrivacy", d.autoPrivacy),
+                threeFingerDrag = o.optBoolean("threeFingerDrag", d.threeFingerDrag),
+                pinchRemoteZoom = o.optBoolean("pinchRemoteZoom", d.pinchRemoteZoom),
+                trackpadSensitivity = o.optInt("trackpadSensitivity", d.trackpadSensitivity)
+                    .takeIf { it in TRACKPAD_SENS_MIN..TRACKPAD_SENS_MAX } ?: d.trackpadSensitivity,
+                hdr = o.optBoolean("hdr", d.hdr),
             )
         }
     }

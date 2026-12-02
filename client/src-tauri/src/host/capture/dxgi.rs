@@ -15,10 +15,34 @@
 mod hdr;
 mod hybrid;
 
+pub use hdr::ScrgbToP010;
 pub use hybrid::ignore_gpu_preference;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static HDR_WANTED: AtomicUsize = AtomicUsize::new(0);
+
+/// 通知 DXGI 采集层有会话需要保留原始 FP16 HDR 纹理（RAII 计数，无需求时零额外显存/拷贝）。
+pub struct HdrCaptureGuard;
+
+impl HdrCaptureGuard {
+    pub fn acquire() -> Self {
+        HDR_WANTED.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for HdrCaptureGuard {
+    fn drop(&mut self) {
+        HDR_WANTED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn hdr_wanted() -> bool {
+    HDR_WANTED.load(Ordering::Relaxed) > 0
+}
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
@@ -115,11 +139,14 @@ pub(crate) fn adapter_luid(adapter: &IDXGIAdapter) -> Result<u64> {
 }
 
 /// GPU 上的一帧画面：没有旋转过的 BGRA 纹理（桌面复制给出的方向），转成用户看到的方向由用的一方做
-/// （视频处理器转，或者读回时转，见 [`Rotation`]）。
+/// （视频处理器转，或者读回时转，见 [`Rotation`]）。当 Windows 桌面处于 HDR 模式且存在 HDR 订阅者时，
+/// 额外保留一份原始 FP16 线性 scRGB 纹理（`hdr_texture`）供 NVENC 10-bit P010 编码直通。
 #[derive(Clone)]
 pub struct GpuFrame {
     source: Arc<D3dSource>,
     texture: ID3D11Texture2D,
+    hdr_texture: Option<ID3D11Texture2D>,
+    sdr_white_nits: f32,
     width: u32,
     height: u32,
     rotation: Rotation,
@@ -153,11 +180,38 @@ impl GpuFrame {
             .context("CreateTexture2D")?;
         Ok(Self {
             texture: tex.ok_or_else(|| anyhow!("the texture is null"))?,
+            hdr_texture: None,
+            sdr_white_nits: 80.0,
             source,
             width: w,
             height: h,
             rotation,
         })
+    }
+
+    fn ensure_hdr_texture(&mut self) -> Result<&ID3D11Texture2D> {
+        if self.hdr_texture.is_none() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: self.width,
+                Height: self.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe { self.source.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+                .context("CreateTexture2D(FP16)")?;
+            self.hdr_texture = Some(tex.ok_or_else(|| anyhow!("the FP16 texture is null"))?);
+        }
+        Ok(self.hdr_texture.as_ref().expect("just set"))
     }
 
     /// 采集的编号（见 [`super::next_source`]）
@@ -171,6 +225,16 @@ impl GpuFrame {
 
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
+    }
+
+    /// 若当前帧来自 Windows HDR 桌面且采集保留了 FP16 线性 scRGB 纹理，返回该纹理。
+    pub fn hdr_texture(&self) -> Option<&ID3D11Texture2D> {
+        self.hdr_texture.as_ref()
+    }
+
+    /// 当前 HDR 帧的 Windows SDR 参考白亮度（nits）
+    pub fn sdr_white_nits(&self) -> f32 {
+        self.sdr_white_nits
     }
 
     /// 纹理的尺寸（没有旋转的）
@@ -559,6 +623,14 @@ impl DxgiCapturer {
         g.rotation = self.rotation;
         self.pixels
             .copy(&self.device, &self.ctx, tex, &desc, &g.texture, false)?;
+        if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && hdr_wanted() {
+            g.sdr_white_nits = self.pixels.sdr_white_nits();
+            if let Ok(hdr_dst) = g.ensure_hdr_texture() {
+                unsafe { self.ctx.CopyResource(hdr_dst, tex) };
+            }
+        } else {
+            g.hdr_texture = None;
+        }
         // 马上交给显卡去复制，不等用的一方提交
         unsafe { self.ctx.Flush() };
         Ok(Copied::Gpu(frame))

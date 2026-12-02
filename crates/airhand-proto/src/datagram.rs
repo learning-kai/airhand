@@ -9,8 +9,14 @@ pub const HEADER: usize = 9;
 pub const AUDIO: u8 = 0;
 /// 控制数据报（Ping、Pong、画面确认、探测等）。
 pub const CONTROL: u8 = 1;
-/// 两段路径的 MTU 可能不一样，转发按同一个保守上限。
+/// 高频无阻塞键鼠输入数据报（见 [`crate::input_dgram`]）。
+pub const INPUT: u8 = 2;
+/// 视频分片 + Reed-Solomon 校验分片数据报（见 [`crate::fec_dgram`]）。
+pub const VIDEO_FEC: u8 = 3;
+/// 两段路径的 MTU 可能不一样，中转转发按同一个保守上限。
 pub const MAX: usize = 1000;
+/// 直连路径允许的 QUIC 数据报上限（实际发送还会按 `Connection::max_datagram_size()` 钳位）。
+pub const DIRECT_MAX: usize = 1200;
 
 pub fn header(session_id: u64, kind: u8) -> [u8; HEADER] {
     let mut h = [0; HEADER];

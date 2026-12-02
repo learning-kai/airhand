@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use airhand_link::content_rate::ContentRate;
 use airhand_link::flow::Flow;
 use airhand_link::host::{Outbox, SendError};
 use airhand_link::refs::Plan;
@@ -29,6 +30,7 @@ use tracing::{info, warn};
 use super::capture::{self, Frame};
 use super::cursor::{Reported, SharedCursor};
 use super::encoder::{Encoder, LtrControl};
+use super::input::InputActivity;
 use super::pace::Pacer;
 
 /// 画面停下来之后，同一帧最多再编这么多次（高码率档位首帧已足够清晰，减少冗余编码占用）
@@ -54,6 +56,10 @@ struct Ctrl {
     flow: Arc<Flow>,
     /// 会话的光标（整个会话一份，几路画面谁报的算数见 [`SharedCursor`]）
     cursor: Arc<Mutex<SharedCursor>>,
+    /// 键鼠输入活动序号（供内容感知码率控制 `ContentRate` 毫秒级唤醒恢复满码率）
+    activity: InputActivity,
+    /// 对端是否支持 `CAP_HDR10`
+    hdr_allowed: bool,
 }
 
 /// 一路画面的编码管线要的东西
@@ -71,6 +77,10 @@ pub struct Config {
     /// 这一路的在途控制和码率（会话一开始就建好，换显示器时接着用）
     pub flow: Arc<Flow>,
     pub cursor: Arc<Mutex<SharedCursor>>,
+    /// 键鼠输入活动读取器（零锁检测交互爆发）
+    pub activity: InputActivity,
+    /// 控制端是否声明支持 `CAP_HDR10`
+    pub hdr_allowed: bool,
 }
 
 impl Pipeline {
@@ -83,6 +93,8 @@ impl Pipeline {
             out,
             flow,
             cursor,
+            activity,
+            hdr_allowed,
         } = config;
         let ctrl = Arc::new(Ctrl {
             settings: Mutex::new(settings),
@@ -92,6 +104,8 @@ impl Pipeline {
             stop: AtomicBool::new(false),
             flow,
             cursor,
+            activity,
+            hdr_allowed,
         });
         let c = ctrl.clone();
         let thread = std::thread::Builder::new()
@@ -190,6 +204,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     capture::raise_priority();
     let mut settings = *ctrl.settings.lock().unwrap();
     let mut ver = ctrl.settings_ver.load(Ordering::Acquire);
+    let hdr_allowed = ctrl.hdr_allowed;
+    #[cfg(windows)]
+    let mut _hdr_guard = (hdr_allowed && settings.hdr).then(capture::HdrCaptureGuard::acquire);
     // 控制端的游戏模式要光标画进画面：读带光标的那一路（见 capture 的"带光标的画面"）
     let mut draw = settings.draw_cursor;
     let mut sub = capture::subscribe(screen, settings.fps, settings.max_short, draw);
@@ -205,23 +222,40 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     // 码率估计属于会话（换显示器重建管线时接着用），画质设置里的码率是上限
     ctrl.flow
         .set_target(settings.bitrate_kbps, settings.adaptive);
+    // 零像素回读内容感知码率控制（静态文档/代码降码率省电省带宽，运动/输入立即满血拉起）
+    let mut content_rate = ContentRate::new(settings.bitrate_kbps);
+    let mut last_input_seq = ctrl.activity.seq();
     let mut reported_error: Option<String> = None;
     // 补画质：还要补几次、最早什么时候补、上一帧是否是静态补画质帧
     let mut refine_left = 0u8;
     let mut refine_due = Instant::now();
     let mut last_was_refine = false;
-    info!(stream, screen, ?settings, "encoding pipeline started");
+    info!(stream, screen, ?settings, hdr_allowed, "encoding pipeline started");
 
     // 控制通道的队列满了（网络跟不上）就等着，直到管线被停下
     let send = |msg: &HostMsg| send_msg_cancellable(&out, &ctrl.stop, msg);
     let notice = |n: Notice| send(&HostMsg::Notice(Some(n)));
 
     while !ctrl.stop.load(Ordering::Acquire) {
+        let cur_input_seq = ctrl.activity.seq();
+        if cur_input_seq != last_input_seq {
+            last_input_seq = cur_input_seq;
+            content_rate.on_input_activity(Instant::now());
+        }
         let v = ctrl.settings_ver.load(Ordering::Acquire);
         if v != ver {
             ver = v;
             let prev_short = settings.max_short;
             settings = *ctrl.settings.lock().unwrap();
+            #[cfg(windows)]
+            {
+                let want_hdr = hdr_allowed && settings.hdr;
+                if want_hdr && _hdr_guard.is_none() {
+                    _hdr_guard = Some(capture::HdrCaptureGuard::acquire());
+                } else if !want_hdr {
+                    _hdr_guard = None;
+                }
+            }
             // 只有 macOS 在采集时缩放，其余平台改分辨率不用换采集
             let resized = cfg!(target_os = "macos") && settings.max_short != prev_short;
             if resized || settings.draw_cursor != draw {
@@ -246,12 +280,18 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             pacer.set_fps(settings.fps);
             ctrl.flow
                 .set_target(settings.bitrate_kbps, settings.adaptive);
+            content_rate.set_ceiling(settings.bitrate_kbps);
             if let Some(e) = &mut enc {
-                e.set_bitrate(ctrl.flow.bitrate_kbps());
-                // 需要重建编码器（例如换了编码格式）：用上一帧马上重建，画面静止时也立即生效，
+                let effective_kbps = if settings.adaptive {
+                    content_rate.effective_kbps(ctrl.flow.bitrate_kbps())
+                } else {
+                    ctrl.flow.bitrate_kbps()
+                };
+                e.set_bitrate(effective_kbps);
+                // 需要重建编码器（例如换了编码格式或 HDR 开关）：用上一帧马上重建，画面静止时也立即生效，
                 // 控制端也能马上收到新的 HostMsg::Encoder（界面上显示的是实际在用的格式）
                 if let Some(f) = &last_frame
-                    && !e.compatible(f, &settings)
+                    && !e.compatible(f, &settings, hdr_allowed)
                 {
                     ctrl.force_key.store(true, Ordering::Release);
                 }
@@ -366,7 +406,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         let mut force = ctrl.force_key.swap(false, Ordering::AcqRel);
         if !enc
             .as_ref()
-            .is_some_and(|e| e.compatible(&frame, &settings))
+            .is_some_and(|e| e.compatible(&frame, &settings, hdr_allowed))
         {
             drop_encoder(&mut enc);
             match Encoder::new(
@@ -375,6 +415,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 ctrl.flow.bitrate_kbps(),
                 hw_failures < 3,
                 gpu_failures < 2,
+                hdr_allowed,
             ) {
                 Ok(e) => {
                     let mut info = e.info().clone();
@@ -394,8 +435,13 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             }
         }
         let e = enc.as_mut().unwrap();
-        // 不自适应时就是画质设置里的码率；编码器自己会跳过没变的
-        e.set_bitrate(ctrl.flow.bitrate_kbps());
+        // 综合网络拥塞估计（Flow）与内容复杂度估计（ContentRate）决定当前编码码率
+        let effective_kbps = if settings.adaptive {
+            content_rate.effective_kbps(ctrl.flow.bitrate_kbps())
+        } else {
+            ctrl.flow.bitrate_kbps()
+        };
+        e.set_bitrate(effective_kbps);
         // 参考帧：控制端等不到帧时从它有的长期参考帧恢复（做不到就编关键帧），平时隔一阵标一个长期参考帧
         let plan = ctrl.flow.plan(e.ltr_slots());
         force |= plan.key;
@@ -432,7 +478,15 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 if ctrl.stop.load(Ordering::Acquire) {
                     break;
                 }
-                let size = media::HEADER_LEN + ef.data.len();
+                content_rate.on_frame(
+                    ef.data.len(),
+                    ef.avg_qp,
+                    ef.key,
+                    ctrl.flow.bitrate_kbps(),
+                    settings.fps,
+                    Instant::now(),
+                );
+                let size = media::MAX_HEADER_LEN + ef.data.len();
                 if size > media::MAX_VIDEO_PACKET {
                     notice(Notice::CaptureFailed {
                         detail: "encoded frame exceeds the video budget".into(),
@@ -467,6 +521,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                     // 控制端按采集时间做音画同步，用旧的时间会以为这一帧严重滞后，让声音跟着多等
                     capture_us: super::clock::us(if fresh { frame.captured } else { started }),
                     reference,
+                    color: ef.color,
                 };
                 let packet = Bytes::from(media::frame(&header.encode(), &[&ef.data]));
                 if !send_cancellable(&video, &ctrl.stop, packet) {

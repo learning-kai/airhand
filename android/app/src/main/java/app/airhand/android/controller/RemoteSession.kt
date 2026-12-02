@@ -137,8 +137,11 @@ class RemoteSession(
     val quality = MutableStateFlow(
         Preset.of(app.settings.value.preset).quality(
             VideoDecoder.decodable.firstOrNull { it in Codec.PRIORITY } ?: Codec.H264,
+            hdr = app.settings.value.hdr,
         ),
     )
+    /** 当前解码画面是否处于 10-bit HDR10 模式（供 SessionActivity 切换 Window COLOR_MODE_HDR） */
+    val hdrActive = MutableStateFlow(false)
 
     private val _clipboard = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -186,6 +189,7 @@ class RemoteSession(
         requestKeyframe = { command { Commands.keyframe(it) } },
         onTooLarge = { c, w, h -> onTooLarge(c, w, h) },
         onStats = { decoderStats.value = it },
+        onHdrChanged = { hdrActive.value = it },
     )
 
     /** 收到过本机解码器放不下的画面：按画面尺寸算出的短边上限（只对那种格式有效；对方换了屏幕 / 转了屏就作废） */
@@ -218,6 +222,34 @@ class RemoteSession(
                 val h = handle
                 val s = sid
                 if (h != 0L && s >= 0 && !closed) Native.ctlKey(h, s, code, down)
+            }
+        },
+        deliverMouseMove = { x, y ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlSendMouseMove(h, s, x, y)
+            }
+        },
+        deliverMouseDelta = { dx, dy ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlSendMouseDelta(h, s, dx, dy)
+            }
+        },
+        deliverMouseButton = { button, down ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlSendMouseButton(h, s, button, down)
+            }
+        },
+        deliverWheel = { dx, dy ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlSendWheel(h, s, dx, dy)
             }
         },
     )
@@ -286,6 +318,7 @@ class RemoteSession(
                     sid = -1
                     resetPrivacy()
                     decoder.resetStream()
+                    hdrActive.value = false
                     stats.value = null
                     directDiag.value = null
                     stopAudio()
@@ -445,6 +478,7 @@ class RemoteSession(
                         offset = Media.payload(b),
                         length = b.size - Media.payload(b),
                         ack = { Native.ctlAck(h, sid, v.seq) },
+                        colorHdr = v.colorHdr,
                     ),
                 )
             }
@@ -516,6 +550,8 @@ class RemoteSession(
                 direct = e.optBoolean("direct"),
                 jitterMs = if (e.isNull("jitterMs")) null else e.optDouble("jitterMs").toFloat(),
                 stallPct = e.optDouble("stallPct").toFloat(),
+                fecRecovered = e.optLong("fecRecovered", 0L),
+                rawLossPct = e.optDouble("rawLossPct", 0.0).toFloat(),
             )
             "notice" -> {
                 val o = e.optJSONObject("notice") ?: return
@@ -674,10 +710,41 @@ class RemoteSession(
         if (!viewOnly && _phase.value == Phase.Live) sender.sendKey(code, down)
     }
 
+    /** 鼠标绝对坐标零分配直通发送 */
+    fun mouseMove(x: Float, y: Float) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendMouseMove(x, y)
+    }
+
+    /** 鼠标相对位移零分配直通发送 */
+    fun mouseDelta(dx: Int, dy: Int) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendMouseDelta(dx, dy)
+    }
+
+    /** 鼠标按键零分配直通发送 */
+    fun mouseButton(button: String, down: Boolean) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendMouseButton(button, down)
+    }
+
+    /** 滚轮零分配直通发送 */
+    fun wheel(dx: Int, dy: Int) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendWheel(dx, dy)
+    }
+
     fun setQuality(q: Quality) {
         quality.value = q
         decoder.setTargetFps(if (background) 0 else q.fps)
         sendSettings()
+    }
+
+    fun setHdr(on: Boolean) {
+        app.updateSettings { it.copy(hdr = on) }
+        val q = quality.value
+        val nextCodec = if (on && q.codec == Codec.H264) {
+            usableCodecs().firstOrNull { it != Codec.H264 } ?: q.codec
+        } else {
+            q.codec
+        }
+        setQuality(q.copy(hdr = on, codec = nextCodec))
     }
 
     /**

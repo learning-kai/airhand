@@ -149,6 +149,21 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         lifecycleScope.launch {
             s.clipboardIn.collect { Toast.makeText(this@SessionActivity, R.string.clipboard_received, Toast.LENGTH_SHORT).show() }
         }
+        // HDR10 动态窗口色彩空间切换（API 26+）
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            lifecycleScope.launch {
+                s.hdrActive.collect { hdr ->
+                    val mode = if (hdr && resources.configuration.isScreenWideColorGamut) {
+                        ActivityInfo.COLOR_MODE_HDR
+                    } else {
+                        ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                    if (window.colorMode != mode) {
+                        runCatching { window.colorMode = mode }
+                    }
+                }
+            }
+        }
         setContent {
             AirhandTheme(dark = true) {
                 if (tv) {
@@ -255,6 +270,22 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     override fun onKey(code: String, down: Boolean) {
         session?.key(code, down)
+    }
+
+    override fun onMouseMove(nx: Float, ny: Float) {
+        session?.mouseMove(nx, ny)
+    }
+
+    override fun onMouseDelta(dx: Int, dy: Int) {
+        session?.mouseDelta(dx, dy)
+    }
+
+    override fun onMouseButton(button: String, down: Boolean) {
+        session?.mouseButton(button, down)
+    }
+
+    override fun onWheel(dx: Int, dy: Int) {
+        session?.wheel(dx, dy)
     }
 
     override fun onToggleKeyboard() {

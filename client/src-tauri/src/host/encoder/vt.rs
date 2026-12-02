@@ -492,6 +492,8 @@ fn to_annexb(sb: &CMSampleBuffer, codec: Codec) -> Result<EncodedFrame, String> 
         data,
         key,
         ltr: None,
+        avg_qp: None,
+        color: None,
     })
 }
 

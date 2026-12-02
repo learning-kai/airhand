@@ -243,6 +243,7 @@ mod tests {
             height: 2,
             capture_us: 0,
             reference: None,
+            color: None,
         }
         .encode();
         let plain =

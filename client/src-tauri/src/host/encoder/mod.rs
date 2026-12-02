@@ -16,12 +16,15 @@
 
 #[cfg(windows)]
 mod mf;
+#[cfg(windows)]
+mod nvenc;
 mod software;
 #[cfg(target_os = "macos")]
 mod vt;
 
 use std::sync::OnceLock;
 
+use airhand_proto::media::ColorHdr;
 use airhand_proto::session::{Codec, EncoderInfo, Notice, QualitySettings};
 use anyhow::{Context, Result, anyhow, bail};
 use fast_image_resize as fir;
@@ -108,6 +111,10 @@ pub struct EncodedFrame {
     pub key: bool,
     /// 编码器报告的长期参考帧（只有 [`VideoEncoder::ltr_slots`] 不为 0 的编码器才有）
     pub ltr: Option<LtrReport>,
+    /// 编码器返回的帧平均量化参数（NVENC `frameAvgQP`，供内容感知码率控制 `ContentRate` 使用）
+    pub avg_qp: Option<u8>,
+    /// HDR10 色彩扩展元数据（仅在 10-bit PQ HDR 关键帧上携带，触发客户端 `COLOR_MODE_HDR`）
+    pub color: Option<ColorHdr>,
 }
 
 /// 下一帧的长期参考帧控制（见 `airhand_link::refs`）。只对 [`VideoEncoder::ltr_slots`] 不为 0 的编码器有意义，
@@ -238,7 +245,15 @@ fn hardware_encoder(
     fps: u8,
     kbps: u32,
     gpu: Option<&GpuFrame>,
+    want_hdr: bool,
 ) -> Result<Box<dyn VideoEncoder>> {
+    // 优先尝试原生 NVENC D3D11 零拷贝直连（绕过 Media Foundation 缓冲）；非 NVIDIA / 核显直连 / 驱动不符时无缝回退 MfEncoder
+    if gpu.is_some() {
+        match nvenc::NvencEncoder::new(codec, w, h, fps, kbps, gpu, want_hdr) {
+            Ok(enc) => return Ok(Box::new(enc)),
+            Err(e) => tracing::debug!(?codec, want_hdr, "native NVENC skipped, falling back to Media Foundation: {e:#}"),
+        }
+    }
     Ok(Box::new(mf::MfEncoder::new(codec, w, h, fps, kbps, gpu)?))
 }
 
@@ -249,6 +264,7 @@ fn hardware_encoder(
     fps: u8,
     kbps: u32,
     gpu: Option<&GpuFrame>,
+    _want_hdr: bool,
 ) -> Result<Box<dyn VideoEncoder>> {
     Ok(Box::new(vt::VtEncoder::new(codec, w, h, fps, kbps, gpu)?))
 }
@@ -264,6 +280,8 @@ pub struct Encoder {
     fps: u8,
     max_short: u16,
     codec: Codec,
+    /// 创建时是否处于 HDR10 模式（桌面 FP16 状态或客户端 HDR 开关变化时自动重建切换）
+    hdr_mode: bool,
     /// 创建时画面来自哪一路 GPU 采集（[`GpuFrame::source`]）。采集重新打开了就重建：
     /// GPU 零拷贝的编码器只能处理创建时那个设备上的画面，内存里的编码器也趁这个机会试试 GPU 零拷贝
     source: Option<u64>,
@@ -271,23 +289,34 @@ pub struct Encoder {
     gpu: bool,
 }
 
+fn frame_has_hdr(frame: &Frame) -> bool {
+    #[cfg(windows)]
+    {
+        frame.gpu.as_ref().is_some_and(|g| g.hdr_texture().is_some())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = frame;
+        false
+    }
+}
+
 impl Encoder {
-    /// 为 `frame` 这样的画面创建编码器：按"请求的格式硬件 → H.264 硬件 → OpenH264"顺序尝试。
+    /// 为 `frame` 这样的画面创建编码器：按"原生 NVENC → 硬件 MFT/VT → H.264 硬件 → OpenH264"顺序尝试。
     /// 画面在 GPU 上且 `allow_gpu` 时，硬件编码器先试 GPU 零拷贝（见模块说明）。
-    ///
-    /// 格式的优先级（AV1 > HEVC > H.264）由控制端按双方都支持的格式来选（见 [`available_codecs`]），
-    /// 这里不自作主张改用别的高效格式：控制端不一定能解码，只有 H.264 是双方都一定支持的。
     pub fn new(
         frame: &Frame,
         s: &QualitySettings,
         kbps: u32,
         allow_hw: bool,
         allow_gpu: bool,
+        hdr_allowed: bool,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let (src_w, src_h) = (frame.width, frame.height);
         let (w, h) = target_size(src_w, src_h, s.max_short);
         let gpu = frame.gpu.as_ref().filter(|_| allow_gpu);
+        let want_hdr = hdr_allowed && s.hdr && frame_has_hdr(frame);
         #[allow(unused_mut)]
         let mut inner: Option<Box<dyn VideoEncoder>> = None;
 
@@ -301,7 +330,7 @@ impl Encoder {
                 if codec != Codec::H264 && !available_codecs().contains(&codec) {
                     continue;
                 }
-                match hardware_encoder(codec, (w, h), s.fps, kbps, gpu) {
+                match hardware_encoder(codec, (w, h), s.fps, kbps, gpu, want_hdr) {
                     Ok(e) => {
                         inner = Some(e);
                         break;
@@ -311,7 +340,7 @@ impl Encoder {
             }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = (allow_hw, gpu);
+        let _ = (allow_hw, gpu, want_hdr);
 
         let inner = match inner {
             Some(e) => e,
@@ -322,7 +351,7 @@ impl Encoder {
         let gpu = gpu.is_some() && inner.takes_gpu();
         let i = inner.info();
         let took_ms = started.elapsed().as_millis() as u64;
-        info!(encoder = %i.name, hw = i.hardware, gpu, codec = ?i.codec, src_w, src_h, w, h, kbps, took_ms, "encoder created");
+        info!(encoder = %i.name, hw = i.hardware, gpu, hdr = want_hdr, codec = ?i.codec, src_w, src_h, w, h, kbps, took_ms, "encoder created");
         Ok(Self {
             inner,
             resizers: (0..resize_threads()).map(|_| fir::Resizer::new()).collect(),
@@ -332,19 +361,22 @@ impl Encoder {
             fps: s.fps,
             max_short: s.max_short,
             codec: s.codec,
+            hdr_mode: want_hdr,
             source: frame.gpu.as_ref().map(GpuFrame::source),
             gpu,
         })
     }
 
-    /// 画面的尺寸、来源或需要重建编码器的参数发生变化时返回 false。
-    pub fn compatible(&self, frame: &Frame, s: &QualitySettings) -> bool {
+    /// 画面的尺寸、来源、HDR 状态或需要重建编码器的参数发生变化时返回 false。
+    pub fn compatible(&self, frame: &Frame, s: &QualitySettings, hdr_allowed: bool) -> bool {
+        let want_hdr = hdr_allowed && s.hdr && frame_has_hdr(frame);
         self.src_w == frame.width
             && self.src_h == frame.height
             && self.source == frame.gpu.as_ref().map(GpuFrame::source)
             && self.fps == s.fps
             && self.max_short == s.max_short
             && self.codec == s.codec
+            && self.hdr_mode == want_hdr
     }
 
     pub fn info(&self) -> &EncoderInfo {
@@ -472,7 +504,7 @@ mod tests {
             max_short: 0,
             ..Default::default()
         };
-        let mut enc = Encoder::new(&frame, &s, 3000, allow_hw, true).unwrap();
+        let mut enc = Encoder::new(&frame, &s, 3000, allow_hw, true, false).unwrap();
         assert!(!enc.uses_gpu());
         if enc.info().codec != codec {
             return None;

@@ -174,6 +174,8 @@ pub struct FlowState {
     /// 每帧的估计包数和上一个报告，用于从帧停顿率估计丢包。
     packets_per_frame: f64,
     last_report: Option<(Instant, VideoReport)>,
+    /// `datagram::VIDEO_FEC` 平滑原始分片丢包率（供发送端自适应 FEC 冗余率使用）
+    raw_loss_rate: f64,
 }
 
 impl Default for FlowState {
@@ -196,6 +198,7 @@ impl Default for FlowState {
             refs: Refs::default(),
             packets_per_frame: 1.0,
             last_report: None,
+            raw_loss_rate: 0.0,
         }
     }
 }
@@ -361,7 +364,10 @@ impl FlowState {
 
     /// 两个相邻报告约覆盖一秒。样本过少时保留已有的码率估计。
     pub fn feedback(&mut self, report: VideoReport, now: Instant) {
-        if report.is_empty() || report.stalled > report.frames {
+        if let Some(raw) = report.raw_loss_rate() {
+            self.raw_loss_rate = self.raw_loss_rate * 0.6 + raw * 0.4;
+        }
+        if report.frames == 0 || report.stalled > report.frames {
             return;
         }
         let prior = self
@@ -377,6 +383,10 @@ impl FlowState {
             self.rate
                 .on_loss(1.0 - clean.powf(1.0 / self.packets_per_frame), now);
         }
+    }
+
+    pub fn raw_loss_rate(&self) -> f64 {
+        self.raw_loss_rate
     }
 
     /// 平均一帧多少字节（按编码器现在的码率）
@@ -746,6 +756,11 @@ impl Flow {
         self.cv.notify_all();
     }
 
+    /// 最近平滑原始分片丢包率（`datagram::VIDEO_FEC` 动态冗余率使用）
+    pub fn raw_loss_rate(&self) -> f64 {
+        self.state.lock().unwrap().raw_loss_rate()
+    }
+
     /// 在途的帧有几个（测试用）
     #[cfg(test)]
     pub(crate) fn inflight_for_test(&self) -> u32 {
@@ -940,6 +955,7 @@ mod tests {
         let r = VideoReport {
             frames: 10,
             stalled: 5,
+            ..Default::default()
         };
         let target = f.bitrate_kbps();
         f.feedback(r, now);

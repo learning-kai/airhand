@@ -47,6 +47,14 @@ class GesturesTest {
         override fun touch(id: Int, phase: String, nx: Float, ny: Float) {
             log += "touch %d %s %.2f %.2f".format(id, phase, nx, ny)
         }
+
+        override fun key(code: String, down: Boolean) {
+            log += "key $code ${if (down) "down" else "up"}"
+        }
+
+        override fun chord(codes: List<String>) {
+            log += "chord ${codes.joinToString("+")}"
+        }
     }
 
     class FakeTimers : Gestures.Timers {
@@ -448,5 +456,161 @@ class GesturesTest {
         assertEquals(0.7f, Gestures.accel(0f), 0.001f)
         assertEquals(2.4f, Gestures.accel(100f), 0.001f)
         assertTrue(Gestures.accel(1f) > 1f)
+    }
+
+    // ───────────── M2：类 macOS 触控板引擎 ─────────────
+
+    @Test
+    fun macAccelFollowsThreeSegmentSCurve() {
+        assertEquals(0.42f, Gestures.macAccel(0f), 0.001f)
+        assertEquals(0.72f, Gestures.macAccel(18f), 0.001f)
+        assertTrue(Gestures.macAccel(60f) in 1.1f..1.6f)
+        assertEquals(2.20f, Gestures.macAccel(110f), 0.01f)
+        assertTrue(Gestures.macAccel(250f) > 2.5f)
+        assertEquals(3.6f, Gestures.macAccel(50_000f), 0.001f)
+    }
+
+    @Test
+    fun threeFingerDragWith300msRelayAndInstantTapRelease() {
+        g.mode = Gestures.Mode.TRACKPAD
+        g.threeFingerDrag = true
+        // 三指落下并拖动 -> 按下左键并移动指针
+        g.down(p(100f, 100f, 0), 0)
+        g.pointerDown(p(140f, 100f, 1), listOf(p(100f, 100f, 0), p(140f, 100f, 1)), 5)
+        g.pointerDown(p(180f, 100f, 2), listOf(p(100f, 100f, 0), p(140f, 100f, 1), p(180f, 100f, 2)), 10)
+        g.move(listOf(p(140f, 100f, 0), p(180f, 100f, 1), p(220f, 100f, 2)), 40)
+        assertEquals(listOf("left down"), buttons())
+        assertTrue(g.pressing)
+
+        // 三指抬起进入 300ms 接力窗口：左键尚未松开
+        g.pointerUp(p(220f, 100f, 2), 2, 60)
+        g.pointerUp(p(180f, 100f, 1), 1, 65)
+        g.up(p(140f, 100f, 0), 70)
+        assertEquals(listOf("left down"), buttons())
+        assertTrue(g.pressing)
+
+        // 150ms 后三指再次落下接力拖动：不产生额外点击，继续按着左键拖
+        timers.advance(150)
+        g.down(p(100f, 100f, 0), 220)
+        g.pointerDown(p(140f, 100f, 1), listOf(p(100f, 100f, 0), p(140f, 100f, 1)), 225)
+        g.pointerDown(p(180f, 100f, 2), listOf(p(100f, 100f, 0), p(140f, 100f, 1), p(180f, 100f, 2)), 230)
+        g.move(listOf(p(150f, 100f, 0), p(190f, 100f, 1), p(230f, 100f, 2)), 260)
+        assertEquals(listOf("left down"), buttons())
+
+        // 抬起后单指轻点立即释放左键（吞掉额外点击）
+        g.pointerUp(p(230f, 100f, 2), 2, 280)
+        g.pointerUp(p(190f, 100f, 1), 1, 285)
+        g.up(p(150f, 100f, 0), 290)
+        g.down(p(200f, 200f, 0), 330)
+        g.up(p(200f, 200f, 0), 360)
+        assertEquals(listOf("left down", "left up"), buttons())
+        assertFalse(g.pressing)
+    }
+
+    @Test
+    fun threeFingerDragReleasesAfter300msTimeout() {
+        g.mode = Gestures.Mode.TRACKPAD
+        g.threeFingerDrag = true
+        g.down(p(100f, 100f, 0), 0)
+        g.pointerDown(p(140f, 100f, 1), listOf(p(100f, 100f, 0), p(140f, 100f, 1)), 5)
+        g.pointerDown(p(180f, 100f, 2), listOf(p(100f, 100f, 0), p(140f, 100f, 1), p(180f, 100f, 2)), 10)
+        g.move(listOf(p(140f, 100f, 0), p(180f, 100f, 1), p(220f, 100f, 2)), 40)
+        g.pointerUp(p(220f, 100f, 2), 2, 60)
+        g.pointerUp(p(180f, 100f, 1), 1, 65)
+        g.up(p(140f, 100f, 0), 70)
+        assertEquals(listOf("left down"), buttons())
+        timers.advance(Gestures.DRAG_RELAY_MS + 10)
+        assertEquals(listOf("left down", "left up"), buttons())
+        assertFalse(g.pressing)
+    }
+
+    @Test
+    fun fourFingerSwipeAndThreeFingerSwipeSendWorkspaceChords() {
+        g.mode = Gestures.Mode.TRACKPAD
+        // 四指上滑 -> Win + Tab
+        val f0 = listOf(p(100f, 200f, 0), p(140f, 200f, 1), p(180f, 200f, 2), p(220f, 200f, 3))
+        g.down(f0[0], 0)
+        g.pointerDown(f0[1], f0.take(2), 5)
+        g.pointerDown(f0[2], f0.take(3), 10)
+        g.pointerDown(f0[3], f0, 15)
+        g.move(f0.map { it.copy(y = it.y - 60f) }, 50)
+        assertEquals(listOf("chord MetaLeft+Tab"), log.filter { it.startsWith("chord") })
+
+        // 关闭三指拖移 -> 三指右滑切换左侧虚拟桌面
+        log.clear()
+        g.cancel()
+        g.threeFingerDrag = false
+        val t0 = listOf(p(100f, 200f, 0), p(140f, 200f, 1), p(180f, 200f, 2))
+        g.down(t0[0], 100)
+        g.pointerDown(t0[1], t0.take(2), 105)
+        g.pointerDown(t0[2], t0, 110)
+        g.move(t0.map { it.copy(x = it.x + 60f) }, 140)
+        assertEquals(listOf("chord ControlLeft+MetaLeft+ArrowLeft"), log.filter { it.startsWith("chord") })
+    }
+
+    @Test
+    fun twoFingerScrollAxisLockExponentialInertiaAndTouchToStop() {
+        g.mode = Gestures.Mode.TRACKPAD
+        g.touchScrollFling = true
+        g.down(p(100f, 100f, 0), 0)
+        g.pointerDown(p(200f, 100f, 1), listOf(p(100f, 100f, 0), p(200f, 100f, 1)), 10)
+        // 小角度（<15°）斜向纵滑：横轴应被 15° 主轴锁过滤为 0
+        g.move(listOf(p(104f, 150f, 0), p(204f, 150f, 1)), 25)
+        g.move(listOf(p(108f, 210f, 0), p(208f, 210f, 1)), 40)
+        val wheelsDuringDrag = log.filter { it.startsWith("wheel") }.map { it.split(" ")[1].toInt() to it.split(" ")[2].toInt() }
+        assertTrue(wheelsDuringDrag.isNotEmpty())
+        assertTrue("horizontal drift locked to 0: $wheelsDuringDrag", wheelsDuringDrag.all { it.first == 0 && it.second > 0 })
+
+        // 松手触发指数衰减惯性
+        g.pointerUp(p(208f, 210f, 1), 1, 45)
+        g.up(p(108f, 210f, 0), 50)
+        val countBeforeFling = log.count { it.startsWith("wheel") }
+        timers.advance(80)
+        val countMidFling = log.count { it.startsWith("wheel") }
+        assertTrue("exponential fling emitted frames", countMidFling > countBeforeFling)
+
+        // 惯性滚动期间单指轻触：立即刹停且吞掉误点（不触发左键点击）
+        g.down(p(300f, 300f, 0), 130)
+        g.up(p(300f, 300f, 0), 160)
+        assertTrue("touch-to-stop must not click: $log", buttons().isEmpty())
+        val countAfterStop = log.count { it.startsWith("wheel") }
+        timers.advance(200)
+        assertEquals("fling stays stopped after touch", countAfterStop, log.count { it.startsWith("wheel") })
+    }
+
+    @Test
+    fun pinchRemoteZoomSendsCtrlWheelAndReleasesCtrl() {
+        g.mode = Gestures.Mode.TRACKPAD
+        g.pinchRemoteZoom = true
+        g.down(p(400f, 200f, 0), 0)
+        g.pointerDown(p(500f, 200f, 1), listOf(p(400f, 200f, 0), p(500f, 200f, 1)), 10)
+        g.move(listOf(p(350f, 200f, 0), p(550f, 200f, 1)), 40)
+        g.pointerUp(p(550f, 200f, 1), 1, 60)
+        g.up(p(350f, 200f, 0), 70)
+        assertTrue(log.contains("key ControlLeft down"))
+        assertTrue(log.any { it.startsWith("wheel 0 ") })
+        assertTrue(log.contains("key ControlLeft up"))
+        assertFalse(log.contains("zoom"))
+    }
+
+    @Test
+    fun palmRejectionAndPostTypingSuppression() {
+        g.mode = Gestures.Mode.TRACKPAD
+        g.palmMajorPx = 80f
+        // 手掌误触（major >= palmMajorPx）被忽略
+        g.down(Gestures.P(0, 500f, 300f, major = 95f), 0)
+        g.up(Gestures.P(0, 500f, 300f, major = 95f), 40)
+        assertTrue(buttons().isEmpty())
+
+        // 外接键盘打字后 250ms 内单指轻点被抑制
+        g.notifyKeyTyped(1000L)
+        g.down(p(500f, 300f), 1100L)
+        g.up(p(500f, 300f), 1150L)
+        assertTrue(buttons().isEmpty())
+
+        // 超过 250ms 后恢复正常轻点
+        g.down(p(500f, 300f), 1300L)
+        g.up(p(500f, 300f), 1350L)
+        assertEquals(listOf("left down", "left up"), buttons())
     }
 }

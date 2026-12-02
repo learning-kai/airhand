@@ -26,6 +26,7 @@ class VideoPacket(
     val offset: Int,
     val length: Int,
     ack: () -> Unit,
+    val colorHdr: Media.ColorHdr? = null,
 ) {
     private val acknowledge = ack
     private var acknowledged = false
@@ -42,7 +43,7 @@ class VideoPacket(
  * 硬件解码（MediaCodec 异步模式），支持按音频播放时钟定时显示到 Surface（TextureView）。
  *
  * * 低延迟模式送入解码器后确认；音画同步模式在有界等待队列中确认，避免主动等待被误判为网络拥塞；
- * * 格式 / 分辨率变了、解码出错、Surface 换了：重建解码器，从下一个关键帧开始（主动向被控端要关键帧）；
+ * * 格式 / 分辨率 / HDR 模式变了、解码出错、Surface 换了：重建解码器，从下一个关键帧开始（主动向被控端要关键帧）；
  * * 没有 Surface（应用在后台）时收到的帧直接确认、丢掉；
  * * 画面尺寸超出本机解码器的能力（例如竖屏手机的 1080×2400 之于只到 1080p 的电视）：照样试着解码，
  *   同时通过 `onTooLarge` 让会话请对方缩小画面。
@@ -56,6 +57,7 @@ class VideoDecoder(
     private val onError: (String) -> Unit = {},
     private val onTooLarge: (Codec, Int, Int) -> Unit = { _, _, _ -> },
     private val onStats: (DecoderStats?) -> Unit = {},
+    private val onHdrChanged: (Boolean) -> Unit = {},
 ) {
     private val thread = HandlerThread("airhand-decode", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -63,6 +65,7 @@ class VideoDecoder(
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
     private var config: Triple<Codec, Int, Int>? = null
+    private var activeHdr = false
     private var targetFps = 0
 
     /** 现在用的解码器（[onStats] 报的）和上次报的时刻（elapsedRealtime） */
@@ -175,7 +178,9 @@ class VideoDecoder(
             return
         }
         val c = config
-        val changed = c == null || codec == null || c.first != p.codec || (p.key && (c.second != p.width || c.third != p.height))
+        val wantHdr = p.colorHdr?.isHdr10 == true
+        val changed = c == null || codec == null || c.first != p.codec ||
+            (p.key && (c.second != p.width || c.third != p.height || wantHdr != activeHdr))
         if (changed) {
             if (!p.key) {
                 p.ack()
@@ -201,7 +206,9 @@ class VideoDecoder(
             needKey = false
         }
         val arrivalNs = System.nanoTime()
-        sync.onVideo(p.ptsUs, arrivalNs, decodeAvgNs)
+        if (sync.enabled) {
+            sync.onVideo(p.ptsUs, arrivalNs, decodeAvgNs)
+        }
         p.decodeDeadlineNs = arrivalNs + 500_000_000L
         pending.addLast(p)
         pendingBytes += p.length
@@ -224,13 +231,15 @@ class VideoDecoder(
         val mc = codec ?: return
         while (pending.isNotEmpty() && freeInputs.isNotEmpty() && decoding.size < MAX_PENDING) {
             val first = pending.first()
-            val now = System.nanoTime()
-            // 等待期间音频可能停了或重新缓冲，以最新播放时钟为准。
-            val dueNs = minOf(first.decodeDeadlineNs, sync.decodeTimeNs(first.ptsUs, now, decodeAvgNs))
-            val waitNs = dueNs - now
-            if (waitNs > 1_000_000) {
-                handler.postDelayed(feedTask, (waitNs / 1_000_000).coerceAtMost(20))
-                return
+            if (sync.enabled) {
+                val now = System.nanoTime()
+                // 等待期间音频可能停了或重新缓冲，以最新播放时钟为准。
+                val dueNs = minOf(first.decodeDeadlineNs, sync.decodeTimeNs(first.ptsUs, now, decodeAvgNs))
+                val waitNs = dueNs - now
+                if (waitNs > 1_000_000) {
+                    handler.postDelayed(feedTask, (waitNs / 1_000_000).coerceAtMost(20))
+                    return
+                }
             }
             val p = pending.removeFirst()
             pendingBytes -= p.length
@@ -263,20 +272,45 @@ class VideoDecoder(
         askKeyframe(force = true)
     }
 
+    private fun applyHdr10(fmt: MediaFormat, hdr: Media.ColorHdr) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+        fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+        fmt.setInteger(
+            MediaFormat.KEY_COLOR_RANGE,
+            if (hdr.fullRange) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED,
+        )
+        // CTA-861.3 Static Metadata Type 1（25 字节，BT.2020 原色 + D65 白点 + Mastering/CLL/FALL）
+        val info = ByteBuffer.allocate(25).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put(0) // descriptor id = 0 (Type 1)
+            // BT.2020 primaries (0.00002 units): R(0.708,0.292) G(0.170,0.797) B(0.131,0.046) W(0.3127,0.3290)
+            putShort(35400.toShort()); putShort(14600.toShort())
+            putShort(8500.toShort()); putShort(39850.toShort())
+            putShort(6550.toShort()); putShort(2300.toShort())
+            putShort(15635.toShort()); putShort(16450.toShort())
+            putShort(hdr.maxMasteringNits.coerceIn(100, 10000).toShort())
+            putShort(50.toShort()) // min mastering luminance = 0.005 nits (0.0001 units)
+            putShort(hdr.maxCll.coerceIn(0, 10000).toShort())
+            putShort(hdr.maxFall.coerceIn(0, 10000).toShort())
+            flip()
+        }
+        fmt.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, info)
+    }
+
     private fun configure(p: VideoPacket): Boolean {
         pending.forEach { it.ack() }
         pending.clear()
         releaseCodec()
         val s = surface ?: return false
-        // MediaFormat(MediaFormat) is API 29+. Build both variants from the
+        // MediaFormat(MediaFormat) is API 29+. Build each variant from the
         // same recipe so Android 7–9 never calls that constructor.
         val parameterSets = csd(p)
-        fun basic() = MediaFormat.createVideoFormat(p.codec.mime, p.width, p.height).apply {
+        fun basic(hdr: Media.ColorHdr? = null) = MediaFormat.createVideoFormat(p.codec.mime, p.width, p.height).apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (p.width * p.height * 3 / 2).coerceAtLeast(p.length * 2))
             parameterSets.forEachIndexed { i, b -> setByteBuffer("csd-$i", ByteBuffer.wrap(b)) }
+            if (hdr != null && hdr.isHdr10) applyHdr10(this, hdr)
         }
-        val format = basic()
-        val lowLatency = basic().apply {
+        fun lowLatency(hdr: Media.ColorHdr? = null) = basic(hdr).apply {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             // 提示硬件解码器拉满工作频率（高通 Venus / 联发科等芯片显著降低 90/120fps 单帧解码耗时）
@@ -288,8 +322,22 @@ class VideoDecoder(
             setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
             setInteger("vendor.low-latency.enable", 1)
         }
+        val hdrMeta = p.colorHdr?.takeIf { it.isHdr10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N }
+        val candidates: List<Triple<MediaFormat, Boolean, Boolean>> = if (hdrMeta != null) {
+            listOf(
+                Triple(lowLatency(hdrMeta), true, true),
+                Triple(basic(hdrMeta), false, true),
+                Triple(lowLatency(null), true, false),
+                Triple(basic(null), false, false),
+            )
+        } else {
+            listOf(
+                Triple(lowLatency(null), true, false),
+                Triple(basic(null), false, false),
+            )
+        }
         val name = decoderInfo(p.codec)?.name
-        for (f in listOf(lowLatency, format)) {
+        for ((f, isLowLat, isHdr) in candidates) {
             val mc = try {
                 // 与判断尺寸用的是同一个解码器
                 name?.let { runCatching { MediaCodec.createByCodecName(it) }.getOrNull() }
@@ -305,11 +353,17 @@ class VideoDecoder(
                 mc.start()
                 codec = mc
                 config = Triple(p.codec, p.width, p.height)
+                activeHdr = isHdr
+                onHdrChanged(isHdr)
                 freeInputs.clear()
                 active = DecoderStats(p.codec, mc.name, runCatching { isHardware(mc.codecInfo) }.getOrDefault(false), null)
                 statsAt = 0L
                 onStats(active)
-                Log.i(TAG, "decoder ${mc.name} started: ${p.codec.label} ${p.width}x${p.height}${if (f === lowLatency) " (low latency)" else ""}")
+                val tags = buildList {
+                    if (isLowLat) add("low latency")
+                    if (isHdr) add("HDR10")
+                }.joinToString(", ")
+                Log.i(TAG, "decoder ${mc.name} started: ${p.codec.label} ${p.width}x${p.height}${if (tags.isNotEmpty()) " ($tags)" else ""}")
                 return true
             } catch (e: Exception) {
                 Log.w(TAG, "can't start ${mc.name}: $e")
@@ -325,6 +379,10 @@ class VideoDecoder(
         pendingBytes = 0
         decoding.clear()
         decodeAvgNs = 0
+        if (activeHdr) {
+            activeHdr = false
+            onHdrChanged(false)
+        }
         if (active != null) {
             active = null
             onStats(null)

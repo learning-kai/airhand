@@ -180,6 +180,7 @@ mod tests {
                 height: 1080,
                 capture_us: 0,
                 reference: None,
+                color: None,
             }
             .encode()
             .to_vec();

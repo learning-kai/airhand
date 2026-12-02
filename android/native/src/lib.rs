@@ -232,6 +232,70 @@ pub extern "system" fn Java_app_airhand_android_core_Native_ctlKey(
     guard((), || c.key(sid as u32, code, down == JNI_TRUE));
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_ctlSendMouseMove(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+    sid: jint,
+    x: jni::sys::jfloat,
+    y: jni::sys::jfloat,
+) {
+    if let Some(c) = ctl(h) {
+        guard((), || c.mouse_move(sid as u32, x, y));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_ctlSendMouseDelta(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+    sid: jint,
+    dx: jint,
+    dy: jint,
+) {
+    if let Some(c) = ctl(h) {
+        guard((), || c.mouse_delta(sid as u32, dx, dy));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_ctlSendMouseButton(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+    sid: jint,
+    button: jint,
+    down: jboolean,
+) {
+    if let Some(c) = ctl(h) {
+        guard((), || {
+            c.mouse_button(sid as u32, button.clamp(0, 255) as u8, down == JNI_TRUE)
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_ctlSendWheel(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+    sid: jint,
+    dx: jint,
+    dy: jint,
+) {
+    if let Some(c) = ctl(h) {
+        guard((), || {
+            c.wheel(
+                sid as u32,
+                dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            )
+        });
+    }
+}
+
 // ───────────────────────────── 剪贴板里的文件（见 files） ─────────────────────────────
 
 /// 列出对方复制的文件里的目录（`path` 是 JSON 数组）：`{"entries":[...]}` 或 `{"error":"..."}`。阻塞的

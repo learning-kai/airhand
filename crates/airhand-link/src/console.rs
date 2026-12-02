@@ -988,6 +988,7 @@ mod tests {
                 adaptive: true,
                 codec: Codec::AV1,
                 draw_cursor: false,
+                hdr: false,
             }
         );
         assert!(opts.audio);

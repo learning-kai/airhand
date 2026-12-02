@@ -17,12 +17,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::host::{
-    Acks, Flows, Incoming, MicSink, Outbox, Platform, Request, Senders, Start, resolve_view, serve,
+    Acks, Flows, Incoming, InputSink, MicSink, Outbox, Platform, Request, Senders, Start,
+    resolve_view, serve,
 };
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
+    CAP_CONTENT_ADAPTIVE, CAP_HDR10, CAP_HIGH_RES_WHEEL, CAP_INPUT_DATAGRAM, CAP_VIDEO_FEC,
     DisplayInfo, HostHello, HostMsg, MicState, Notice, QualitySettings, StreamView, stricter_short,
 };
+
+const HOST_CAPS: u32 = CAP_INPUT_DATAGRAM
+    | CAP_VIDEO_FEC
+    | CAP_HDR10
+    | CAP_CONTENT_ADAPTIVE
+    | CAP_HIGH_RES_WHEEL;
 use anyhow::Result;
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
@@ -248,6 +256,8 @@ struct Desktop {
     awdl_told: bool,
     /// 控制端确认了握手就算一次远程控制，结束后锁屏、退出防窥（见 [`ending`]）
     presence: ending::Slot,
+    /// 本会话协商启用了 HDR10（双方具备 `CAP_HDR10`）
+    hdr_allowed: bool,
 }
 
 /// 控制端的麦克风（见 [`super::mic`]）
@@ -352,6 +362,7 @@ impl Desktop {
             }),
             awdl_told: false,
             presence,
+            hdr_allowed: false,
         }
     }
 
@@ -427,6 +438,7 @@ impl Desktop {
     /// 旧的编码帧不能夹在中间），只是大小变了的更新画质，不再看的停掉。返回看的显示器变没变
     async fn apply_view(&mut self, view: Vec<StreamView>) -> bool {
         let old = std::mem::replace(&mut self.view, view);
+        self.injector.set_displays(self.stream_displays());
         let moved = old.len() != self.view.len()
             || old
                 .iter()
@@ -473,6 +485,8 @@ impl Desktop {
                             .expect("one per stream")
                             .clone(),
                         cursor: self.cursor.clone(),
+                        activity: self.injector.activity_reader(),
+                        hdr_allowed: self.hdr_allowed,
                     }));
                 }
             }
@@ -516,6 +530,11 @@ impl Platform for Desktop {
         self.flows.clone()
     }
 
+    /// 读任务收到输入数据报或控制流输入时直接注入到高优先级注入线程，跳过会话主循环队列
+    fn input_sink(&self) -> Option<Arc<dyn InputSink>> {
+        Some(self.injector.sink())
+    }
+
     /// 控制端麦克风的声音（读任务里调用）：打开了麦克风才交给播放线程
     fn mic(&self) -> Option<Arc<dyn MicSink>> {
         if mic::supported() {
@@ -530,6 +549,7 @@ impl Platform for Desktop {
         // macOS 的防窥采集的还是本机的显示器（调黑了，见 virtual_display），睡着的采集不了，照样叫
         self._awake = Some(power::keep_awake());
         self.privacy_at_start = start.privacy;
+        self.hdr_allowed = start.caps & CAP_HDR10 != 0;
         let dark = start.privacy && cfg!(windows);
         if !dark {
             power::wake_display();
@@ -582,6 +602,7 @@ impl Platform for Desktop {
             shown: view.iter().map(|v| v.display).collect(),
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
+            caps: HOST_CAPS,
         }))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;

@@ -60,6 +60,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use crate::clock::now_us;
+use crate::fec::{FecMetrics, FecReassembler};
 use crate::lanes::{LaneStream, LaneStreams, Via};
 use crate::secure::{Opener, counter_of};
 use crate::wire::read_packet_watched;
@@ -94,6 +95,11 @@ pub fn loss_wait(rtt_ms: f64) -> Duration {
     Duration::from_secs_f64(((rtt_ms * 1.5 + 30.0) / 1000.0).clamp(0.06, 0.8))
 }
 
+/// `VIDEO_FEC` 无重传模式：超越 FEC 纠错极限时等待 `max(12ms, 0.8 * RTT)` 后立即上报 `Lost` 触发 LTR 秒恢复。
+fn fec_loss_wait(rtt_ms: f64) -> Duration {
+    Duration::from_secs_f64((rtt_ms * 0.8 / 1000.0).clamp(0.012, 0.15))
+}
+
 /// 报告了等不到之后，多久还没恢复就再报一次（数据报会丢）
 fn loss_repeat(rtt_ms: f64) -> Duration {
     Duration::from_secs_f64((rtt_ms * 2.0 / 1000.0).clamp(0.1, 1.0))
@@ -124,6 +130,13 @@ impl VideoStats {
         let mut report = self.0.lock().unwrap();
         report.frames += 1;
         report.stalled += u32::from(stalled);
+    }
+
+    fn record_fec(&self, m: FecMetrics) {
+        let mut report = self.0.lock().unwrap();
+        report.raw_shards_recv = report.raw_shards_recv.saturating_add(m.raw_shards_recv);
+        report.raw_shards_lost = report.raw_shards_lost.saturating_add(m.raw_shards_lost);
+        report.fec_recovered = report.fec_recovered.saturating_add(m.fec_recovered);
     }
 }
 
@@ -236,6 +249,9 @@ struct VideoCore {
     next: u64,
     held: BTreeMap<u64, HeldVideo>,
     held_bytes: usize,
+    /// 通过 `datagram::VIDEO_FEC` 零重传重组出的画面（按 `VideoHeader::seq` 排序，不推进流加密计数）
+    fec_held: BTreeMap<u32, HeldVideo>,
+    fec_held_bytes: usize,
     /// 最近交给解码器的帧的序号
     decoded: VecDeque<u32>,
     /// 交给解码器的最后一帧：(计数, 序号)
@@ -266,6 +282,8 @@ impl VideoCore {
             opener,
             held: BTreeMap::new(),
             held_bytes: 0,
+            fec_held: BTreeMap::new(),
+            fec_held_bytes: 0,
             decoded: VecDeque::new(),
             last: None,
             waiting: None,
@@ -341,12 +359,59 @@ impl VideoCore {
         Ok(())
     }
 
+    /// 收到一帧通过 `datagram::VIDEO_FEC` 重组出来的明文视频包（已解密且校验完整）
+    fn receive_fec(&mut self, direct: bool, data: Vec<u8>, arrived: u64) -> Result<()> {
+        if Kind::of(&data) != Some(Kind::Video) {
+            return Ok(());
+        }
+        let Some(h) = VideoHeader::decode_any(&data) else {
+            return Ok(());
+        };
+        if self
+            .last
+            .is_some_and(|(_, last_seq)| h.seq.wrapping_sub(last_seq) as i32 <= 0)
+            || self.fec_held.contains_key(&h.seq)
+        {
+            return Ok(());
+        }
+        let dep = match (h.key, h.reference) {
+            (true, _) => Dep::Key,
+            (false, Some(r)) => Dep::Ref(r),
+            (false, None) => Dep::Prev,
+        };
+        self.stats.record(false);
+        self.fec_held_bytes += data.len();
+        self.fec_held.insert(
+            h.seq,
+            HeldVideo {
+                data,
+                arrived,
+                direct,
+                seq: h.seq,
+                dep,
+            },
+        );
+        Ok(())
+    }
+
     /// 计数 `c` 上的这一帧现在解得了（见模块说明的"解得了"）
     fn decodable(&self, c: u64, h: &HeldVideo) -> bool {
         match h.dep {
             Dep::Key => true,
             Dep::Ref(r) => self.decoded.contains(&r),
-            Dep::Prev => self.last.is_some_and(|(last, _)| last + 1 == c),
+            Dep::Prev => self.last.is_some_and(|(last_c, last_seq)| {
+                last_c + 1 == c || last_seq.wrapping_add(1) == h.seq
+            }),
+        }
+    }
+
+    fn decodable_fec(&self, h: &HeldVideo) -> bool {
+        match h.dep {
+            Dep::Key => true,
+            Dep::Ref(r) => self.decoded.contains(&r),
+            Dep::Prev => self
+                .last
+                .is_some_and(|(_, last_seq)| last_seq.wrapping_add(1) == h.seq),
         }
     }
 
@@ -356,9 +421,35 @@ impl VideoCore {
         Some(h)
     }
 
+    fn take_fec(&mut self, seq: u32) -> Option<HeldVideo> {
+        let h = self.fec_held.remove(&seq)?;
+        self.fec_held_bytes -= h.data.len();
+        Some(h)
+    }
+
+    fn first_fec_seq(&self) -> Option<u32> {
+        // 按相对 last_seq 的环形序取最早的一帧，避免 u32 绕回时 BTreeMap 排序失真
+        let base = self.last_seq();
+        self.fec_held
+            .keys()
+            .copied()
+            .min_by_key(|&seq| seq.wrapping_sub(base))
+    }
+
     /// 交给解码器的最后一帧的序号（还没有时为 0）
     fn last_seq(&self) -> u32 {
         self.last.map_or(0, |(_, s)| s)
+    }
+
+    fn mark_decoded(&mut self, c: u64, seq: u32) {
+        self.last = Some((c, seq));
+        if self.decoded.len() == DECODED {
+            self.decoded.pop_front();
+        }
+        self.decoded.push_back(seq);
+        self.waiting = None;
+        self.lost_at = None;
+        self.asked_key = false;
     }
 
     /// 现在能交出去的下一样东西（见模块说明）
@@ -374,37 +465,66 @@ impl VideoCore {
                         arrived,
                     });
                 }
-                self.last = Some((c, h.seq));
-                if self.decoded.len() == DECODED {
-                    self.decoded.pop_front();
-                }
-                self.decoded.push_back(h.seq);
-                self.waiting = None;
-                self.lost_at = None;
-                self.asked_key = false;
+                self.mark_decoded(c, h.seq);
                 return Some(Video::Frame(Frame {
                     data: h.data,
                     arrived,
                     direct: h.direct,
                 }));
             }
-            let Some(first) = self.held.keys().next().copied() else {
+            // 先看 FEC 队列有没有紧挨着或者可独立解码的帧
+            if let Some(first_seq) = self.first_fec_seq() {
+                if self.last.is_some_and(|(_, ls)| first_seq.wrapping_sub(ls) as i32 <= 0) {
+                    let _ = self.take_fec(first_seq);
+                    continue;
+                }
+                let first_decodable = self
+                    .fec_held
+                    .get(&first_seq)
+                    .is_some_and(|h| self.decodable_fec(h));
+                if first_decodable {
+                    let h = self.take_fec(first_seq).unwrap();
+                    let arrived = self.hand_over(&h, now);
+                    // 不推进流加密计数 next，保持与中转/直连帧流无缝切换
+                    self.mark_decoded(self.next.wrapping_sub(1), h.seq);
+                    return Some(Video::Frame(Frame {
+                        data: h.data,
+                        arrived,
+                        direct: h.direct,
+                    }));
+                }
+                // 手里有更晚的可解帧（关键帧或 LTR 恢复帧）或积压超限：跳过前面不可解的
+                let any_decodable = self.fec_held.values().any(|h| self.decodable_fec(h));
+                if any_decodable
+                    || self.fec_held.len() >= MAX_HELD_FRAMES
+                    || self.fec_held_bytes > MAX_HELD_VIDEO_BYTES
+                {
+                    let h = self.take_fec(first_seq).unwrap();
+                    let arrived = self.hand_over(&h, now);
+                    return Some(Video::Skipped {
+                        seq: h.seq,
+                        arrived,
+                    });
+                }
+            }
+            if let Some(first) = self.held.keys().next().copied() {
+                // 手里有解得了的后面的帧：缺着的不等了，从手里最早的一帧接着交（解不了的跳过）。
+                // 手里的帧太多了也不留了：反正解不了
+                if self.held.iter().any(|(c, h)| self.decodable(*c, h))
+                    || self.held.len() >= MAX_HELD_FRAMES
+                    || self.held_bytes > MAX_HELD_VIDEO_BYTES
+                {
+                    debug!(
+                        from = self.next,
+                        to = first,
+                        "video: not waiting for missing frames"
+                    );
+                    self.next = first;
+                    continue;
+                }
+            } else if self.fec_held.is_empty() {
                 self.waiting = None;
                 return None;
-            };
-            // 手里有解得了的后面的帧：缺着的不等了，从手里最早的一帧接着交（解不了的跳过）。
-            // 手里的帧太多了也不留了：反正解不了
-            if self.held.iter().any(|(c, h)| self.decodable(*c, h))
-                || self.held.len() >= MAX_HELD_FRAMES
-                || self.held_bytes > MAX_HELD_VIDEO_BYTES
-            {
-                debug!(
-                    from = self.next,
-                    to = first,
-                    "video: not waiting for missing frames"
-                );
-                self.next = first;
-                continue;
             }
             let since = *self.waiting.get_or_insert(now);
             let decoded = self.last_seq();
@@ -424,14 +544,21 @@ impl VideoCore {
     }
 
     /// 缺着的帧到这个时候还是停着，就报告（再报）等不到了：从开始缺着（上次报告）、帧流上最后一次有数据的时刻
-    /// 里晚的那个算起。
+    /// 里晚的那个算起。仅在等待 FEC 缺帧时采用更短的 [`fec_loss_wait`] 立刻触发 LTR 恢复。
     fn lost_due(&self) -> Option<Instant> {
         let since = self.waiting?;
+        let fec_only = self.held.is_empty() && !self.fec_held.is_empty();
         let (from, wait) = match self.lost_at {
+            None if fec_only => (since, fec_loss_wait(self.rtt_ms)),
             None => (since, loss_wait(self.rtt_ms)),
             Some(t) => (t, loss_repeat(self.rtt_ms)),
         };
-        Some(self.progress.map_or(from, |p| p.max(from)) + wait)
+        let anchor = if fec_only {
+            from
+        } else {
+            self.progress.map_or(from, |p| p.max(from))
+        };
+        Some(anchor + wait)
     }
 
     /// 到这个时候 [`VideoCore::pop`] 可能有新的结果（等着缺的帧时）
@@ -488,6 +615,9 @@ pub struct Merge {
     rx: mpsc::Receiver<Event>,
     streams: LaneStreams,
     streams_open: bool,
+    /// 通过 `datagram::VIDEO_FEC` 收到的已解密分片（来源路径, 明文分片, 到达时刻微秒）
+    fec_rx: Option<mpsc::Receiver<(Via, Vec<u8>, u64)>>,
+    fec: FecReassembler,
     relay: Relay,
     /// 还开着的帧流
     frames: usize,
@@ -548,12 +678,20 @@ impl Merge {
             rx,
             streams,
             streams_open: true,
+            fec_rx: None,
+            fec: FecReassembler::default(),
             relay: Relay::Waiting,
             frames: 0,
             partial: Arc::default(),
             ticks: Arc::default(),
             readers: JoinSet::new(),
         }
+    }
+
+    /// 接入 `datagram::VIDEO_FEC` 明文分片通道（仅对视频通道生效）
+    pub fn with_fec(mut self, rx: mpsc::Receiver<(Via, Vec<u8>, u64)>) -> Self {
+        self.fec_rx = Some(rx);
+        self
     }
 
     /// 画面收得怎么样（见模块说明的"报告"）
@@ -679,6 +817,22 @@ impl Merge {
         Ok(())
     }
 
+    fn received_fec(&mut self, via: Via, plain: Vec<u8>, arrived: u64) -> Result<()> {
+        let Cores::Video(v) = &mut self.core else {
+            return Ok(());
+        };
+        let now = std::time::Instant::now();
+        if let Some(frame) = self.fec.push(&plain, arrived, now, via == Via::Direct) {
+            v.receive_fec(frame.direct, frame.data, frame.arrived)?;
+        }
+        let _ = self.fec.expire(now, v.rtt_ms);
+        let m = self.fec.take_metrics();
+        if m.raw_shards_recv > 0 || m.raw_shards_lost > 0 || m.fec_recovered > 0 {
+            v.stats.record_fec(m);
+        }
+        Ok(())
+    }
+
     /// 下一帧（已经解密）。中转上的流结束了就是这条通道结束了（`None`）；
     /// 中转上的流出错、解不开都是错误，直连上的流断了不算。可以放在 `select!` 里（取消不丢帧）。
     /// 画面用 [`Merge::next_video`]（这里只交出解得了的帧）
@@ -699,6 +853,10 @@ impl Merge {
             let now = Instant::now();
             if let Cores::Video(v) = &mut self.core {
                 v.progress = self.partial.lock().unwrap().values().min().copied();
+                if self.fec.expire(std::time::Instant::now(), v.rtt_ms) {
+                    let m = self.fec.take_metrics();
+                    v.stats.record_fec(m);
+                }
             }
             let out = match &mut self.core {
                 Cores::Complete(c) => c.pop()?.map(Video::Frame),
@@ -716,7 +874,10 @@ impl Merge {
             let (ended, deadline) = match &self.core {
                 // 中转上的是完整的一份：它结束了，手里剩下的也补不齐了
                 Cores::Complete(_) => (relay_done, None),
-                Cores::Video(v) => (!self.streams_open && self.frames == 0, v.deadline()),
+                Cores::Video(v) => (
+                    !self.streams_open && self.frames == 0 && self.fec_rx.is_none(),
+                    v.deadline(),
+                ),
             };
             if ended {
                 return Ok(None);
@@ -727,6 +888,10 @@ impl Merge {
                 Some(done) = self.readers.join_next(), if !self.readers.is_empty() => {
                     done.context("session stream reader failed")?;
                 }
+                fec_pkt = recv_fec(&mut self.fec_rx), if self.fec_rx.is_some() => match fec_pkt {
+                    Some((via, plain, arrived)) => self.received_fec(via, plain, arrived)?,
+                    None => self.fec_rx = None,
+                },
                 ev = self.rx.recv() => self.received(ev.expect("we keep a sender"))?,
                 s = self.streams.recv(), if self.streams_open => match s {
                     Some(s) => self.add_stream(s)?,
@@ -735,6 +900,15 @@ impl Merge {
                 () = sleep_until(deadline) => {}
             }
         }
+    }
+}
+
+async fn recv_fec(
+    rx: &mut Option<mpsc::Receiver<(Via, Vec<u8>, u64)>>,
+) -> Option<(Via, Vec<u8>, u64)> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -767,6 +941,7 @@ mod tests {
             height: 8,
             capture_us: 0,
             reference,
+            color: None,
         };
         let p = media::frame(&h.encode(), &[&[seq as u8]]);
         s.seal(&p[4..]).unwrap()
@@ -1213,6 +1388,7 @@ mod tests {
                 height: 8,
                 capture_us: 0,
                 reference,
+                color: None,
             };
             let p = media::frame(&h.encode(), &[&vec![seq as u8; 100_000]]);
             let bytes = wire(s.seal(&p[4..]).unwrap());

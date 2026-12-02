@@ -183,12 +183,37 @@ impl Ctl {
         let _ = self.svc.ack(sid, 0, seq);
     }
 
-    /// 键盘按键极速直通通道（绕过 JSON 序列化/反序列化，降低外接键盘端到端输入延迟）
+    /// 键盘按键极速直通通道（绕过 JSON 序列化/反序列化，优先走 `datagram::INPUT`）
     pub fn key(&self, sid: u32, code: String, down: bool) {
-        let _ = self.svc.command(Command::Input {
-            sid,
-            events: vec![airhand_proto::session::InputEvent::Key { code, down }],
-        });
+        let _ = self.svc.fast_key(sid, code, down);
+    }
+
+    /// 鼠标绝对坐标极速直通（绕过 JSON，优先走 `datagram::INPUT` 覆盖语义）
+    pub fn mouse_move(&self, sid: u32, x: f32, y: f32) {
+        let _ = self.svc.fast_mouse_move(sid, 0, x, y);
+    }
+
+    /// 鼠标相对位移极速直通（绕过 JSON，优先走 `datagram::INPUT` RED-3）
+    pub fn mouse_delta(&self, sid: u32, dx: i32, dy: i32) {
+        let _ = self.svc.fast_mouse_delta(sid, dx, dy);
+    }
+
+    /// 鼠标按键极速直通（绕过 JSON，优先走 `datagram::INPUT` RED-4）
+    pub fn mouse_button(&self, sid: u32, button: u8, down: bool) {
+        let button = match button {
+            0 => airhand_proto::session::MouseButton::Left,
+            1 => airhand_proto::session::MouseButton::Middle,
+            2 => airhand_proto::session::MouseButton::Right,
+            3 => airhand_proto::session::MouseButton::Back,
+            4 => airhand_proto::session::MouseButton::Forward,
+            other => airhand_proto::session::MouseButton::Unknown(other as u32),
+        };
+        let _ = self.svc.fast_mouse_button(sid, button, down);
+    }
+
+    /// 滚轮极速直通（绕过 JSON，优先走 `datagram::INPUT` RED-3）
+    pub fn wheel(&self, sid: u32, dx: i16, dy: i16) {
+        let _ = self.svc.fast_wheel(sid, dx, dy);
     }
 
     /// 界面采集、编码好的一个麦克风声音包（`airhand_proto::media` 的声音包：头 + Opus）。

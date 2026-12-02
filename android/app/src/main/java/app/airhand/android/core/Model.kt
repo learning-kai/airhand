@@ -27,6 +27,7 @@ data class Quality(
     val maxShort: Int,
     val adaptive: Boolean = true,
     val codec: Codec = Codec.H264,
+    val hdr: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("fps", fps)
@@ -34,6 +35,7 @@ data class Quality(
         .put("maxShort", maxShort)
         .put("adaptive", adaptive)
         .put("codec", codec.wire)
+        .apply { if (hdr) put("hdr", true) }
 }
 
 /** 画质预设：与桌面控制台（client/src/lib/presets.ts）相同 */
@@ -46,8 +48,8 @@ enum class Preset(val id: String, val fps: Int, val kbps: Int, val maxShort: Int
     ULTRA("ultra", 90, 60000, 0),
     EXTREME("extreme", 120, 150000, 0, adaptive = false);
 
-    fun quality(codec: Codec) =
-        Quality(fps, kbps, maxShort, adaptive, codec)
+    fun quality(codec: Codec, hdr: Boolean = false) =
+        Quality(fps, kbps, maxShort, adaptive, codec, hdr)
 
     companion object {
         val DEFAULT = BALANCED
@@ -174,7 +176,8 @@ data class Notice(
 /**
  * `direct`：画面是从直连来的（两台设备之间打通的路，不经过服务器），否则经过中转。
  * `jitterMs`：往返时延前后两次相差多少（平滑过），还没量过两次时为 null；
- * `stallPct`：最近收到的画面里受丢包影响的占百分之几（等重传卡住过的，或者收到了却解不了、跳过的）。
+ * `stallPct`：最近收到的画面里受丢包影响的占百分之几（等重传卡住过的，或者收到了却解不了、跳过的）；
+ * `fecRecovered`：本统计窗口内由 RS-FEC 零重传恢复的包数；`rawLossPct`：FEC 恢复前的原始无线丢包率（%）。
  */
 data class Stats(
     val fps: Float,
@@ -185,6 +188,8 @@ data class Stats(
     val direct: Boolean,
     val jitterMs: Float?,
     val stallPct: Float,
+    val fecRecovered: Long = 0L,
+    val rawLossPct: Float = 0f,
 )
 
 /** 本机的视频解码器（画面上方的状态信息用）：`hardware` 是不是硬件解码；`decodeMs` 一帧解码要多久（平滑过），还没解出来时为 null */

@@ -11,14 +11,16 @@ use std::time::{Duration, Instant};
 
 use super::receiver::{FromHost, HostReceiver};
 use crate::audio::Bundler;
+use crate::input_fast::InputDatagramSender;
 use crate::merge::Video;
 use crate::paths::{DatagramSender, Paths};
 use crate::secure::Sealer;
 use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
-    ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, HostMsg,
-    MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction, VideoReport,
+    ByeReason, CAP_INPUT_DATAGRAM, Codec, ControllerDatagram, ControllerMsg, DirectOffer,
+    DisplayInfo, HostMsg, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
+    VideoReport,
 };
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
@@ -281,6 +283,10 @@ pub enum SessionEvent {
         frames: u64,
         /// 画面是从直连来的（不经过中转，见 [`crate::direct`]）
         direct: bool,
+        /// 这一秒通过 RS-FEC 无感纠错恢复的帧数
+        fec_recovered: u32,
+        /// 最近一秒原始网络分片丢包率（0..100，平滑过）
+        raw_loss_pct: f32,
     },
     /// 被控端发来的提示，由控制台按自己的界面语言显示
     Notice { notice: NoticeView },
@@ -396,6 +402,11 @@ struct Stats {
     skipped: u32,
     /// 受丢包影响的帧占百分之几（[`stall_share`]）
     stall_pct: f32,
+    /// 这一秒 FEC 恢复帧数与原始分片统计
+    fec_recovered: u32,
+    raw_shards_recv: u32,
+    raw_shards_lost: u32,
+    raw_loss_pct: f32,
     last_msg: Instant,
     /// 最近一帧画面是从直连来的
     direct: bool,
@@ -416,6 +427,10 @@ impl Default for Stats {
             stalled: 0,
             skipped: 0,
             stall_pct: 0.0,
+            fec_recovered: 0,
+            raw_shards_recv: 0,
+            raw_shards_lost: 0,
+            raw_loss_pct: 0.0,
             last_msg: Instant::now(),
             direct: false,
         }
@@ -491,6 +506,8 @@ pub(super) struct SessionIo {
     pub arrivals: Arc<std::sync::Mutex<Vec<Arrivals>>>,
     /// Ping、画面确认（控制数据报）
     pub feedback: Arc<Feedback>,
+    /// 零阻塞键鼠数据报发送端
+    pub input_dgram: InputDatagramSender,
     /// 会话的两条路：控制通道在直连通着时也从直连发一份
     pub paths: Paths,
     /// 直连任务
@@ -535,6 +552,7 @@ pub(super) async fn run(
         mode,
         arrivals,
         feedback,
+        input_dgram,
         paths,
         direct: Direct {
             offers,
@@ -593,6 +611,7 @@ pub(super) async fn run(
     let on_direct = video_direct.clone();
     let video_stats = recv.video_stats();
     let reporter_feedback = feedback.clone();
+    let input_dgram_retx = input_dgram.clone();
     let reader = async move {
         let mut cursor = super::cursor::CursorReceiver::default();
         loop {
@@ -660,6 +679,11 @@ pub(super) async fn run(
                     out.packet(p).map_err(|_| ui_closed())?;
                     continue;
                 }
+                FromHost::InputAck(ack_seq) => {
+                    st.lock().unwrap().last_msg = Instant::now();
+                    input_dgram.on_ack(ack_seq);
+                    continue;
+                }
                 FromHost::Pong(t) => {
                     let sample = now_us().saturating_sub(t) as f32 / 1000.0;
                     let rtt = {
@@ -689,6 +713,7 @@ pub(super) async fn run(
             st.lock().unwrap().last_msg = Instant::now();
             match msg {
                 HostMsg::Hello(h) => {
+                    input_dgram.set_enabled(h.caps & CAP_INPUT_DATAGRAM != 0);
                     let max_streams = h.max_streams();
                     let shown = shown_or_current(h.shown, h.current_display);
                     // 对方版本新增的编码格式、系统操作这里用不了；新的平台当作一台普通的电脑
@@ -836,6 +861,8 @@ pub(super) async fn run(
                     return Err(Problem::HostUnresponsive.into());
                 }
                 s.stall_pct = stall_share(s.stall_pct, s.reported, s.stalled + s.skipped);
+                let raw_total = s.raw_shards_recv.saturating_add(s.raw_shards_lost);
+                s.raw_loss_pct = stall_share(s.raw_loss_pct, raw_total, s.raw_shards_lost);
                 let e = SessionEvent::Stats {
                     fps: s.frames.iter().copied().max().unwrap_or(0) as f32 / dt,
                     kbps: s.bytes as f32 * 8.0 / 1000.0 / dt,
@@ -846,12 +873,17 @@ pub(super) async fn run(
                     height: s.h,
                     frames: s.total,
                     direct: s.direct,
+                    fec_recovered: s.fec_recovered,
+                    raw_loss_pct: s.raw_loss_pct,
                 };
                 s.frames = [0; MAX_STREAMS as usize];
                 s.bytes = 0;
                 s.reported = 0;
                 s.stalled = 0;
                 s.skipped = 0;
+                s.fec_recovered = 0;
+                s.raw_shards_recv = 0;
+                s.raw_shards_lost = 0;
                 e
             };
             out.event(event).map_err(|_| ui_closed())?;
@@ -874,6 +906,9 @@ pub(super) async fn run(
                         let mut s = reporter_stats.lock().unwrap();
                         s.reported += r.frames;
                         s.stalled += r.stalled;
+                        s.fec_recovered += r.fec_recovered;
+                        s.raw_shards_recv += r.raw_shards_recv;
+                        s.raw_shards_lost += r.raw_shards_lost;
                     }
                     reporter_feedback.report(stream as u8, r);
                 }
@@ -882,6 +917,8 @@ pub(super) async fn run(
     };
     // 丢了的确认（见 Feedback）
     let repeater = async move { feedback.run_repeats().await };
+    // 离散输入事件超时补发（空闲零唤醒）
+    let input_retx = async move { input_dgram_retx.run_retransmit().await };
 
     let clipper = async move {
         let Some((clip, enabled)) = local_clip else {
@@ -952,6 +989,7 @@ pub(super) async fn run(
         r = reader => r,
         r = ticker => r,
         _ = repeater => Ok(()),
+        _ = input_retx => Ok(()),
         () = reporter => Ok(()),
         () = clipper => Ok(()),
         () = direct => Ok(()),
@@ -1220,6 +1258,8 @@ mod tests {
             height: 1,
             frames: 2,
             direct: true,
+            fec_recovered: 0,
+            raw_loss_pct: 0.0,
         };
         let sv = serde_json::to_value(&s).unwrap();
         assert_eq!(sv["rttMs"], json!(null));

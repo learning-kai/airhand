@@ -57,6 +57,16 @@ object Input {
     const val BACK = "back"
     const val FORWARD = "forward"
 
+    /** 鼠标按键名称 → W3C / Rust `ctl::mouse_button` 编号（0 左 / 1 中 / 2 右 / 3 后退 / 4 前进） */
+    fun buttonId(button: String): Int = when (button) {
+        LEFT -> 0
+        MIDDLE -> 1
+        RIGHT -> 2
+        BACK -> 3
+        FORWARD -> 4
+        else -> 0
+    }
+
     /**
      * 把一个事件加到待发的一批里：紧挨着的绝对移动只留最后一个，相对移动加起来（不越过点击、按键）。
      * 和 Rust 的 `InputEvent::coalesce` 一样
@@ -82,13 +92,18 @@ object Input {
 }
 
 /**
- * 把输入事件合并后发出去：连续的绝对移动只保留最后一个、相对移动加起来，最多每 4 ms 发一批（适配 120/144Hz 高刷屏）。
- * 发送在单独的高优先级线程上，触摸与外接键鼠处理不会被 JNI 调用拖慢；
- * 按键/点击等 `now=true` 事件插队至消息队头优先刷出，单个按键事件直通零 JSON 的 JNI 快路径。
+ * 超低延迟输入派发器：
+ * * 高频键鼠事件（move / delta / button / wheel / key）通过零 JSON 原生 JNI 快路径直接入队 Rust 非阻塞信箱（~5µs），
+ *   彻底取消 4ms 人为定时攒批与 JSONObject/List 分配；
+ * * 文本、多点触摸、系统操作等走控制流 JSON，零延时立即投递至高优先级发送线程，队列忙时合并连续移动并保序刷出。
  */
 class InputSender(
     private val deliver: (JSONArray) -> Unit,
     private val deliverKey: ((code: String, down: Boolean) -> Unit)? = null,
+    private val deliverMouseMove: ((x: Float, y: Float) -> Unit)? = null,
+    private val deliverMouseDelta: ((dx: Int, dy: Int) -> Unit)? = null,
+    private val deliverMouseButton: ((button: Int, down: Boolean) -> Unit)? = null,
+    private val deliverWheel: ((dx: Int, dy: Int) -> Unit)? = null,
 ) {
     private val thread = HandlerThread("airhand-input", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -98,34 +113,66 @@ class InputSender(
     private var flushing = false
     private val flushTask = Runnable { flush() }
 
-    /**
-     * 单个物理按键零分配直通快路径：待发队列空闲时在调用线程直接写入 Rust 非阻塞信箱（~5µs），
-     * 彻底省去 JSONObject/List 构造与 HandlerThread 跨线程切换延迟；队列忙时自动退回队列保序发送，绝不阻塞 UI 线程。
-     */
-    fun sendKey(code: String, down: Boolean) {
-        val fastKey = deliverKey
-        if (fastKey != null) {
-            val direct = synchronized(lock) {
-                if (pending.isEmpty() && !flushing) {
-                    flushing = true
-                    true
-                } else {
-                    false
-                }
-            }
-            if (direct) {
-                try {
-                    fastKey(code, down)
-                } finally {
-                    synchronized(lock) {
-                        flushing = false
-                        lock.notifyAll()
-                    }
-                }
-                return
+    private inline fun tryDirect(action: () -> Unit): Boolean {
+        val direct = synchronized(lock) {
+            if (pending.isEmpty() && !flushing) {
+                flushing = true
+                true
+            } else {
+                false
             }
         }
+        if (!direct) return false
+        try {
+            action()
+        } finally {
+            synchronized(lock) {
+                flushing = false
+                lock.notifyAll()
+            }
+        }
+        return true
+    }
+
+    /** 单个物理按键零分配直通快路径（~5µs），队列忙时自动退回队列保序发送 */
+    fun sendKey(code: String, down: Boolean) {
+        val fast = deliverKey
+        if (fast != null && tryDirect { fast(code, down) }) return
         send(listOf(Input.key(code, down)), now = true)
+    }
+
+    /** 鼠标绝对坐标零分配直通快路径 */
+    fun sendMouseMove(x: Float, y: Float) {
+        val cx = x.coerceIn(0f, 1f)
+        val cy = y.coerceIn(0f, 1f)
+        val fast = deliverMouseMove
+        if (fast != null && tryDirect { fast(cx, cy) }) return
+        send(listOf(Input.move(cx, cy)), now = true)
+    }
+
+    /** 鼠标相对位移零分配直通快路径 */
+    fun sendMouseDelta(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val fast = deliverMouseDelta
+        if (fast != null && tryDirect { fast(dx, dy) }) return
+        send(listOf(Input.delta(dx, dy)), now = true)
+    }
+
+    /** 鼠标按键零分配直通快路径 */
+    fun sendMouseButton(button: String, down: Boolean) {
+        val fast = deliverMouseButton
+        if (fast != null && tryDirect { fast(Input.buttonId(button), down) }) return
+        send(listOf(Input.button(button, down)), now = true)
+    }
+
+    /** 滚轮零分配直通快路径 */
+    fun sendWheel(dx: Int, dy: Int) {
+        val cdx = dx.coerceIn(-32000, 32000)
+        val cdy = dy.coerceIn(-32000, 32000)
+        if (cdx == 0 && cdy == 0) return
+        val fast = deliverWheel
+        if (fast != null && tryDirect { fast(cdx, cdy) }) return
+        send(listOf(Input.wheel(cdx, cdy)), now = true)
     }
 
     fun send(events: List<Any>, now: Boolean = true) {
@@ -138,7 +185,8 @@ class InputSender(
                 scheduled = true
             } else if (!scheduled) {
                 scheduled = true
-                handler.postDelayed(flushTask, 4)
+                // 零人为延时：仅利用 Looper 下一帧自然合并同批次事件，彻底消除 4ms 攒批抖动
+                handler.post(flushTask)
             }
         }
     }
@@ -158,13 +206,9 @@ class InputSender(
             b
         }
         try {
-            val fastKey = deliverKey
-            if (fastKey != null && batch.size == 1) {
+            if (batch.size == 1) {
                 val single = batch[0] as? JSONObject
-                if (single != null && single.optString("type") == "key") {
-                    fastKey(single.getString("code"), single.getBoolean("down"))
-                    return
-                }
+                if (single != null && dispatchSingleFast(single)) return
             }
             val a = JSONArray()
             batch.forEach { a.put(it) }
@@ -175,6 +219,15 @@ class InputSender(
                 lock.notifyAll()
             }
         }
+    }
+
+    private fun dispatchSingleFast(o: JSONObject): Boolean = when (o.optString("type")) {
+        "key" -> deliverKey?.let { it(o.getString("code"), o.getBoolean("down")); true } == true
+        "mouseMove" -> deliverMouseMove?.let { it(o.getDouble("x").toFloat(), o.getDouble("y").toFloat()); true } == true
+        "mouseDelta" -> deliverMouseDelta?.let { it(o.getInt("dx"), o.getInt("dy")); true } == true
+        "mouseButton" -> deliverMouseButton?.let { it(Input.buttonId(o.getString("button")), o.getBoolean("down")); true } == true
+        "wheel" -> deliverWheel?.let { it(o.getInt("dx"), o.getInt("dy")); true } == true
+        else -> false
     }
 
     fun release() {

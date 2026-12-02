@@ -204,28 +204,117 @@ open_enum! {
 }
 
 /// 控制端的介绍，在控制端最后一条 Noise 消息的负载里（加密、认证过）
-#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerIntro {
-    #[n(0)]
     pub version: u16,
     /// 控制端的名称（空字符串表示不知道）和系统
-    #[n(1)]
     pub name: String,
-    #[n(2)]
     pub os: String,
     /// 开始时的画质：被控端一开始就按它建编码器（之后的变化是 `ControllerMsg::Settings`）
-    #[n(3)]
     pub settings: QualitySettings,
     /// 开始时要不要声音（之后的变化是 `ControllerMsg::Audio`）
-    #[n(4)]
     pub audio: bool,
     /// 开始时看哪几个显示器；空的是只看主显示器。
-    #[n(5)]
     pub view: Vec<crate::session::StreamView>,
     /// 开始时要不要防窥模式（之后的变化是 `ControllerMsg::Privacy`，见 `crate::session` 的"防窥模式"）：
-    /// 重连时带上，被控端就不会在重连的间隙里把本机屏幕露出来。false 时不写进线上的数组
-    #[cbor(n(6), skip_if = "crate::session::is_false")]
+    /// 重连时带上，被控端就不会在重连的间隙里把本机屏幕露出来。
     pub privacy: bool,
+    /// 控制端声明的增量能力位（[`crate::session::CAP_INPUT_DATAGRAM`] 等）；旧版缺省为 0。
+    pub caps: u32,
+}
+
+impl<C> Encode<C> for ControllerIntro {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        let len = if self.caps != 0 {
+            8
+        } else if self.privacy {
+            7
+        } else {
+            6
+        };
+        e.array(len)?;
+        self.version.encode(e, ctx)?;
+        self.name.encode(e, ctx)?;
+        self.os.encode(e, ctx)?;
+        self.settings.encode(e, ctx)?;
+        self.audio.encode(e, ctx)?;
+        self.view.encode(e, ctx)?;
+        if len >= 7 {
+            self.privacy.encode(e, ctx)?;
+        }
+        if len >= 8 {
+            self.caps.encode(e, ctx)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for ControllerIntro {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d.array()?;
+        let mut idx = 0u64;
+        let more = |d: &mut minicbor::Decoder<'b>, idx: u64| -> Result<bool, minicbor::decode::Error> {
+            match len {
+                Some(n) => Ok(idx < n),
+                None => Ok(d.datatype()? != minicbor::data::Type::Break),
+            }
+        };
+        let version = u16::decode(d, ctx)?;
+        idx += 1;
+        let name = String::decode(d, ctx)?;
+        idx += 1;
+        let os = String::decode(d, ctx)?;
+        idx += 1;
+        let settings = QualitySettings::decode(d, ctx)?;
+        idx += 1;
+        let audio = bool::decode(d, ctx)?;
+        idx += 1;
+        let view = Vec::<crate::session::StreamView>::decode(d, ctx)?;
+        idx += 1;
+        let privacy = if more(d, idx)? {
+            idx += 1;
+            if d.datatype()? == minicbor::data::Type::Null {
+                d.null()?;
+                false
+            } else {
+                bool::decode(d, ctx)?
+            }
+        } else {
+            false
+        };
+        let caps = if more(d, idx)? {
+            idx += 1;
+            if d.datatype()? == minicbor::data::Type::Null {
+                d.null()?;
+                0
+            } else {
+                u32::decode(d, ctx)?
+            }
+        } else {
+            0
+        };
+        while more(d, idx)? {
+            d.skip()?;
+            idx += 1;
+        }
+        if len.is_none() {
+            d.skip()?; // Break
+        }
+        Ok(Self {
+            version,
+            name,
+            os,
+            settings,
+            audio,
+            view,
+            privacy,
+            caps,
+        })
+    }
 }
 
 /// 被控端的决定（加密，见 [`HandshakeReply::verdict`]）。

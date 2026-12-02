@@ -11,11 +11,23 @@ use windows::core::{PCSTR, s};
 pub(super) struct DesktopPixels {
     display: [u16; 32],
     hdr: Option<HdrToSdr>,
+    sdr_white_nits: Option<f32>,
 }
 
 impl DesktopPixels {
     pub(super) fn new(display: [u16; 32]) -> Self {
-        Self { display, hdr: None }
+        Self {
+            display,
+            hdr: None,
+            sdr_white_nits: None,
+        }
+    }
+
+    /// 当前显示器的 Windows SDR 内容参考白亮度（nits，默认 80.0）
+    pub(super) fn sdr_white_nits(&mut self) -> f32 {
+        *self
+            .sdr_white_nits
+            .get_or_insert_with(|| sdr_white(&self.display).unwrap_or(1.0) * 80.0)
     }
 
     /// `desc` 是这一帧的纹理描述。`dst` 是帧缓冲池的 BGRA8 纹理或 CPU 读回用的 staging 纹理。
@@ -34,12 +46,13 @@ impl DesktopPixels {
                 Ok(())
             }
             DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                let nits = self.sdr_white_nits();
                 let hdr = match &mut self.hdr {
                     Some(hdr) => hdr,
                     slot @ None => {
-                        let white = sdr_white(&self.display).unwrap_or(1.0);
+                        let white = (nits / 80.0).max(0.1);
                         tracing::info!(
-                            sdr_white_nits = white * 80.0,
+                            sdr_white_nits = nits,
                             "converting FP16 desktop to SDR on the GPU"
                         );
                         slot.insert(HdrToSdr::new(device, white)?)
@@ -292,6 +305,216 @@ fn scratch(
     Ok(tex)
 }
 
+/// GPU 端零拷贝 HDR10 转换器：线性 scRGB (`DXGI_FORMAT_R16G16B16A16_FLOAT`) → BT.2020 ST.2084 PQ Limited-Range `DXGI_FORMAT_P010`。
+/// 利用 D3D11 Deferred Context 与双 Pass 像素着色器（`R16_UNORM` Y 平面 + `R16G16_UNORM` UV 平面），同时完成缩放与旋转。
+pub struct ScrgbToP010 {
+    commands: ID3D11DeviceContext,
+    vertex: ID3D11VertexShader,
+    ps_y: ID3D11PixelShader,
+    ps_uv: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    params: ID3D11Buffer,
+    sampleable: Option<(u32, u32, ID3D11Texture2D)>,
+}
+
+fn compile_hlsl(source: &[u8], name: PCSTR, entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
+    let mut code = None;
+    unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            name,
+            None,
+            None,
+            entry,
+            profile,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            None,
+        )
+        .context("compile HDR10 P010 shader")?;
+        let code = code.context("empty HDR10 shader bytecode")?;
+        Ok(
+            std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize())
+                .to_vec(),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct P010Params {
+    inv_w: f32,
+    inv_h: f32,
+    rotation_deg: u32,
+    _pad: f32,
+}
+
+impl ScrgbToP010 {
+    pub fn new(device: &ID3D11Device) -> Result<Self> {
+        let src = include_bytes!("scrgb_to_p010.hlsl");
+        let (mut commands, mut vertex, mut ps_y, mut ps_uv, mut sampler, mut params) =
+            (None, None, None, None, None, None);
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let buf_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<P010Params>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            device
+                .CreateDeferredContext(0, Some(&mut commands))
+                .context("HDR10 deferred context")?;
+            device
+                .CreateVertexShader(
+                    &compile_hlsl(src, s!("scrgb_to_p010.hlsl"), s!("vertex"), s!("vs_4_0"))?,
+                    None,
+                    Some(&mut vertex),
+                )
+                .context("HDR10 vertex shader")?;
+            device
+                .CreatePixelShader(
+                    &compile_hlsl(src, s!("scrgb_to_p010.hlsl"), s!("ps_y"), s!("ps_4_0"))?,
+                    None,
+                    Some(&mut ps_y),
+                )
+                .context("HDR10 Y pixel shader")?;
+            device
+                .CreatePixelShader(
+                    &compile_hlsl(src, s!("scrgb_to_p010.hlsl"), s!("ps_uv"), s!("ps_4_0"))?,
+                    None,
+                    Some(&mut ps_uv),
+                )
+                .context("HDR10 UV pixel shader")?;
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut sampler))
+                .context("HDR10 sampler")?;
+            device
+                .CreateBuffer(&buf_desc, None, Some(&mut params))
+                .context("HDR10 params cbuffer")?;
+        }
+        Ok(Self {
+            commands: commands.context("null HDR10 deferred context")?,
+            vertex: vertex.context("null HDR10 vertex shader")?,
+            ps_y: ps_y.context("null HDR10 Y pixel shader")?,
+            ps_uv: ps_uv.context("null HDR10 UV pixel shader")?,
+            sampler: sampler.context("null HDR10 sampler")?,
+            params: params.context("null HDR10 params buffer")?,
+            sampleable: None,
+        })
+    }
+
+    /// 将 FP16 线性 scRGB 纹理转换为 `dst_p010`（必须创建为 `DXGI_FORMAT_P010` 且带 `D3D11_BIND_RENDER_TARGET`）。
+    pub fn convert(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        src_fp16: &ID3D11Texture2D,
+        dst_p010: &ID3D11Texture2D,
+        out_w: u32,
+        out_h: u32,
+        rotation_deg: u32,
+    ) -> Result<()> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_fp16.GetDesc(&mut src_desc) };
+        let input = if src_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
+            Some(scratch(
+                &mut self.sampleable,
+                device,
+                src_desc.Width,
+                src_desc.Height,
+                src_desc.Format,
+                D3D11_BIND_SHADER_RESOURCE,
+            )?)
+        } else {
+            None
+        };
+        let p = P010Params {
+            inv_w: 1.0 / out_w.max(1) as f32,
+            inv_h: 1.0 / out_h.max(1) as f32,
+            rotation_deg,
+            _pad: 0.0,
+        };
+        let rtv_y_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R16_UNORM,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let rtv_uv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16_UNORM,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        unsafe {
+            let mut srv = None;
+            device
+                .CreateShaderResourceView(input.as_ref().unwrap_or(src_fp16), None, Some(&mut srv))
+                .context("HDR10 FP16 SRV")?;
+            let mut rtv_y = None;
+            device
+                .CreateRenderTargetView(dst_p010, Some(&rtv_y_desc), Some(&mut rtv_y))
+                .context("HDR10 P010 Y RTV")?;
+            let mut rtv_uv = None;
+            device
+                .CreateRenderTargetView(dst_p010, Some(&rtv_uv_desc), Some(&mut rtv_uv))
+                .context("HDR10 P010 UV RTV")?;
+
+            let cmd = &self.commands;
+            if let Some(input) = &input {
+                cmd.CopyResource(input, src_fp16);
+            }
+            cmd.UpdateSubresource(&self.params, 0, None, (&raw const p).cast(), 0, 0);
+            cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd.VSSetShader(&self.vertex, None);
+            cmd.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            cmd.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            cmd.PSSetShaderResources(0, Some(&[srv]));
+
+            // Pass 1: Y plane (full resolution)
+            cmd.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: out_w as f32,
+                Height: out_h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            cmd.PSSetShader(&self.ps_y, None);
+            cmd.OMSetRenderTargets(Some(&[rtv_y]), None);
+            cmd.Draw(3, 0);
+
+            // Pass 2: UV plane (half resolution)
+            cmd.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: (out_w / 2).max(1) as f32,
+                Height: (out_h / 2).max(1) as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            cmd.PSSetShader(&self.ps_uv, None);
+            cmd.OMSetRenderTargets(Some(&[rtv_uv]), None);
+            cmd.Draw(3, 0);
+            cmd.OMSetRenderTargets(None, None);
+
+            let mut list = None;
+            cmd.FinishCommandList(false, Some(&mut list))
+                .context("record HDR10 P010 conversion")?;
+            ctx.ExecuteCommandList(&list.context("null HDR10 command list")?, true);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Rotation, copy_mapped, staging_texture};
@@ -344,6 +567,7 @@ mod tests {
         let mut desktop = DesktopPixels {
             display: [0; 32],
             hdr: Some(HdrToSdr::new(&device, 2.0)?),
+            sdr_white_nits: None,
         };
         for bind in [D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_FLAG(0)] {
             let desc = D3D11_TEXTURE2D_DESC {

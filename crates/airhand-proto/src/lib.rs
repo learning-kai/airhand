@@ -30,9 +30,11 @@
 
 pub mod cbor;
 pub mod datagram;
+pub mod fec_dgram;
 pub mod files;
 pub mod framing;
 pub mod handshake;
+pub mod input_dgram;
 pub mod media;
 pub mod session;
 pub mod signal;

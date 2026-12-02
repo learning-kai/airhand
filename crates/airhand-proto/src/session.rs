@@ -457,6 +457,17 @@ pub struct EncoderInfo {
     pub stream: u8,
 }
 
+/// 协议增量能力位（[`crate::handshake::ControllerIntro::caps`] / [`HostHello::caps`]，旧版缺省为 0）。
+pub const CAP_INPUT_DATAGRAM: u32 = 1 << 0;
+pub const CAP_VIDEO_FEC: u32 = 1 << 1;
+pub const CAP_HDR10: u32 = 1 << 2;
+pub const CAP_CONTENT_ADAPTIVE: u32 = 1 << 3;
+pub const CAP_HIGH_RES_WHEEL: u32 = 1 << 4;
+
+pub(crate) fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Encode, Decode, Debug, Clone)]
 pub struct HostHello {
     #[n(0)]
@@ -490,6 +501,9 @@ pub struct HostHello {
     /// 只能看一个
     #[cbor(n(10), default)]
     pub streams: u8,
+    /// 被控端声明的增量能力位（[`CAP_INPUT_DATAGRAM`] 等）；旧版缺省为 0
+    #[cbor(n(11), skip_if = "is_zero_u32", default)]
+    pub caps: u32,
 }
 
 impl HostHello {
@@ -759,21 +773,98 @@ pub enum ControllerDatagram {
 /// 控制端多久报告一次画面收得怎么样（[`ControllerDatagram::Report`]）
 pub const REPORT_EVERY: Duration = Duration::from_millis(500);
 
-/// 一段时间里画面收得怎么样（[`ControllerDatagram::Report`]）。都是这段时间里的个数，不是累计的
-#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq, Default)]
+///// 一段时间里画面收得怎么样（[`ControllerDatagram::Report`]）。都是这段时间里的个数，不是累计的
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VideoReport {
-    /// 从帧流上收完的帧
-    #[n(0)]
+    /// 从帧流或 FEC 收完的帧
     pub frames: u32,
     /// 其中等重传卡住过的：读到一半停住了一阵（丢了包，QUIC 只按顺序交出数据），后面的帧却先到了
-    #[n(1)]
     pub stalled: u32,
+    /// `datagram::VIDEO_FEC` 期间收到的原始分片数（0 表示未启用 FEC 或旧端）
+    pub raw_shards_recv: u32,
+    /// `datagram::VIDEO_FEC` 期间估算的原始丢片数
+    pub raw_shards_lost: u32,
+    /// 通过 RS-FEC 零重传恢复的帧数
+    pub fec_recovered: u32,
 }
 
 impl VideoReport {
     /// 什么都没收到
     pub fn is_empty(&self) -> bool {
-        self.frames == 0
+        self.frames == 0 && self.raw_shards_recv == 0
+    }
+
+    /// 原始分片丢包率（`None` 表示没有 FEC 分片样本）
+    pub fn raw_loss_rate(&self) -> Option<f64> {
+        let total = self.raw_shards_recv as u64 + self.raw_shards_lost as u64;
+        (total >= 10).then(|| self.raw_shards_lost as f64 / total as f64)
+    }
+}
+
+impl<C> Encode<C> for VideoReport {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        let has_fec =
+            self.raw_shards_recv != 0 || self.raw_shards_lost != 0 || self.fec_recovered != 0;
+        e.array(if has_fec { 5 } else { 2 })?;
+        self.frames.encode(e, ctx)?;
+        self.stalled.encode(e, ctx)?;
+        if has_fec {
+            self.raw_shards_recv.encode(e, ctx)?;
+            self.raw_shards_lost.encode(e, ctx)?;
+            self.fec_recovered.encode(e, ctx)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for VideoReport {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d.array()?;
+        let mut idx = 0u64;
+        let more = |d: &mut minicbor::Decoder<'b>, idx: u64| -> Result<bool, minicbor::decode::Error> {
+            match len {
+                Some(n) => Ok(idx < n),
+                None => Ok(d.datatype()? != minicbor::data::Type::Break),
+            }
+        };
+        let frames = u32::decode(d, ctx)?;
+        idx += 1;
+        let stalled = u32::decode(d, ctx)?;
+        idx += 1;
+        let mut next_u32 = |d: &mut minicbor::Decoder<'b>, idx: &mut u64| -> Result<u32, minicbor::decode::Error> {
+            if more(d, *idx)? {
+                *idx += 1;
+                if d.datatype()? == minicbor::data::Type::Null {
+                    d.null()?;
+                    Ok(0)
+                } else {
+                    u32::decode(d, ctx)
+                }
+            } else {
+                Ok(0)
+            }
+        };
+        let raw_shards_recv = next_u32(d, &mut idx)?;
+        let raw_shards_lost = next_u32(d, &mut idx)?;
+        let fec_recovered = next_u32(d, &mut idx)?;
+        while more(d, idx)? {
+            d.skip()?;
+            idx += 1;
+        }
+        if len.is_none() {
+            d.skip()?;
+        }
+        Ok(Self {
+            frames,
+            stalled,
+            raw_shards_recv,
+            raw_shards_lost,
+            fec_recovered,
+        })
     }
 }
 
@@ -793,40 +884,126 @@ pub enum HostDatagram {
         #[n(0)]
         t: u64,
     },
+    /// 确认收到了 `datagram::INPUT` 上连续离散事件（按键 / 鼠标点击 / ReleaseAll）直到 `ack_seq`（累积确认），
+    /// 供控制端清理 RED 冗余窗口、无需再重传。
+    #[n(2)]
+    InputAck {
+        #[n(0)]
+        ack_seq: u32,
+    },
 }
 
 /// 剪贴板同步的文本上限
 pub const MAX_CLIPBOARD_TEXT: usize = 1 << 20;
-
 /// 输入在路上（控制端的队列、网络）耗了这么久就过时了：控制端不再发，被控端收到了也不执行
 /// （见模块说明的"过时的输入"）
 pub const INPUT_MAX_AGE: Duration = Duration::from_secs(2);
 
 /// 画质设置（由控制端 UI 选择，被控端会做范围校验）。JSON（界面传来的）是 camelCase
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct QualitySettings {
     /// 最大帧率 1..=120
-    #[n(0)]
     pub fps: u8,
     /// 目标码率 kbps
-    #[n(1)]
     pub bitrate_kbps: u32,
     /// 输出画面短边上限（如 720/1080），0 表示不限制
-    #[n(2)]
     pub max_short: u16,
     /// 根据网络状况自动下调/恢复码率
-    #[n(3)]
     pub adaptive: bool,
     /// 期望的编码格式（被控端不支持时自动回退到 H.264；不认识的格式也是 H.264，见 [`QualitySettings::sanitized`]）
-    #[n(4)]
     pub codec: Codec,
     /// 把被控端的光标画进画面里（控制端的游戏模式，见模块说明的"鼠标"）：光标显示着、在这一路的显示器上时画上去，
     /// 光标单独移动（画面没变）也出新的一帧。隐藏了就不画；已经是画面里的软件光标（[`CursorVisibility::InFrame`]）
-    /// 也不再画一遍。不画（默认）不写进线上的数组
-    #[cbor(n(5), skip_if = "is_false")]
+    /// 也不再画一遍。
     #[serde(default)]
     pub draw_cursor: bool,
+    /// 开启 10-bit HDR10 串流（需被控端桌面为 HDR 且客户端声明 [`CAP_HDR10`]，否则自动回退 SDR 8-bit）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hdr: bool,
+}
+
+impl<C> Encode<C> for QualitySettings {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        let len = if self.hdr {
+            7
+        } else if self.draw_cursor {
+            6
+        } else {
+            5
+        };
+        e.array(len)?;
+        self.fps.encode(e, ctx)?;
+        self.bitrate_kbps.encode(e, ctx)?;
+        self.max_short.encode(e, ctx)?;
+        self.adaptive.encode(e, ctx)?;
+        self.codec.encode(e, ctx)?;
+        if len >= 6 {
+            self.draw_cursor.encode(e, ctx)?;
+        }
+        if len >= 7 {
+            self.hdr.encode(e, ctx)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for QualitySettings {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d.array()?;
+        let mut idx = 0u64;
+        let more = |d: &mut minicbor::Decoder<'b>, idx: u64| -> Result<bool, minicbor::decode::Error> {
+            match len {
+                Some(n) => Ok(idx < n),
+                None => Ok(d.datatype()? != minicbor::data::Type::Break),
+            }
+        };
+        let fps = u8::decode(d, ctx)?;
+        idx += 1;
+        let bitrate_kbps = u32::decode(d, ctx)?;
+        idx += 1;
+        let max_short = u16::decode(d, ctx)?;
+        idx += 1;
+        let adaptive = bool::decode(d, ctx)?;
+        idx += 1;
+        let codec = Codec::decode(d, ctx)?;
+        idx += 1;
+        let mut next_bool = |d: &mut minicbor::Decoder<'b>, idx: &mut u64| -> Result<bool, minicbor::decode::Error> {
+            if more(d, *idx)? {
+                *idx += 1;
+                if d.datatype()? == minicbor::data::Type::Null {
+                    d.null()?;
+                    Ok(false)
+                } else {
+                    bool::decode(d, ctx)
+                }
+            } else {
+                Ok(false)
+            }
+        };
+        let draw_cursor = next_bool(d, &mut idx)?;
+        let hdr = next_bool(d, &mut idx)?;
+        while more(d, idx)? {
+            d.skip()?;
+            idx += 1;
+        }
+        if len.is_none() {
+            d.skip()?;
+        }
+        Ok(Self {
+            fps,
+            bitrate_kbps,
+            max_short,
+            adaptive,
+            codec,
+            draw_cursor,
+            hdr,
+        })
+    }
 }
 
 /// 默认是 false 的开关不写进线上的数组（光标、介绍里的防窥模式）
@@ -843,6 +1020,7 @@ impl Default for QualitySettings {
             adaptive: true,
             codec: Codec::H264,
             draw_cursor: false,
+            hdr: false,
         }
     }
 }
@@ -1082,12 +1260,22 @@ mod tests {
         let report = VideoReport {
             frames: 60,
             stalled: 2,
+            ..Default::default()
         };
         for stream in [0, 3] {
             let r = ControllerDatagram::Report { report, stream };
             let back: ControllerDatagram = minicbor::decode(&minicbor::to_vec(r).unwrap()).unwrap();
             assert_eq!(back, r);
         }
+        let fec_report = VideoReport {
+            frames: 60,
+            stalled: 0,
+            raw_shards_recv: 500,
+            raw_shards_lost: 15,
+            fec_recovered: 12,
+        };
+        let fec_back: VideoReport = minicbor::decode(&minicbor::to_vec(fec_report).unwrap()).unwrap();
+        assert_eq!(fec_back, fec_report);
         assert!(VideoReport::default().is_empty());
 
         // Bye(77)：[9, [77]]
@@ -1111,6 +1299,7 @@ mod tests {
             actions: vec![SystemAction::Unknown(40), SystemAction::Home],
             shown: vec![0],
             streams: 9,
+            caps: CAP_INPUT_DATAGRAM | CAP_VIDEO_FEC,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);
@@ -1215,6 +1404,7 @@ mod tests {
             adaptive: true,
             codec: Codec::AV1,
             draw_cursor: true,
+            hdr: false,
         };
         assert_eq!(
             serde_json::to_value(q).unwrap(),

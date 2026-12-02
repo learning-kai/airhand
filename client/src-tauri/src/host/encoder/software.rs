@@ -171,6 +171,8 @@ impl VideoEncoder for OpenH264Encoder {
             data,
             key: matches!(ft, FrameType::IDR | FrameType::I),
             ltr: None,
+            avg_qp: None,
+            color: None,
         }))
     }
 }

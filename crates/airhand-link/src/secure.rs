@@ -134,10 +134,21 @@ impl Sealer {
         Ok(out)
     }
 
-    /// 数据报：`会话 ID | 种类 | 密文 | 标签 | 计数`（见 `airhand_proto::datagram`）
+    /// 数据报：`会话 ID | 种类 | 密文 | 标签 | 计数`（见 `airhand_proto::datagram`），上限为 [`datagram::MAX`]
     pub fn seal_datagram(&mut self, session_id: u64, kind: u8, packet: &[u8]) -> Result<Vec<u8>> {
+        self.seal_datagram_max(session_id, kind, packet, datagram::MAX)
+    }
+
+    /// 数据报（指定最大长度，直连路径可用到 `datagram::DIRECT_MAX`）
+    pub fn seal_datagram_max(
+        &mut self,
+        session_id: u64,
+        kind: u8,
+        packet: &[u8],
+        max_len: usize,
+    ) -> Result<Vec<u8>> {
         let len = datagram::HEADER + packet.len() + SEAL_OVERHEAD;
-        anyhow::ensure!(len <= datagram::MAX, "datagram payload too large");
+        anyhow::ensure!(len <= max_len, "datagram payload too large");
         let mut d = Vec::with_capacity(len);
         d.extend_from_slice(&datagram::header(session_id, kind));
         d.extend_from_slice(packet);
@@ -305,6 +316,10 @@ pub struct Secured {
     /// 控制数据报（Ping、Pong、画面确认、探测和回声，`airhand_proto::datagram::CONTROL`）。乱序可以、重放不行：
     /// 直连通着时同一个数据报两条路各发一份，后到的那份就是重放
     pub datagrams: LaneKeys,
+    /// 高频无阻塞键鼠数据报（`airhand_proto::datagram::INPUT`）。乱序可以、重放不行
+    pub input: LaneKeys,
+    /// 视频 RS-FEC 分片数据报（`airhand_proto::datagram::VIDEO_FEC`）。乱序可以、重放不行
+    pub video_fec: LaneKeys,
     /// 剪贴板里的文件：每次取用一把密钥（见 [`FileKeys`]）
     pub files: FileKeys,
 }
@@ -429,6 +444,8 @@ impl KeyMaterial {
                 bulk: self.keys(&label(SessionLane::Bulk), Order::Next(0)),
                 audio: self.keys(b"airhand audio", window()),
                 datagrams: self.keys(b"airhand control datagram", window()),
+                input: self.keys(b"airhand input datagram", window()),
+                video_fec: self.keys(b"airhand video fec", window()),
                 files: FileKeys {
                     send: self.raw(true, &label(SessionLane::File)),
                     recv: self.raw(false, &label(SessionLane::File)),
@@ -947,6 +964,13 @@ async fn fail<W: AsyncWrite + Unpin>(send: &mut W, e: HandshakeError) {
     .await;
 }
 
+/// 本端（控制端）声明的全部增量能力位
+pub const CONTROLLER_CAPS: u32 = airhand_proto::session::CAP_INPUT_DATAGRAM
+    | airhand_proto::session::CAP_VIDEO_FEC
+    | airhand_proto::session::CAP_HDR10
+    | airhand_proto::session::CAP_CONTENT_ADAPTIVE
+    | airhand_proto::session::CAP_HIGH_RES_WHEEL;
+
 /// 本端的介绍（控制端）：名称、系统，开始时的画质、要不要声音、看哪几个显示器、要不要防窥模式
 pub fn controller_intro(
     name: &str,
@@ -964,6 +988,7 @@ pub fn controller_intro(
         audio,
         view,
         privacy,
+        caps: CONTROLLER_CAPS,
     }
 }
 

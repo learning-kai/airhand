@@ -9,10 +9,12 @@ use anyhow::Result;
 use quinn::{Connection, SendStream};
 
 use super::receiver::HostReceiver;
+use crate::input_fast::InputDatagramSender;
 use crate::lanes::{Feed, LaneStreams, Registration, Router, Via, first_stream, open_lane};
 use crate::merge::Merge;
 use crate::paths::{DatagramSender, Paths};
 use crate::secure::{FileKeys, Initiator, STEP_TIMEOUT, Sealer};
+use tokio::sync::mpsc;
 
 /// 握手做完了、本端的通道开好了的会话（见模块说明）
 pub struct Established {
@@ -28,6 +30,8 @@ pub struct Established {
     pub paths: Paths,
     /// 发控制数据报（Ping、画面确认）
     pub datagrams: DatagramSender,
+    /// 零阻塞键鼠数据报发送端（`datagram::INPUT`，对端支持 `CAP_INPUT_DATAGRAM` 时启用）
+    pub input_dgram: InputDatagramSender,
     /// 麦克风声音数据报的加密端，见 `airhand_proto::session` 的“麦克风”。
     pub mic: Sealer,
     /// 被控端发来的东西（被控端的探测在里面就弹回去了）
@@ -56,15 +60,19 @@ pub async fn establish(
     let mut secured = done.secured;
     let paths = Paths::new(conn.clone());
     let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
+    let input_dgram = InputDatagramSender::new(session_id, paths.clone(), secured.input.sealer);
     let mut control_merge = Merge::new(SessionLane::Control, done.opener, inbox.control);
     control_merge.add(control_in, Via::Relay)?;
-    // 画面的每一路（见 airhand_proto::session 的"多屏"）：各自的帧流和密钥
+    // 画面的每一路（见 airhand_proto::session 的"多屏"）：各自的帧流、FEC 分片队列和密钥
+    let mut fec_txs = Vec::with_capacity(secured.video.len());
     let video = std::mem::take(&mut secured.video)
         .into_iter()
         .zip(inbox.video.drain(..))
         .enumerate()
         .map(|(stream, (keys, streams))| {
-            Merge::new(SessionLane::Video(stream as u8), keys.opener, streams)
+            let (fec_tx, fec_rx) = mpsc::channel(256);
+            fec_txs.push(fec_tx);
+            Merge::new(SessionLane::Video(stream as u8), keys.opener, streams).with_fec(fec_rx)
         })
         .collect();
     let receiver = HostReceiver::new(
@@ -72,6 +80,8 @@ pub async fn establish(
         Merge::new(SessionLane::Bulk, secured.bulk.opener, inbox.bulk),
         video,
         (inbox.audio, secured.audio.opener),
+        (inbox.video_fec, secured.video_fec.opener),
+        fec_txs,
         (inbox.datagrams, secured.datagrams.opener),
         datagrams.clone(),
     );
@@ -83,6 +93,7 @@ pub async fn establish(
         bulk: (bulk, secured.bulk.sealer),
         paths,
         datagrams,
+        input_dgram,
         mic: secured.audio.sealer,
         receiver,
         feed: inbox.feed,

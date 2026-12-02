@@ -29,8 +29,33 @@ object Media {
     const val VIDEO = 1
     const val CURSOR = 2
     const val AUDIO = 3
+    const val EXT_COLOR_HDR = 2
 
-    data class Video(val seq: Int, val key: Boolean, val codec: Codec, val width: Int, val height: Int, val captureUs: Long)
+    /** 色彩空间与 HDR10 静态元数据（`EXT_COLOR_HDR`，与 Rust `airhand_proto::media::ColorHdr` 12 字节一致） */
+    data class ColorHdr(
+        val bitDepth: Int,
+        val primaries: Int,
+        val transfer: Int,
+        val matrixAndRange: Int,
+        val maxCll: Int,
+        val maxFall: Int,
+        val maxMasteringNits: Int,
+        val sdrWhiteNits: Int,
+    ) {
+        val isHdr10: Boolean get() = bitDepth == 10 && primaries == 9 && transfer == 16
+        val fullRange: Boolean get() = (matrixAndRange and 0x80) != 0
+        val matrix: Int get() = matrixAndRange and 0x0f
+    }
+
+    data class Video(
+        val seq: Int,
+        val key: Boolean,
+        val codec: Codec,
+        val width: Int,
+        val height: Int,
+        val captureUs: Long,
+        val colorHdr: ColorHdr? = null,
+    )
     data class Audio(val seq: Int, val start: Boolean, val captureUs: Long)
     data class Shape(val width: Int, val height: Int, val hotX: Int, val hotY: Int)
 
@@ -67,14 +92,39 @@ object Media {
 
     /** 画面包的头；编码格式不认识时为 null（和 Rust、桌面控制台一样丢掉这一帧，不猜成 H.264） */
     fun video(b: ByteArray): Video? {
+        val hdrLen = headerLen(b)
+        if (hdrLen == 0) return null
         val bb = le(b)
+        val codec = Codec.fromId(b[2].toInt() and 0xff) ?: return null
+        var colorHdr: ColorHdr? = null
+        var pos = HEADER
+        while (pos + 2 <= hdrLen) {
+            val extType = b[pos].toInt() and 0xff
+            val extLen = b[pos + 1].toInt() and 0xff
+            val valStart = pos + 2
+            if (valStart + extLen > hdrLen) break
+            if (extType == EXT_COLOR_HDR && extLen >= 12) {
+                colorHdr = ColorHdr(
+                    bitDepth = b[valStart].toInt() and 0xff,
+                    primaries = b[valStart + 1].toInt() and 0xff,
+                    transfer = b[valStart + 2].toInt() and 0xff,
+                    matrixAndRange = b[valStart + 3].toInt() and 0xff,
+                    maxCll = bb.u16(valStart + 4),
+                    maxFall = bb.u16(valStart + 6),
+                    maxMasteringNits = bb.u16(valStart + 8),
+                    sdrWhiteNits = bb.u16(valStart + 10),
+                )
+            }
+            pos = valStart + extLen
+        }
         return Video(
             seq = bb.getInt(4),
             key = b[1].toInt() and 1 != 0,
-            codec = Codec.fromId(b[2].toInt() and 0xff) ?: return null,
+            codec = codec,
             width = bb.u16(8),
             height = bb.u16(10),
             captureUs = bb.getLong(16),
+            colorHdr = colorHdr,
         )
     }
 

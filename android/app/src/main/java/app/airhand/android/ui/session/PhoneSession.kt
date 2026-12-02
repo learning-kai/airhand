@@ -221,6 +221,9 @@ fun PhoneSession(
     LaunchedEffect(settings.touchScrollSpeed, settings.touchScrollFling) {
         view.setTouchScroll(settings.touchScrollSpeed, settings.touchScrollFling)
     }
+    LaunchedEffect(settings.threeFingerDrag, settings.pinchRemoteZoom, settings.trackpadSensitivity, os) {
+        view.setTrackpad(settings.threeFingerDrag, settings.pinchRemoteZoom, settings.trackpadSensitivity, os == OsKind.MAC)
+    }
     // 相对移动按对方屏幕的像素换算
     LaunchedEffect(displays, currentDisplay) {
         displays.firstOrNull { it.index == currentDisplay }?.let { view.setRemoteSize(it.width, it.height) }
@@ -568,7 +571,7 @@ private fun MenuHandle(
 // ───────────────────────────── 画面上方的状态信息 ─────────────────────────────
 
 /**
- * 远程画面上方的状态信息（设置里打开）：走的路、编码格式、帧率、分辨率、码率、解码器、解码耗时、延迟、抖动、卡顿帧；
+ * 远程画面上方的状态信息（设置里打开）：走的路、编码格式、帧率、分辨率、码率、解码器、解码耗时、延迟、抖动、卡顿帧、FEC 恢复与 HDR 状态；
  * 还不知道的是 "--"。会话的状态自己取：每秒、每半秒都在变，放在 [PhoneSession] 里取的话整个画面跟着重组（关着也一样）。
  * 没有接着点击的东西，按在上面照样落到下面的画面上。
  */
@@ -579,6 +582,7 @@ private fun StatsHud(session: RemoteSession) {
     val encoder by session.encoder.collectAsState()
     val decoder by session.decoderStats.collectAsState()
     val video by session.videoSize.collectAsState()
+    val hdrActive by session.hdrActive.collectAsState()
     val st = stats
     val dec = decoder
     val none = "--"
@@ -596,6 +600,8 @@ private fun StatsHud(session: RemoteSession) {
     val rtt = st?.rttMs?.let { "${it.roundToInt()} ms" } ?: none
     val jitter = st?.jitterMs?.let { "%.1f ms".format(Locale.US, it) } ?: none
     val stall = st?.let { "%.1f%%".format(Locale.US, it.stallPct) } ?: none
+    val fec = st?.takeIf { it.fecRecovered > 0L || it.rawLossPct > 0f }?.let { "+${it.fecRecovered}" }
+    val rawLoss = st?.takeIf { it.rawLossPct > 0f }?.let { "%.1f%%".format(Locale.US, it.rawLossPct) }
 
     Box(
         Modifier
@@ -610,7 +616,7 @@ private fun StatsHud(session: RemoteSession) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             HudItem(stringResource(R.string.hud_connection), link)
-            HudItem(stringResource(R.string.hud_codec), codec)
+            HudItem(stringResource(R.string.hud_codec), if (hdrActive) "$codec HDR10" else codec)
             HudItem(stringResource(R.string.hud_fps), fps)
             HudItem(stringResource(R.string.hud_resolution), resolution)
             HudItem(stringResource(R.string.hud_bitrate), bitrate)
@@ -619,6 +625,8 @@ private fun StatsHud(session: RemoteSession) {
             HudItem(stringResource(R.string.hud_rtt), rtt)
             HudItem(stringResource(R.string.hud_jitter), jitter)
             HudItem(stringResource(R.string.hud_stall), stall)
+            fec?.let { HudItem(stringResource(R.string.hud_fec), it) }
+            rawLoss?.let { HudItem(stringResource(R.string.hud_raw_loss), it) }
         }
     }
 }
@@ -964,7 +972,7 @@ private fun Quality(session: RemoteSession) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable { session.setQuality(p.quality(q.codec)) }
+                .clickable { session.setQuality(p.quality(q.codec, q.hdr)) }
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1019,6 +1027,12 @@ private fun Quality(session: RemoteSession) {
         desc = stringResource(R.string.quality_adaptive_desc),
         checked = q.adaptive,
     ) { v -> session.setQuality(q.copy(adaptive = v)) }
+
+    ToggleRow(
+        title = stringResource(R.string.quality_hdr),
+        desc = stringResource(R.string.quality_hdr_desc),
+        checked = q.hdr,
+    ) { v -> session.setHdr(v) }
 
     HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
     Text(stringResource(R.string.codec), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
@@ -1127,7 +1141,7 @@ private fun AudioCategoryPage(session: RemoteSession) {
     ) { v -> session.setAvSync(v) }
 }
 
-/** 分类 3：鼠标与触控（操作方式、锁定鼠标、本地光标、外接鼠标滚轮、屏幕双指滑动） */
+/** 分类 3：鼠标与触控（操作方式、锁定鼠标、本地光标、类 macOS 触控板、外接鼠标滚轮、屏幕双指滑动） */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MouseTouchCategoryPage(
@@ -1166,6 +1180,25 @@ private fun MouseTouchCategoryPage(
         desc = stringResource(R.string.local_cursor_desc),
         checked = settings.localCursor,
     ) { v -> onUpdate { it.copy(localCursor = v) } }
+
+    MenuSection(stringResource(R.string.trackpad_section))
+    PercentSliderRow(
+        label = stringResource(R.string.trackpad_sensitivity),
+        value = settings.trackpadSensitivity,
+        min = Settings.TRACKPAD_SENS_MIN,
+        max = Settings.TRACKPAD_SENS_MAX,
+        step = Settings.TRACKPAD_SENS_STEP,
+    ) { v -> onUpdate { it.copy(trackpadSensitivity = v) } }
+    ToggleRow(
+        title = stringResource(R.string.three_finger_drag),
+        desc = stringResource(R.string.three_finger_drag_desc),
+        checked = settings.threeFingerDrag,
+    ) { v -> onUpdate { it.copy(threeFingerDrag = v) } }
+    ToggleRow(
+        title = stringResource(R.string.pinch_remote_zoom),
+        desc = stringResource(R.string.pinch_remote_zoom_desc),
+        checked = settings.pinchRemoteZoom,
+    ) { v -> onUpdate { it.copy(pinchRemoteZoom = v) } }
 
     MenuSection(stringResource(R.string.scroll_section_mouse))
     PercentSliderRow(
@@ -1414,7 +1447,10 @@ private fun gestureList(mode: Gestures.Mode): List<Pair<Int, Int>> = when (mode)
         R.string.g_two_tap to R.string.g_right_click,
         R.string.g_two_slide to R.string.g_scroll,
         R.string.g_pinch to R.string.g_zoom,
+        R.string.g_three_drag to R.string.g_three_drag_desc,
         R.string.g_three_tap to R.string.g_keyboard,
+        R.string.g_four_swipe to R.string.g_four_swipe_desc,
+        R.string.g_four_tap to R.string.g_four_tap_desc,
     )
     Gestures.Mode.TOUCH -> listOf(
         R.string.g_tap to R.string.g_click_there,
