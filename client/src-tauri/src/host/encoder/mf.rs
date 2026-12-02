@@ -201,8 +201,12 @@ impl GpuInput {
                 OutputFrameRate: rate,
                 OutputWidth: w,
                 OutputHeight: h,
-                // 缩一帧画面在显卡上不到 1 毫秒，要质量好一点的缩放（驱动支持的话）
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+                // 1:1 纯 BGRA→NV12 色域转换无需多抽头缩放滤波，直走 OPTIMAL_SPEED 缩短单帧耗时；缩放/旋转时仍保留 OPTIMAL_QUALITY
+                Usage: if in_w == w && in_h == h && degrees == 0 {
+                    D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+                } else {
+                    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
+                },
             };
             let proc_enum = video_device
                 .CreateVideoProcessorEnumerator(&desc)
@@ -558,8 +562,10 @@ impl MfEncoder {
                 set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
                 // 超长 GOP：画面静止时不编码，关键帧只在控制端请求或分辨率变化时产生
                 set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps as u32 * 600));
-                // 偏向速度（0=速度 100=质量）：高帧率（90/120fps）下优先降低单帧编码耗时，画质由高码率保证
-                set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(45u32));
+                // 极速低延迟编码（0=最高速 100=最高质量）：对齐 Sunshine/Moonlight 低延迟档位，
+                // 压缩单帧编码耗时，画质由高码率与静止补画质保障
+                let qvs: u32 = if fps >= 90 || kbps >= 20_000 { 10 } else { 15 };
+                set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(qvs));
                 // 长期参考帧（丢了帧时从控制端确认收到的那一帧接着编，不用编关键帧，见 airhand_link::refs）：
                 // 静态属性，要在设置媒体类型之前。低 16 位是槽位数，高 16 位是信任模式（1：一直可用，直到用
                 // CODECAPI_AVEncVideoUseLTRFrame 说明只用哪些）。编码器真的支持与否看输出（见下面的冒烟测试）。
@@ -735,29 +741,37 @@ impl MfEncoder {
 
     fn pump(&mut self, deadline: Instant) -> Result<()> {
         let ev = self.events.as_ref().expect("async");
-        match unsafe { ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-            Ok(e) => {
-                let t = unsafe { e.GetType()? } as i32;
-                if t == METransformNeedInput.0 {
-                    self.need_input += 1;
-                } else if t == METransformHaveOutput.0 {
-                    self.have_output += 1;
-                } else if let Ok(status) = unsafe { e.GetStatus() }
-                    && status.is_err()
-                {
-                    bail!("the hardware encoder reported an error: {status:?}");
+        let spin_until = Instant::now() + Duration::from_micros(120);
+        loop {
+            match unsafe { ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(e) => {
+                    let t = unsafe { e.GetType()? } as i32;
+                    if t == METransformNeedInput.0 {
+                        self.need_input += 1;
+                    } else if t == METransformHaveOutput.0 {
+                        self.have_output += 1;
+                    } else if let Ok(status) = unsafe { e.GetStatus() }
+                        && status.is_err()
+                    {
+                        bail!("the hardware encoder reported an error: {status:?}");
+                    }
+                    return Ok(());
                 }
-                Ok(())
-            }
-            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                if Instant::now() > deadline {
-                    bail!("the hardware encoder didn't respond in time");
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    let now = Instant::now();
+                    if now > deadline {
+                        bail!("the hardware encoder didn't respond in time");
+                    }
+                    if now < spin_until {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    // 硬件编码常在 0.3–1.5 ms 内完成；短让出后退回 250 µs 高精度可等待定时器，避免 Win11 把 sleep 合并成 15.6 ms
+                    crate::host::capture::sleep_precise(Duration::from_micros(250));
+                    return Ok(());
                 }
-                // 硬件编码常在 0.5–2 ms 内完成；用高精度可等待定时器避免 Win11 后台进程把 sleep 合并成 15.6 ms
-                crate::host::capture::sleep_precise(Duration::from_micros(400));
-                Ok(())
+                Err(e) => return Err(anyhow!("GetEvent: {e}")),
             }
-            Err(e) => Err(anyhow!("GetEvent: {e}")),
         }
     }
 

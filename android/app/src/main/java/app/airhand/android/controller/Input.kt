@@ -92,10 +92,41 @@ class InputSender(
 ) {
     private val thread = HandlerThread("airhand-input", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
-    private val lock = Any()
+    private val lock = Object()
     private var pending = ArrayList<Any>()
     private var scheduled = false
+    private var flushing = false
     private val flushTask = Runnable { flush() }
+
+    /**
+     * 单个物理按键零分配直通快路径：待发队列空闲时在调用线程直接写入 Rust 非阻塞信箱（~5µs），
+     * 彻底省去 JSONObject/List 构造与 HandlerThread 跨线程切换延迟；队列忙时自动退回队列保序发送，绝不阻塞 UI 线程。
+     */
+    fun sendKey(code: String, down: Boolean) {
+        val fastKey = deliverKey
+        if (fastKey != null) {
+            val direct = synchronized(lock) {
+                if (pending.isEmpty() && !flushing) {
+                    flushing = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (direct) {
+                try {
+                    fastKey(code, down)
+                } finally {
+                    synchronized(lock) {
+                        flushing = false
+                        lock.notifyAll()
+                    }
+                }
+                return
+            }
+        }
+        send(listOf(Input.key(code, down)), now = true)
+    }
 
     fun send(events: List<Any>, now: Boolean = true) {
         if (events.isEmpty()) return
@@ -116,23 +147,34 @@ class InputSender(
 
     private fun flush() {
         val batch = synchronized(lock) {
+            while (flushing) {
+                runCatching { lock.wait() }
+            }
             scheduled = false
+            if (pending.isEmpty()) return
+            flushing = true
             val b = pending
             pending = ArrayList()
             b
         }
-        if (batch.isEmpty()) return
-        val fastKey = deliverKey
-        if (fastKey != null && batch.size == 1) {
-            val single = batch[0] as? JSONObject
-            if (single != null && single.optString("type") == "key") {
-                fastKey(single.getString("code"), single.getBoolean("down"))
-                return
+        try {
+            val fastKey = deliverKey
+            if (fastKey != null && batch.size == 1) {
+                val single = batch[0] as? JSONObject
+                if (single != null && single.optString("type") == "key") {
+                    fastKey(single.getString("code"), single.getBoolean("down"))
+                    return
+                }
+            }
+            val a = JSONArray()
+            batch.forEach { a.put(it) }
+            deliver(a)
+        } finally {
+            synchronized(lock) {
+                flushing = false
+                lock.notifyAll()
             }
         }
-        val a = JSONArray()
-        batch.forEach { a.put(it) }
-        deliver(a)
     }
 
     fun release() {

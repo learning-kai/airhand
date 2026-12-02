@@ -18,6 +18,7 @@ struct State {
     bytes: usize,
     audio: VecDeque<Vec<u8>>,
     stats: Option<Vec<u8>>,
+    diag: Option<Vec<u8>>,
     terminal: Option<Vec<u8>>,
     closed: bool,
 }
@@ -28,12 +29,17 @@ impl State {
         self.bytes = 0;
         self.audio.clear();
         self.stats = None;
+        self.diag = None;
         self.terminal = Some(serde_json::to_vec(&event).expect("session event encodes"));
         self.closed = true;
     }
 
     fn ready(&self) -> bool {
-        self.closed || !self.reliable.is_empty() || !self.audio.is_empty() || self.stats.is_some()
+        self.closed
+            || !self.reliable.is_empty()
+            || !self.audio.is_empty()
+            || self.stats.is_some()
+            || self.diag.is_some()
     }
 }
 
@@ -83,7 +89,10 @@ impl SessionQueue {
             s.bytes -= bytes.len();
             return Some(bytes);
         }
-        s.stats.take().or_else(|| s.audio.pop_front())
+        s.stats
+            .take()
+            .or_else(|| s.diag.take())
+            .or_else(|| s.audio.pop_front())
     }
 
     pub fn close(&self) {
@@ -121,15 +130,22 @@ impl SessionUi for SessionQueue {
 
     fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
         match event {
-            SessionEvent::Closed { .. } | SessionEvent::Stats { .. } => {
+            SessionEvent::Closed { .. }
+            | SessionEvent::Stats { .. }
+            | SessionEvent::DirectDiag { .. } => {
                 let mut s = self.state.lock().unwrap();
                 if s.closed {
                     return Err(UiClosed);
                 }
-                if matches!(event, SessionEvent::Closed { .. }) {
-                    s.end(event);
-                } else {
-                    s.stats = Some(serde_json::to_vec(&event).map_err(|_| UiClosed)?);
+                match event {
+                    SessionEvent::Closed { .. } => s.end(event),
+                    SessionEvent::Stats { .. } => {
+                        s.stats = Some(serde_json::to_vec(&event).map_err(|_| UiClosed)?);
+                    }
+                    SessionEvent::DirectDiag { .. } => {
+                        s.diag = Some(serde_json::to_vec(&event).map_err(|_| UiClosed)?);
+                    }
+                    _ => unreachable!(),
                 }
                 drop(s);
                 self.ready.notify_all();

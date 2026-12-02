@@ -638,3 +638,142 @@ async fn legacy_unmasked_host_still_connects_without_disco() {
     .expect("legacy fallback should finish within 5s");
     assert_eq!(&got, b"legacy");
 }
+
+/// 场景 5：严苛校园网白名单防火墙 — 100% 丢弃原生高熵 Disco（首字节 `0x20..=0x3f`）与全部明文 QUIC Long Header，
+/// 仅放行 RFC 5389 STUN（与 WebRTC ICE 同构）及伪装/1-RTT QUIC（`0x40..=0x7f`）！
+/// 证明：双格式 STUN-Disco 仍能在 5 秒内通过阶段 1 精准打洞并开启掩码完成真实 mTLS QUIC 直连。
+#[tokio::test]
+async fn stun_only_firewall_blocks_native_disco_and_plain_quic_connects_via_stun_disco() {
+    let (hub, host_lan, _, _, _hub_task, _keep_relay, _host_ep) =
+        spawn_host_hub(false, false).await;
+    let (ctrl_ep, ctrl_punch, ctrl_lan) = spawn_controller_endpoint(true);
+    let ctrl_cert = Cert::generate().unwrap();
+    let host_cert = hub.cert().fingerprint;
+    let round = 1;
+
+    let host_wan_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let ctrl_wan_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let host_wan = host_wan_sock.local_addr().unwrap();
+    let ctrl_wan = ctrl_wan_sock.local_addr().unwrap();
+    let dropped_native = Arc::new(AtomicUsize::new(0));
+    let dropped_plain_quic = Arc::new(AtomicUsize::new(0));
+    let d_native = dropped_native.clone();
+    let d_quic = dropped_plain_quic.clone();
+    let _nat = OwnedTask(tokio::spawn(async move {
+        let mut host_opened = false;
+        let mut ctrl_opened = false;
+        let mut buf_h = vec![0u8; 65536];
+        let mut buf_c = vec![0u8; 65536];
+        let allow_pkt = |pkt: &[u8]| -> bool {
+            if pkt.is_empty() {
+                return false;
+            }
+            if crate::obfs::is_long_header(pkt) {
+                d_quic.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if (0x20..=0x3f).contains(&pkt[0]) {
+                // 模拟只认 WebRTC STUN / 丢弃非标准协议首字节的校园网防火墙
+                d_native.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
+        };
+        loop {
+            tokio::select! {
+                Ok((n, from)) = host_wan_sock.recv_from(&mut buf_h) => {
+                    let pkt = &buf_h[..n];
+                    if from == ctrl_lan && allow_pkt(pkt) {
+                        ctrl_opened = true;
+                        if host_opened {
+                            let _ = ctrl_wan_sock.send_to(pkt, host_lan).await;
+                        }
+                    }
+                }
+                Ok((n, from)) = ctrl_wan_sock.recv_from(&mut buf_c) => {
+                    let pkt = &buf_c[..n];
+                    if from == host_lan && allow_pkt(pkt) {
+                        host_opened = true;
+                        if ctrl_opened {
+                            let _ = host_wan_sock.send_to(pkt, ctrl_lan).await;
+                        }
+                    }
+                }
+            }
+        }
+    }));
+
+    let _offering = hub.offering();
+    let (host_disco_rx, _host_guard) = hub.punch().register_disco(host_cert, round, true);
+    let (ctrl_disco_rx, _ctrl_guard) = ctrl_punch.register_disco(host_cert, round, false);
+
+    let host_targets = [ctrl_wan];
+    let host_fut = host::punch_and_accept(
+        &hub,
+        ctrl_cert.fingerprint,
+        round,
+        &host_targets,
+        false,
+        host_disco_rx,
+        birthday::Config::default(),
+    );
+    let ctrl_fut = async {
+        let (conn, _aux) = controller::connect(
+            &ctrl_ep,
+            &ctrl_punch,
+            &ctrl_cert,
+            host_cert,
+            round,
+            &[host_wan],
+            false,
+            ctrl_disco_rx,
+            birthday::Config::default(),
+        )
+        .await
+        .expect("STUN-framed Disco must penetrate STUN-only DPI firewall");
+        let mut uni = conn.open_uni().await.unwrap();
+        uni.write_all(b"stun-disco-ok!").await.unwrap();
+        uni.finish().unwrap();
+        (conn, uni)
+    };
+
+    let (host_res, (_ctrl_conn, _uni)) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(host_fut, ctrl_fut)
+    })
+    .await
+    .expect("STUN-only firewall P2P should connect quickly");
+
+    let (_host_conn, mut stream, aux) = host_res.expect("host must accept STUN-Disco connection");
+    assert!(aux.is_none(), "Stage 1 STUN-Disco should win directly");
+    let mut got = [0u8; 14];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"stun-disco-ok!");
+    assert!(
+        dropped_native.load(Ordering::Relaxed) > 0,
+        "firewall must have dropped native Disco packets"
+    );
+    assert_eq!(dropped_plain_quic.load(Ordering::Relaxed), 0);
+}
+
+/// 场景 6：多公网 IP 池（如移动 CGNAT 轮换多出口 IP）目标选择优先级与次选端点打通测试。
+#[test]
+fn multi_ip_pool_birthday_prioritizes_distinct_public_ips() {
+    let addrs: Vec<SocketAddr> = vec![
+        "192.168.1.10:5000".parse().unwrap(),
+        "198.51.100.10:1540".parse().unwrap(),
+        "198.51.100.10:1541".parse().unwrap(),
+        "198.51.100.10:1542".parse().unwrap(),
+        "203.0.113.20:2810".parse().unwrap(),
+        "198.51.100.30:2973".parse().unwrap(),
+    ];
+    let picked = birthday::target_public_v4s(&addrs, false);
+    assert_eq!(
+        picked,
+        vec![
+            "198.51.100.10:1540".parse().unwrap(),
+            "203.0.113.20:2810".parse().unwrap(),
+            "198.51.100.30:2973".parse().unwrap(),
+            "198.51.100.10:1541".parse().unwrap(),
+        ]
+    );
+}

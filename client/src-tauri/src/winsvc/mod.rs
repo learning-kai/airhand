@@ -577,6 +577,7 @@ fn install() -> Result<()> {
     }
 
     set_run_key(autostart)?;
+    ensure_p2p_firewall_rule();
     match unsafe { StartServiceW(svc.0, None) } {
         Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {}
         r => r.context("StartService")?,
@@ -587,6 +588,73 @@ fn install() -> Result<()> {
         if autostart { "on" } else { "off" }
     );
     Ok(())
+}
+
+/// 为系统服务下的 `airhand.exe` 自动确保 Windows Defender 防火墙入站 UDP 放行规则。
+/// 会话 0（LocalSystem）进程不会触发交互式防火墙弹窗，若无放行规则，入站 IPv6 / `prflx` / 生日悖论打洞包会被本机防火墙静默丢弃。
+pub(super) fn ensure_p2p_firewall_rule() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+    const RULE_NAME: &str = "Airhand P2P";
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let netsh = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\netsh.exe");
+    let exe_str = exe.display().to_string();
+    let exe_lower = exe_str.to_ascii_lowercase();
+    let name_arg = format!("name={RULE_NAME}");
+    let program_arg = format!("program={exe_str}");
+
+    let exists = std::process::Command::new(&netsh)
+        .args(["advfirewall", "firewall", "show", "rule", &name_arg, "verbose"])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .output()
+        .ok()
+        .is_some_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains(&exe_lower)
+        });
+    if exists {
+        return;
+    }
+    let _ = std::process::Command::new(&netsh)
+        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .output();
+    match std::process::Command::new(&netsh)
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &name_arg,
+            "dir=in",
+            "action=allow",
+            &program_arg,
+            "protocol=udp",
+            "enable=yes",
+            "profile=any",
+        ])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            info!(exe = %exe_str, "ensured Windows Firewall inbound UDP rule for P2P");
+        }
+        Ok(o) => {
+            warn!(
+                code = ?o.status.code(),
+                "couldn't add Windows Firewall P2P rule (non-fatal)"
+            );
+        }
+        Err(e) => warn!("couldn't run netsh for Windows Firewall P2P rule: {e}"),
+    }
 }
 
 /// `--install-vdd`：装上安装目录里的虚拟显示器驱动（`vdd\MttVDD.inf`）。退出码见模块说明

@@ -140,7 +140,8 @@ impl PunchSocket {
                 match decoded.kind {
                     DiscoKind::Ping => {
                         if reply.is_none() {
-                            reply = Some(disco::encode_pong(
+                            reply = Some(disco::encode_pong_with_format(
+                                decoded.wire_format,
                                 &s.host_cert,
                                 s.round,
                                 s.is_host,
@@ -311,13 +312,44 @@ impl AsyncUdpSocket for PunchSocket {
                 let stride = meta[i].stride;
 
                 if stride > 0 && stride < len {
-                    // GRO 多包合并路径：1-RTT 媒体包纳秒级原样放行
+                    // GRO 多包合并路径：1-RTT 媒体包纳秒级原样放行；若内核恰巧把多帧等长 Disco/STUN 包合并，逐分片拦截
                     if let Some((new_len, new_stride)) = unmask_gro_slot(&mut bufs[i], len, stride)
                     {
                         meta[i].len = new_len;
                         meta[i].stride = new_stride;
                         len = new_len;
                         self.remember_masked(meta[i].addr);
+                    } else if (disco_on || stun_on) && len > 0 && (bufs[i][0] & 0xc0) != 0x40 {
+                        let mut all_consumed = true;
+                        let mut pos = 0usize;
+                        while pos < len {
+                            let end = (pos + stride).min(len);
+                            let seg = &bufs[i][pos..end];
+                            let mut consumed = false;
+                            if disco_on
+                                && disco::looks_like_disco(seg)
+                                && self.handle_disco(seg, meta[i].addr)
+                            {
+                                consumed = true;
+                            } else if stun_on
+                                && let Some((tx_id, mapped)) =
+                                    super::stun::parse_binding_response(seg)
+                            {
+                                let mut waiters = self.stun_waiters.lock().unwrap();
+                                if let Some(tx) = waiters.remove(&tx_id) {
+                                    self.stun_active.store(waiters.len(), Ordering::Relaxed);
+                                    let _ = tx.send(mapped);
+                                    consumed = true;
+                                }
+                            }
+                            if !consumed {
+                                all_consumed = false;
+                            }
+                            pos = end;
+                        }
+                        if all_consumed {
+                            continue;
+                        }
                     }
                 } else {
                     // 单包路径：
@@ -404,7 +436,7 @@ impl Punch {
         self.send_raw(to, &LEGACY_PUNCH);
     }
 
-    /// 往 `to` 发一帧带端到端认证与 DPI 伪装的 Disco Ping
+    /// 往 `to` 发一帧带端到端认证与 DPI 伪装的原生 Disco Ping
     pub(crate) fn send_disco_ping(
         &self,
         to: SocketAddr,
@@ -417,10 +449,25 @@ impl Punch {
         self.send_raw(to, &pkt);
     }
 
+    /// 往 `to` 发一帧 RFC 5389 STUN 伪装封装的认证 Disco Ping（穿透仅放行 WebRTC STUN ICE 的严格校园/企业防火墙）
+    pub(crate) fn send_disco_ping_stun(
+        &self,
+        to: SocketAddr,
+        host_cert: &[u8; 32],
+        round: u32,
+        from_host: bool,
+        from_aux: bool,
+    ) {
+        let pkt =
+            disco::encode_stun_ping(host_cert, round, from_host, from_aux, disco::random_tx_id());
+        self.send_raw(to, &pkt);
+    }
+
     /// 往 `to` 发一帧带端到端认证与 DPI 伪装的 Disco Pong（用于辅 socket 胜出后主动宣告 `prflx` 洞口）
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_disco_pong(
+    pub(crate) fn send_disco_pong_with_format(
         &self,
+        format: disco::WireFormat,
         to: SocketAddr,
         host_cert: &[u8; 32],
         round: u32,
@@ -429,7 +476,9 @@ impl Punch {
         tx_id: [u8; 8],
         observed: Option<SocketAddr>,
     ) {
-        let pkt = disco::encode_pong(host_cert, round, from_host, from_aux, tx_id, observed);
+        let pkt = disco::encode_pong_with_format(
+            format, host_cert, round, from_host, from_aux, tx_id, observed,
+        );
         self.send_raw(to, &pkt);
     }
 

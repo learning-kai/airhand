@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -149,10 +150,15 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
             )
             val onText = stringResource(R.string.on)
             val offText = stringResource(R.string.off)
+            val videoParts = buildList {
+                add(presetName(Preset.of(s.preset)))
+                add("${stringResource(R.string.auto_rotate)} ${if (s.autoRotate) onText else offText}")
+                if (s.autoPrivacy) add(stringResource(R.string.privacy_toggle))
+            }
             CategoryRow(
                 Icons.Outlined.HighQuality,
                 stringResource(R.string.cat_video),
-                "${presetName(Preset.of(s.preset))} · ${stringResource(R.string.auto_rotate)} ${if (s.autoRotate) onText else offText}",
+                videoParts.joinToString(" · "),
             ) { category = SettingsCategory.VIDEO }
             CategoryRow(
                 Icons.AutoMirrored.Outlined.VolumeUp,
@@ -221,6 +227,9 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
                     }
                     Toggle(Icons.Outlined.StayCurrentLandscape, stringResource(R.string.auto_rotate), stringResource(R.string.auto_rotate_desc), s.autoRotate) { v ->
                         app.updateSettings { it.copy(autoRotate = v) }
+                    }
+                    Toggle(Icons.Outlined.VisibilityOff, stringResource(R.string.auto_privacy), stringResource(R.string.auto_privacy_desc), s.autoPrivacy) { v ->
+                        app.updateSettings { it.copy(autoPrivacy = v) }
                     }
                 }
                 SettingsCategory.AUDIO -> {

@@ -511,6 +511,7 @@ impl ControllerService {
         // 直连：等被控端发来候选地址
         let (offers_tx, offers) = mpsc::channel(4);
         let answer = tx.clone();
+        let diag_ui = ui.clone();
         let direct = direct::controller::run(direct::controller::Session {
             endpoint: live.endpoint.clone(),
             punch: live.punch.clone(),
@@ -522,6 +523,22 @@ impl ControllerService {
             answer: Box::new(move |offer| {
                 let _ = answer.send(ControllerMsg::Direct(offer));
             }),
+            on_diag: Some(Box::new(move |d| {
+                let _ = diag_ui.event(SessionEvent::DirectDiag {
+                    round: d.round,
+                    stage: d.stage,
+                    ours_v6: d.ours_v6,
+                    ours_v4: d.ours_v4,
+                    theirs_v6: d.theirs_v6,
+                    theirs_v4: d.theirs_v4,
+                    hard_nat: d.hard_nat,
+                    relay_masked: d.relay_masked,
+                    disco_rx: d.disco_rx,
+                    birthday: d.birthday,
+                    peer: d.peer,
+                    detail: d.detail,
+                });
+            })),
         });
         let (mode, clipboard) = match frontend {
             Frontend::Desktop { clipboard, sync } => {

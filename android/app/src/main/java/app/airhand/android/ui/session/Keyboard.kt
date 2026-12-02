@@ -36,6 +36,8 @@ class KeyboardController(
     private val capturePhysicalEsc: () -> Boolean = { true },
     /** 外接物理键盘的底层映射规则 */
     private val keyRemaps: () -> List<KeyRemapRule> = { emptyList() },
+    /** 可选：单个按键零分配直通快路径（未提供时回退至 send） */
+    private val sendKey: ((code: String, down: Boolean) -> Unit)? = null,
     private val send: (List<Any>) -> Unit,
 ) {
     /** `flag`：按键事件的 `metaState` 里表示这个修饰键按着的位 */
@@ -78,6 +80,11 @@ class KeyboardController(
         Mod.entries.forEach { if (state(it) == Sticky.ONCE) mods[it] = Sticky.OFF }
     }
 
+    private fun emitKey(code: String, down: Boolean) {
+        val fast = sendKey
+        if (fast != null) fast(code, down) else send(listOf(Input.key(code, down)))
+    }
+
     /** 按一下某个键（带上当前的修饰键） */
     fun press(code: String, extraShift: Boolean = false) {
         val codes = active().map { it.code }.toMutableList()
@@ -109,9 +116,12 @@ class KeyboardController(
         }
     }
 
+    /** 是否来自真实物理外接键盘（排除虚拟软键盘 deviceId <= 0 或 isVirtual == true） */
+    private fun isPhysicalEvent(e: KeyEvent): Boolean = e.deviceId > 0 && e.device?.isVirtual != true
+
     /** 这个外接键盘按键是否必须拦截发给远端（绕过本机返回键与输入法） */
     fun shouldInterceptPhysical(e: KeyEvent): Boolean =
-        e.device?.isVirtual == false && shouldInterceptPhysicalKey(e.scanCode, e.keyCode)
+        isPhysicalEvent(e) && shouldInterceptPhysicalKey(e.scanCode, e.keyCode)
 
     internal fun shouldInterceptPhysicalKey(scanCode: Int, keyCode: Int): Boolean {
         if (KeyRemaps.findMatch(keyRemaps(), scanCode, keyCode) != null) return true
@@ -132,7 +142,7 @@ class KeyboardController(
         scanCode = e.scanCode,
         metaState = e.metaState,
         repeatCount = e.repeatCount,
-        isPhysical = e.device?.isVirtual == false,
+        isPhysical = isPhysicalEvent(e),
     )
 
     internal fun handleKey(
@@ -210,7 +220,7 @@ class KeyboardController(
             } else if (suppressModSide != null) {
                 heldOriginalMod[slotKey] = suppressModSide
             }
-            send(listOf(Input.key(target, true)))
+            emitKey(target, true)
             return
         }
         // 要和这个键一起按的修饰键：快捷键栏上点了的（写的是什么就发什么），按键事件说按着、却没见到它按下的。
@@ -227,7 +237,7 @@ class KeyboardController(
         if (extra.isEmpty()) {
             held[slotKey] = code
             tapped -= slotKey
-            send(listOf(Input.key(code, true)))
+            emitKey(code, true)
         } else {
             // 一下按完：修饰键按下，这个键按下、松开，修饰键松开。它自己的抬起之后不再发
             held -= slotKey
@@ -245,7 +255,7 @@ class KeyboardController(
         heldOriginalMod.remove(slotKey)
         if (tapped.remove(slotKey)) return
         val sent = held.remove(slotKey) ?: return
-        send(listOf(Input.key(sent, false)))
+        emitKey(sent, false)
     }
 
     /** 松开外接键盘按着的所有键，后按下的先松开。窗口失去焦点时：之后的抬起不一定送得到这里，对方那边会一直按着 */

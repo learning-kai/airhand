@@ -227,6 +227,11 @@ pub fn transport_config() -> TransportConfig {
     t.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     // 国内直连/单跳中转 RTT 通常在 10–60ms；降低默认 333ms 初始 RTT，加快建连初期 BBR 爬坡与首包重传恢复
     t.initial_rtt(Duration::from_millis(50));
+    // 降低对端延迟 ACK 上限（默认 25ms → 2ms），显著压缩按键小包与单帧尾延迟、加快丢包 PTO 探测恢复
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq.max_ack_delay(Some(Duration::from_millis(2)));
+    ack_freq.reordering_threshold(VarInt::from_u32(1));
+    t.ack_frequency_config(Some(ack_freq));
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
 }

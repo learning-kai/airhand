@@ -304,6 +304,21 @@ pub enum SessionEvent {
         state: PrivacyState,
         detail: Option<String>,
     },
+    /// 本轮 P2P 打洞实时诊断快照（仅供前端显示/复制排障，不改变线上协议）
+    DirectDiag {
+        round: u32,
+        stage: String,
+        ours_v6: u8,
+        ours_v4: u8,
+        theirs_v6: u8,
+        theirs_v4: u8,
+        hard_nat: bool,
+        relay_masked: bool,
+        disco_rx: u32,
+        birthday: bool,
+        peer: Option<String>,
+        detail: Option<String>,
+    },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }

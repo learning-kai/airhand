@@ -376,6 +376,9 @@
     <string name="privacy_unavailable_mac">对方 Mac 用不了：要先在那台 Mac 的“系统设置 → 隐私与安全性 → 辅助功能”里允许 Airhand（挡住它的键盘鼠标要用到）</string>
     <string name="privacy_not_allowed">对方电脑的设置不允许防窥模式（config.toml 里的 privacy_mode）</string>
     <string name="privacy_note">对方电脑前的人可以断开它的网络或者重启它来结束防窥模式</string>
+    <string name="auto_privacy">自动开启防窥模式</string>
+    <string name="auto_privacy_desc">连接到支持的 Windows 或 Mac 电脑时自动打开防窥模式，无需每次手动开启</string>
+    <string name="p2p_diag_copied">已复制 P2P 诊断信息</string>
 
     <!-- 游戏按键：控制电脑时叠在画面上的按钮和摇杆 -->
     <string name="game_show">在画面上显示</string>

@@ -252,4 +252,23 @@ class KeyboardControllerTest {
         assertEquals(true, controller.handleKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, scanCode = 158))
         assertEquals(listOf("MetaLeft↓", "KeyD↓", "KeyD↑", "MetaLeft↑"), out)
     }
+
+    @Test
+    fun sendKeyFastPathRoutesSingleKeysDirectly() {
+        val fast = ArrayList<String>()
+        val batch = ArrayList<String>()
+        val controller = KeyboardController(
+            sendKey = { code, down -> fast += "$code${if (down) "↓" else "↑"}" },
+        ) { events -> events.forEach { batch += describe(it) } }
+
+        controller.keyDown("KeyA")
+        controller.keyUp("KeyA")
+        assertEquals(listOf("KeyA↓", "KeyA↑"), fast)
+        assertEquals(emptyList<String>(), batch)
+
+        // 漏掉修饰键按下时的补发组合键走 batch
+        controller.keyDown("KeyC", KeyEvent.META_CTRL_ON)
+        controller.keyUp("KeyC")
+        assertEquals(listOf("ControlLeft↓", "KeyC↓", "KeyC↑", "ControlLeft↑"), batch)
+    }
 }

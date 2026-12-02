@@ -52,10 +52,35 @@ pub(super) async fn try_map_udp(local_port: u16) -> Option<SocketAddr> {
         }
     }
 
-    let mapped = tokio::time::timeout(Duration::from_millis(2500), discover_and_map(local_port))
-        .await
-        .ok()
-        .flatten();
+    let mapped = tokio::time::timeout(Duration::from_millis(2500), async {
+        let upnp = discover_and_map(local_port);
+        let pmp = nat_pmp_map(local_port);
+        tokio::pin!(upnp);
+        tokio::pin!(pmp);
+        let mut upnp_done = false;
+        let mut pmp_done = false;
+        loop {
+            tokio::select! {
+                res = &mut upnp, if !upnp_done => {
+                    upnp_done = true;
+                    if let Some(addr) = res {
+                        return Some(addr);
+                    }
+                    if pmp_done { return None; }
+                }
+                res = &mut pmp, if !pmp_done => {
+                    pmp_done = true;
+                    if let Some(addr) = res {
+                        return Some(addr);
+                    }
+                    if upnp_done { return None; }
+                }
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
 
     CACHE.lock().unwrap().insert(
         local_port,
@@ -65,9 +90,57 @@ pub(super) async fn try_map_udp(local_port: u16) -> Option<SocketAddr> {
         },
     );
     if let Some(addr) = mapped {
-        debug!(%addr, local_port, "UPnP IGD UDP port mapping active");
+        debug!(%addr, local_port, "UPnP/NAT-PMP UDP port mapping active");
     }
     mapped
+}
+
+/// 零依赖 RFC 6886 NAT-PMP 端口映射（OpenWrt / 小米 / 华硕 / Apple 等家用路由器 2ms 级 Full Cone 映射）
+async fn nat_pmp_map(local_port: u16) -> Option<SocketAddr> {
+    let local_ip = local_ip_for(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53))?;
+    if !local_ip.is_private() {
+        return None;
+    }
+    let o = local_ip.octets();
+    let gw = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(o[0], o[1], o[2], 1), 5351));
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    sock.connect(gw).await.ok()?;
+
+    // 1. 查询路由器外网 IP（opcode 0）
+    let mut buf = [0u8; 32];
+    sock.send(&[0u8, 0u8]).await.ok()?;
+    let n = tokio::time::timeout(Duration::from_millis(250), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n < 12 || buf[0] != 0 || buf[1] != 128 || buf[2] != 0 || buf[3] != 0 {
+        return None;
+    }
+    let ext_ip = Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]);
+    if !super::stun::is_public_v4(IpAddr::V4(ext_ip)) {
+        return None;
+    }
+
+    // 2. 请求 UDP 端口映射（opcode 1，租期 3600 秒）
+    let mut req = [0u8; 12];
+    req[0] = 0;
+    req[1] = 1; // UDP
+    req[4..6].copy_from_slice(&local_port.to_be_bytes());
+    req[6..8].copy_from_slice(&local_port.to_be_bytes());
+    req[8..12].copy_from_slice(&3600u32.to_be_bytes());
+    sock.send(&req).await.ok()?;
+    let n = tokio::time::timeout(Duration::from_millis(250), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n < 16 || buf[0] != 0 || buf[1] != 129 || buf[2] != 0 || buf[3] != 0 {
+        return None;
+    }
+    let mapped_port = u16::from_be_bytes([buf[10], buf[11]]);
+    if mapped_port == 0 {
+        return None;
+    }
+    Some(SocketAddr::new(IpAddr::V4(ext_ip), mapped_port))
 }
 
 async fn discover_and_map(local_port: u16) -> Option<SocketAddr> {

@@ -20,18 +20,20 @@ use super::{canonical, usable_ip};
 
 const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
-/// 实测可用的国内双栈 + 多线 STUN（IPv4/IPv6 自动双栈探测）
+/// 实测可用的国内双栈 + 多线 + 443 端口穿透 STUN（IPv4/IPv6 自动双栈探测）
 const STUN_SERVERS: &[(&str, u16)] = &[
-    ("stun.hitv.com", 3478),          // 电信双栈 IPv4 + IPv6（实测 ~39ms）
-    ("stun.douyucdn.cn", 18000),      // 多线 IPv4（实测 ~21ms）
-    ("stun.chat.bilibili.com", 3478), // 国内多线 IPv4（实测 ~38ms）
-    ("stun.cloudflare.com", 3478),    // 全球双栈 IPv4 + IPv6 兜底
-    ("stun.miwifi.com", 3478),        // 联通 IPv4 备用
+    ("stun.hitv.com", 3478),          // 电信双栈 IPv4 + IPv6（实测 ~23ms）
+    ("stun.douyucdn.cn", 18000),      // 多线 IPv4（实测 ~19ms）
+    ("stun.chat.bilibili.com", 3478), // 国内多线 IPv4（实测 ~22ms）
+    ("stun.cloudflare.com", 3478),    // 全球双栈 IPv4 + IPv6
+    ("stun.nextcloud.com", 443),      // 双栈 UDP 443 端口（穿透拦截 3478 的校园网防火墙）
 ];
 
-const DNS_TIMEOUT: Duration = Duration::from_millis(1200);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
-const RETRANSMIT_AT: Duration = Duration::from_millis(300);
+const DNS_TIMEOUT: Duration = Duration::from_millis(800);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
+const RETRANSMIT_AT: Duration = Duration::from_millis(250);
+/// 收到足够多的 IPv4 反射后，若本机支持双栈但尚未收到 IPv6 反射，最多再额外等这么久（免去纯 IPv4 网络每次白等 1s）
+const EARLY_EXIT_V6_GRACE: Duration = Duration::from_millis(280);
 
 const MAX_PORT_PREDICTIONS: usize = 8;
 const MAX_POOL_PREDICTIONS: usize = 12;
@@ -199,6 +201,7 @@ pub(super) async fn probe(
     }
 
     let mut targets = Vec::new();
+    let mut has_v6_target = false;
     while let Some(Ok((v4, v6))) = dns_tasks.join_next().await {
         if let Some(a) = v4
             && !targets.contains(&a)
@@ -209,6 +212,7 @@ pub(super) async fn probe(
             && let Some(a) = v6
             && !targets.contains(&a)
         {
+            has_v6_target = true;
             targets.push(a);
         }
     }
@@ -217,7 +221,7 @@ pub(super) async fn probe(
         return ProbeResult::default();
     }
 
-    // 2. 并行从同一 QUIC socket 发 STUN Binding Request，收集全部反射地址
+    // 2. 并行从同一 QUIC socket 发 STUN Binding Request，收集反射地址（集齐关键结果后提前返回，不白等慢节点超时）
     let mut probe_tasks = JoinSet::new();
     for target in targets {
         let punch = punch.clone();
@@ -244,23 +248,45 @@ pub(super) async fn probe(
     }
 
     let mut mapped = Vec::new();
-    let collect = async {
-        while let Some(res) = probe_tasks.join_next().await {
-            if let Ok(Some(addr)) = res
-                && usable_ip(addr.ip())
-                && addr.port() != 0
-            {
-                mapped.push(addr);
+    let mut v4_hits = 0usize;
+    let mut v6_hits = 0usize;
+    let mut early_deadline: Option<tokio::time::Instant> = None;
+    let hard_deadline = tokio::time::Instant::now() + PROBE_TIMEOUT + Duration::from_millis(120);
+
+    loop {
+        let stop_at = early_deadline.map_or(hard_deadline, |e| e.min(hard_deadline));
+        let next = tokio::time::timeout_at(stop_at, probe_tasks.join_next()).await;
+        let Ok(Some(res)) = next else {
+            break;
+        };
+        if let Ok(Some(addr)) = res
+            && usable_ip(addr.ip())
+            && addr.port() != 0
+        {
+            match addr {
+                SocketAddr::V4(_) if is_public_v4(addr.ip()) => v4_hits += 1,
+                SocketAddr::V6(v6) if is_global_v6(*v6.ip()) => v6_hits += 1,
+                _ => {}
+            }
+            mapped.push(addr);
+            if v4_hits >= 2 {
+                if !has_v6_target || v6_hits >= 1 {
+                    break;
+                }
+                if early_deadline.is_none() {
+                    early_deadline = Some(tokio::time::Instant::now() + EARLY_EXIT_V6_GRACE);
+                }
             }
         }
-    };
-    let _ = tokio::time::timeout(PROBE_TIMEOUT + Duration::from_millis(150), collect).await;
+    }
+    probe_tasks.abort_all();
 
     let result = classify_and_predict(&mapped, canonical(observed));
     debug!(
         v6 = ?result.public_v6,
         v4 = ?result.public_v4,
         predicted = ?result.predicted_v4,
+        hard_symmetric = result.hard_symmetric,
         "STUN dual-stack probe finished"
     );
     result

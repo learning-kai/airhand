@@ -9,7 +9,7 @@
 //!   4. 一旦任一辅助 socket 收到合法 Disco Ping/Pong：立刻销毁其余 `127` 个临时 socket，将胜出 socket 扩容至 8 MiB 缓冲并封装成带 DPI 伪装的独立 `quinn::Endpoint`，直接在已验证通畅的洞口上完成双向 mTLS QUIC 直连！
 
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -39,7 +39,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            aux_sockets: 128,
+            aux_sockets: 160,
             spray_ports_per_wave: 600,
             spray_waves: 2,
             port_min: 1024,
@@ -52,57 +52,133 @@ impl Default for Config {
 const AUX_BATCH_SIZE: usize = 16;
 const AUX_BATCH_PACING: Duration = Duration::from_millis(15);
 const AUX_KEEPALIVE: Duration = Duration::from_millis(1200);
-const SPRAY_BATCH_SIZE: usize = 16;
+const SPRAY_BATCH_SIZE: usize = 12;
 const SPRAY_BATCH_PACING: Duration = Duration::from_millis(20);
 const SPRAY_WAVE_GAP: Duration = Duration::from_millis(350);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_BIRTHDAY_TARGETS: usize = 4;
+const MAX_SPRAY_IPS: usize = 3;
+/// 局部端口聚集窗口半径（针对运营商 CGNAT 局部/顺序端口分配习惯，25% 探测集中于已知端口附近）
+const LOCAL_PORT_RADIUS: u16 = 2048;
 
-/// 挑选适合生日悖论多端口探测的对端公网 IPv4 地址（仅针对 IPv4 NAT；IPv6/LAN/Tailscale 不需要）
-pub(crate) fn target_public_v4(addrs: &[SocketAddr], allow_non_public: bool) -> Option<SocketAddr> {
-    addrs.iter().copied().find(|a| {
-        a.is_ipv4() && a.port() != 0 && (allow_non_public || stun::is_public_v4(a.ip()))
-    })
+/// 挑选适合生日悖论多端口探测的对端公网 IPv4 端点列表（优先覆盖多出口 IP 池如移动 CGNAT 多公网 IP）
+pub(crate) fn target_public_v4s(addrs: &[SocketAddr], allow_non_public: bool) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(MAX_BIRTHDAY_TARGETS);
+    let mut seen_ips: HashSet<IpAddr> = HashSet::new();
+    // 第一轮优先收集不同公网 IP 的首个端点，确保多 IP 出口 NAT 池全部被覆盖
+    for &a in addrs {
+        if out.len() >= MAX_BIRTHDAY_TARGETS {
+            break;
+        }
+        if a.is_ipv4()
+            && a.port() != 0
+            && (allow_non_public || stun::is_public_v4(a.ip()))
+            && seen_ips.insert(a.ip())
+        {
+            out.push(a);
+        }
+    }
+    // 第二轮补足同 IP 不同端口（例如顺序对称 NAT 观测到的多个端口）
+    for &a in addrs {
+        if out.len() >= MAX_BIRTHDAY_TARGETS {
+            break;
+        }
+        if a.is_ipv4()
+            && a.port() != 0
+            && (allow_non_public || stun::is_public_v4(a.ip()))
+            && !out.contains(&a)
+        {
+            out.push(a);
+        }
+    }
+    out
 }
 
-/// 从主 `PunchSocket` 向 `peer_pub.ip()` 的随机端口温和喷射 36 字节 Disco Ping：
-/// 当对端处于随机 NAT4 并开了 128 个辅 socket、本端处于 NAT3 时，此处喷射负责打开本端 NAT3 洞口并撞击对端辅 socket。
+/// 从主 `PunchSocket` 向对端公网 IP 列表温和喷射 Disco Ping（原生高熵 + RFC 5389 STUN 伪装交替）：
+/// 25% 集中于已知端口附近 ±2048（速杀顺序/聚集型 CGNAT），75% 均匀分布全临时端口（生日悖论攻克真随机 NAT4）。
 pub(crate) async fn spray_main_socket(
     punch: Punch,
-    peer_pub: SocketAddr,
+    peer_targets: Vec<SocketAddr>,
     host_cert: [u8; 32],
     round: u32,
     from_host: bool,
     cfg: Config,
 ) {
-    let mut used = HashSet::with_capacity(cfg.spray_ports_per_wave * cfg.spray_waves + 1);
-    used.insert(peer_pub.port());
+    // 按不同公网 IP 去重（每个 IP 记住参考端口以供局部聚集探测）
+    let mut spray_ips: Vec<(IpAddr, u16)> = Vec::new();
+    for a in &peer_targets {
+        if spray_ips.len() >= MAX_SPRAY_IPS {
+            break;
+        }
+        if !spray_ips.iter().any(|(ip, _)| *ip == a.ip()) {
+            spray_ips.push((a.ip(), a.port()));
+        }
+    }
+    if spray_ips.is_empty() {
+        return;
+    }
+
+    let mut used: HashSet<(IpAddr, u16)> =
+        HashSet::with_capacity(cfg.spray_ports_per_wave * cfg.spray_waves + peer_targets.len());
+    for a in &peer_targets {
+        used.insert((a.ip(), a.port()));
+    }
     let span = u32::from(cfg.port_max.saturating_sub(cfg.port_min)) + 1;
+    let per_ip_wave = (cfg.spray_ports_per_wave / spray_ips.len()).max(1);
 
     for wave in 0..cfg.spray_waves {
         if wave > 0 {
             tokio::time::sleep(SPRAY_WAVE_GAP).await;
         }
-        let target_count = cfg.spray_ports_per_wave.min(span.saturating_sub(1) as usize);
-        let mut ports = Vec::with_capacity(target_count);
-        let mut tries = 0usize;
-        while ports.len() < target_count && tries < target_count * 4 {
-            tries += 1;
-            let p = rand::random_range(cfg.port_min..=cfg.port_max);
-            if used.insert(p) {
-                ports.push(p);
+        let mut probes: Vec<SocketAddr> = Vec::with_capacity(cfg.spray_ports_per_wave);
+        for &(ip, base_port) in &spray_ips {
+            let count = per_ip_wave.min(span.saturating_sub(1) as usize);
+            let local_quota = if span > u32::from(LOCAL_PORT_RADIUS) * 2 {
+                count / 4
+            } else {
+                0
+            };
+            let lo = base_port.saturating_sub(LOCAL_PORT_RADIUS).max(cfg.port_min);
+            let hi = base_port.saturating_add(LOCAL_PORT_RADIUS).min(cfg.port_max);
+            let mut added = 0usize;
+            let mut tries = 0usize;
+            if lo < hi {
+                while added < local_quota && tries < local_quota * 4 {
+                    tries += 1;
+                    let p = rand::random_range(lo..=hi);
+                    if used.insert((ip, p)) {
+                        probes.push(SocketAddr::new(ip, p));
+                        added += 1;
+                    }
+                }
+            }
+            tries = 0;
+            while added < count && tries < count * 4 {
+                tries += 1;
+                let p = rand::random_range(cfg.port_min..=cfg.port_max);
+                if used.insert((ip, p)) {
+                    probes.push(SocketAddr::new(ip, p));
+                    added += 1;
+                }
             }
         }
         debug!(
-            %peer_pub,
+            ips = spray_ips.len(),
             wave = wave + 1,
-            probes = ports.len(),
+            probes = probes.len(),
             from_host,
             "birthday paradox port spray wave started"
         );
-        for chunk in ports.chunks(SPRAY_BATCH_SIZE) {
-            for &port in chunk {
-                let dst = SocketAddr::new(peer_pub.ip(), port);
-                punch.send_disco_ping(dst, &host_cert, round, from_host, false);
+        let mut seq = 0usize;
+        for chunk in probes.chunks(SPRAY_BATCH_SIZE) {
+            for &dst in chunk {
+                // 交替使用原生高熵 Disco 与 RFC 5389 STUN 伪装 Disco，兼顾抗 DPI 与 WebRTC 白名单穿透
+                if seq.is_multiple_of(2) {
+                    punch.send_disco_ping(dst, &host_cert, round, from_host, false);
+                } else {
+                    punch.send_disco_ping_stun(dst, &host_cert, round, from_host, false);
+                }
+                seq += 1;
             }
             tokio::time::sleep(SPRAY_BATCH_PACING).await;
         }
@@ -115,15 +191,18 @@ struct AuxWinner {
     decoded: DecodedDisco,
 }
 
-/// 打开 `cfg.aux_sockets` 个轻量 IPv4 临时 UDP socket，向 `peer_pub` 发 Disco Ping 并等待任意一个命中回包。
+/// 打开 `cfg.aux_sockets` 个轻量 IPv4 临时 UDP socket，向 `peer_targets` 发双格式 Disco Ping 并等待任意一个命中回包。
 /// 一旦命中，立刻丢弃 `JoinSet` 释放其余全部临时 socket。
 async fn race_aux_sockets(
-    peer_pub: SocketAddr,
+    peer_targets: Vec<SocketAddr>,
     host_cert: [u8; 32],
     round: u32,
     is_host: bool,
     cfg: Config,
 ) -> Option<AuxWinner> {
+    if peer_targets.is_empty() {
+        return None;
+    }
     let mut sockets = Vec::with_capacity(cfg.aux_sockets);
     for _ in 0..cfg.aux_sockets {
         match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
@@ -135,7 +214,7 @@ async fn race_aux_sockets(
         return None;
     }
     debug!(
-        %peer_pub,
+        targets = ?peer_targets,
         bound = sockets.len(),
         is_host,
         "birthday paradox auxiliary socket pool active"
@@ -143,19 +222,33 @@ async fn race_aux_sockets(
 
     let mut tasks = JoinSet::new();
     for (idx, sock) in sockets.into_iter().enumerate() {
+        let targets = peer_targets.clone();
         let initial_delay = AUX_BATCH_PACING * (idx / AUX_BATCH_SIZE) as u32;
         tasks.spawn(async move {
             if !initial_delay.is_zero() {
                 tokio::time::sleep(initial_delay).await;
             }
-            let ping = disco::encode_ping(&host_cert, round, is_host, true, disco::random_tx_id());
-            let _ = sock.send_to(&ping, peer_pub).await;
+            for &dst in &targets {
+                let pkt = if idx.is_multiple_of(2) {
+                    disco::encode_ping(&host_cert, round, is_host, true, disco::random_tx_id())
+                } else {
+                    disco::encode_stun_ping(
+                        &host_cert,
+                        round,
+                        is_host,
+                        true,
+                        disco::random_tx_id(),
+                    )
+                };
+                let _ = sock.send_to(&pkt, dst).await;
+            }
 
             let mut buf = [0u8; 256];
             let mut keepalive = tokio::time::interval(AUX_KEEPALIVE);
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // 跳过第 0 次立即触发
             keepalive.tick().await;
+            let mut ka_tick = idx;
 
             loop {
                 tokio::select! {
@@ -174,14 +267,27 @@ async fn race_aux_sockets(
                         }
                     }
                     _ = keepalive.tick() => {
-                        let ping = disco::encode_ping(
-                            &host_cert,
-                            round,
-                            is_host,
-                            true,
-                            disco::random_tx_id(),
-                        );
-                        let _ = sock.send_to(&ping, peer_pub).await;
+                        ka_tick = ka_tick.wrapping_add(1);
+                        for &dst in &targets {
+                            let pkt = if ka_tick.is_multiple_of(2) {
+                                disco::encode_ping(
+                                    &host_cert,
+                                    round,
+                                    is_host,
+                                    true,
+                                    disco::random_tx_id(),
+                                )
+                            } else {
+                                disco::encode_stun_ping(
+                                    &host_cert,
+                                    round,
+                                    is_host,
+                                    true,
+                                    disco::random_tx_id(),
+                                )
+                            };
+                            let _ = sock.send_to(&pkt, dst).await;
+                        }
                     }
                 }
             }
@@ -202,14 +308,14 @@ async fn race_aux_sockets(
 /// 并发执行「主 socket 端口喷射」+「辅助 socket 池竞速」；若辅助 socket 命中，原地升级为带 DPI 伪装的 QUIC 连接。
 pub(crate) async fn run_controller(
     main_punch: Punch,
-    peer_pub: SocketAddr,
+    peer_targets: Vec<SocketAddr>,
     cert: &Cert,
     host_cert: [u8; 32],
     round: u32,
     cfg: Config,
 ) -> Result<(Connection, Endpoint)> {
-    let spray = spray_main_socket(main_punch, peer_pub, host_cert, round, false, cfg);
-    let aux = race_aux_sockets(peer_pub, host_cert, round, false, cfg);
+    let spray = spray_main_socket(main_punch, peer_targets.clone(), host_cert, round, false, cfg);
+    let aux = race_aux_sockets(peer_targets, host_cert, round, false, cfg);
 
     // 喷射任务与辅 socket 竞速并发执行；即使喷射先结束也继续等待辅 socket 命中直至外层超时
     let winner = tokio::select! {
@@ -225,6 +331,7 @@ pub(crate) async fn run_controller(
     info!(
         peer = %winner.peer,
         ?local_aux,
+        format = ?winner.decoded.wire_format,
         round,
         "birthday paradox matched on controller auxiliary socket, upgrading to masked QUIC"
     );
@@ -240,9 +347,10 @@ pub(crate) async fn run_controller(
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
             .context("can't create birthday controller endpoint")?;
 
-    // 先连发 2 帧 Disco Pong 确保对端 NAT 洞口鲜活且知晓本端胜出端口
+    // 先连发 2 帧同格式 Disco Pong 确保对端 NAT 洞口鲜活且知晓本端胜出端口
     for _ in 0..2 {
-        aux_punch.send_disco_pong(
+        aux_punch.send_disco_pong_with_format(
+            winner.decoded.wire_format,
             winner.peer,
             &host_cert,
             round,
@@ -269,15 +377,15 @@ pub(crate) async fn run_controller(
 /// 原地升级为带 DPI 伪装的服务端 `quinn::Endpoint`，主动发 Disco Pong 通知控制端 `prflx` 地址并接受其直连。
 pub(crate) async fn run_host(
     main_punch: Punch,
-    peer_pub: SocketAddr,
+    peer_targets: Vec<SocketAddr>,
     cert: &Cert,
     controller_cert: [u8; 32],
     round: u32,
     cfg: Config,
 ) -> Result<(Connection, RecvStream, Endpoint)> {
     let host_cert = cert.fingerprint;
-    let spray = spray_main_socket(main_punch, peer_pub, host_cert, round, true, cfg);
-    let aux = race_aux_sockets(peer_pub, host_cert, round, true, cfg);
+    let spray = spray_main_socket(main_punch, peer_targets.clone(), host_cert, round, true, cfg);
+    let aux = race_aux_sockets(peer_targets, host_cert, round, true, cfg);
 
     let winner = tokio::select! {
         w = aux => w,
@@ -292,6 +400,7 @@ pub(crate) async fn run_host(
     info!(
         peer = %winner.peer,
         ?local_aux,
+        format = ?winner.decoded.wire_format,
         round,
         "birthday paradox matched on host auxiliary socket, accepting masked QUIC"
     );
@@ -312,15 +421,25 @@ pub(crate) async fn run_host(
     )
     .context("can't create birthday host endpoint")?;
 
-    // 建好服务端 Endpoint 之后再连续发 Disco Pong 通知控制端本端辅 socket 的公网 prflx 映射，避免任何建连竞态
+    // 建好服务端 Endpoint 之后再连续发同格式 Disco Pong 通知控制端本端辅 socket 的公网 prflx 映射
     let tx_id = winner.decoded.tx_id;
+    let fmt = winner.decoded.wire_format;
     let peer = winner.peer;
     let announce = async move {
         for delay_ms in [0u64, 50, 120, 250, 450, 800, 1200, 1800] {
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            aux_punch.send_disco_pong(peer, &host_cert, round, true, true, tx_id, Some(peer));
+            aux_punch.send_disco_pong_with_format(
+                fmt,
+                peer,
+                &host_cert,
+                round,
+                true,
+                true,
+                tx_id,
+                Some(peer),
+            );
         }
         std::future::pending::<()>().await
     };

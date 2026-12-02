@@ -240,6 +240,13 @@ fun PhoneSession(
         imeWasVisible = imeVisible
     }
 
+    // 保持远程画面持有焦点，防止菜单关闭或浮层重组抢走焦点导致外接键盘事件绕行本机输入法 Binder IPC
+    LaunchedEffect(phase, menu, keyboardOpen.value, editor) {
+        if (phase == RemoteSession.Phase.Live && !menu && editor == null && !view.hasFocus()) {
+            view.requestFocus()
+        }
+    }
+
     BackHandler(enabled = !menu && editor == null) { confirmExit = true }
 
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
@@ -662,6 +669,9 @@ private fun MainMenu(
     val hostOs by session.hostOs.collectAsState()
     val safety by session.safety.collectAsState()
     val privacy by session.privacyState.collectAsState()
+    val directDiag by session.directDiag.collectAsState()
+    val app = AirhandApp.instance
+    val ctx = LocalContext.current
 
     Row(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         OsAvatar(hostOs, 40.dp)
@@ -688,6 +698,24 @@ private fun MainMenu(
                     stringResource(R.string.session_safety, it),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            // P2P 实时穿透诊断：点击即可复制完整摘要，方便定位 NAT / IPv6 / 校园网防火墙问题
+            directDiag?.let { d ->
+                val summary = d.summary()
+                Text(
+                    summary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            app.clipboard.write(summary)
+                            android.widget.Toast.makeText(ctx, R.string.p2p_diag_copied, android.widget.Toast.LENGTH_SHORT).show()
+                        },
                 )
             }
         }
@@ -1077,7 +1105,7 @@ private fun VideoCategoryPage(
 
     if (privacy != null) {
         MenuSection(stringResource(R.string.privacy_toggle))
-        Privacy(session, os)
+        Privacy(session, os, settings, onUpdate)
     }
 }
 
@@ -1307,7 +1335,12 @@ private fun ClipboardActions(session: RemoteSession, onDone: () -> Unit) {
  * 开关下面写着现在怎么样：正在打开、开着、没能打开的原因、开不了的原因
  */
 @Composable
-private fun Privacy(session: RemoteSession, os: OsKind) {
+private fun Privacy(
+    session: RemoteSession,
+    os: OsKind,
+    settings: Settings,
+    onUpdate: ((Settings) -> Settings) -> Unit,
+) {
     val state by session.privacyState.collectAsState()
     val detail by session.privacyDetail.collectAsState()
     // 会话断了：对方还没重新说（重连上了接着显示，要不要开着已经在握手里告诉它了）
@@ -1341,6 +1374,11 @@ private fun Privacy(session: RemoteSession, os: OsKind) {
             .clickable(enabled = s.usable) { session.setPrivacy(!s.active) }
             .padding(horizontal = 8.dp),
     )
+    ToggleRow(
+        title = stringResource(R.string.auto_privacy),
+        desc = stringResource(R.string.auto_privacy_desc),
+        checked = settings.autoPrivacy,
+    ) { v -> onUpdate { it.copy(autoPrivacy = v) } }
     if (s.usable) {
         HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
         Text(

@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_proto::SessionLane;
@@ -22,7 +23,7 @@ use tracing::{debug, info, warn};
 use super::birthday;
 use super::disco::DiscoEvent;
 use super::tls::{Cert, SERVER_NAME, client_config};
-use super::{Paths, Punch, candidates, usable};
+use super::{DirectDiag, Paths, Punch, candidates, count_public_families, usable};
 use crate::lanes::{Feed, accept_direct, open_lane};
 
 /// 最多花这么久连被控端的直连（覆盖阶段 1 Disco + 阶段 2 Birthday Paradox + QUIC 握手）
@@ -55,6 +56,32 @@ pub(crate) struct Session {
     pub offers: mpsc::Receiver<DirectOffer>,
     /// 回答被控端（`ControllerMsg::Direct`，排进命令队列）
     pub answer: Box<dyn Fn(DirectOffer) + Send + Sync>,
+    /// 可选：每轮 P2P 诊断快照回调（上报给前端界面用于排障）
+    pub on_diag: Option<Box<dyn Fn(DirectDiag) + Send + Sync>>,
+}
+
+struct DiagTracker<'a> {
+    base: DirectDiag,
+    disco_rx: AtomicU32,
+    birthday: AtomicBool,
+    emit: &'a (dyn Fn(DirectDiag) + Send + Sync),
+}
+
+impl<'a> DiagTracker<'a> {
+    fn snapshot(&self, stage: &str, peer: Option<String>, detail: Option<String>) -> DirectDiag {
+        DirectDiag {
+            stage: stage.to_string(),
+            disco_rx: self.disco_rx.load(Ordering::Relaxed),
+            birthday: self.birthday.load(Ordering::Relaxed),
+            peer,
+            detail,
+            ..self.base.clone()
+        }
+    }
+
+    fn emit(&self, stage: &str, peer: Option<String>, detail: Option<String>) {
+        (self.emit)(self.snapshot(stage, peer, detail));
+    }
 }
 
 /// 会话的直连任务（见模块说明）。被控端不再发候选地址（会话结束）时返回
@@ -68,6 +95,7 @@ pub(crate) async fn run(s: Session) {
         feed,
         mut offers,
         answer,
+        on_diag,
     } = s;
     let cert = match Cert::generate() {
         Ok(c) => c,
@@ -90,22 +118,47 @@ pub(crate) async fn run(s: Session) {
         // 先注册 Disco 会话再发 answer：被控端一收到就会发 Disco Ping，确保首包即秒回 Pong
         let (disco_rx, disco_guard) = punch.register_disco(offer.cert, offer.round, false);
         let addrs = usable(&offer.addrs, &endpoint);
+        let (ours_v6, ours_v4) = count_public_families(&ours.addrs);
+        let (theirs_v6, theirs_v4) = count_public_families(&addrs);
+        let relay_masked = punch.relay_is_masked();
         info!(
             session_id,
             round = offer.round,
             ours = ?ours.addrs,
             theirs = ?addrs,
             hard_symmetric = ours.hard_symmetric,
-            relay_masked = punch.relay_is_masked(),
+            relay_masked,
             "host offered a direct P2P path"
         );
+        let diag = on_diag.as_deref().map(|emit| DiagTracker {
+            base: DirectDiag {
+                round: offer.round,
+                stage: "probing".to_string(),
+                ours_v6,
+                ours_v4,
+                theirs_v6,
+                theirs_v4,
+                hard_nat: ours.hard_symmetric,
+                relay_masked,
+                disco_rx: 0,
+                birthday: false,
+                peer: None,
+                detail: None,
+            },
+            disco_rx: AtomicU32::new(0),
+            birthday: AtomicBool::new(false),
+            emit,
+        });
+        if let Some(ref d) = diag {
+            d.emit("probing", None, None);
+        }
         answer(DirectOffer {
             round: offer.round,
             addrs: ours.addrs,
             cert: cert.fingerprint,
         });
         let conn = tokio::select! {
-            c = connect(
+            c = connect_with_diag(
                 &endpoint,
                 &punch,
                 &cert,
@@ -115,6 +168,7 @@ pub(crate) async fn run(s: Session) {
                 ours.hard_symmetric,
                 disco_rx,
                 birthday::Config::default(),
+                diag.as_ref(),
             ) => c,
             // 被控端已经开始下一轮了
             o = offers.recv() => {
@@ -134,6 +188,9 @@ pub(crate) async fn run(s: Session) {
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "no direct path this round: {e:#}"
                 );
+                if let Some(ref d) = diag {
+                    d.emit("failed", None, Some(format!("{e:#}")));
+                }
                 continue;
             }
         };
@@ -142,6 +199,9 @@ pub(crate) async fn run(s: Session) {
             Ok(s) => s,
             Err(e) => {
                 debug!(session_id, "can't open the direct lanes: {e:#}");
+                if let Some(ref d) = diag {
+                    d.emit("failed", Some(conn.remote_address().to_string()), Some(format!("lanes: {e:#}")));
+                }
                 conn.close(0u32.into(), b"lanes");
                 if let Some(ep) = aux_endpoint {
                     ep.close(0u32.into(), b"lanes");
@@ -149,14 +209,21 @@ pub(crate) async fn run(s: Session) {
                 continue;
             }
         };
+        let peer_addr = conn.remote_address();
         info!(
             session_id,
             round = offer.round,
-            peer = %conn.remote_address(),
+            peer = %peer_addr,
             via_birthday = aux_endpoint.is_some(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "direct path established"
         );
+        if let Some(ref d) = diag {
+            if aux_endpoint.is_some() {
+                d.birthday.store(true, Ordering::Relaxed);
+            }
+            d.emit("connected", Some(peer_addr.to_string()), None);
+        }
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_direct(conn.clone(), session_id, feed.clone(), None));
         tasks.spawn(paths.attach(conn.clone(), send));
@@ -191,6 +258,7 @@ fn is_local_or_mesh(ip: IpAddr) -> bool {
 
 /// 往被控端的候选地址与实时发现的 `prflx` 地址建立直连（先连上的胜出；其余随之取消）。
 /// 返回 `(Connection, Option<Endpoint>)`：若通过 Birthday Paradox 辅助 socket 胜出，调用方需保持辅助 `Endpoint` 存活。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn connect(
     endpoint: &Endpoint,
@@ -200,15 +268,43 @@ pub(super) async fn connect(
     round: u32,
     addrs: &[SocketAddr],
     hard_symmetric: bool,
+    disco_rx: mpsc::UnboundedReceiver<DiscoEvent>,
+    birthday_cfg: birthday::Config,
+) -> Result<(Connection, Option<Endpoint>)> {
+    connect_with_diag(
+        endpoint,
+        punch,
+        cert,
+        host,
+        round,
+        addrs,
+        hard_symmetric,
+        disco_rx,
+        birthday_cfg,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_with_diag(
+    endpoint: &Endpoint,
+    punch: &Punch,
+    cert: &Cert,
+    host: [u8; 32],
+    round: u32,
+    addrs: &[SocketAddr],
+    hard_symmetric: bool,
     mut disco_rx: mpsc::UnboundedReceiver<DiscoEvent>,
     birthday_cfg: birthday::Config,
+    diag: Option<&DiagTracker<'_>>,
 ) -> Result<(Connection, Option<Endpoint>)> {
     if addrs.is_empty() {
         anyhow::bail!("the host has no usable address");
     }
     let config = client_config(cert, host)?;
     let relay_masked = punch.relay_is_masked();
-    let peer_pub = birthday::target_public_v4(addrs, birthday_cfg.allow_non_public);
+    let peer_pubs = birthday::target_public_v4s(addrs, birthday_cfg.allow_non_public);
     let birthday_delay = if hard_symmetric {
         BIRTHDAY_DELAY_HARD_NAT
     } else {
@@ -217,9 +313,10 @@ pub(super) async fn connect(
 
     let last_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let res = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        // 立即发首轮 Disco Ping（0ms），让两端洞口第一时间建立
+        // 立即发首轮双格式 Disco Ping（0ms，原生高熵 + RFC 5389 STUN 伪装），让两端洞口第一时间建立
         for &addr in addrs {
             punch.send_disco_ping(addr, &host, round, false, false);
+            punch.send_disco_ping_stun(addr, &host, round, false, false);
         }
 
         let mut attempts: JoinSet<Result<Connection, quinn::ConnectionError>> = JoinSet::new();
@@ -275,6 +372,11 @@ pub(super) async fn connect(
                     if is_prflx {
                         punch_targets.push(peer);
                     }
+                    let rx_total = if let Some(d) = diag {
+                        d.disco_rx.fetch_add(1, Ordering::Relaxed) + 1
+                    } else {
+                        0
+                    };
                     if !disco_seen || is_prflx || from_aux {
                         info!(
                             round,
@@ -285,6 +387,13 @@ pub(super) async fn connect(
                             from_aux,
                             prflx = is_prflx,
                             "controller verified P2P pinhole via Disco, dialing QUIC"
+                        );
+                    }
+                    if !disco_seen && let Some(d) = diag {
+                        d.emit(
+                            "disco",
+                            Some(peer.to_string()),
+                            Some(format!("{kind_label}#{rx_total}")),
                         );
                     }
                     disco_seen = true;
@@ -324,7 +433,14 @@ pub(super) async fn connect(
                 _ = &mut punch_sleep, if punch_count < PUNCHES => {
                     punch_count += 1;
                     for &addr in &punch_targets {
-                        punch.send_disco_ping(addr, &host, round, false, false);
+                        if punch_count <= 3 {
+                            punch.send_disco_ping(addr, &host, round, false, false);
+                            punch.send_disco_ping_stun(addr, &host, round, false, false);
+                        } else if punch_count.is_multiple_of(2) {
+                            punch.send_disco_ping_stun(addr, &host, round, false, false);
+                        } else {
+                            punch.send_disco_ping(addr, &host, round, false, false);
+                        }
                     }
                     punch_sleep
                         .as_mut()
@@ -365,17 +481,22 @@ pub(super) async fn connect(
 
                 _ = &mut birthday_sleep, if !birthday_started => {
                     birthday_started = true;
-                    if !disco_seen && let Some(target_v4) = peer_pub {
+                    if !disco_seen && !peer_pubs.is_empty() {
                         info!(
                             round,
-                            target = %target_v4,
+                            targets = ?peer_pubs,
                             hard_symmetric,
                             "Stage 1 Disco quiet, starting Stage 2 Birthday Paradox NAT4 punch"
                         );
+                        if let Some(d) = diag {
+                            d.birthday.store(true, Ordering::Relaxed);
+                            d.emit("birthday", None, None);
+                        }
                         let p = punch.clone();
                         let c = cert.clone_cert();
+                        let targets = peer_pubs.clone();
                         birthday_task.spawn(async move {
-                            birthday::run_controller(p, target_v4, &c, host, round, birthday_cfg)
+                            birthday::run_controller(p, targets, &c, host, round, birthday_cfg)
                                 .await
                         });
                     }

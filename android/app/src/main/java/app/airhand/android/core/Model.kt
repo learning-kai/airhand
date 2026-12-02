@@ -195,6 +195,33 @@ data class DecoderStats(
     val decodeMs: Float?,
 )
 
+/** 本轮 P2P 打洞实时诊断快照（`SessionEvent::DirectDiag`），便于查看与复制排障 */
+data class DirectDiag(
+    val round: Int,
+    val stage: String,
+    val oursV6: Int,
+    val oursV4: Int,
+    val theirsV6: Int,
+    val theirsV4: Int,
+    val hardNat: Boolean,
+    val relayMasked: Boolean,
+    val discoRx: Int,
+    val birthday: Boolean,
+    val peer: String?,
+    val detail: String?,
+) {
+    fun summary(): String = buildString {
+        append("P2P R$round [$stage]")
+        append(" me(v6=$oursV6,v4=$oursV4) peer(v6=$theirsV6,v4=$theirsV4)")
+        if (hardNat) append(" hardNAT")
+        if (relayMasked) append(" DPI")
+        append(" disco=$discoRx")
+        if (birthday) append(" bday")
+        if (!peer.isNullOrBlank()) append(" -> $peer")
+        if (!detail.isNullOrBlank()) append(" ($detail)")
+    }
+}
+
 /**
  * 被控端是哪种系统：决定默认的操作方式、快捷键和导航键。
  * 连上之后以被控端报告的平台（`HostHello.platform`）为准；连上之前（例如"我的设备"里的图标）按系统名称猜

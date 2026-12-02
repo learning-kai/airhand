@@ -60,6 +60,37 @@ pub(crate) struct Gathered {
     pub hard_symmetric: bool,
 }
 
+/// 控制端每轮 P2P 打洞的本地诊断快照（通过 `SessionEvent::DirectDiag` 呈现给界面，不改变任何线上协议）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectDiag {
+    pub round: u32,
+    pub stage: String,
+    pub ours_v6: u8,
+    pub ours_v4: u8,
+    pub theirs_v6: u8,
+    pub theirs_v4: u8,
+    pub hard_nat: bool,
+    pub relay_masked: bool,
+    pub disco_rx: u32,
+    pub birthday: bool,
+    pub peer: Option<String>,
+    pub detail: Option<String>,
+}
+
+pub(crate) fn count_public_families(addrs: &[SocketAddr]) -> (u8, u8) {
+    let mut v6 = 0u8;
+    let mut v4 = 0u8;
+    for &a in addrs {
+        match a {
+            SocketAddr::V6(s) if stun::is_global_v6(*s.ip()) => v6 = v6.saturating_add(1),
+            SocketAddr::V4(_) if stun::is_public_v4(a.ip()) => v4 = v4.saturating_add(1),
+            _ => {}
+        }
+    }
+    (v6, v4)
+}
+
 /// 每轮交换的候选地址按穿透成功率从高到低排布（最多 [`MAX_DIRECT_ADDRS`] 个）：
 /// 1. 公网 IPv6（STUN 双栈反射 + 路由出口）：绕开 CGNAT / NAT4，直连首选；
 /// 2. 经 UPnP IGD 映射的 Full Cone 公网 IPv4、中转服务器观测地址、多线国内 STUN 反射 IPv4；

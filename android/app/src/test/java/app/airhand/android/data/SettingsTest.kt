@@ -70,9 +70,12 @@ class SettingsTest {
             KeyRemapRule(keyCode = 58, sourceLabel = "Right Alt", targets = listOf("MetaLeft")),
             KeyRemapRule(scanCode = 158, keyCode = 4, sourceLabel = "Back", targets = listOf("MetaLeft", "KeyD")),
         )
-        val custom = Settings(capturePhysicalEsc = false, keyRemaps = rules)
+        val custom = Settings(capturePhysicalEsc = false, keyRemaps = rules, autoPrivacy = true)
         val parsed = Settings.parse(custom.toJson())
         assertFalse(parsed.capturePhysicalEsc)
+        assertTrue(parsed.autoPrivacy)
+        assertFalse(Settings().autoPrivacy)
+        assertFalse(Settings.parse(JSONObject()).autoPrivacy)
         assertEquals(rules, parsed.keyRemaps)
         assertEquals(custom, parsed)
     }

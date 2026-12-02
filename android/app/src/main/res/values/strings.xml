@@ -383,6 +383,9 @@
     <string name="privacy_unavailable_mac">Not available on the remote Mac: someone at that Mac has to allow Airhand in System Settings → Privacy &amp; Security → Accessibility first (it\'s needed to block its keyboard and mouse)</string>
     <string name="privacy_not_allowed">The remote computer\'s settings don\'t allow privacy mode (privacy_mode in config.toml)</string>
     <string name="privacy_note">Someone at the remote computer can end privacy mode by disconnecting it from the network or restarting it</string>
+    <string name="auto_privacy">Auto-enable privacy mode</string>
+    <string name="auto_privacy_desc">Automatically turn on privacy mode when connecting to a supported Windows or Mac host</string>
+    <string name="p2p_diag_copied">P2P diagnostic copied</string>
 
     <!-- Game keys: buttons and a joystick over the picture when controlling a computer -->
     <string name="game_show">Show on the screen</string>

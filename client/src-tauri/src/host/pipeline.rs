@@ -31,10 +31,11 @@ use super::cursor::{Reported, SharedCursor};
 use super::encoder::{Encoder, LtrControl};
 use super::pace::Pacer;
 
-/// 画面停下来之后，同一帧最多再编这么多次
+/// 画面停下来之后，同一帧最多再编这么多次（高码率档位首帧已足够清晰，减少冗余编码占用）
 const REFINE_FRAMES: u8 = 8;
-/// 画面静止这么久之后才开始补：画面还在连续变化（打字、播放）时不和新画面抢编码器
-const REFINE_AFTER: Duration = Duration::from_millis(200);
+const REFINE_FRAMES_HIGH_BITRATE: u8 = 4;
+/// 画面静止这么久之后才开始补：400ms 避开连续打字词间停顿，避免与键入回显抢占编码器
+const REFINE_AFTER: Duration = Duration::from_millis(400);
 /// 补的这一帧不到这么大，说明已经没什么可补的了
 const REFINE_DONE_BYTES: usize = 512;
 
@@ -415,7 +416,11 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
 
         // 新画面、关键帧之后从头开始补；补的帧本身只减次数
         if fresh || force {
-            refine_left = REFINE_FRAMES;
+            refine_left = if settings.bitrate_kbps >= 15_000 {
+                REFINE_FRAMES_HIGH_BITRATE
+            } else {
+                REFINE_FRAMES
+            };
             refine_due = started + REFINE_AFTER;
             last_was_refine = false;
         } else {

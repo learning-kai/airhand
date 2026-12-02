@@ -409,6 +409,12 @@ FunctionEnd
       MessageBox MB_ICONEXCLAMATION "$(AirhandUserFailed)" /SD IDOK
     ${EndIf}
   ${Else}
+    ; 为系统服务（会话 0 SYSTEM 不会弹防火墙提示）显式放行 UDP 入站，避免 Windows Defender 防火墙静默丢弃 P2P 打洞包
+    DetailPrint "Configuring Windows Firewall for P2P…"
+    nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand P2P"'
+    Pop $0
+    nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand P2P" dir=in action=allow program="$INSTDIR\${MAINBINARYNAME}.exe" protocol=udp enable=yes profile=any'
+    Pop $0
     DetailPrint "Installing the Airhand service…"
     nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --install'
     Pop $0

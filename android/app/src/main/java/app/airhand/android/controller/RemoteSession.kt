@@ -9,6 +9,7 @@ import app.airhand.android.AirhandApp
 import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Codec
 import app.airhand.android.core.DecoderStats
+import app.airhand.android.core.DirectDiag
 import app.airhand.android.core.DisplayInfo
 import app.airhand.android.core.EncoderInfo
 import app.airhand.android.core.HostHello
@@ -98,6 +99,7 @@ class RemoteSession(
     val encoder = MutableStateFlow<EncoderInfo?>(null)
     val stats = MutableStateFlow<Stats?>(null)
     val decoderStats = MutableStateFlow<DecoderStats?>(null)
+    val directDiag = MutableStateFlow<DirectDiag?>(null)
 
     /** 被控端的提示，按类别（capture / audio / permissions / other）各保留一条 */
     val notices = MutableStateFlow<Map<String, Notice>>(emptyMap())
@@ -129,9 +131,9 @@ class RemoteSession(
     /** 没能打开防窥的原因（英文技术信息，对方给的） */
     val privacyDetail = MutableStateFlow<String?>(null)
 
-    /** 要防窥模式（开关）：重连时在连接选项里带上，对方就一直保持着。跟着对方说的状态变 */
+    /** 要防窥模式（开关）：首次连接按「自动开启防窥模式」设置初始化，重连时在连接选项里带上，对方就一直保持着 */
     @Volatile
-    private var privacyWanted = false
+    private var privacyWanted = !viewOnly && app.settings.value.autoPrivacy
     val quality = MutableStateFlow(
         Preset.of(app.settings.value.preset).quality(
             VideoDecoder.decodable.firstOrNull { it in Codec.PRIORITY } ?: Codec.H264,
@@ -285,6 +287,7 @@ class RemoteSession(
                     resetPrivacy()
                     decoder.resetStream()
                     stats.value = null
+                    directDiag.value = null
                     stopAudio()
                     if (closed) break
                     if (!end.second) {
@@ -562,6 +565,20 @@ class RemoteSession(
                 privacyDetail.value = e.optStringOrNull("detail")
                 privacyState.value = s
             }
+            "directDiag" -> directDiag.value = DirectDiag(
+                round = e.optInt("round"),
+                stage = e.optString("stage"),
+                oursV6 = e.optInt("oursV6"),
+                oursV4 = e.optInt("oursV4"),
+                theirsV6 = e.optInt("theirsV6"),
+                theirsV4 = e.optInt("theirsV4"),
+                hardNat = e.optBoolean("hardNat"),
+                relayMasked = e.optBoolean("relayMasked"),
+                discoRx = e.optInt("discoRx"),
+                birthday = e.optBoolean("birthday"),
+                peer = e.optStringOrNull("peer"),
+                detail = e.optStringOrNull("detail"),
+            )
         }
     }
 
@@ -650,6 +667,11 @@ class RemoteSession(
     /** 输入事件（触控、键盘）。`now=false` 的会和后面的鼠标移动合并 */
     fun input(events: List<Any>, now: Boolean = true) {
         if (!viewOnly && _phase.value == Phase.Live) sender.send(events, now)
+    }
+
+    /** 单个物理按键零分配直通发送（无 JSON 构造、无线程切换） */
+    fun key(code: String, down: Boolean) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendKey(code, down)
     }
 
     fun setQuality(q: Quality) {

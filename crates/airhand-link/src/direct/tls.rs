@@ -36,6 +36,10 @@ pub(crate) fn transport() -> TransportConfig {
     t.receive_window(VarInt::from_u32(64 * 1024 * 1024));
     t.send_window(64 * 1024 * 1024);
     t.datagram_send_buffer_size(crate::net::DATAGRAM_SEND_BUFFER);
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq.max_ack_delay(Some(Duration::from_millis(2)));
+    ack_freq.reordering_threshold(VarInt::from_u32(1));
+    t.ack_frequency_config(Some(ack_freq));
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
 }

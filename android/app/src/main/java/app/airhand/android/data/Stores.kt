@@ -131,6 +131,8 @@ data class Settings(
     val capturePhysicalEsc: Boolean = true,
     /** 外接物理键盘的底层按键映射规则（scanCode 优先、keyCode 回退） */
     val keyRemaps: List<KeyRemapRule> = emptyList(),
+    /** 连接到支持的电脑（Windows / Mac）时自动打开防窥模式 */
+    val autoPrivacy: Boolean = false,
 ) {
     /** 为现在的服务器记下的指纹（换了服务器就不算） */
     val learnedFp: String? get() = trustedFp.takeIf { it.isNotBlank() && trustedServer.trim() == server.trim() }
@@ -168,6 +170,7 @@ data class Settings(
         .put("checkUpdates", checkUpdates)
         .put("capturePhysicalEsc", capturePhysicalEsc)
         .put("keyRemaps", JSONArray(keyRemaps.map { it.toJson() }))
+        .put("autoPrivacy", autoPrivacy)
 
     companion object {
         const val WHEEL_SPEED_MIN = 5
@@ -219,6 +222,7 @@ data class Settings(
                 checkUpdates = o.optBoolean("checkUpdates", d.checkUpdates),
                 capturePhysicalEsc = o.optBoolean("capturePhysicalEsc", d.capturePhysicalEsc),
                 keyRemaps = remaps,
+                autoPrivacy = o.optBoolean("autoPrivacy", d.autoPrivacy),
             )
         }
     }

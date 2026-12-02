@@ -5,12 +5,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -21,7 +19,8 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PointerIcon
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
@@ -41,9 +40,11 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * 远程画面：TextureView 显示解码出来的画面，上面一层画指针和点按反馈。
+ * 远程画面：SurfaceView 走硬件合成器（HWC）零拷贝直出解码画面，跳过 HWUI GPU 离屏合成与三缓冲，
+ * 显著降低高刷平板（120/144Hz）显示延迟；上面叠一层画指针、点按反馈和游戏按键。
  *
  * * 画面按比例缩放到视图里（[content] 是画面在视图里的位置），可以双指放大 / 移动；
  * * 触摸交给 [Gestures]；外接鼠标、键盘直接对应远端的鼠标、键盘；
@@ -56,7 +57,7 @@ import kotlin.math.min
  *   触摸都交给 [LayoutEditor]，不发给对方。
  */
 @SuppressLint("ViewConstructor")
-class RemoteView(context: Context, private val host: Host) : FrameLayout(context), TextureView.SurfaceTextureListener {
+class RemoteView(context: Context, private val host: Host) : FrameLayout(context), SurfaceHolder.Callback {
 
     interface Host {
         fun onSurface(surface: Surface?)
@@ -64,15 +65,15 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         /** 画面放大了 / 缩回去了：整个画面现在显示多大（本机像素），用来向对方要更清楚的画面 */
         fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
         fun onInput(events: List<Any>, now: Boolean)
+        fun onKey(code: String, down: Boolean) = onInput(listOf(Input.key(code, down)), true)
         fun onToggleKeyboard()
         val isLive: Boolean
         val keyboard: KeyboardController
     }
 
-    private val texture = TextureView(context)
+    private val surfaceView = SurfaceView(context)
     private val overlay = Overlay(context)
     private val gameLayer = GameLayer(context, this)
-    private var surface: Surface? = null
 
     private var videoW = 0
     private var videoH = 0
@@ -128,7 +129,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         override fun ripple(x: Float, y: Float) = overlay.ripple(x, y)
         override fun toggleKeyboard() = host.onToggleKeyboard()
 
-        // 按下 / 抬起马上发，移动和别的移动一起合并着发（8 ms 一批）
+        // 按下 / 抬起马上发，移动和别的移动一起合并着发（4 ms 一批）
         override fun touch(id: Int, phase: String, nx: Float, ny: Float) =
             host.onInput(listOf(Input.touch(id, phase, nx, ny)), phase != Gestures.MOVE)
     }, timers, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), density)
@@ -138,9 +139,9 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     /** 游戏按钮可以放的地方：视图去掉刘海，留一点边（[updateGameArea]） */
     private val gameGeo = GameGeometry(density)
 
-    /** 游戏按键发出去的输入：按键、点击马上发；转视角和别的相对移动一样换算、合并 */
+    /** 游戏按键发出去的输入：按键直通零分配路径；点击马上发；转视角和别的相对移动一样换算、合并 */
     val game: GameControls = GameControls(object : GameControls.Out {
-        override fun key(code: String, down: Boolean) = host.onInput(listOf(Input.key(code, down)), true)
+        override fun key(code: String, down: Boolean) = host.onKey(code, down)
         override fun button(button: String, down: Boolean) = host.onInput(listOf(Input.button(button, down)), true)
         override fun wheel(dy: Int) = host.onInput(listOf(Input.wheel(0, dy)), true)
         override fun look(dx: Float, dy: Float) = lookBy(dx, dy)
@@ -179,8 +180,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     init {
         setBackgroundColor(Color.BLACK)
-        texture.surfaceTextureListener = this
-        addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        clipChildren = true
+        surfaceView.setZOrderOnTop(false)
+        surfaceView.holder.addCallback(this)
+        addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(gameLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         isFocusable = true
@@ -189,21 +192,18 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     // ───────────────────────────── 画面 ─────────────────────────────
 
-    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-        surface = Surface(st)
-        host.onSurface(surface)
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        host.onSurface(holder.surface)
     }
 
-    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        // 缩放/平移调整 SurfaceView 布局边界时无需重建 MediaCodec
+    }
 
-    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // VideoDecoder.setSurface(null) 会同步等待 MediaCodec 释放后再返回，确保绝不向已销毁 Surface 渲染
         host.onSurface(null)
-        surface?.release()
-        surface = null
-        return true
     }
-
-    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
 
     fun setVideoSize(w: Int, h: Int) {
         if (w == videoW && h == videoH) return
@@ -293,6 +293,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        positionVideo()
         updateGameArea()
     }
 
@@ -376,12 +377,24 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         if (dx != 0f || dy != 0f) panBy(dx, dy)
     }
 
+    private fun positionVideo() {
+        if (width == 0 || height == 0) return
+        if (content.width() > 0f && content.height() > 0f) {
+            surfaceView.layout(
+                content.left.roundToInt(),
+                content.top.roundToInt(),
+                content.right.roundToInt(),
+                content.bottom.roundToInt(),
+            )
+        } else {
+            surfaceView.layout(0, 0, width, height)
+        }
+    }
+
     private fun apply() {
         if (width == 0 || height == 0) return
-        val m = Matrix()
-        m.setScale(content.width() / width, content.height() / height)
-        m.postTranslate(content.left, content.top)
-        texture.setTransform(m)
+        positionVideo()
+        surfaceView.invalidate()
         overlay.invalidate()
         host.onZoom(zoomed, content.width(), content.height())
     }
@@ -586,6 +599,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (!interactive) return false
+        if (e.actionMasked == MotionEvent.ACTION_DOWN && !hasFocus()) requestFocus()
         editor?.let {
             edit(it, e)
             return true
@@ -883,6 +897,8 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         keyboardWanted = false
     }
 
+    private fun isPhysicalKey(e: KeyEvent): Boolean = e.deviceId > 0 && e.device?.isVirtual != true
+
     /**
      * 外接键盘的按键（[SessionActivity.dispatchKeyEvent] 把窗口收到的都先交给这里）：焦点不在画面上也发给对方。
      * 音量/电源/系统键永远留给本机；返回键仅当命中物理 Esc 拦截或用户自定义映射时截获发给远端（触屏手势与虚拟返回键不受影响）；
@@ -890,7 +906,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
      */
     fun hardwareKey(e: KeyEvent): Boolean {
         if (!interactive || editor != null || !hasWindowFocus()) return false
-        if (e.device?.isVirtual != false) return false
+        if (!isPhysicalKey(e)) return false
         if (e.keyCode in ALWAYS_LOCAL_KEYS) return false
         if (e.keyCode == KeyEvent.KEYCODE_BACK && !host.keyboard.shouldInterceptPhysical(e)) return false
         return host.keyboard.key(e)
@@ -909,7 +925,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
         if (!down && event.action != KeyEvent.ACTION_UP) return super.onKeyPreIme(keyCode, event)
-        val physicalDirect = host.isLive && !keyboardWanted && event.device?.isVirtual == false
+        val physicalDirect = host.isLive && !keyboardWanted && isPhysicalKey(event)
         val shortcut = physicalDirect ||
             event.isCtrlPressed || event.isMetaPressed || event.isAltPressed ||
             keyCode in SHORTCUT_MODIFIERS ||
@@ -932,7 +948,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     private fun passKey(e: KeyEvent): Boolean {
         if (e.keyCode in ALWAYS_LOCAL_KEYS) return false
         if (e.keyCode == KeyEvent.KEYCODE_BACK && !host.keyboard.shouldInterceptPhysical(e)) return false
-        return e.device?.isVirtual == false || keyboardWanted
+        return isPhysicalKey(e) || keyboardWanted
     }
 
     companion object {

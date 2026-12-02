@@ -170,6 +170,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     if let Err(e) = super::apply_autostart(crate::config::settings().autostart) {
         warn!("can't apply the autostart setting: {e:#}");
     }
+    // 后台自愈 Windows 防火墙 P2P 入站 UDP 放行规则（防止系统更新/手动重置防火墙后直连失效）
+    std::thread::spawn(super::ensure_p2p_firewall_rule);
 
     let g = GLOBALS.get().expect("set above");
     supervise(&g.stop, &g.session);

@@ -110,17 +110,31 @@ class VideoDecoder(
     }
 
     fun setSurface(s: Surface?) {
-        handler.post {
-            if (surface === s) return@post
-            surface = s
-            pending.forEach { it.ack() }
-            pending.clear()
-            releaseCodec()
-            needKey = true
-            if (s != null) {
-                applySurfaceFrameRate(s, targetFps)
-                askKeyframe(force = true)
+        if (s == null && Thread.currentThread() !== thread) {
+            // SurfaceView.surfaceDestroyed 返回后系统立即销毁底层 Surface：必须同步释放解码器，杜绝向已销毁 Surface 渲染崩溃
+            val done = java.util.concurrent.CountDownLatch(1)
+            val posted = handler.post {
+                applySurface(null)
+                done.countDown()
             }
+            if (posted) {
+                runCatching { done.await(500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            }
+            return
+        }
+        handler.post { applySurface(s) }
+    }
+
+    private fun applySurface(s: Surface?) {
+        if (surface === s) return
+        surface = s
+        pending.forEach { it.ack() }
+        pending.clear()
+        releaseCodec()
+        needKey = true
+        if (s != null) {
+            applySurfaceFrameRate(s, targetFps)
+            askKeyframe(force = true)
         }
     }
 

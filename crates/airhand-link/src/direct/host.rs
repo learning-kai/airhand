@@ -330,7 +330,7 @@ pub(super) async fn punch_and_accept(
 ) -> Option<(Connection, RecvStream, Option<Endpoint>)> {
     let (mut arrived, _expecting) = hub.expect(controller_cert);
     let host_cert = hub.cert.fingerprint;
-    let peer_pub = birthday::target_public_v4(addrs, birthday_cfg.allow_non_public);
+    let peer_pubs = birthday::target_public_v4s(addrs, birthday_cfg.allow_non_public);
     let birthday_delay = if hard_symmetric {
         BIRTHDAY_DELAY_HARD_NAT
     } else {
@@ -338,9 +338,11 @@ pub(super) async fn punch_and_accept(
     };
 
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        // 立刻发首轮认证 Disco Ping（0ms），抢先撕开被控端 NAT3/防火墙洞口
+        // 立刻发首轮双格式认证 Disco Ping（原生高熵 + RFC 5389 STUN 伪装），抢先撕开被控端 NAT3/防火墙洞口
         for &a in addrs {
             hub.punch.send_disco_ping(a, &host_cert, round, true, false);
+            hub.punch
+                .send_disco_ping_stun(a, &host_cert, round, true, false);
         }
 
         let mut punch_targets: Vec<SocketAddr> = addrs.to_vec();
@@ -405,16 +407,21 @@ pub(super) async fn punch_and_accept(
                     if supports_mask {
                         hub.punch.enable_mask_for(peer);
                     }
-                    // 对新发现的 prflx 立即补发一帧 Disco Ping 巩固双向洞口
+                    // 对新发现的 prflx 立即补发双格式 Disco Ping 巩固双向洞口
                     if is_prflx {
                         hub.punch.send_disco_ping(peer, &host_cert, round, true, false);
+                        hub.punch.send_disco_ping_stun(peer, &host_cert, round, true, false);
                     }
                 }
 
                 _ = &mut punch_sleep, if punch_count < PUNCHES => {
                     punch_count += 1;
                     for &a in &punch_targets {
-                        hub.punch.send_disco_ping(a, &host_cert, round, true, false);
+                        if punch_count.is_multiple_of(2) {
+                            hub.punch.send_disco_ping_stun(a, &host_cert, round, true, false);
+                        } else {
+                            hub.punch.send_disco_ping(a, &host_cert, round, true, false);
+                        }
                     }
                     punch_sleep
                         .as_mut()
@@ -423,19 +430,20 @@ pub(super) async fn punch_and_accept(
 
                 _ = &mut birthday_sleep, if !birthday_started => {
                     birthday_started = true;
-                    if !disco_seen && let Some(target_v4) = peer_pub {
+                    if !disco_seen && !peer_pubs.is_empty() {
                         info!(
                             round,
-                            target = %target_v4,
+                            targets = ?peer_pubs,
                             hard_symmetric,
                             "Stage 1 Disco quiet, starting Stage 2 Birthday Paradox NAT4 punch on host"
                         );
                         let p = hub.punch.clone();
                         let c = hub.cert.clone_cert();
+                        let targets = peer_pubs.clone();
                         birthday_task.spawn(async move {
                             birthday::run_host(
                                 p,
-                                target_v4,
+                                targets,
                                 &c,
                                 controller_cert,
                                 round,

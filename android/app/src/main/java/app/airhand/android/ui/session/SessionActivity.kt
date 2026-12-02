@@ -91,6 +91,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         swapCtrlCommand = { session?.let { it.os == OsKind.MAC && it.swapCtrlCommand.value } == true },
         capturePhysicalEsc = { app.settings.value.capturePhysicalEsc },
         keyRemaps = { app.settings.value.keyRemaps },
+        sendKey = { code, down -> session?.key(code, down) },
     ) { events -> session?.input(events, true) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -250,6 +251,10 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     override fun onInput(events: List<Any>, now: Boolean) {
         session?.input(events, now)
+    }
+
+    override fun onKey(code: String, down: Boolean) {
+        session?.key(code, down)
     }
 
     override fun onToggleKeyboard() {

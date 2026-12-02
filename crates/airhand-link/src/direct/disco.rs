@@ -18,10 +18,18 @@ use sha2::{Digest, Sha256};
 const WIRE_HEADER: usize = 10;
 /// 明文核心长度：1B kind + 1B flags + 16B session_mac + 8B tx_id
 const CORE_LEN: usize = 26;
-/// 最小合法 Disco 线上包长（Ping 无地址后缀 = 36 字节）
+/// 最小合法原生 Disco 线上包长（Ping 无地址后缀 = 36 字节）
 pub const MIN_WIRE_LEN: usize = WIRE_HEADER + CORE_LEN;
-/// 最大合法 Disco 线上包长（IPv6 Pong = 10 + 26 + 1 + 16 + 2 = 55 字节）
+/// 最大合法原生 Disco 线上包长（IPv6 Pong = 10 + 26 + 1 + 16 + 2 = 55 字节）
 pub const MAX_WIRE_LEN: usize = WIRE_HEADER + CORE_LEN + 19;
+
+/// RFC 5389 STUN 伪装封装参数（与 WebRTC ICE 连通性检查线上格式完全一致）
+const STUN_HEADER_LEN: usize = 20;
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+/// Comprehension-optional 自定义属性（RFC 5389 §15：0x8000–0xFFFF）承载认证 Disco 载荷
+const STUN_ATTR_DISCO: u16 = 0x8050;
+pub const MIN_STUN_WIRE_LEN: usize = STUN_HEADER_LEN + 4 + MIN_WIRE_LEN;
+pub const MAX_STUN_WIRE_LEN: usize = STUN_HEADER_LEN + 4 + ((MAX_WIRE_LEN + 3) & !3);
 
 const WIRE_TAG_KEY: u64 = 0x7d3e_941b_2c6a_f085;
 const WIRE_STREAM_KEY: u64 = 0xc491_3b7e_8052_d6a3;
@@ -44,9 +52,17 @@ pub(crate) enum DiscoKind {
     Pong,
 }
 
+/// 线上承载格式：原生高熵帧（`0x20..=0x3f`）或 RFC 5389 STUN 伪装帧（与 WebRTC ICE 同构）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireFormat {
+    Native,
+    Stun,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecodedDisco {
     pub kind: DiscoKind,
+    pub wire_format: WireFormat,
     pub from_host: bool,
     pub supports_mask: bool,
     pub from_aux: bool,
@@ -134,7 +150,7 @@ fn compute_mac(
     out
 }
 
-/// 构造一帧抗 DPI 掩码后的 Disco Ping（36 字节）
+/// 构造一帧抗 DPI 掩码后的原生 Disco Ping（36 字节）
 pub(crate) fn encode_ping(
     host_cert: &[u8; 32],
     round: u32,
@@ -154,7 +170,19 @@ pub(crate) fn encode_ping(
     )
 }
 
-/// 构造一帧抗 DPI 掩码后的 Disco Pong（43 字节 IPv4 / 55 字节 IPv6）
+/// 构造一帧 RFC 5389 STUN Binding Request 封装的 Disco Ping（60 字节，与 WebRTC ICE 连通性检查同构）
+pub(crate) fn encode_stun_ping(
+    host_cert: &[u8; 32],
+    round: u32,
+    from_host: bool,
+    from_aux: bool,
+    tx_id: [u8; 8],
+) -> Vec<u8> {
+    let inner = encode_ping(host_cert, round, from_host, from_aux, tx_id);
+    wrap_stun(0x0001, &tx_id, &inner)
+}
+
+/// 构造一帧抗 DPI 掩码后的原生 Disco Pong（43 字节 IPv4 / 55 字节 IPv6）
 pub(crate) fn encode_pong(
     host_cert: &[u8; 32],
     round: u32,
@@ -173,6 +201,57 @@ pub(crate) fn encode_pong(
         tx_id,
         observed,
     )
+}
+
+/// 构造一帧 RFC 5389 STUN Binding Response 封装的 Disco Pong
+pub(crate) fn encode_stun_pong(
+    host_cert: &[u8; 32],
+    round: u32,
+    from_host: bool,
+    from_aux: bool,
+    tx_id: [u8; 8],
+    observed: Option<SocketAddr>,
+) -> Vec<u8> {
+    let inner = encode_pong(host_cert, round, from_host, from_aux, tx_id, observed);
+    wrap_stun(0x0101, &tx_id, &inner)
+}
+
+/// 按指定线上格式构造 Disco Pong（回包始终匹配收到 Ping 的穿透格式）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_pong_with_format(
+    format: WireFormat,
+    host_cert: &[u8; 32],
+    round: u32,
+    from_host: bool,
+    from_aux: bool,
+    tx_id: [u8; 8],
+    observed: Option<SocketAddr>,
+) -> Vec<u8> {
+    match format {
+        WireFormat::Native => encode_pong(host_cert, round, from_host, from_aux, tx_id, observed),
+        WireFormat::Stun => {
+            encode_stun_pong(host_cert, round, from_host, from_aux, tx_id, observed)
+        }
+    }
+}
+
+fn wrap_stun(msg_type: u16, tx_id: &[u8; 8], inner: &[u8]) -> Vec<u8> {
+    let padded_len = (inner.len() + 3) & !3;
+    let msg_len = (4 + padded_len) as u16;
+    let mut stun_tx = [0u8; 12];
+    stun_tx[..8].copy_from_slice(tx_id);
+    rand::rng().fill_bytes(&mut stun_tx[8..]);
+
+    let mut out = Vec::with_capacity(STUN_HEADER_LEN + msg_len as usize);
+    out.extend_from_slice(&msg_type.to_be_bytes());
+    out.extend_from_slice(&msg_len.to_be_bytes());
+    out.extend_from_slice(&STUN_MAGIC_COOKIE);
+    out.extend_from_slice(&stun_tx);
+    out.extend_from_slice(&STUN_ATTR_DISCO.to_be_bytes());
+    out.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+    out.extend_from_slice(inner);
+    out.resize(STUN_HEADER_LEN + msg_len as usize, 0);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -229,15 +308,63 @@ fn encode_frame(
     out
 }
 
-/// 极速判断一个 UDP 载荷是否可能是 Disco 帧（1 条位运算指令，对所有 QUIC 1-RTT / Long Header / STUN 包 0 开销返回 false）
+/// 极速判断一个 UDP 载荷是否可能是 Disco 帧（原生 `0x20..=0x3f` 或 STUN 伪装 `0x00/0x01 0x01`）；
+/// 对所有 QUIC 1-RTT (`0x40..0x7f`) / Long Header (`0x80..0xff`) 包 0 开销返回 false。
 #[inline]
 pub(crate) fn looks_like_disco(pkt: &[u8]) -> bool {
-    (MIN_WIRE_LEN..=MAX_WIRE_LEN).contains(&pkt.len()) && (pkt[0] & 0xe0) == 0x20
+    if pkt.is_empty() {
+        return false;
+    }
+    let b0 = pkt[0];
+    if (b0 & 0xe0) == 0x20 {
+        return (MIN_WIRE_LEN..=MAX_WIRE_LEN).contains(&pkt.len());
+    }
+    if (b0 == 0x00 || b0 == 0x01) && (MIN_STUN_WIRE_LEN..=MAX_STUN_WIRE_LEN).contains(&pkt.len()) {
+        return pkt[1] == 0x01 && pkt[4..8] == STUN_MAGIC_COOKIE;
+    }
+    false
 }
 
-/// 校验外层快筛标签并解开 Disco 载荷；非 Disco 包在纳秒级返回 `None`
+/// 校验外层快筛标签并解开 Disco 载荷（同时支持原生格式与 RFC 5389 STUN 伪装格式）；非 Disco 包在纳秒级返回 `None`
 pub(crate) fn try_decode(pkt: &[u8]) -> Option<DecodedDisco> {
     if !looks_like_disco(pkt) {
+        return None;
+    }
+    if (pkt[0] & 0xe0) == 0x20 {
+        return decode_native(pkt, WireFormat::Native);
+    }
+    decode_stun(pkt)
+}
+
+fn decode_stun(pkt: &[u8]) -> Option<DecodedDisco> {
+    if pkt.len() < MIN_STUN_WIRE_LEN || pkt[1] != 0x01 || pkt[4..8] != STUN_MAGIC_COOKIE {
+        return None;
+    }
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let end = STUN_HEADER_LEN.checked_add(msg_len)?;
+    if end > pkt.len() {
+        return None;
+    }
+    let mut offset = STUN_HEADER_LEN;
+    while offset + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]) as usize;
+        let val_start = offset + 4;
+        let val_end = val_start.checked_add(attr_len)?;
+        if val_end > end {
+            return None;
+        }
+        if attr_type == STUN_ATTR_DISCO {
+            return decode_native(&pkt[val_start..val_end], WireFormat::Stun);
+        }
+        let padded = (attr_len + 3) & !3;
+        offset = val_start.checked_add(padded)?;
+    }
+    None
+}
+
+fn decode_native(pkt: &[u8], wire_format: WireFormat) -> Option<DecodedDisco> {
+    if !(MIN_WIRE_LEN..=MAX_WIRE_LEN).contains(&pkt.len()) || (pkt[0] & 0xe0) != 0x20 {
         return None;
     }
     let nonce = [pkt[0], pkt[1], pkt[2], pkt[3]];
@@ -283,6 +410,7 @@ pub(crate) fn try_decode(pkt: &[u8]) -> Option<DecodedDisco> {
 
     Some(DecodedDisco {
         kind,
+        wire_format,
         from_host: (flags & FLAG_FROM_HOST) != 0,
         supports_mask: (flags & FLAG_SUPPORTS_MASK) != 0,
         from_aux: (flags & FLAG_AUX_SOCKET) != 0,
@@ -339,6 +467,7 @@ mod tests {
 
         let decoded = try_decode(&ping).expect("valid ping");
         assert_eq!(decoded.kind, DiscoKind::Ping);
+        assert_eq!(decoded.wire_format, WireFormat::Native);
         assert!(!decoded.from_host);
         assert!(decoded.supports_mask);
         assert!(!decoded.from_aux);
@@ -355,6 +484,7 @@ mod tests {
         assert_eq!(pong4[0] & 0xe0, 0x20);
         let d4 = try_decode(&pong4).expect("valid v4 pong");
         assert_eq!(d4.kind, DiscoKind::Pong);
+        assert_eq!(d4.wire_format, WireFormat::Native);
         assert!(d4.from_host);
         assert!(d4.from_aux);
         assert_eq!(d4.observed, Some(obs_v4));
@@ -368,12 +498,46 @@ mod tests {
     }
 
     #[test]
+    fn stun_framed_disco_roundtrip_looks_like_rfc5389_stun() {
+        let cert = [0x7au8; 32];
+        let tx = [9, 8, 7, 6, 5, 4, 3, 2];
+
+        let sping = encode_stun_ping(&cert, 2, false, false, tx);
+        assert_eq!(&sping[0..2], &[0x00, 0x01]);
+        assert_eq!(&sping[4..8], &STUN_MAGIC_COOKIE);
+        assert_eq!(sping.len() % 4, 0);
+        assert!(crate::direct::stun::parse_binding_response(&sping).is_none());
+
+        let d = try_decode(&sping).expect("valid stun ping");
+        assert_eq!(d.kind, DiscoKind::Ping);
+        assert_eq!(d.wire_format, WireFormat::Stun);
+        assert!(d.verify(&cert, 2, true));
+
+        let obs: SocketAddr = "203.0.113.5:51234".parse().unwrap();
+        let spong = encode_stun_pong(&cert, 2, true, true, tx, Some(obs));
+        assert_eq!(&spong[0..2], &[0x01, 0x01]);
+        assert_eq!(&spong[4..8], &STUN_MAGIC_COOKIE);
+        assert_eq!(spong.len() % 4, 0);
+        // 公网 STUN 响应解析器不会把我们的 Disco Pong 当成普通 XOR-MAPPED 响应误消费
+        assert!(crate::direct::stun::parse_binding_response(&spong).is_none());
+
+        let dp = try_decode(&spong).expect("valid stun pong");
+        assert_eq!(dp.kind, DiscoKind::Pong);
+        assert_eq!(dp.wire_format, WireFormat::Stun);
+        assert!(dp.from_host);
+        assert!(dp.from_aux);
+        assert_eq!(dp.observed, Some(obs));
+        assert!(dp.verify(&cert, 2, false));
+    }
+
+    #[test]
     fn never_collides_with_quic_or_stun() {
         let quic_short = [0x45u8; 40];
         let quic_long = [0xc3u8; 40];
-        let stun = [0x01u8; 36];
+        let mut plain_stun = vec![0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xa4, 0x42];
+        plain_stun.extend_from_slice(&[0x11u8; 56]);
         assert!(try_decode(&quic_short).is_none());
         assert!(try_decode(&quic_long).is_none());
-        assert!(try_decode(&stun).is_none());
+        assert!(try_decode(&plain_stun).is_none());
     }
 }
