@@ -180,12 +180,14 @@ class RemoteSession(
     private val wake = Object()
     private var woken = false
 
+    val hdrActive = kotlinx.coroutines.flow.MutableStateFlow(false)
     private val sync = AvSync()
     private val decoder = VideoDecoder(
         sync,
         requestKeyframe = { command { Commands.keyframe(it) } },
         onTooLarge = { c, w, h -> onTooLarge(c, w, h) },
         onStats = { decoderStats.value = it },
+        onHdrChanged = { hdrActive.value = it },
     )
 
     /** 收到过本机解码器放不下的画面：按画面尺寸算出的短边上限（只对那种格式有效；对方换了屏幕 / 转了屏就作废） */
@@ -218,6 +220,34 @@ class RemoteSession(
                 val h = handle
                 val s = sid
                 if (h != 0L && s >= 0 && !closed) Native.ctlKey(h, s, code, down)
+            }
+        },
+        deliverMove = { x, y ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlMouseMove(h, s, x, y)
+            }
+        },
+        deliverDelta = { dx, dy ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlMouseDelta(h, s, dx, dy)
+            }
+        },
+        deliverButton = { button, down ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlMouseButton(h, s, button, down)
+            }
+        },
+        deliverWheel = { dx, dy ->
+            if (!viewOnly) {
+                val h = handle
+                val s = sid
+                if (h != 0L && s >= 0 && !closed) Native.ctlWheel(h, s, dx, dy)
             }
         },
     )
@@ -445,6 +475,7 @@ class RemoteSession(
                         offset = Media.payload(b),
                         length = b.size - Media.payload(b),
                         ack = { Native.ctlAck(h, sid, v.seq) },
+                        colorHdr = v.colorHdr,
                     ),
                 )
             }
@@ -672,6 +703,22 @@ class RemoteSession(
     /** 单个物理按键零分配直通发送（无 JSON 构造、无线程切换） */
     fun key(code: String, down: Boolean) {
         if (!viewOnly && _phase.value == Phase.Live) sender.sendKey(code, down)
+    }
+
+    fun mouseMove(x: Float, y: Float) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendMove(x, y)
+    }
+
+    fun mouseDelta(dx: Int, dy: Int) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendDelta(dx, dy)
+    }
+
+    fun mouseButton(button: String, down: Boolean) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendButton(button, down)
+    }
+
+    fun wheel(dx: Int, dy: Int) {
+        if (!viewOnly && _phase.value == Phase.Live) sender.sendWheel(dx, dy)
     }
 
     fun setQuality(q: Quality) {

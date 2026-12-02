@@ -28,6 +28,10 @@ object Native {
     @JvmStatic external fun ctlPollSession(handle: Long, sid: Int, timeoutMs: Int): ByteArray?
     @JvmStatic external fun ctlAck(handle: Long, sid: Int, seq: Int)
     @JvmStatic external fun ctlKey(handle: Long, sid: Int, code: String, down: Boolean)
+    @JvmStatic external fun ctlMouseMove(handle: Long, sid: Int, x: Float, y: Float)
+    @JvmStatic external fun ctlMouseDelta(handle: Long, sid: Int, dx: Int, dy: Int)
+    @JvmStatic external fun ctlMouseButton(handle: Long, sid: Int, button: Int, down: Boolean)
+    @JvmStatic external fun ctlWheel(handle: Long, sid: Int, dx: Int, dy: Int)
 
     // ── 被控端 ──
     @JvmStatic external fun hostStart(configJson: String): Long

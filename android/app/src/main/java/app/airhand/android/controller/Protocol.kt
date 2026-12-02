@@ -30,7 +30,28 @@ object Media {
     const val CURSOR = 2
     const val AUDIO = 3
 
-    data class Video(val seq: Int, val key: Boolean, val codec: Codec, val width: Int, val height: Int, val captureUs: Long)
+    const val EXT_COLOR_HDR = 2
+
+    data class ColorHdr(
+        val bitDepth: Int,
+        val primaries: Int,
+        val transfer: Int,
+        val matrixAndRange: Int,
+        val maxCll: Int,
+        val maxFall: Int,
+        val maxMasteringNits: Int,
+        val sdrWhiteNits: Int,
+    )
+
+    data class Video(
+        val seq: Int,
+        val key: Boolean,
+        val codec: Codec,
+        val width: Int,
+        val height: Int,
+        val captureUs: Long,
+        val colorHdr: ColorHdr? = null,
+    )
     data class Audio(val seq: Int, val start: Boolean, val captureUs: Long)
     data class Shape(val width: Int, val height: Int, val hotX: Int, val hotY: Int)
 
@@ -68,6 +89,28 @@ object Media {
     /** 画面包的头；编码格式不认识时为 null（和 Rust、桌面控制台一样丢掉这一帧，不猜成 H.264） */
     fun video(b: ByteArray): Video? {
         val bb = le(b)
+        val hdrLen = headerLen(b)
+        var colorHdr: ColorHdr? = null
+        var off = HEADER
+        while (off + 2 <= hdrLen) {
+            val t = b[off].toInt() and 0xff
+            val len = b[off + 1].toInt() and 0xff
+            val valOff = off + 2
+            if (valOff + len > hdrLen) break
+            if (t == EXT_COLOR_HDR && len >= 12) {
+                colorHdr = ColorHdr(
+                    bitDepth = b[valOff].toInt() and 0xff,
+                    primaries = b[valOff + 1].toInt() and 0xff,
+                    transfer = b[valOff + 2].toInt() and 0xff,
+                    matrixAndRange = b[valOff + 3].toInt() and 0xff,
+                    maxCll = bb.u16(valOff + 4),
+                    maxFall = bb.u16(valOff + 6),
+                    maxMasteringNits = bb.u16(valOff + 8),
+                    sdrWhiteNits = bb.u16(valOff + 10),
+                )
+            }
+            off = valOff + len
+        }
         return Video(
             seq = bb.getInt(4),
             key = b[1].toInt() and 1 != 0,
@@ -75,6 +118,7 @@ object Media {
             width = bb.u16(8),
             height = bb.u16(10),
             captureUs = bb.getLong(16),
+            colorHdr = colorHdr,
         )
     }
 

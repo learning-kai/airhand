@@ -145,6 +145,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                 }
             }
         }
+        // 收到 10-bit HDR10 画面时切到 HDR 广色域模式
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            lifecycleScope.launch {
+                s.hdrActive.collect { hdr ->
+                    window.colorMode = if (hdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+                }
+            }
+        }
         // 对方复制了文本：已经写进本机剪贴板，提示一下
         lifecycleScope.launch {
             s.clipboardIn.collect { Toast.makeText(this@SessionActivity, R.string.clipboard_received, Toast.LENGTH_SHORT).show() }
@@ -255,6 +263,22 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     override fun onKey(code: String, down: Boolean) {
         session?.key(code, down)
+    }
+
+    override fun onMove(x: Float, y: Float) {
+        session?.mouseMove(x, y)
+    }
+
+    override fun onDelta(dx: Int, dy: Int) {
+        session?.mouseDelta(dx, dy)
+    }
+
+    override fun onButton(button: String, down: Boolean) {
+        session?.mouseButton(button, down)
+    }
+
+    override fun onWheel(dx: Int, dy: Int) {
+        session?.wheel(dx, dy)
     }
 
     override fun onToggleKeyboard() {

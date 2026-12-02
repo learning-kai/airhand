@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use crate::audio::Unbundler;
+use crate::fec::FecReceiver;
 use crate::lanes::Via;
 use crate::merge::{Merge, Video, VideoStats};
 use crate::paths::DatagramSender;
@@ -55,6 +56,9 @@ pub struct HostReceiver {
     bulk: Merge,
     /// 画面的每一路
     video: VideoLanes,
+    /// 视频 RS-FEC 分片数据报与重组器
+    video_fec: (mpsc::Receiver<(Via, Bytes)>, Opener),
+    fec: FecReceiver,
     /// 声音数据报（整个数据报，还是密文）和它的解密端
     audio: (mpsc::Receiver<Bytes>, Opener),
     /// 控制数据报：从哪条路来、整个数据报，和它的解密端
@@ -62,6 +66,7 @@ pub struct HostReceiver {
     /// 弹回探测
     echo: DatagramSender,
     bulk_open: bool,
+    video_fec_open: bool,
     audio_open: bool,
     datagrams_open: bool,
     unbundler: Unbundler,
@@ -77,6 +82,7 @@ impl HostReceiver {
         control: Merge,
         bulk: Merge,
         video: Vec<Merge>,
+        video_fec: (mpsc::Receiver<(Via, Bytes)>, Opener),
         audio: (mpsc::Receiver<Bytes>, Opener),
         datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
         echo: DatagramSender,
@@ -85,10 +91,13 @@ impl HostReceiver {
             control,
             bulk,
             video: VideoLanes::start(video),
+            video_fec,
+            fec: FecReceiver::default(),
             audio,
             datagrams,
             echo,
             bulk_open: true,
+            video_fec_open: true,
             audio_open: true,
             datagrams_open: true,
             unbundler: Unbundler::default(),
@@ -136,6 +145,25 @@ impl HostReceiver {
                 d = self.audio.0.recv(), if self.audio_open => match d {
                     Some(d) => self.open_audio(&d),
                     None => self.audio_open = false,
+                },
+                d = self.video_fec.0.recv(), if self.video_fec_open => match d {
+                    Some((via, d)) => {
+                        if let Some(sealed) = d.get(datagram::HEADER..) {
+                            let mut buf = sealed.to_vec();
+                            if self.video_fec.1.open(&mut buf).is_ok()
+                                && let Some((stream, _seq, arrived, packet)) =
+                                    self.fec.push(&buf, crate::clock::now_us())
+                            {
+                                return Ok(FromHost::Video {
+                                    stream,
+                                    packet,
+                                    arrived,
+                                    direct: via == Via::Direct,
+                                });
+                            }
+                        }
+                    }
+                    None => self.video_fec_open = false,
                 },
                 v = self.video.rx.recv(), if self.video.open > 0 => match v {
                     Some((stream, f)) => match f? {

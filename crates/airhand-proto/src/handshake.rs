@@ -226,6 +226,9 @@ pub struct ControllerIntro {
     /// 重连时带上，被控端就不会在重连的间隙里把本机屏幕露出来。false 时不写进线上的数组
     #[cbor(n(6), skip_if = "crate::session::is_false")]
     pub privacy: bool,
+    /// 控制端支持的高级传输/媒体能力位（[`crate::session::CAP_INPUT_DATAGRAM`] 等）
+    #[cbor(n(7), default, skip_if = "crate::session::is_zero_u32")]
+    pub caps: u32,
 }
 
 /// 被控端的决定（加密，见 [`HandshakeReply::verdict`]）。

@@ -82,13 +82,18 @@ object Input {
 }
 
 /**
- * 把输入事件合并后发出去：连续的绝对移动只保留最后一个、相对移动加起来，最多每 4 ms 发一批（适配 120/144Hz 高刷屏）。
- * 发送在单独的高优先级线程上，触摸与外接键鼠处理不会被 JNI 调用拖慢；
- * 按键/点击等 `now=true` 事件插队至消息队头优先刷出，单个按键事件直通零 JSON 的 JNI 快路径。
+ * 零分配直通输入发送器（~5µs 直入 Rust 非阻塞信箱 + `datagram::INPUT`）：
+ * 1. `sendKey` / `sendMove` / `sendDelta` / `sendButton` / `sendWheel` 在待发队列空闲时
+ *    直接于调用线程走零 JSON/零堆分配 JNI 快路径（120/144Hz 触控采样直发，无 4ms 批处理延迟）；
+ * 2. 队列忙或复合事件（如组合键/文本）时自动退回高优先级 `airhand-input` 线程保序立即刷出。
  */
 class InputSender(
     private val deliver: (JSONArray) -> Unit,
     private val deliverKey: ((code: String, down: Boolean) -> Unit)? = null,
+    private val deliverMove: ((x: Float, y: Float) -> Unit)? = null,
+    private val deliverDelta: ((dx: Int, dy: Int) -> Unit)? = null,
+    private val deliverButton: ((button: String, down: Boolean) -> Unit)? = null,
+    private val deliverWheel: ((dx: Int, dy: Int) -> Unit)? = null,
 ) {
     private val thread = HandlerThread("airhand-input", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -98,47 +103,67 @@ class InputSender(
     private var flushing = false
     private val flushTask = Runnable { flush() }
 
-    /**
-     * 单个物理按键零分配直通快路径：待发队列空闲时在调用线程直接写入 Rust 非阻塞信箱（~5µs），
-     * 彻底省去 JSONObject/List 构造与 HandlerThread 跨线程切换延迟；队列忙时自动退回队列保序发送，绝不阻塞 UI 线程。
-     */
-    fun sendKey(code: String, down: Boolean) {
-        val fastKey = deliverKey
-        if (fastKey != null) {
-            val direct = synchronized(lock) {
-                if (pending.isEmpty() && !flushing) {
-                    flushing = true
-                    true
-                } else {
-                    false
-                }
-            }
-            if (direct) {
-                try {
-                    fastKey(code, down)
-                } finally {
-                    synchronized(lock) {
-                        flushing = false
-                        lock.notifyAll()
-                    }
-                }
-                return
+    private inline fun tryDirect(block: () -> Unit): Boolean {
+        val direct = synchronized(lock) {
+            if (pending.isEmpty() && !flushing) {
+                flushing = true
+                true
+            } else {
+                false
             }
         }
+        if (!direct) return false
+        try {
+            block()
+        } finally {
+            synchronized(lock) {
+                flushing = false
+                lock.notifyAll()
+            }
+        }
+        return true
+    }
+
+    fun sendKey(code: String, down: Boolean) {
+        val fn = deliverKey
+        if (fn != null && tryDirect { fn(code, down) }) return
         send(listOf(Input.key(code, down)), now = true)
+    }
+
+    fun sendMove(x: Float, y: Float) {
+        val fn = deliverMove
+        if (fn != null && tryDirect { fn(x, y) }) return
+        send(listOf(Input.move(x, y)), now = true)
+    }
+
+    fun sendDelta(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val fn = deliverDelta
+        if (fn != null && tryDirect { fn(dx, dy) }) return
+        send(listOf(Input.delta(dx, dy)), now = true)
+    }
+
+    fun sendButton(button: String, down: Boolean) {
+        val fn = deliverButton
+        if (fn != null && tryDirect { fn(button, down) }) return
+        send(listOf(Input.button(button, down)), now = true)
+    }
+
+    fun sendWheel(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val fn = deliverWheel
+        if (fn != null && tryDirect { fn(dx, dy) }) return
+        send(listOf(Input.wheel(dx, dy)), now = true)
     }
 
     fun send(events: List<Any>, now: Boolean = true) {
         if (events.isEmpty()) return
         synchronized(lock) {
             for (e in events) Input.append(pending, e)
-            if (now) {
+            if (now || !scheduled) {
                 handler.removeCallbacks(flushTask)
                 handler.postAtFrontOfQueue(flushTask)
                 scheduled = true
-            } else if (!scheduled) {
-                scheduled = true
-                handler.postDelayed(flushTask, 4)
             }
         }
     }

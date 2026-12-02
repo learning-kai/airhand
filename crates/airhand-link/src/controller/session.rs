@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::receiver::{FromHost, HostReceiver};
@@ -15,10 +15,12 @@ use crate::merge::Video;
 use crate::paths::{DatagramSender, Paths};
 use crate::secure::Sealer;
 use crate::transport::write_lane;
+use airhand_proto::datagram::{FastInput, encode_fast_inputs, key_code_to_id};
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
-    ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, HostMsg,
-    MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction, VideoReport,
+    ByeReason, CAP_INPUT_DATAGRAM, Codec, ControllerDatagram, ControllerMsg, DirectOffer,
+    DisplayInfo, HostMsg, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
+    VideoReport,
 };
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
@@ -34,6 +36,172 @@ use crate::clock::now_us;
 use crate::files::{Files, LocalFs, RemoteOffer};
 use crate::tasks::OwnedTask;
 use airhand_proto::files::{FileEntry, FileError};
+
+/// 高频无阻塞输入数据报发送器（`datagram::INPUT`，先于所有视频流插队发出）。
+/// 鼠标位移/滚轮附带最近 3 帧 RED 冗余，按键/鼠标键附带最近 4 个离散事件 RED 冗余。
+pub(super) struct InputFastSender {
+    session_id: u64,
+    paths: Paths,
+    host_caps: Arc<AtomicU32>,
+    epoch: Instant,
+    state: std::sync::Mutex<InputFastState>,
+}
+
+struct InputFastState {
+    sealer: Sealer,
+    move_seq: u32,
+    delta_seq: u32,
+    wheel_seq: u32,
+    event_seq: u32,
+    recent_deltas: VecDeque<FastInput>,
+    recent_wheels: VecDeque<FastInput>,
+    recent_discrete: VecDeque<FastInput>,
+}
+
+impl InputFastSender {
+    pub fn new(session_id: u64, paths: Paths, sealer: Sealer, host_caps: Arc<AtomicU32>) -> Self {
+        Self {
+            session_id,
+            paths,
+            host_caps,
+            epoch: Instant::now(),
+            state: std::sync::Mutex::new(InputFastState {
+                sealer,
+                move_seq: 0,
+                delta_seq: 0,
+                wheel_seq: 0,
+                event_seq: 0,
+                recent_deltas: VecDeque::with_capacity(4),
+                recent_wheels: VecDeque::with_capacity(4),
+                recent_discrete: VecDeque::with_capacity(5),
+            }),
+        }
+    }
+
+    #[inline]
+    fn enabled(&self) -> bool {
+        (self.host_caps.load(Ordering::Relaxed) & CAP_INPUT_DATAGRAM) != 0
+    }
+
+    fn send_batch(&self, st: &mut InputFastState, batch: &[FastInput]) -> bool {
+        let mut plain = Vec::with_capacity(64);
+        let t_ms = self.epoch.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        encode_fast_inputs(t_ms, batch, &mut plain);
+        let Ok(sealed) = st.sealer.seal_datagram(self.session_id, datagram::INPUT, &plain) else {
+            return false;
+        };
+        self.paths.send_datagram_both(Bytes::from(sealed));
+        true
+    }
+
+    pub fn try_move(&self, stream: u8, x: f32, y: f32) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let x_q16 = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let y_q16 = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let mut st = self.state.lock().unwrap();
+        st.move_seq = st.move_seq.wrapping_add(1);
+        let ev = FastInput::MouseMove {
+            stream,
+            seq: st.move_seq,
+            x_q16,
+            y_q16,
+        };
+        self.send_batch(&mut st, &[ev])
+    }
+
+    pub fn try_delta(&self, dx: i32, dy: i32) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let Ok(dx) = i16::try_from(dx) else {
+            return false;
+        };
+        let Ok(dy) = i16::try_from(dy) else {
+            return false;
+        };
+        let mut st = self.state.lock().unwrap();
+        st.delta_seq = st.delta_seq.wrapping_add(1);
+        let ev = FastInput::MouseDelta {
+            seq: st.delta_seq,
+            dx,
+            dy,
+        };
+        if st.recent_deltas.len() == 3 {
+            st.recent_deltas.pop_front();
+        }
+        st.recent_deltas.push_back(ev);
+        let batch: Vec<FastInput> = st.recent_deltas.iter().copied().collect();
+        self.send_batch(&mut st, &batch)
+    }
+
+    pub fn try_wheel(&self, dx: i32, dy: i32) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let Ok(dx) = i16::try_from(dx) else {
+            return false;
+        };
+        let Ok(dy) = i16::try_from(dy) else {
+            return false;
+        };
+        let mut st = self.state.lock().unwrap();
+        st.wheel_seq = st.wheel_seq.wrapping_add(1);
+        let ev = FastInput::Wheel {
+            seq: st.wheel_seq,
+            dx,
+            dy,
+        };
+        if st.recent_wheels.len() == 3 {
+            st.recent_wheels.pop_front();
+        }
+        st.recent_wheels.push_back(ev);
+        let batch: Vec<FastInput> = st.recent_wheels.iter().copied().collect();
+        self.send_batch(&mut st, &batch)
+    }
+
+    pub fn try_button(&self, button: u8, down: bool) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.event_seq = st.event_seq.wrapping_add(1);
+        let ev = FastInput::MouseButton {
+            event_seq: st.event_seq,
+            button,
+            down,
+        };
+        if st.recent_discrete.len() == 4 {
+            st.recent_discrete.pop_front();
+        }
+        st.recent_discrete.push_back(ev);
+        let batch: Vec<FastInput> = st.recent_discrete.iter().copied().collect();
+        self.send_batch(&mut st, &batch)
+    }
+
+    pub fn try_key(&self, code: &str, down: bool) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let Some(code_id) = key_code_to_id(code) else {
+            return false;
+        };
+        let mut st = self.state.lock().unwrap();
+        st.event_seq = st.event_seq.wrapping_add(1);
+        let ev = FastInput::Key {
+            event_seq: st.event_seq,
+            down,
+            code_id,
+        };
+        if st.recent_discrete.len() == 4 {
+            st.recent_discrete.pop_front();
+        }
+        st.recent_discrete.push_back(ev);
+        let batch: Vec<FastInput> = st.recent_discrete.iter().copied().collect();
+        self.send_batch(&mut st, &batch)
+    }
+}
 
 /// 这么久没有收到被控端的任何消息（它每秒回 Pong），或者控制流这么久写不进去，才算失联。
 /// 网络卡一下不断开：卡住期间排着的输入由命令队列丢掉（见 [`super::queue`]）
@@ -501,6 +669,8 @@ pub(super) struct SessionIo {
     pub files: (Files, OwnedTask<()>),
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取）
     pub remote: Arc<std::sync::Mutex<Option<RemoteOffer>>>,
+    /// 被控端支持的能力位（收到 Hello 后更新）
+    pub host_caps: Arc<AtomicU32>,
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -543,6 +713,7 @@ pub(super) async fn run(
         mic: (session_id, mut mic_rx, mut mic_sealer),
         files: (files, _files_task),
         remote,
+        host_caps,
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -689,6 +860,7 @@ pub(super) async fn run(
             st.lock().unwrap().last_msg = Instant::now();
             match msg {
                 HostMsg::Hello(h) => {
+                    host_caps.store(h.caps, Ordering::Relaxed);
                     let max_streams = h.max_streams();
                     let shown = shown_or_current(h.shown, h.current_display);
                     // 对方版本新增的编码格式、系统操作这里用不了；新的平台当作一台普通的电脑

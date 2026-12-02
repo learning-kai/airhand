@@ -16,6 +16,8 @@
 
 #[cfg(windows)]
 mod mf;
+#[cfg(windows)]
+mod nvenc;
 mod software;
 #[cfg(target_os = "macos")]
 mod vt;
@@ -108,6 +110,10 @@ pub struct EncodedFrame {
     pub key: bool,
     /// 编码器报告的长期参考帧（只有 [`VideoEncoder::ltr_slots`] 不为 0 的编码器才有）
     pub ltr: Option<LtrReport>,
+    /// 本帧平均量化参数（用于零读回内容自适应码率）
+    pub avg_qp: Option<u32>,
+    /// 10-bit HDR10 色彩元数据（仅 HDR10 管线有效）
+    pub color_hdr: Option<airhand_proto::media::ColorHdr>,
 }
 
 /// 下一帧的长期参考帧控制（见 `airhand_link::refs`）。只对 [`VideoEncoder::ltr_slots`] 不为 0 的编码器有意义，
@@ -239,6 +245,10 @@ fn hardware_encoder(
     kbps: u32,
     gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
+    match nvenc::NvencEncoder::new(codec, w, h, fps, kbps, gpu) {
+        Ok(e) => return Ok(Box::new(e)),
+        Err(err) => info!(?codec, "native NVENC skipped, using Media Foundation: {err:#}"),
+    }
     Ok(Box::new(mf::MfEncoder::new(codec, w, h, fps, kbps, gpu)?))
 }
 

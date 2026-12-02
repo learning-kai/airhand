@@ -449,4 +449,29 @@ class GesturesTest {
         assertEquals(2.4f, Gestures.accel(100f), 0.001f)
         assertTrue(Gestures.accel(1f) > 1f)
     }
+
+    @Test
+    fun appleGainSCurve() {
+        assertEquals(0.38f, Gestures.appleGain(0f), 0.001f)
+        assertTrue(Gestures.appleGain(10f) < 0.6f)
+        assertTrue(Gestures.appleGain(80f) in 0.8f..1.4f)
+        assertEquals(3.6f, Gestures.appleGain(1000f), 0.001f)
+    }
+
+    @Test
+    fun threeFingerDragAndRelayWindow() {
+        g.mode = Gestures.Mode.TRACKPAD
+        g.threeFingerDrag = true
+        g.down(p(100f, 100f, id = 1), 0)
+        g.pointerDown(p(120f, 100f, id = 2), listOf(p(100f, 100f, id = 1), p(120f, 100f, id = 2)), 10)
+        g.pointerDown(p(140f, 100f, id = 3), listOf(p(100f, 100f, id = 1), p(120f, 100f, id = 2), p(140f, 100f, id = 3)), 20)
+        g.move(listOf(p(160f, 100f, id = 1), p(180f, 100f, id = 2), p(200f, 100f, id = 3)), 30)
+        assertEquals(listOf("left down"), buttons())
+        // 抬起一指，进入 300ms 接力窗口，左键仍按住
+        g.pointerUp(p(200f, 100f, id = 3), 2, 40)
+        assertEquals(listOf("left down"), buttons())
+        // 超过 300ms 自动松开
+        advance(350)
+        assertEquals(listOf("left down", "left up"), buttons())
+    }
 }

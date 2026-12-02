@@ -6,6 +6,7 @@ import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 
 /**
  * 把手指的动作变成远端的鼠标操作（纯逻辑，方便测试；[RemoteView] 把 MotionEvent 转成这里的调用）。
@@ -46,6 +47,8 @@ class Gestures(
     private val timers: Timers,
     private val slop: Float,
     private val density: Float = 1f,
+    private val xdpi: Float = 160f * density,
+    private val ydpi: Float = 160f * density,
 ) {
 
     interface Out {
@@ -60,6 +63,8 @@ class Gestures(
         fun delta(nx: Float, ny: Float)
         fun button(button: String, down: Boolean)
         fun wheel(dx: Int, dy: Int)
+        fun key(code: String, down: Boolean) {}
+        fun chord(codes: List<String>) {}
         fun zoom(factor: Float, fx: Float, fy: Float)
         fun pan(dx: Float, dy: Float)
 
@@ -92,6 +97,12 @@ class Gestures(
     /** 转视角的灵敏度（见类的说明）；null 表示没开游戏按键 */
     var lookGain: Float? = null
 
+    /** 触控板指针基础速度倍率（1.0 = macOS 默认物理手感） */
+    var trackpadSpeed = 1.0f
+
+    /** macOS 三指拖移 + 300ms 抬指接力窗口（默认开启） */
+    var threeFingerDrag = true
+
     /** 双指滚动的速度：百分比，100 是每 dp [WHEEL_PER_DP]，再大也不超过每像素 [WHEEL_PER_PX_MAX]（见 [maxScrollPercent]） */
     var touchScrollPercent = 100
 
@@ -102,9 +113,9 @@ class Gestures(
             if (!v) stopFling()
         }
 
-    /** 按着左键拖动着（触屏拖动、触控板的"点一下再按住拖动"） */
+    /** 按着左键拖动着（触屏拖动、触控板的"点一下再按住拖动"、三指拖移） */
     val pressing: Boolean
-        get() = dragging
+        get() = dragging || threeDragging
 
     /** 远端指针（归一化） */
     var cursorX = 0.5f
@@ -119,7 +130,7 @@ class Gestures(
 
     // ───────────── 状态 ─────────────
 
-    private enum class Kind { NONE, ONE, TWO, MANY, DONE }
+    private enum class Kind { NONE, ONE, TWO, THREE, FOUR, MANY, DONE }
 
     private var kind = Kind.NONE
     private var startX = 0f
@@ -131,6 +142,11 @@ class Gestures(
     private var moved = false
     private var longFired = false
     private var dragging = false
+
+    // Mac 触控板物理速度 3 点 EMA 平滑
+    private var emaSpeed = 0f
+    private var emaPrev1 = 0f
+    private var emaPrev2 = 0f
 
     /** 触屏方式下拖动在转视角（没按着左键） */
     private var looking = false
@@ -150,6 +166,7 @@ class Gestures(
     private var twoLastCx = 0f
     private var twoLastCy = 0f
     private var twoKind = 0 // 0 未定 1 滚动 2 缩放
+    private var twoScrollAxis = 0 // 0 自由 1 竖直锁定 2 水平锁定（15° 轴锁）
     private var twoMoved = false
     private var maxFingers = 0
     private var wheelAccX = 0f
@@ -157,6 +174,17 @@ class Gestures(
     private var velY = 0f
     private var velX = 0f
     private var flingTimer: Any? = null
+
+    // 三指拖移 & 多指桌面手势
+    private var multiStartCx = 0f
+    private var multiStartCy = 0f
+    private var multiLastCx = 0f
+    private var multiLastCy = 0f
+    private var multiStartT = 0L
+    private var multiMoved = false
+    private var multiActionFired = false
+    private var threeDragging = false
+    private var threeDragRelayTimer: Any? = null
 
     // 多点触摸：本机的手指编号 → 发给对方的触摸点编号（0..9）
     private val touchIds = HashMap<Int, Int>()
@@ -171,6 +199,7 @@ class Gestures(
 
     fun down(p: P, t: Long) {
         stopFling()
+        emaSpeed = 0f; emaPrev1 = 0f; emaPrev2 = 0f
         if (mode == Mode.MULTITOUCH) {
             kind = Kind.MANY
             touchIds.clear()
@@ -260,12 +289,41 @@ class Gestures(
         timers.cancel(longTimer)
         longTimer = null
         maxFingers = max(maxFingers, ps.size)
-        if (ps.size >= 3) {
+        if (ps.size >= 4) {
             endDrag()
-            kind = Kind.MANY
+            endThreeDrag()
+            kind = Kind.FOUR
+            val (cx, cy) = multiCentroid(ps)
+            multiStartCx = cx; multiStartCy = cy
+            multiLastCx = cx; multiLastCy = cy
+            multiStartT = t
+            multiMoved = false
+            multiActionFired = false
+            return
+        }
+        if (ps.size == 3) {
+            endDrag()
+            if (mode == Mode.TRACKPAD && !relative) {
+                kind = Kind.THREE
+                val (cx, cy) = multiCentroid(ps)
+                multiStartCx = cx; multiStartCy = cy
+                multiLastCx = cx; multiLastCy = cy
+                multiStartT = t
+                lastT = t
+                multiMoved = false
+                multiActionFired = false
+                // 300ms 接力窗口内再次三指落下：无缝续拖
+                if (threeDragRelayTimer != null) {
+                    timers.cancel(threeDragRelayTimer)
+                    threeDragRelayTimer = null
+                }
+            } else {
+                kind = Kind.MANY
+            }
             return
         }
         if (kind == Kind.ONE) {
+            endThreeDrag()
             if (pendingDown) {
                 // 第二个手指很快落下：是缩放，不是点按
                 pendingDown = false
@@ -278,6 +336,7 @@ class Gestures(
             twoStartCx = cx; twoStartCy = cy; twoStartSpan = span
             twoLastCx = cx; twoLastCy = cy; twoLastSpan = span
             twoKind = if (mode == Mode.PASSTHROUGH) 2 else 0
+            twoScrollAxis = 0
             twoMoved = moved
             wheelAccX = 0f; wheelAccY = 0f
             velX = 0f; velY = 0f
@@ -297,8 +356,31 @@ class Gestures(
         when (kind) {
             Kind.ONE -> ps.firstOrNull()?.let { moveOne(it, t) }
             Kind.TWO -> if (ps.size >= 2) moveTwo(ps, t)
+            Kind.THREE -> if (ps.size >= 3) moveThree(ps, t)
+            Kind.FOUR -> if (ps.size >= 4) moveFour(ps)
             else -> {}
         }
+    }
+
+    private fun moveTrackpadCursor(dx: Float, dy: Float, dt: Long) {
+        val (w, h) = out.contentSize()
+        if (w <= 0f || h <= 0f) return
+        val mmX = dx / xdpi.coerceAtLeast(72f) * 25.4f
+        val mmY = dy / ydpi.coerceAtLeast(72f) * 25.4f
+        val instMmS = hypot(mmX, mmY) / (dt.toFloat() / 1000f)
+        val smooth = 0.5f * instMmS + 0.3f * emaPrev1 + 0.2f * emaPrev2
+        emaPrev2 = emaPrev1
+        emaPrev1 = instMmS
+        emaSpeed = smooth
+        val gain = appleGain(smooth) * trackpadSpeed
+        if (relative) {
+            val g = lookGain ?: gain
+            out.delta(dx / w * g, dy / h * g)
+            return
+        }
+        setCursor(cursorX + dx / w * gain, cursorY + dy / h * gain)
+        out.move(cursorX, cursorY)
+        out.follow()
     }
 
     private fun moveOne(p: P, t: Long) {
@@ -310,26 +392,26 @@ class Gestures(
             timers.cancel(longTimer)
             longTimer = null
             when (mode) {
-                // 多点触摸方式在函数开头已经处理完了
                 Mode.MULTITOUCH -> {}
-                Mode.TRACKPAD -> if (doubleTapDrag) {
-                    out.haptic()
-                    if (!relative) out.move(cursorX, cursorY)
-                    out.button(LEFT, true)
-                    dragging = true
+                Mode.TRACKPAD -> {
+                    endThreeDrag()
+                    if (doubleTapDrag) {
+                        out.haptic()
+                        if (!relative) out.move(cursorX, cursorY)
+                        out.button(LEFT, true)
+                        dragging = true
+                    }
                 }
                 Mode.TOUCH -> if (!longFired) {
                     if (relative && lookGain != null) {
                         looking = true
                     } else {
-                        // 从按下的位置开始拖
                         if (!relative) out.toRemote(startX, startY)?.let { out.move(it.first, it.second) }
                         out.button(LEFT, true)
                         dragging = true
                     }
                 }
                 Mode.PASSTHROUGH -> if (pendingDown) {
-                    // 单指已经滑开了，不会是双指缩放：马上按下
                     timers.cancel(downTimer)
                     commitDown()
                 }
@@ -338,26 +420,10 @@ class Gestures(
         lastX = p.x; lastY = p.y; lastT = t
         if (!moved && mode != Mode.PASSTHROUGH) return
         when (mode) {
-            // 多点触摸方式在函数开头已经处理完了
             Mode.MULTITOUCH -> {}
-            Mode.TRACKPAD -> {
-                val (w, h) = out.contentSize()
-                if (w <= 0 || h <= 0) return
-                val speed = hypot(dx, dy) / dt // 像素 / 毫秒
-                val gain = accel(speed)
-                if (relative) {
-                    // 被控端的光标隐藏着：只发移动了多少，本机画的指针不动（转视角时不加速）
-                    val g = lookGain ?: gain
-                    out.delta(dx / w * g, dy / h * g)
-                    return
-                }
-                setCursor(cursorX + dx / w * gain, cursorY + dy / h * gain)
-                out.move(cursorX, cursorY)
-                out.follow()
-            }
+            Mode.TRACKPAD -> moveTrackpadCursor(dx, dy, dt)
             Mode.TOUCH -> if (dragging || looking) {
                 if (relative) {
-                    // 游戏里拖动转视角：手指在画面上移动了多少，就发多少
                     val (w, h) = out.contentSize()
                     val g = lookGain ?: 1f
                     if (w > 0 && h > 0) out.delta(dx / w * g, dy / h * g)
@@ -376,6 +442,70 @@ class Gestures(
         }
     }
 
+    private fun moveThree(ps: List<P>, t: Long) {
+        val (cx, cy) = multiCentroid(ps)
+        val dx = cx - multiLastCx
+        val dy = cy - multiLastCy
+        val dt = max(1L, t - lastT)
+        if (!multiMoved && hypot(cx - multiStartCx, cy - multiStartCy) > slop * 0.8f) {
+            multiMoved = true
+            if (threeFingerDrag) {
+                if (!threeDragging) {
+                    out.haptic()
+                    if (!relative) out.move(cursorX, cursorY)
+                    out.button(LEFT, true)
+                    threeDragging = true
+                }
+            }
+        }
+        if (multiMoved) {
+            if (threeFingerDrag && threeDragging) {
+                moveTrackpadCursor(dx, dy, dt)
+            } else if (!threeFingerDrag && !multiActionFired) {
+                fireDesktopSwipe(cx - multiStartCx, cy - multiStartCy)
+            }
+        }
+        multiLastCx = cx; multiLastCy = cy
+        lastT = t
+    }
+
+    private fun moveFour(ps: List<P>) {
+        if (multiActionFired) return
+        val (cx, cy) = multiCentroid(ps)
+        val totalDx = cx - multiStartCx
+        val totalDy = cy - multiStartCy
+        if (hypot(totalDx, totalDy) > slop * 0.8f) {
+            multiMoved = true
+            fireDesktopSwipe(totalDx, totalDy)
+        }
+        multiLastCx = cx; multiLastCy = cy
+    }
+
+    private fun fireDesktopSwipe(totalDx: Float, totalDy: Float) {
+        val threshold = slop * 3f
+        if (abs(totalDy) > threshold && abs(totalDy) > abs(totalDx) * 1.4f) {
+            multiActionFired = true
+            out.haptic()
+            if (totalDy < 0f) {
+                // 上推：Windows 任务视图（Win + Tab）
+                out.chord(listOf("MetaLeft", "Tab"))
+            } else {
+                // 下拉：显示桌面（Win + D）
+                out.chord(listOf("MetaLeft", "KeyD"))
+            }
+        } else if (abs(totalDx) > threshold && abs(totalDx) > abs(totalDy) * 1.4f) {
+            multiActionFired = true
+            out.haptic()
+            if (totalDx < 0f) {
+                // 左滑：下一个虚拟桌面（Ctrl + Win + Right）
+                out.chord(listOf("ControlLeft", "MetaLeft", "ArrowRight"))
+            } else {
+                // 右滑：上一个虚拟桌面（Ctrl + Win + Left）
+                out.chord(listOf("ControlLeft", "MetaLeft", "ArrowLeft"))
+            }
+        }
+    }
+
     private fun moveTwo(ps: List<P>, t: Long) {
         val (cx, cy, span) = centroid(ps)
         if (twoKind == 0) {
@@ -387,13 +517,23 @@ class Gestures(
                 twoMoved = true
             }
         }
-        val dx = cx - twoLastCx
-        val dy = cy - twoLastCy
+        var dx = cx - twoLastCx
+        var dy = cy - twoLastCy
         val dt = max(1L, t - lastT)
         when (twoKind) {
             1 -> {
-                // 自然滚动：内容跟着手指走。手指往下 = 往上滚（滚轮为正）。
-                // 按屏幕密度（dp）归一化后再乘用户速度百分比，避免高分屏（3x DPI）下双指滑太快
+                // macOS 15° 轴锁定：初始主导轴确定后，垂直/水平 ±15° 内过滤微小横向抖动
+                if (twoScrollAxis == 0 && hypot(cx - twoStartCx, cy - twoStartCy) > slop * 1.2f) {
+                    val ax = abs(cx - twoStartCx)
+                    val ay = abs(cy - twoStartCy)
+                    twoScrollAxis = when {
+                        ay > ax * AXIS_LOCK_TAN -> 1
+                        ax > ay * AXIS_LOCK_TAN -> 2
+                        else -> 0
+                    }
+                }
+                if (twoScrollAxis == 1 && abs(dy) > abs(dx) * 2.5f) dx = 0f
+                if (twoScrollAxis == 2 && abs(dx) > abs(dy) * 2.5f) dy = 0f
                 val scale = wheelScale()
                 wheelAccY += dy * scale
                 wheelAccX -= dx * scale
@@ -438,6 +578,20 @@ class Gestures(
                 startFling()
             }
             // 剩下的那个手指不再算数，等全部抬起
+            kind = Kind.DONE
+        } else if (kind == Kind.THREE && remaining == 2) {
+            if (threeDragging) {
+                // macOS 三指拖移：300ms 接力窗口内允许换指续拖，超时自动松开左键
+                timers.cancel(threeDragRelayTimer)
+                threeDragRelayTimer = timers.after(THREE_DRAG_RELAY_MS) { endThreeDrag() }
+            } else if (!multiMoved && maxFingers == 3 && t - multiStartT < THREE_TAP_MS) {
+                out.toggleKeyboard()
+            }
+            kind = Kind.DONE
+        } else if (kind == Kind.FOUR && remaining == 3) {
+            if (!multiMoved && t - multiStartT < THREE_TAP_MS) {
+                out.toggleKeyboard()
+            }
             kind = Kind.DONE
         } else if (kind == Kind.MANY && remaining == 2) {
             if (maxFingers == 3 && t - startT < THREE_TAP_MS) out.toggleKeyboard()
@@ -508,6 +662,7 @@ class Gestures(
         timers.cancel(downTimer)
         pendingDown = false
         endDrag()
+        endThreeDrag()
         kind = Kind.NONE
     }
 
@@ -531,6 +686,15 @@ class Gestures(
         if (dragging) {
             out.button(LEFT, false)
             dragging = false
+        }
+    }
+
+    private fun endThreeDrag() {
+        timers.cancel(threeDragRelayTimer)
+        threeDragRelayTimer = null
+        if (threeDragging) {
+            out.button(LEFT, false)
+            threeDragging = false
         }
     }
 
@@ -573,6 +737,16 @@ class Gestures(
         return Triple((a.x + b.x) / 2, (a.y + b.y) / 2, hypot(a.x - b.x, a.y - b.y))
     }
 
+    private fun multiCentroid(ps: List<P>): Pair<Float, Float> {
+        var sx = 0f
+        var sy = 0f
+        for (p in ps) {
+            sx += p.x
+            sy += p.y
+        }
+        return (sx / ps.size) to (sy / ps.size)
+    }
+
     companion object {
         // 和输入事件里的名字一样（Input，JSON 里是 camelCase）
         const val LEFT = Input.LEFT
@@ -589,6 +763,7 @@ class Gestures(
         const val DOUBLE_TAP_MS = 300L
         const val TWO_TAP_MS = 300L
         const val THREE_TAP_MS = 400L
+        const val THREE_DRAG_RELAY_MS = 300L
         const val PASSTHROUGH_DELAY_MS = 60L
 
         /** 双指滚动：每 dp 多少滚轮单位（120 = 一格，约 80 dp 滑动一格），再乘 [touchScrollPercent] */
@@ -606,12 +781,22 @@ class Gestures(
             // 去掉浮点误差，不然 525 可能算成 530
             return ceil(exact / step - 1e-3f).toInt() * step
         }
-        private const val FRAME_MS = 16f
+
+        // 120Hz (8ms) 指数衰减惯性滚轮 + ±15° 轴锁
+        private const val FRAME_MS = 8f
         private const val FLING_MIN_DP = 0.45f
         private const val FLING_STOP_DP = 0.04f
-        private const val FLING_DECAY = 0.90f
+        private const val FLING_DECAY = 0.945f
+        private const val AXIS_LOCK_TAN = 3.732f
 
-        /** 指针加速：慢慢移动时精细（0.7×），快速划过时更远（最多 2.4×） */
+        /** 苹果物理速度 S-Curve 指针加速（输入：物理速度 mm/s） */
+        fun appleGain(mmPerSec: Float): Float = when {
+            mmPerSec < 25f -> 0.38f + (mmPerSec / 25f) * 0.22f
+            mmPerSec < 120f -> 0.60f + ((mmPerSec - 25f) / 95f) * 0.85f
+            else -> min(3.6f, 1.45f + ((mmPerSec - 120f) / 180f).toDouble().pow(0.85).toFloat() * 2.15f)
+        }
+
+        /** 兼容旧调用的像素/毫秒加速曲线 */
         fun accel(pxPerMs: Float): Float = min(2.4f, max(0.7f, 0.7f + (pxPerMs - 0.2f) * 0.9f))
     }
 }

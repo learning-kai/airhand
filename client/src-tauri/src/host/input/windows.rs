@@ -4,8 +4,7 @@
 //!（UAC 确认框、锁屏所在的安全桌面也一样，见 [`crate::host::desktop`]）。所有会话共用这个线程，事件按顺序注入。
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
-use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,6 +30,12 @@ pub struct WinInjector {
     keys: HashSet<Key>,
     buttons: HashSet<MouseButton>,
     batch: Vec<INPUT>,
+    /// 缓存虚拟桌面边界（每 2s 或显示器几何变化时刷新），避免每次鼠标移动 4 次 GetSystemMetrics 系统调用
+    virtual_screen: (i32, i32, i32, i32),
+    virtual_display_key: (i32, i32, u32, u32),
+    virtual_refreshed_at: Option<Instant>,
+    /// 上次切换输入桌面的时间（每 250ms 复核一次，SendInput 返回 0 时立即重切并重试）
+    last_follow: Option<Instant>,
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
@@ -100,30 +105,40 @@ fn button_flags(b: MouseButton, down: bool) -> (MOUSE_EVENT_FLAGS, u32) {
     }
 }
 
-/// 把显示器内的归一化坐标换算为 SendInput 使用的虚拟桌面绝对坐标（0..=65535）。
-fn to_absolute(d: &DisplayInfo, x: f32, y: f32) -> (i32, i32) {
-    let (vx, vy, vw, vh) = crate::host::dpi_aware(|| unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
-        )
-    });
-    let px = d.x as f64 + x.clamp(0.0, 1.0) as f64 * (d.width.max(1) - 1) as f64;
-    let py = d.y as f64 + y.clamp(0.0, 1.0) as f64 * (d.height.max(1) - 1) as f64;
-    let nx = ((px - vx as f64) * 65535.0 / (vw - 1) as f64).round() as i32;
-    let ny = ((py - vy as f64) * 65535.0 / (vh - 1) as f64).round() as i32;
-    (nx.clamp(0, 65535), ny.clamp(0, 65535))
-}
-
 impl WinInjector {
+    /// 把显示器内的归一化坐标换算为 SendInput 使用的虚拟桌面绝对坐标（0..=65535）。
+    fn to_absolute(&mut self, d: &DisplayInfo, x: f32, y: f32) -> (i32, i32) {
+        let key = (d.x, d.y, d.width, d.height);
+        let stale = self
+            .virtual_refreshed_at
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+            || self.virtual_display_key != key;
+        if stale {
+            self.virtual_screen = crate::host::dpi_aware(|| unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+                )
+            });
+            self.virtual_display_key = key;
+            self.virtual_refreshed_at = Some(Instant::now());
+        }
+        let (vx, vy, vw, vh) = self.virtual_screen;
+        let px = d.x as f64 + x.clamp(0.0, 1.0) as f64 * (d.width.max(1) - 1) as f64;
+        let py = d.y as f64 + y.clamp(0.0, 1.0) as f64 * (d.height.max(1) - 1) as f64;
+        let nx = ((px - vx as f64) * 65535.0 / (vw - 1) as f64).round() as i32;
+        let ny = ((py - vy as f64) * 65535.0 / (vh - 1) as f64).round() as i32;
+        (nx.clamp(0, 65535), ny.clamp(0, 65535))
+    }
+
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.batch.clear();
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
-                    let (nx, ny) = to_absolute(display, *x, *y);
+                    let (nx, ny) = self.to_absolute(display, *x, *y);
                     self.batch.push(mouse(
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         nx,
@@ -206,43 +221,23 @@ impl WinInjector {
         if self.batch.is_empty() {
             return;
         }
-        let _ = INJECTOR.send(std::mem::take(&mut self.batch));
+        if self
+            .last_follow
+            .map_or(true, |t| t.elapsed() >= Duration::from_millis(250))
+        {
+            crate::host::desktop::follow();
+            self.last_follow = Some(Instant::now());
+        }
+        let sent = crate::host::dpi_aware(|| unsafe {
+            SendInput(&self.batch, std::mem::size_of::<INPUT>() as i32)
+        });
+        if sent == 0 {
+            crate::host::desktop::follow();
+            self.last_follow = Some(Instant::now());
+            crate::host::dpi_aware(|| unsafe {
+                SendInput(&self.batch, std::mem::size_of::<INPUT>() as i32);
+            });
+        }
+        self.batch.clear();
     }
 }
-
-/// 注入线程（第一次使用时启动，随进程退出）：
-/// 1. 提升线程调度优先级，避免高码率编码或游戏高负载抢占键鼠注入；
-/// 2. 每 250ms 复核一次输入桌面，避免每次按键都执行 OpenInputDesktop + 双次 UTF-16 堆分配；
-///    若恰好遇上 UAC/锁屏桌面切换导致 SendInput 返回 0，立刻切桌面并重试，兼顾零延迟与安全桌面完整性。
-static INJECTOR: LazyLock<mpsc::Sender<Vec<INPUT>>> = LazyLock::new(|| {
-    let (tx, rx) = mpsc::channel::<Vec<INPUT>>();
-    std::thread::Builder::new()
-        .name("airhand-input".into())
-        .spawn(move || {
-            crate::host::capture::raise_priority();
-            let mut last_follow = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now);
-            while let Ok(batch) = rx.recv() {
-                if batch.is_empty() {
-                    continue;
-                }
-                if last_follow.elapsed() >= std::time::Duration::from_millis(250) {
-                    crate::host::desktop::follow();
-                    last_follow = std::time::Instant::now();
-                }
-                let sent = crate::host::dpi_aware(|| unsafe {
-                    SendInput(&batch, std::mem::size_of::<INPUT>() as i32)
-                });
-                if sent == 0 {
-                    crate::host::desktop::follow();
-                    last_follow = std::time::Instant::now();
-                    crate::host::dpi_aware(|| unsafe {
-                        SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
-                    });
-                }
-            }
-        })
-        .expect("spawn input thread");
-    tx
-});

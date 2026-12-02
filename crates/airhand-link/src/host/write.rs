@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use airhand_proto::SessionLane;
-use airhand_proto::datagram;
+use airhand_proto::datagram::{self, FecHeader};
+use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media::VideoHeader;
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -21,6 +22,7 @@ use tracing::debug;
 
 use super::queue::LaneReceiver;
 use crate::audio::Bundler;
+use crate::fec;
 use crate::lanes::open_lane;
 use crate::paths::{Paths, send_datagram};
 use crate::secure::Sealer;
@@ -35,6 +37,7 @@ pub(super) struct Writers {
     pub bulk: (SendStream, LaneReceiver, Sealer),
     /// 画面的每一路（第 `i` 项是第 `i` 路）
     pub video: Vec<(Arc<FrameStreams>, mpsc::Receiver<Bytes>, Sealer)>,
+    pub video_fec: (Arc<tokio::sync::Mutex<Sealer>>, bool),
     pub audio: (mpsc::Receiver<Bytes>, Sealer),
 }
 
@@ -46,6 +49,7 @@ pub(super) async fn write_all(w: Writers) -> Result<()> {
         control: (control, ctl_rx, ctl_sealer),
         bulk: (bulk, bulk_rx, bulk_sealer),
         video,
+        video_fec: (fec_sealer, use_fec),
         audio: (audio_rx, audio_sealer),
     } = w;
     let video = video
@@ -56,6 +60,8 @@ pub(super) async fn write_all(w: Writers) -> Result<()> {
                 session_id,
                 stream: stream as u8,
                 paths: paths.clone(),
+                fec_sealer: fec_sealer.clone(),
+                use_fec,
             };
             async move { write_frames(&video, rx, sealer, to).await }
         })
@@ -129,12 +135,12 @@ struct Target {
     session_id: u64,
     stream: u8,
     paths: Paths,
+    fec_sealer: Arc<tokio::sync::Mutex<Sealer>>,
+    use_fec: bool,
 }
 
 /// 帧流（见模块说明）：每一帧加密后开一条帧流写进去、结束这条流，记进 `streams`。
-/// 直连上写不进去：这一帧改从中转发，告诉直连任务。
-/// 中转上开不了流（连接断了、对方一直不给开新流）是错误，会话结束；开了流却写不进去（对方叫停了这条流）只是丢了这一帧，
-/// 控制端会报告等不到它。
+/// 直连上支持 `VIDEO_FEC` 时优先走 RS-FEC 数据报（0 重传抗丢包）；写不进去或超大帧改从中转/流发。
 async fn write_frames(
     streams: &FrameStreams,
     mut rx: mpsc::Receiver<Bytes>,
@@ -145,14 +151,35 @@ async fn write_frames(
         session_id,
         stream,
         paths,
+        fec_sealer,
+        use_fec,
     } = to;
     let lane = SessionLane::Video(stream);
+    let fec_shard_payload = datagram::MAX
+        .saturating_sub(datagram::HEADER + SEAL_OVERHEAD + FecHeader::LEN);
+    let fec_max_frame = 4 * fec::MAX_DATA_SHARDS * fec_shard_payload;
+
     while let Some(frame) = rx.recv().await {
-        let h = frame
+        let plain = frame
             .get(4..)
-            .and_then(VideoHeader::decode_any)
-            .context("not a video packet")?;
+            .context("video frame missing length prefix")?;
+        let h = VideoHeader::decode_any(plain).context("not a video packet")?;
         let seq = h.seq;
+
+        if use_fec
+            && plain.len() <= fec_max_frame
+            && let Some(conn) = paths.media()
+            && conn
+                .max_datagram_size()
+                .is_some_and(|m| m >= datagram::MAX)
+        {
+            if send_video_fec(&conn, &fec_sealer, session_id, stream, seq, h.key, plain, fec_shard_payload).await {
+                continue;
+            }
+            debug!(stream, seq, "VIDEO_FEC send failed, falling back to QUIC stream");
+            paths.report_broken(&conn);
+        }
+
         let sealed = seal(frame, &mut sealer)?;
         if let Some(conn) = paths.media() {
             // 开流、写这一帧加起来最多等这么久：直连卡住了就改从中转发，不先在开流上等好几秒
@@ -185,6 +212,65 @@ async fn write_frames(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_video_fec(
+    conn: &quinn::Connection,
+    fec_sealer: &Arc<tokio::sync::Mutex<Sealer>>,
+    session_id: u64,
+    stream: u8,
+    seq: u32,
+    is_key: bool,
+    plain: &[u8],
+    shard_payload: usize,
+) -> bool {
+    let max_block = fec::MAX_DATA_SHARDS * shard_payload;
+    let blocks: Vec<&[u8]> = plain.chunks(max_block).collect();
+    let total_blocks = blocks.len() as u8;
+    if total_blocks == 0 {
+        return false;
+    }
+
+    let mut datagrams: Vec<Bytes> = Vec::new();
+    {
+        let mut sealer = fec_sealer.lock().await;
+        for (b_idx, blk) in blocks.iter().enumerate() {
+            let (k, m) = fec::plan_block_shards(blk.len(), shard_payload, is_key, 0.005);
+            let shards = fec::encode_block(blk, k as usize, m as usize);
+            for (s_idx, s) in shards.into_iter().enumerate() {
+                let hdr = FecHeader {
+                    stream,
+                    seq,
+                    block: b_idx as u8,
+                    total_blocks,
+                    shard_idx: s_idx as u8,
+                    data_shards: k,
+                    parity_shards: m,
+                    orig_block_len: blk.len() as u32,
+                };
+                let mut pkt = Vec::with_capacity(FecHeader::LEN + s.len());
+                pkt.extend_from_slice(&hdr.encode());
+                pkt.extend_from_slice(&s);
+                let Ok(sealed) = sealer.seal_datagram(session_id, datagram::VIDEO_FEC, &pkt) else {
+                    return false;
+                };
+                datagrams.push(Bytes::from(sealed));
+            }
+        }
+    }
+
+    // 微步均匀发送，避免单帧 30+ 个分片在 0.1ms 内打爆校园网 Wi-Fi AP 队列导致连丢击穿 FEC
+    let total = datagrams.len();
+    for (idx, d) in datagrams.into_iter().enumerate() {
+        if conn.send_datagram(d).is_err() {
+            return false;
+        }
+        if total > 12 && (idx + 1) % 8 == 0 && idx + 1 < total {
+            tokio::time::sleep(Duration::from_micros(250)).await;
+        }
+    }
+    true
 }
 
 /// 往一条帧流写完这一帧、结束这条流，最多等到 `deadline`。写不完就 reset：没发出去的丢掉、不再重传。
@@ -254,6 +340,7 @@ mod tests {
             height: 8,
             capture_us: 0,
             reference,
+            color_hdr: None,
         };
         Bytes::from(media::frame(&h.encode(), &[&vec![seq as u8; size]]))
     }
@@ -285,6 +372,8 @@ mod tests {
                 session_id: SID,
                 stream,
                 paths: Paths::new(client.clone()),
+                fec_sealer: Arc::new(tokio::sync::Mutex::new(crate::secure::test_lane(false).0)),
+                use_fec: false,
             };
             writers.push(tokio::spawn(async move {
                 write_frames(&streams, rx, sealer, to).await
@@ -342,6 +431,8 @@ mod tests {
             session_id: SID,
             stream: 0,
             paths: paths.clone(),
+            fec_sealer: Arc::new(tokio::sync::Mutex::new(crate::secure::test_lane(false).0)),
+            use_fec: false,
         };
         let _writer = crate::tasks::OwnedTask(tokio::spawn(async move {
             write_frames(&FrameStreams::default(), rx, sealer, to).await
@@ -414,6 +505,8 @@ mod tests {
                 session_id: SID,
                 stream: 0,
                 paths: Paths::new(client.clone()),
+                fec_sealer: Arc::new(tokio::sync::Mutex::new(crate::secure::test_lane(false).0)),
+                use_fec: false,
             };
             crate::tasks::OwnedTask(tokio::spawn(async move {
                 write_frames(&FrameStreams::default(), rx, sealer, to).await
@@ -507,6 +600,8 @@ mod tests {
                     session_id: SID,
                     stream: 0,
                     paths: Paths::new(client.clone()),
+                    fec_sealer: Arc::new(tokio::sync::Mutex::new(crate::secure::test_lane(false).0)),
+                    use_fec: false,
                 };
                 crate::tasks::OwnedTask(tokio::spawn(async move {
                     write_frames(&FrameStreams::default(), rx, sealer, to).await

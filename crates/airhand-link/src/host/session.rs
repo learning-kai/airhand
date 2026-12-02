@@ -491,6 +491,7 @@ mod tests {
             audio: true,
             view: Vec::new(),
             privacy: false,
+            caps: 0,
         }
     }
 

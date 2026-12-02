@@ -699,6 +699,7 @@ async fn unknown_video_codec_does_not_end_the_controller_session() {
                 height: 8,
                 capture_us: 0,
                 reference: None,
+                color_hdr: None,
             }
             .encode();
             if seq == 1 {
@@ -813,6 +814,7 @@ async fn two_video_streams_travel_through_the_relay() {
                     height: 8,
                     capture_us: 0,
                     reference: (seq > 1).then(|| seq - 1),
+                    color_hdr: None,
                 }
                 .encode();
                 io.video[stream as usize]
@@ -2331,6 +2333,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
                             height: 8,
                             capture_us: 0,
                             reference: None,
+                            color_hdr: None,
                         }
                         .encode();
                         io.video[0]

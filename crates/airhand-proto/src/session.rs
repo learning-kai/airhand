@@ -457,6 +457,13 @@ pub struct EncoderInfo {
     pub stream: u8,
 }
 
+/// 协议能力位（在 `HostHello.caps` 与 `ControllerIntro.caps` 中交换，旧版缺省为 0）。
+pub const CAP_INPUT_DATAGRAM: u32 = 1 << 0;
+pub const CAP_VIDEO_FEC: u32 = 1 << 1;
+pub const CAP_HDR10: u32 = 1 << 2;
+pub const CAP_CONTENT_ADAPTIVE: u32 = 1 << 3;
+pub const CAP_HIGH_RES_WHEEL: u32 = 1 << 4;
+
 #[derive(Encode, Decode, Debug, Clone)]
 pub struct HostHello {
     #[n(0)]
@@ -490,6 +497,13 @@ pub struct HostHello {
     /// 只能看一个
     #[cbor(n(10), default)]
     pub streams: u8,
+    /// 本端支持的高级传输/媒体能力位（[`CAP_INPUT_DATAGRAM`] 等）
+    #[cbor(n(11), default, skip_if = "is_zero_u32")]
+    pub caps: u32,
+}
+
+pub(crate) fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl HostHello {
@@ -1111,6 +1125,7 @@ mod tests {
             actions: vec![SystemAction::Unknown(40), SystemAction::Home],
             shown: vec![0],
             streams: 9,
+            caps: 0,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);

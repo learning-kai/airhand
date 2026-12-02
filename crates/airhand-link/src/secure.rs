@@ -252,13 +252,13 @@ impl Opener {
     }
 }
 
-/// 最近 128 个计数里收过哪些（RFC 4303 的做法）
+/// 最近 512 个计数里收过哪些（RFC 4303 的做法，兼容高帧率视频 FEC 并发突发）
 #[derive(Default)]
 struct ReplayWindow {
     /// 收到过的最大计数 + 1（0 表示还没收到过）
     top: u64,
-    /// 第 i 位：top - 1 - i 收到过
-    seen: u128,
+    /// 第 i 位：top - 1 - i 收到过（共 512 位）
+    seen: [u64; 8],
 }
 
 impl ReplayWindow {
@@ -267,17 +267,42 @@ impl ReplayWindow {
             return true;
         }
         let back = self.top - 1 - c;
-        back < 128 && self.seen & (1 << back) == 0
+        if back >= 512 {
+            return false;
+        }
+        let word = (back / 64) as usize;
+        let bit = back % 64;
+        (self.seen[word] & (1u64 << bit)) == 0
     }
 
     fn accept(&mut self, c: u64) {
         if c >= self.top {
             let shift = c - self.top + 1;
-            self.seen = if shift >= 128 { 0 } else { self.seen << shift };
-            self.seen |= 1;
+            if shift >= 512 {
+                self.seen = [0; 8];
+            } else {
+                let s = shift as usize;
+                let word_shift = s / 64;
+                let bit_shift = s % 64;
+                let mut next = [0u64; 8];
+                for i in word_shift..8 {
+                    let mut v = self.seen[i - word_shift] << bit_shift;
+                    if bit_shift > 0 && i > word_shift {
+                        v |= self.seen[i - word_shift - 1] >> (64 - bit_shift);
+                    }
+                    next[i] = v;
+                }
+                self.seen = next;
+            }
+            self.seen[0] |= 1;
             self.top = c.saturating_add(1);
         } else {
-            self.seen |= 1 << (self.top - 1 - c);
+            let back = self.top - 1 - c;
+            if back < 512 {
+                let word = (back / 64) as usize;
+                let bit = back % 64;
+                self.seen[word] |= 1u64 << bit;
+            }
         }
     }
 }
@@ -305,6 +330,10 @@ pub struct Secured {
     /// 控制数据报（Ping、Pong、画面确认、探测和回声，`airhand_proto::datagram::CONTROL`）。乱序可以、重放不行：
     /// 直连通着时同一个数据报两条路各发一份，后到的那份就是重放
     pub datagrams: LaneKeys,
+    /// 高频键鼠输入数据报（`airhand_proto::datagram::INPUT`）
+    pub input: LaneKeys,
+    /// 视频 RS-FEC 分片数据报（`airhand_proto::datagram::VIDEO_FEC`）
+    pub video_fec: LaneKeys,
     /// 剪贴板里的文件：每次取用一把密钥（见 [`FileKeys`]）
     pub files: FileKeys,
 }
@@ -429,6 +458,8 @@ impl KeyMaterial {
                 bulk: self.keys(&label(SessionLane::Bulk), Order::Next(0)),
                 audio: self.keys(b"airhand audio", window()),
                 datagrams: self.keys(b"airhand control datagram", window()),
+                input: self.keys(b"airhand input datagram", window()),
+                video_fec: self.keys(b"airhand video fec datagram", window()),
                 files: FileKeys {
                     send: self.raw(true, &label(SessionLane::File)),
                     recv: self.raw(false, &label(SessionLane::File)),
@@ -964,6 +995,10 @@ pub fn controller_intro(
         audio,
         view,
         privacy,
+        caps: airhand_proto::session::CAP_INPUT_DATAGRAM
+            | airhand_proto::session::CAP_VIDEO_FEC
+            | airhand_proto::session::CAP_HDR10
+            | airhand_proto::session::CAP_HIGH_RES_WHEEL,
     }
 }
 

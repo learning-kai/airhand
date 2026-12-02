@@ -100,9 +100,11 @@ use crate::session::{Codec, CursorShape, CursorVisibility};
 /// 声音包、光标包的头就是这么长；画面包带扩展时更长（[`VideoHeader::encode`]）
 pub const HEADER_LEN: usize = 24;
 /// 本版本写的头最长多长（定长部分加上本版本会写的扩展）
-pub const MAX_HEADER_LEN: usize = 32;
+pub const MAX_HEADER_LEN: usize = 48;
 /// 扩展：参考帧（见模块说明的"参考帧"）
 const EXT_REFERENCE: u8 = 1;
+/// 扩展：10-bit HDR10 / 色彩空间元数据（12 字节）
+const EXT_COLOR_HDR: u8 = 2;
 /// 画面包上限（一个 4K 关键帧也远小于这个值）
 pub const MAX_VIDEO_PACKET: usize = 32 * 1024 * 1024;
 /// 声音数据报的明文（[`audio_datagram`]）上限：加密之后正好放得进一个数据报（[`crate::datagram::MAX`]）
@@ -220,6 +222,65 @@ fn extensions(packet: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
+/// 10-bit HDR10 / 色彩空间扩展元数据（TLV `EXT_COLOR_HDR = 2`，共 12 字节）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorHdr {
+    pub bit_depth: u8,
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix_and_range: u8,
+    pub max_cll: u16,
+    pub max_fall: u16,
+    pub max_mastering_nits: u16,
+    pub sdr_white_nits: u16,
+}
+
+impl ColorHdr {
+    pub const LEN: usize = 12;
+
+    pub fn hdr10_pq(max_cll: u16, max_fall: u16, sdr_white_nits: u16) -> Self {
+        Self {
+            bit_depth: 10,
+            primaries: 9,        // BT.2020
+            transfer: 16,        // SMPTE ST.2084 PQ
+            matrix_and_range: 9, // BT.2020 NCL, limited range (bit 7 = 0)
+            max_cll,
+            max_fall,
+            max_mastering_nits: 1000,
+            sdr_white_nits,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0] = self.bit_depth;
+        out[1] = self.primaries;
+        out[2] = self.transfer;
+        out[3] = self.matrix_and_range;
+        out[4..6].copy_from_slice(&self.max_cll.to_le_bytes());
+        out[6..8].copy_from_slice(&self.max_fall.to_le_bytes());
+        out[8..10].copy_from_slice(&self.max_mastering_nits.to_le_bytes());
+        out[10..12].copy_from_slice(&self.sdr_white_nits.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::LEN {
+            return None;
+        }
+        Some(Self {
+            bit_depth: b[0],
+            primaries: b[1],
+            transfer: b[2],
+            matrix_and_range: b[3],
+            max_cll: u16::from_le_bytes([b[4], b[5]]),
+            max_fall: u16::from_le_bytes([b[6], b[7]]),
+            max_mastering_nits: u16::from_le_bytes([b[8], b[9]]),
+            sdr_white_nits: u16::from_le_bytes([b[10], b[11]]),
+        })
+    }
+}
+
 /// 画面包的头
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VideoHeader {
@@ -235,6 +296,8 @@ pub struct VideoHeader {
     pub capture_us: u64,
     /// 参考帧（扩展，见模块说明的"参考帧"）：这一帧只依赖这一帧（和它依赖的）。关键帧没有参考帧，省略该字段的增量帧依赖上一帧
     pub reference: Option<u32>,
+    /// 10-bit HDR10 / 色彩空间元数据（仅在关键帧或色彩空间变化时附带）
+    pub color_hdr: Option<ColorHdr>,
 }
 
 impl VideoHeader {
@@ -255,6 +318,11 @@ impl VideoHeader {
             buf[len..len + 2].copy_from_slice(&[EXT_REFERENCE, 4]);
             buf[len + 2..len + 6].copy_from_slice(&r.to_le_bytes());
             len += 6;
+        }
+        if let Some(hdr) = self.color_hdr {
+            buf[len..len + 2].copy_from_slice(&[EXT_COLOR_HDR, ColorHdr::LEN as u8]);
+            buf[len + 2..len + 2 + ColorHdr::LEN].copy_from_slice(&hdr.encode());
+            len += 2 + ColorHdr::LEN;
         }
         buf[3] = len as u8;
         Header {
@@ -280,6 +348,9 @@ impl VideoHeader {
             .find(|(t, v)| *t == EXT_REFERENCE && v.len() == 4)
             .map(|(_, v)| u32::from_le_bytes(v.try_into().unwrap()))
             .filter(|_| !key);
+        let color_hdr = extensions(packet)
+            .find(|(t, v)| *t == EXT_COLOR_HDR && v.len() >= ColorHdr::LEN)
+            .and_then(|(_, v)| ColorHdr::decode(v));
         Some(Self {
             seq: u32_at(packet, 4),
             stream: packet[12],
@@ -289,6 +360,7 @@ impl VideoHeader {
             height: u16_at(packet, 10),
             capture_us: u64_at(packet, 16),
             reference,
+            color_hdr,
         })
     }
 }
@@ -443,6 +515,7 @@ mod tests {
             height: 1080,
             capture_us: 100,
             reference: None,
+            color_hdr: None,
         }
         .encode()
         .to_vec();
@@ -469,6 +542,7 @@ mod tests {
             height: 720,
             capture_us: 5,
             reference: Some(7),
+            color_hdr: None,
         };
         let wire = frame(&delta.encode(), &[&[1, 2]]);
         let p = &wire[4..];
@@ -503,6 +577,7 @@ mod tests {
             height: 1080,
             capture_us: 0x0102_0304_0506_0708,
             reference: None,
+            color_hdr: None,
         };
         let wire = frame(&h.encode(), &[&[7; 3], &[8; 2]]);
         assert_eq!(u32::from_le_bytes(wire[..4].try_into().unwrap()), 29);

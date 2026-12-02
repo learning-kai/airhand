@@ -164,6 +164,14 @@ impl Paths {
     pub(crate) fn broken(&self) -> watch::Receiver<u64> {
         self.0.broken.subscribe()
     }
+
+    /// 两条路都发同一份已加密数据报（先走直连，再走中转，接收端按计数去重，0ms 竞速到达）。
+    pub(crate) fn send_datagram_both(&self, d: Bytes) {
+        if let Some(direct) = self.direct() {
+            let _ = direct.send_datagram(d.clone());
+        }
+        let _ = self.relay().send_datagram(d);
+    }
 }
 
 /// 发控制数据报（`airhand_proto::datagram::CONTROL`）：加密之后从两条路或者指定的一条路发出去。丢了就丢了

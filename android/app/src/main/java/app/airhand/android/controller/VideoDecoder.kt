@@ -26,6 +26,7 @@ class VideoPacket(
     val offset: Int,
     val length: Int,
     ack: () -> Unit,
+    val colorHdr: Media.ColorHdr? = null,
 ) {
     private val acknowledge = ack
     private var acknowledged = false
@@ -56,6 +57,7 @@ class VideoDecoder(
     private val onError: (String) -> Unit = {},
     private val onTooLarge: (Codec, Int, Int) -> Unit = { _, _, _ -> },
     private val onStats: (DecoderStats?) -> Unit = {},
+    private val onHdrChanged: (Boolean) -> Unit = {},
 ) {
     private val thread = HandlerThread("airhand-decode", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -271,9 +273,33 @@ class VideoDecoder(
         // MediaFormat(MediaFormat) is API 29+. Build both variants from the
         // same recipe so Android 7–9 never calls that constructor.
         val parameterSets = csd(p)
+        val isHdr10 = p.colorHdr?.bitDepth == 10
         fun basic() = MediaFormat.createVideoFormat(p.codec.mime, p.width, p.height).apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (p.width * p.height * 3 / 2).coerceAtLeast(p.length * 2))
             parameterSets.forEachIndexed { i, b -> setByteBuffer("csd-$i", ByteBuffer.wrap(b)) }
+            val hdr = p.colorHdr
+            if (hdr != null && hdr.bitDepth == 10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                setInteger(
+                    MediaFormat.KEY_COLOR_RANGE,
+                    if ((hdr.matrixAndRange and 1) != 0) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED,
+                )
+                // CTA-861.3 Type 1 Static Metadata (25 bytes, little-endian)
+                val meta = ByteBuffer.allocate(25).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                meta.put(0) // descriptor id = 0
+                // Rec.2020 primaries (0.708, 0.292; 0.170, 0.797; 0.131, 0.046) & D65 white (0.3127, 0.3290) scaled by 50000
+                meta.putShort(8500.toShort()); meta.putShort(39850.toShort()) // G
+                meta.putShort(6550.toShort()); meta.putShort(2300.toShort())  // B
+                meta.putShort(35400.toShort()); meta.putShort(14600.toShort()) // R
+                meta.putShort(15635.toShort()); meta.putShort(16450.toShort()) // WP
+                meta.putShort(hdr.maxMasteringNits.coerceAtLeast(1000).toShort())
+                meta.putShort(0) // min mastering 0.0001 nits
+                meta.putShort(hdr.maxCll.coerceAtLeast(1000).toShort())
+                meta.putShort(hdr.maxFall.coerceAtLeast(400).toShort())
+                meta.flip()
+                setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, meta)
+            }
         }
         val format = basic()
         val lowLatency = basic().apply {
@@ -309,7 +335,8 @@ class VideoDecoder(
                 active = DecoderStats(p.codec, mc.name, runCatching { isHardware(mc.codecInfo) }.getOrDefault(false), null)
                 statsAt = 0L
                 onStats(active)
-                Log.i(TAG, "decoder ${mc.name} started: ${p.codec.label} ${p.width}x${p.height}${if (f === lowLatency) " (low latency)" else ""}")
+                onHdrChanged(isHdr10)
+                Log.i(TAG, "decoder ${mc.name} started: ${p.codec.label} ${p.width}x${p.height}${if (isHdr10) " HDR10" else ""}${if (f === lowLatency) " (low latency)" else ""}")
                 return true
             } catch (e: Exception) {
                 Log.w(TAG, "can't start ${mc.name}: $e")

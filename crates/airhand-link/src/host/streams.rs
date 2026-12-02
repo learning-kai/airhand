@@ -317,6 +317,8 @@ pub struct Admitted {
     pub view: Vec<StreamView>,
     /// 开始时要不要防窥模式（见 `airhand_proto::session` 的"防窥模式"）
     pub privacy: bool,
+    /// 控制端能力位（`CAP_INPUT_DATAGRAM` / `CAP_VIDEO_FEC` / `CAP_HDR10` 等）
+    pub caps: u32,
 }
 
 impl HostStreams {
@@ -359,6 +361,7 @@ impl HostStreams {
                 .take(MAX_STREAMS as usize)
                 .collect(),
             privacy: r.intro.privacy,
+            caps: r.intro.caps,
         };
         info!(
             session_id,
@@ -381,6 +384,7 @@ impl HostStreams {
             })
             .unzip();
         let (audio_tx, audio_rx) = mpsc::channel(audio_queue);
+        let use_fec = (admitted.caps & airhand_proto::session::CAP_VIDEO_FEC) != 0;
         // 两条路：直连通了由直连任务接上，画面、声音走哪条也由它决定（没有直连时一直是中转）
         let paths = Paths::new(conn.clone());
         let writer = OwnedTask(tokio::spawn(write_all(Writers {
@@ -389,6 +393,10 @@ impl HostStreams {
             control: (send, ctl_rx, r.sealer),
             bulk: (bulk_send, bulk_rx, secured.bulk.sealer),
             video,
+            video_fec: (
+                Arc::new(tokio::sync::Mutex::new(secured.video_fec.sealer)),
+                use_fec,
+            ),
             audio: (audio_rx, secured.audio.sealer),
         })));
         // 读任务：读一帧不是取消安全的，单独放在一个任务里，通过信箱交给会话。
@@ -439,6 +447,7 @@ impl HostStreams {
             bulk,
             files: Some(files.clone()),
             datagrams: (inbox.datagrams, secured.datagrams.opener),
+            input_dgrams: (inbox.input, secured.input.opener),
             mic: (inbox.audio, secured.audio.opener),
             express,
             confirm: confirm_tx,
@@ -528,6 +537,8 @@ struct Readers {
     files: Option<Files>,
     /// 控制数据报（Ping、确认、回声）：从哪条路来、整个数据报，和它们的解密端
     datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
+    /// 高频键鼠输入数据报（`datagram::INPUT`）和它的解密端
+    input_dgrams: (mpsc::Receiver<Bytes>, Opener),
     /// 控制端麦克风的声音数据报（整个数据报，还是密文）和它们的解密端
     mic: (mpsc::Receiver<Bytes>, Opener),
     express: Express,
@@ -551,6 +562,7 @@ async fn read_all(r: Readers) -> Result<()> {
         mut bulk,
         files,
         datagrams: (mut datagrams, mut opener),
+        input_dgrams: (mut input_rx, mut input_opener),
         mic: (mut mic_rx, mut mic_opener),
         express,
         confirm,
@@ -561,6 +573,98 @@ async fn read_all(r: Readers) -> Result<()> {
     } = r;
     // Ping 和输入都是"晚到了多久"的样本（见 InputClock）
     let clock = Mutex::new(InputClock::default());
+    let input_fast = async {
+        use airhand_proto::datagram::{FastInput, decode_fast_inputs, id_to_key_code};
+        use airhand_proto::session::MouseButton;
+        let mut last_move_seq = 0u32;
+        let mut last_delta_seq = 0u32;
+        let mut last_wheel_seq = 0u32;
+        let mut last_event_seq = 0u32;
+        while let Some(d) = input_rx.recv().await {
+            let Some(sealed) = d.get(datagram::HEADER..) else {
+                continue;
+            };
+            let mut plain = sealed.to_vec();
+            if input_opener.open(&mut plain).is_err() {
+                continue;
+            }
+            express.heard();
+            let Some((_t_ms, items)) = decode_fast_inputs(&plain) else {
+                continue;
+            };
+            let mut events = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    FastInput::MouseMove {
+                        stream,
+                        seq,
+                        x_q16,
+                        y_q16,
+                    } => {
+                        if seq.wrapping_sub(last_move_seq) as i32 > 0 {
+                            last_move_seq = seq;
+                            events.push(InputEvent::MouseMove {
+                                x: x_q16 as f32 / 65535.0,
+                                y: y_q16 as f32 / 65535.0,
+                                stream,
+                            });
+                        }
+                    }
+                    FastInput::MouseDelta { seq, dx, dy } => {
+                        if seq.wrapping_sub(last_delta_seq) as i32 > 0 {
+                            last_delta_seq = seq;
+                            events.push(InputEvent::MouseDelta {
+                                dx: i32::from(dx),
+                                dy: i32::from(dy),
+                            });
+                        }
+                    }
+                    FastInput::Wheel { seq, dx, dy } => {
+                        if seq.wrapping_sub(last_wheel_seq) as i32 > 0 {
+                            last_wheel_seq = seq;
+                            events.push(InputEvent::Wheel { dx, dy });
+                        }
+                    }
+                    FastInput::MouseButton {
+                        event_seq,
+                        button,
+                        down,
+                    } => {
+                        if event_seq.wrapping_sub(last_event_seq) as i32 > 0 {
+                            last_event_seq = event_seq;
+                            let mb = match button {
+                                0 => MouseButton::Left,
+                                1 => MouseButton::Right,
+                                2 => MouseButton::Middle,
+                                3 => MouseButton::Back,
+                                _ => MouseButton::Forward,
+                            };
+                            events.push(InputEvent::MouseButton { button: mb, down });
+                        }
+                    }
+                    FastInput::Key {
+                        event_seq,
+                        down,
+                        code_id,
+                    } => {
+                        if event_seq.wrapping_sub(last_event_seq) as i32 > 0 {
+                            last_event_seq = event_seq;
+                            if let Some(code) = id_to_key_code(code_id) {
+                                events.push(InputEvent::Key {
+                                    code: code.to_string(),
+                                    down,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if !events.is_empty() && control_tx.send(Request::Input(events)).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending::<Result<()>>().await
+    };
     let dgrams = async {
         while let Some((via, d)) = datagrams.recv().await {
             let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d) else {
@@ -690,6 +794,7 @@ async fn read_all(r: Readers) -> Result<()> {
         r = control => r,
         r = bulk => r,
         r = dgrams => r,
+        r = input_fast => r,
         r = mic => r,
     }
 }
@@ -960,6 +1065,7 @@ mod tests {
             bulk,
             files: None,
             datagrams: (dgram_rx, test_lane(false).1),
+            input_dgrams: (mpsc::channel(1).1, test_lane(false).1),
             mic: (mic_rx, test_lane(false).1),
             express: express.clone(),
             confirm: oneshot::channel().0,
@@ -1051,6 +1157,7 @@ mod tests {
                 bulk,
                 files: None,
                 datagrams: (dgram_rx, test_lane(false).1),
+                input_dgrams: (mpsc::channel(1).1, test_lane(false).1),
                 mic: (mic_rx, test_lane(false).1),
                 express: Express::new(|_| {}),
                 confirm,

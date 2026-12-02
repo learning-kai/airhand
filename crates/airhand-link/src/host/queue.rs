@@ -292,6 +292,7 @@ mod tests {
             actions: vec![],
             shown: vec![0],
             streams: 1,
+            caps: 0,
         })
     }
 

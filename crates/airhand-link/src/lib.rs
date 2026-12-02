@@ -32,9 +32,13 @@ mod clock;
 #[cfg(feature = "console")]
 pub mod console;
 #[cfg(feature = "client")]
+pub mod content_rate;
+#[cfg(feature = "client")]
 pub mod controller;
 #[cfg(feature = "client")]
 pub mod direct;
+#[cfg(feature = "client")]
+pub mod fec;
 #[cfg(feature = "client")]
 pub mod files;
 #[cfg(feature = "client")]

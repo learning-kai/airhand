@@ -66,6 +66,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
         fun onInput(events: List<Any>, now: Boolean)
         fun onKey(code: String, down: Boolean) = onInput(listOf(Input.key(code, down)), true)
+        fun onMove(x: Float, y: Float) = onInput(listOf(Input.move(x, y)), false)
+        fun onDelta(dx: Int, dy: Int) = onInput(listOf(Input.delta(dx, dy)), false)
+        fun onButton(button: String, down: Boolean) = onInput(listOf(Input.button(button, down)), true)
+        fun onWheel(dx: Int, dy: Int) = onInput(listOf(Input.wheel(dx, dy)), false)
         fun onToggleKeyboard()
         val isLive: Boolean
         val keyboard: KeyboardController
@@ -79,6 +83,8 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     private var videoH = 0
     private val content = RectF()
     private val density = resources.displayMetrics.density
+    private val xdpi = resources.displayMetrics.xdpi.takeIf { it > 0f } ?: (160f * density)
+    private val ydpi = resources.displayMetrics.ydpi.takeIf { it > 0f } ?: (160f * density)
 
     /** 只看画面（电视）：不处理触摸、不发送输入 */
     var interactive = true
@@ -108,7 +114,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         override fun contentSize() = content.width() to content.height()
         override fun move(nx: Float, ny: Float) {
             overlay.invalidate()
-            host.onInput(listOf(Input.move(nx, ny)), false)
+            host.onMove(nx, ny)
         }
 
         override fun delta(nx: Float, ny: Float) {
@@ -117,8 +123,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
             sendDelta(nx * w, ny * h)
         }
 
-        override fun button(button: String, down: Boolean) = host.onInput(listOf(Input.button(button, down)), true)
-        override fun wheel(dx: Int, dy: Int) = host.onInput(listOf(Input.wheel(dx, dy)), false)
+        override fun button(button: String, down: Boolean) = host.onButton(button, down)
+        override fun wheel(dx: Int, dy: Int) = host.onWheel(dx, dy)
+        override fun key(code: String, down: Boolean) = host.onKey(code, down)
+        override fun chord(codes: List<String>) = host.onInput(Input.chord(codes), true)
         override fun zoom(factor: Float, fx: Float, fy: Float) = zoomBy(factor, fx, fy)
         override fun pan(dx: Float, dy: Float) = panBy(dx, dy)
         override fun follow() = followCursor()
@@ -129,10 +137,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         override fun ripple(x: Float, y: Float) = overlay.ripple(x, y)
         override fun toggleKeyboard() = host.onToggleKeyboard()
 
-        // 按下 / 抬起马上发，移动和别的移动一起合并着发（4 ms 一批）
+        // 按下 / 抬起马上发，移动和别的移动一起合并着发
         override fun touch(id: Int, phase: String, nx: Float, ny: Float) =
             host.onInput(listOf(Input.touch(id, phase, nx, ny)), phase != Gestures.MOVE)
-    }, timers, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), density)
+    }, timers, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), density, xdpi, ydpi)
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
@@ -142,8 +150,8 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     /** 游戏按键发出去的输入：按键直通零分配路径；点击马上发；转视角和别的相对移动一样换算、合并 */
     val game: GameControls = GameControls(object : GameControls.Out {
         override fun key(code: String, down: Boolean) = host.onKey(code, down)
-        override fun button(button: String, down: Boolean) = host.onInput(listOf(Input.button(button, down)), true)
-        override fun wheel(dy: Int) = host.onInput(listOf(Input.wheel(0, dy)), true)
+        override fun button(button: String, down: Boolean) = host.onButton(button, down)
+        override fun wheel(dy: Int) = host.onWheel(0, dy)
         override fun look(dx: Float, dy: Float) = lookBy(dx, dy)
         override fun haptic() {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -476,7 +484,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         if (ix == 0 && iy == 0) return
         fracX -= ix
         fracY -= iy
-        host.onInput(listOf(Input.delta(ix, iy)), false)
+        host.onDelta(ix, iy)
     }
 
     /** 游戏按键转视角：手指移动了多少像素，和触屏拖动一样按画面大小换算，再乘上灵敏度 */
@@ -621,7 +629,16 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
                 overlay.invalidate()
             }
             MotionEvent.ACTION_POINTER_DOWN -> gestures.pointerDown(pt(e.actionIndex), pts(), t)
-            MotionEvent.ACTION_MOVE -> gestures.move(pts(), t)
+            MotionEvent.ACTION_MOVE -> {
+                val h = e.historySize
+                for (hi in 0 until h) {
+                    val histPts = (0 until e.pointerCount).map {
+                        Gestures.P(e.getPointerId(it), e.getHistoricalX(it, hi), e.getHistoricalY(it, hi))
+                    }
+                    gestures.move(histPts, e.getHistoricalEventTime(hi))
+                }
+                gestures.move(pts(), t)
+            }
             MotionEvent.ACTION_POINTER_UP -> gestures.pointerUp(pt(e.actionIndex), e.pointerCount - 1, t)
             MotionEvent.ACTION_UP -> gestures.up(pt(e.actionIndex), t)
             MotionEvent.ACTION_CANCEL -> gestures.cancel()

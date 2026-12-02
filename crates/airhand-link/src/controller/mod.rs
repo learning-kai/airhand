@@ -334,6 +334,8 @@ struct SessionHandle {
     held: Arc<Mutex<Option<VecDeque<ControllerMsg>>>>,
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取，见 [`ControllerService::remote_files`]）
     remote: Arc<Mutex<Option<RemoteOffer>>>,
+    /// 高频无阻塞输入数据报发送器
+    fast_input: Arc<session::InputFastSender>,
 }
 
 /// 一个会话的麦克风
@@ -506,6 +508,13 @@ impl ControllerService {
             file_streams,
         );
         let remote: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
+        let host_caps = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fast_input = Arc::new(session::InputFastSender::new(
+            grant.session_id,
+            link.paths.clone(),
+            link.input_sealer,
+            host_caps.clone(),
+        ));
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
@@ -568,6 +577,7 @@ impl ControllerService {
             mic: (grant.session_id, mic_rx, link.mic),
             files: (files.clone(), files_task),
             remote: remote.clone(),
+            host_caps,
         };
         let registration = link.registration;
         let inner = self.inner.clone();
@@ -594,6 +604,7 @@ impl ControllerService {
                 files,
                 held: Arc::default(),
                 remote,
+                fast_input,
             },
         );
         info!(sid, code, host = %grant.host_name, %safety, "session established");
@@ -723,6 +734,127 @@ impl ControllerService {
             }
         });
         Ok(())
+    }
+
+    /// 零分配绝对坐标移动快路径（优先走 `datagram::INPUT`，旧版/扣住时自动回退控制流）
+    pub fn fast_move(&self, sid: u32, stream: u8, x: f32, y: f32) -> Result<(), Problem> {
+        let fast = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.files.awaiting_ready() && s.held.lock().unwrap().is_none() {
+                Some(s.fast_input.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(f) = fast
+            && f.try_move(stream, x, y)
+        {
+            return Ok(());
+        }
+        self.input(
+            sid,
+            queue::input(vec![InputEvent::MouseMove { x, y, stream }]),
+        )
+    }
+
+    /// 零分配相对位移快路径（带 RED-3 冗余，优先走 `datagram::INPUT`）
+    pub fn fast_delta(&self, sid: u32, dx: i32, dy: i32) -> Result<(), Problem> {
+        let fast = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.files.awaiting_ready() && s.held.lock().unwrap().is_none() {
+                Some(s.fast_input.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(f) = fast
+            && f.try_delta(dx, dy)
+        {
+            return Ok(());
+        }
+        self.input(sid, queue::input(vec![InputEvent::MouseDelta { dx, dy }]))
+    }
+
+    /// 零分配滚轮快路径（带 RED-3 冗余，优先走 `datagram::INPUT`）
+    pub fn fast_wheel(&self, sid: u32, dx: i32, dy: i32) -> Result<(), Problem> {
+        let fast = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.files.awaiting_ready() && s.held.lock().unwrap().is_none() {
+                Some(s.fast_input.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(f) = fast
+            && f.try_wheel(dx, dy)
+        {
+            return Ok(());
+        }
+        self.input(
+            sid,
+            queue::input(vec![InputEvent::Wheel {
+                dx: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                dy: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            }]),
+        )
+    }
+
+    /// 零分配鼠标按键快路径（带 RED-4 冗余，优先走 `datagram::INPUT`）
+    pub fn fast_button(&self, sid: u32, button: u8, down: bool) -> Result<(), Problem> {
+        use airhand_proto::session::MouseButton;
+        let fast = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.files.awaiting_ready() && s.held.lock().unwrap().is_none() {
+                Some(s.fast_input.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(f) = fast
+            && f.try_button(button, down)
+        {
+            return Ok(());
+        }
+        let mb = match button {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            2 => MouseButton::Middle,
+            3 => MouseButton::Back,
+            _ => MouseButton::Forward,
+        };
+        self.input(
+            sid,
+            queue::input(vec![InputEvent::MouseButton { button: mb, down }]),
+        )
+    }
+
+    /// 零分配按键快路径（带 RED-4 冗余，优先走 `datagram::INPUT`）
+    pub fn fast_key(&self, sid: u32, code: &str, down: bool) -> Result<(), Problem> {
+        let fast = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.files.awaiting_ready() && s.held.lock().unwrap().is_none() {
+                Some(s.fast_input.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(f) = fast
+            && f.try_key(code, down)
+        {
+            return Ok(());
+        }
+        self.input(
+            sid,
+            queue::input(vec![InputEvent::Key {
+                code: code.to_owned(),
+                down,
+            }]),
+        )
     }
 
     /// 界面这边复制了文件（由 `provider` 读）：公告给被控端，它粘贴时才来取。

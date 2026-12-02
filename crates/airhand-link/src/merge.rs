@@ -767,6 +767,7 @@ mod tests {
             height: 8,
             capture_us: 0,
             reference,
+            color_hdr: None,
         };
         let p = media::frame(&h.encode(), &[&[seq as u8]]);
         s.seal(&p[4..]).unwrap()
@@ -1213,6 +1214,7 @@ mod tests {
                 height: 8,
                 capture_us: 0,
                 reference,
+                color_hdr: None,
             };
             let p = media::frame(&h.encode(), &[&vec![seq as u8; 100_000]]);
             let bytes = wire(s.seal(&p[4..]).unwrap());

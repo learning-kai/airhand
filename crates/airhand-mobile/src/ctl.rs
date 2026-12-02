@@ -183,12 +183,25 @@ impl Ctl {
         let _ = self.svc.ack(sid, 0, seq);
     }
 
-    /// 键盘按键极速直通通道（绕过 JSON 序列化/反序列化，降低外接键盘端到端输入延迟）
+    /// 键盘按键极速直通通道（绕过 JSON 序列化/反序列化与流队头阻塞）
     pub fn key(&self, sid: u32, code: String, down: bool) {
-        let _ = self.svc.command(Command::Input {
-            sid,
-            events: vec![airhand_proto::session::InputEvent::Key { code, down }],
-        });
+        let _ = self.svc.fast_key(sid, &code, down);
+    }
+
+    pub fn mouse_move(&self, sid: u32, x: f32, y: f32) {
+        let _ = self.svc.fast_move(sid, 0, x, y);
+    }
+
+    pub fn mouse_delta(&self, sid: u32, dx: i32, dy: i32) {
+        let _ = self.svc.fast_delta(sid, dx, dy);
+    }
+
+    pub fn mouse_button(&self, sid: u32, button: u8, down: bool) {
+        let _ = self.svc.fast_button(sid, button, down);
+    }
+
+    pub fn wheel(&self, sid: u32, dx: i32, dy: i32) {
+        let _ = self.svc.fast_wheel(sid, dx, dy);
     }
 
     /// 界面采集、编码好的一个麦克风声音包（`airhand_proto::media` 的声音包：头 + Opus）。

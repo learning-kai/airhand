@@ -582,6 +582,17 @@ impl Platform for Desktop {
             shown: view.iter().map(|v| v.display).collect(),
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
+            caps: {
+                use airhand_proto::session::*;
+                let mut c = CAP_INPUT_DATAGRAM
+                    | CAP_VIDEO_FEC
+                    | CAP_CONTENT_ADAPTIVE
+                    | CAP_HIGH_RES_WHEEL;
+                if cfg!(windows) {
+                    c |= CAP_HDR10;
+                }
+                c
+            },
         }))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;

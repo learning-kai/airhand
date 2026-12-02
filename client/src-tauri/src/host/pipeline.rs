@@ -205,6 +205,8 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     // 码率估计属于会话（换显示器重建管线时接着用），画质设置里的码率是上限
     ctrl.flow
         .set_target(settings.bitrate_kbps, settings.adaptive);
+    let mut content_rate =
+        airhand_link::content_rate::ContentAdaptiveRate::new(settings.bitrate_kbps, settings.fps, settings.adaptive);
     let mut reported_error: Option<String> = None;
     // 补画质：还要补几次、最早什么时候补、上一帧是否是静态补画质帧
     let mut refine_left = 0u8;
@@ -246,8 +248,9 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             pacer.set_fps(settings.fps);
             ctrl.flow
                 .set_target(settings.bitrate_kbps, settings.adaptive);
+            content_rate.set_limits(settings.bitrate_kbps, settings.fps, settings.adaptive);
             if let Some(e) = &mut enc {
-                e.set_bitrate(ctrl.flow.bitrate_kbps());
+                e.set_bitrate(ctrl.flow.bitrate_kbps().min(content_rate.target_kbps()));
                 // 需要重建编码器（例如换了编码格式）：用上一帧马上重建，画面静止时也立即生效，
                 // 控制端也能马上收到新的 HostMsg::Encoder（界面上显示的是实际在用的格式）
                 if let Some(f) = &last_frame
@@ -394,8 +397,11 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             }
         }
         let e = enc.as_mut().unwrap();
-        // 不自适应时就是画质设置里的码率；编码器自己会跳过没变的
-        e.set_bitrate(ctrl.flow.bitrate_kbps());
+        if fresh {
+            content_rate.poke_activity();
+        }
+        // 不自适应时就是画质设置里的码率；自适应时取网络拥塞码率与内容复杂度的较小值
+        e.set_bitrate(ctrl.flow.bitrate_kbps().min(content_rate.target_kbps()));
         // 参考帧：控制端等不到帧时从它有的长期参考帧恢复（做不到就编关键帧），平时隔一阵标一个长期参考帧
         let plan = ctrl.flow.plan(e.ltr_slots());
         force |= plan.key;
@@ -453,6 +459,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 }
                 let info = e.info();
                 let len = ef.data.len();
+                content_rate.observe(len, ef.avg_qp, ef.key);
                 if !fresh && !force && len < REFINE_DONE_BYTES {
                     refine_left = 0;
                 }
@@ -467,6 +474,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                     // 控制端按采集时间做音画同步，用旧的时间会以为这一帧严重滞后，让声音跟着多等
                     capture_us: super::clock::us(if fresh { frame.captured } else { started }),
                     reference,
+                    color_hdr: ef.color_hdr,
                 };
                 let packet = Bytes::from(media::frame(&header.encode(), &[&ef.data]));
                 if !send_cancellable(&video, &ctrl.stop, packet) {

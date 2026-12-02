@@ -30,6 +30,8 @@ pub struct Established {
     pub datagrams: DatagramSender,
     /// 麦克风声音数据报的加密端，见 `airhand_proto::session` 的“麦克风”。
     pub mic: Sealer,
+    /// 高频输入数据报加密端（`airhand_proto::datagram::INPUT`）
+    pub input_sealer: Sealer,
     /// 被控端发来的东西（被控端的探测在里面就弹回去了）
     pub receiver: HostReceiver,
     /// 直连上来的流、数据报交给这个会话
@@ -71,6 +73,7 @@ pub async fn establish(
         control_merge,
         Merge::new(SessionLane::Bulk, secured.bulk.opener, inbox.bulk),
         video,
+        (inbox.video_fec, secured.video_fec.opener),
         (inbox.audio, secured.audio.opener),
         (inbox.datagrams, secured.datagrams.opener),
         datagrams.clone(),
@@ -84,6 +87,7 @@ pub async fn establish(
         paths,
         datagrams,
         mic: secured.audio.sealer,
+        input_sealer: secured.input.sealer,
         receiver,
         feed: inbox.feed,
         files: (secured.files, inbox.files),
