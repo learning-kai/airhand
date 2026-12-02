@@ -603,7 +603,7 @@ impl NvencEncoder {
             build_nv12_processor(first, w, h, fps)?
         };
 
-        let mut slots = Vec::with_capacity(textures.len());
+        let mut slots: Vec<RegisteredSlot> = Vec::with_capacity(textures.len());
         for tex in textures {
             let mut reg = RawBuf::<1536>::zeroed();
             reg.write_u32(0, NV_ENC_REGISTER_RESOURCE_VER);
