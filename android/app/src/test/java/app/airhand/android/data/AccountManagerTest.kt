@@ -36,4 +36,16 @@ class AccountManagerTest {
         assertEquals("AUTH:captcha_expired", AccountManager.mapApiError(400, JSONObject().put("error", "captcha_invalid")))
         assertEquals("AUTH:http_502", AccountManager.mapApiError(502, JSONObject()))
     }
+
+    @Test
+    fun emailValidationAndMaskingWork() {
+        assertTrue(AccountManager.isValidEmail("alice@example.com"))
+        assertTrue(AccountManager.isValidEmail("user.name+tag@sub.domain.org"))
+        assertFalse(AccountManager.isValidEmail(""))
+        assertFalse(AccountManager.isValidEmail("not-an-email"))
+        assertFalse(AccountManager.isValidEmail("a@b"))
+        assertEquals("al***e@example.com", AccountManager.maskPhone("alice@example.com"))
+        assertEquals("a***@example.com", AccountManager.maskPhone("ab@example.com"))
+        assertEquals("+86 138****8000", AccountManager.maskPhone("+8613800138000"))
+    }
 }

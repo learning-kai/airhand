@@ -616,6 +616,14 @@ impl FlowState {
         if self.pending.len() >= MAX_WINDOW as usize {
             return false;
         }
+        let (queue_low, _, _) = self.queue_thresholds();
+        // 链路无排队且在途仅 1 帧时，允许已编好的突发帧直接流水线发出，避免低码率/低熵画面交互时硬卡 1 个 RTT（慢一拍）
+        if self.pending.len() == 1
+            && self.standing_queue_ms() < queue_low
+            && self.pending_bytes + bytes <= MAX_INFLIGHT_BYTES
+        {
+            return true;
+        }
         let avg = self.frame_bytes(fps);
         let eff_window = self.window_bytes().max((2 * avg).min(MAX_INFLIGHT_BYTES));
         if bytes <= eff_window {
@@ -844,11 +852,21 @@ impl Rate {
                 now.saturating_duration_since(t).as_secs_f64().min(0.2)
             });
             self.raised = Some(now);
-            if s.used.is_some_and(|u| u >= self.estimate * 0.5) && !self.lossy(now) {
+            if !self.lossy(now)
+                && let Some(u) = s.used
+            {
                 let near = self.capacity.is_some_and(|c| self.estimate >= c * 0.9);
-                let per_sec = if near { 0.08 } else { 0.30 };
-                self.estimate =
-                    (self.estimate * (1.0 + per_sec * dt) + 200.0 * dt).min(self.target as f64);
+                if u >= self.estimate * 0.5 {
+                    let per_sec = if near { 0.08 } else { 0.30 };
+                    self.estimate =
+                        (self.estimate * (1.0 + per_sec * dt) + 200.0 * dt).min(self.target as f64);
+                } else if u >= self.estimate * 0.20 && s.standing < s.queue_low * 0.5 {
+                    // 低熵/相似背景（纯色编辑器、文档、终端）交互时实际输出常低于 50% 估计值；
+                    // 链路完全无排队时允许温和恢复，防止码率与在途窗口被短暂抖动永久锁死在低位。
+                    let per_sec = if near { 0.06 } else { 0.18 };
+                    self.estimate =
+                        (self.estimate * (1.0 + per_sec * dt) + 150.0 * dt).min(self.target as f64);
+                }
                 // 超过上次拥塞时的带宽不少了：网络变好了
                 if self.capacity.is_some_and(|c| self.estimate > c * 1.2) {
                     self.capacity = None;
@@ -1742,5 +1760,39 @@ mod tests {
         f.ack(seq1, None);
         f.ack(seq2, None);
         assert!(f.wait_room_for_fps(80_000, 60, &stop, Duration::ZERO));
+    }
+
+    /// 低熵/相似背景画面：实际输出仅 25%~40% 估计码率且链路零排队时，估测码率能平滑恢复而非永久锁死
+    #[test]
+    fn uniform_background_low_entropy_recovers_bitrate() {
+        let mut r = Rate::new(16_000);
+        r.estimate = 3_000.0;
+        r.applied = 3_000;
+        let t0 = Instant::now();
+        for i in 0..80 {
+            let s = Signals {
+                standing: 0.0,
+                busy: None,
+                used: Some(r.estimate * 0.30),
+                srtt: 20.0,
+                blocked: false,
+                queue_low: QUEUE_LOW_MS,
+                queue_high: QUEUE_HIGH_MS,
+            };
+            r.update(t0 + Duration::from_millis(i * 100), s);
+        }
+        assert!(r.applied > 9_000, "low-entropy scene should recover bitrate, got {}", r.applied);
+    }
+
+    /// 链路无排队且在途只有 1 帧时，低码率下的突发交互帧直接放行，不硬卡 1 个 RTT
+    #[test]
+    fn can_send_encoded_does_not_stall_on_single_inflight_when_clean() {
+        let mut f = FlowState::default();
+        f.set_target(3_000, true);
+        f.min_rtt.push(15.0, Instant::now());
+        // 发出一帧 12KB 在途帧，尚未排队
+        f.on_sent(1, 12_000);
+        // 紧接着来一帧 48KB 滚屏突发帧：链路无排队且仅 1 帧在途，应立刻放行
+        assert!(f.can_send_encoded(48_000, 60));
     }
 }

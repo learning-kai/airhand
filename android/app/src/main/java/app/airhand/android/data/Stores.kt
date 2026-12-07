@@ -605,8 +605,8 @@ class DeviceStore(
             resume = keepResume,
             lastUsed = maxOf(newest.lastUsed, older.lastUsed),
             hostKey = newest.hostKey?.takeIf { it.isNotBlank() } ?: older.hostKey,
-            swapCtrlCommand = newest.swapCtrlCommand || older.swapCtrlCommand,
-            autoUnlock = newest.autoUnlock || older.autoUnlock,
+            swapCtrlCommand = newest.swapCtrlCommand,
+            autoUnlock = newest.autoUnlock,
             unlockAutoSubmit = newest.unlockAutoSubmit,
             unlockMethod = if (newest.autoUnlock) newest.unlockMethod else older.unlockMethod,
         )

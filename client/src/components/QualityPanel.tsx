@@ -44,9 +44,172 @@ function Label({ text, hint, htmlFor }: { text: string; hint?: string; htmlFor?:
 }
 
 /**
- * 画质面板：预设一行，下面是发给对方的各项设置（左名称 / 右控件，一项一行），最后是只影响本机显示的画面增强
- * （光标怎么显示在工具栏的鼠标菜单里，见 SessionView）。
- * 标题与底部的编码器信息固定，中间放不下时滚动（高度上限见 Popover 的 --pop-max-h）
+ * 右侧控制抽屉内的核心画质区：预设分段条 + 对数码率滑块
+ */
+export function QualityDrawerPrimary({ s }: { s: RemoteSession }) {
+  const t = useT();
+  useSession(s);
+  const [draftKbps, setDraftKbps] = useState(s.settings.bitrateKbps);
+  const timer = useRef<number | undefined>(undefined);
+  const cur = s.settings;
+  const preset = matchPreset(cur);
+
+  useEffect(() => setDraftKbps(cur.bitrateKbps), [cur.bitrateKbps]);
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const apply = (patch: Partial<QualitySettings>) => s.updateSettings({ ...s.settings, ...patch });
+  const pct = Math.max(0, Math.min(100, toSlider(draftKbps)));
+
+  return (
+    <div className="hud-section">
+      <div className="hud-section-head">
+        <span>{t("quality.preset")}</span>
+        {preset === null && <span className="hud-custom-badge">{t("quality.custom")}</span>}
+      </div>
+      <div className="hud-seg" role="group" aria-label={t("quality.preset")}>
+        {PRESETS.map((p) => (
+          <button
+            key={p.id}
+            className={preset === p.id ? "active" : ""}
+            title={presetDesc(p.id)}
+            onClick={() => {
+              s.updateSettings(presetSettings(p.id, cur.codec));
+              s.focus();
+            }}
+          >
+            {presetName(p.id)}
+          </button>
+        ))}
+      </div>
+
+      <div className="hud-slider-row">
+        <div className="hud-slider-meta">
+          <span title={`0.5 ~ 200 Mbps · ${t("quality.idleHint")}`}>{t("quality.bitrate")}</span>
+          <span className="hud-slider-val">{fmtKbps(draftKbps)}</span>
+        </div>
+        <input
+          type="range"
+          className="hud-range"
+          min={0}
+          max={100}
+          step={0.5}
+          value={pct}
+          style={{ ["--pct" as string]: `${pct}%` }}
+          aria-label={t("quality.bitrate")}
+          onChange={(e) => {
+            const k = fromSlider(Number(e.target.value));
+            setDraftKbps(k);
+            clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => apply({ bitrateKbps: k }), 250);
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 右侧控制抽屉「专业设置」折叠区内的编码与画质细项
+ */
+export function QualityDrawerPro({ s }: { s: RemoteSession }) {
+  const t = useT();
+  useSession(s);
+  const decoders = useStore((st) => st.decoders);
+  const enhance = useStore((st) => st.enhance);
+  const adaptiveId = useId();
+  const cur = s.settings;
+
+  const apply = (patch: Partial<QualitySettings>) => s.updateSettings({ ...s.settings, ...patch });
+  const codecOk = (c: Codec) => codecUsable(c, decoders, s.hostCodecs);
+  const activeCodec = s.encoder?.codec ?? cur.codec;
+  const encoderLine =
+    s.encoder &&
+    t("quality.encoder", {
+      name: s.encoder.name,
+      kind: s.encoder.hardware ? t("quality.hardware") : t("quality.software"),
+      size: `${s.encoder.width}×${s.encoder.height}`,
+    });
+
+  return (
+    <div className="hud-pro-block">
+      <div className="hud-pro-item">
+        <div className="hud-pro-label">{t("quality.resolution")}</div>
+        <div className="hud-seg compact">
+          {RES.map((r) => (
+            <button key={r.v} className={cur.maxShort === r.v ? "active" : ""} onClick={() => apply({ maxShort: r.v })}>
+              {r.label ?? t("quality.native")}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="hud-pro-item">
+        <div className="hud-pro-label">{t("quality.fps")}</div>
+        <div className="hud-seg compact">
+          {FPS.map((f) => (
+            <button key={f} className={cur.fps === f ? "active" : ""} onClick={() => apply({ fps: f })}>
+              {f}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="hud-pro-item">
+        <div className="hud-pro-label">{t("quality.codec")}</div>
+        <div className="hud-seg compact">
+          {CODEC_PRIORITY.map((c) => {
+            const ok = codecOk(c);
+            const why = !decoders.includes(c) ? t("quality.noDecoder") : t("quality.noEncoder");
+            return (
+              <button
+                key={c}
+                className={activeCodec === c ? "active" : ""}
+                disabled={!ok}
+                onClick={() => apply({ codec: c })}
+                title={ok ? codecHint(c) : why}
+              >
+                {CODEC_LABEL[c]}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <label className="hud-toggle-row compact" htmlFor={adaptiveId} title={t("quality.adaptiveHint")}>
+        <span className="hud-toggle-text">{t("quality.adaptive")}</span>
+        <input
+          id={adaptiveId}
+          type="checkbox"
+          className="switch"
+          checked={cur.adaptive}
+          onChange={(e) => apply({ adaptive: e.target.checked })}
+        />
+      </label>
+
+      <div className="hud-pro-item">
+        <div className="hud-pro-label" title={t("quality.enhance.hint")}>
+          {t("quality.enhance")}
+        </div>
+        <div className="hud-seg compact">
+          {ENHANCE_LEVELS.map((l) => (
+            <button key={l} className={enhance === l ? "active" : ""} onClick={() => store.setEnhance(l)}>
+              {t(`quality.enhance.${l}`)}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {encoderLine && (
+        <div className="hud-encoder-foot" title={encoderLine}>
+          {encoderLine}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 画质面板：保留独立 Popover 版本以兼容外部调用
  */
 export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   const t = useT();
@@ -63,7 +226,6 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
 
   const apply = (patch: Partial<QualitySettings>) => s.updateSettings({ ...s.settings, ...patch });
   const codecOk = (c: Codec) => codecUsable(c, decoders, s.hostCodecs);
-  // 高亮对方实际在用的格式（与工具栏一致）：请求的格式对方建不起来时会回退到 H.264
   const activeCodec = s.encoder?.codec ?? cur.codec;
   const encoderLine =
     s.encoder &&
@@ -160,7 +322,6 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
             })}
           </div>
 
-          {/* 本机显示的偏好，不发给对方；所有连接通用（见 store.ts） */}
           <div className="qp-section">{t("quality.local")}</div>
           <Label text={t("quality.enhance")} hint={t("quality.enhance.hint")} />
           <div className="segmented">

@@ -12,7 +12,7 @@ const STATIC_HOLD: Duration = Duration::from_millis(6000);
 /// 收到键鼠操作后保持满码率这么久（覆盖连续滚动/打字/拖窗停顿间隙，防止反复降升卡顿）
 const INPUT_BURST_HOLD: Duration = Duration::from_millis(3000);
 /// 静态降流最低兜底码率（kbps）
-const FLOOR_KBPS: u32 = 6_000;
+const FLOOR_KBPS: u32 = 10_000;
 /// 静态降流相对上限的最低比例：保留 75% 码率与 VBV 突发余量，防止突然滚屏时撞上缩水 VBV 卡顿
 const MIN_CEILING_RATIO: f64 = 0.75;
 /// 静态输出码率的安全余量倍数

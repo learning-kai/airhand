@@ -50,6 +50,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Smartphone
+import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -260,28 +261,25 @@ fun AuthScreen(
     fun sendSmsCode() {
         if (sendingSms || cooldown > 0) return
         val p = phone.trim()
-        if (p.isEmpty()) {
+        if (!AccountManager.isValidEmail(p)) {
             error = ctx.getString(R.string.auth_err_invalid_phone)
             return
         }
         error = null
         infoMsg = null
-        captchaPurpose = "sms"
-        pendingCaptchaAction = { captchaToken ->
-            sendingSms = true
-            scope.launch {
-                val res = withContext(Dispatchers.IO) { app.account.sendSms(p, captchaToken) }
-                sendingSms = false
-                res.onSuccess {
-                    cooldown = 60
-                    infoMsg = ctx.getString(R.string.auth_sms_sent)
-                }.onFailure { e ->
-                    val raw = e.message.orEmpty()
-                    Regex("""AUTH:cooldown:(\d+)""").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-                        cooldown = it
-                    }
-                    error = AccountManager.formatError(ctx, raw)
+        sendingSms = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { app.account.sendSms(p, "") }
+            sendingSms = false
+            res.onSuccess {
+                cooldown = 60
+                infoMsg = ctx.getString(R.string.auth_sms_sent)
+            }.onFailure { e ->
+                val raw = e.message.orEmpty()
+                Regex("""AUTH:cooldown:(\d+)""").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                    cooldown = it
                 }
+                error = AccountManager.formatError(ctx, raw)
             }
         }
     }
@@ -291,7 +289,7 @@ fun AuthScreen(
         val p = phone.trim()
         error = null
         infoMsg = null
-        if (p.isEmpty()) {
+        if (!AccountManager.isValidEmail(p)) {
             error = ctx.getString(R.string.auth_err_invalid_phone)
             return
         }
@@ -338,25 +336,22 @@ fun AuthScreen(
         val codeClean = smsCode.trim()
         val pwVal = password
         val setPw = alsoSetPassword
-        captchaPurpose = if (activeTab == AndroidAuthTab.RESET) "reset" else "login"
-        pendingCaptchaAction = { captchaToken ->
-            submitting = true
-            scope.launch {
-                val res = withContext(Dispatchers.IO) {
-                    when (activeTab) {
-                        AndroidAuthTab.SMS -> app.account.verifySms(p, codeClean, if (setPw) pwVal else null, captchaToken)
-                        AndroidAuthTab.PASSWORD -> app.account.loginPassword(p, pwVal, captchaToken)
-                        AndroidAuthTab.RESET -> app.account.resetPassword(p, codeClean, pwVal, captchaToken)
-                        AndroidAuthTab.QR -> Result.failure(IllegalStateException("qr"))
-                    }
+        submitting = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                when (activeTab) {
+                    AndroidAuthTab.SMS -> app.account.verifySms(p, codeClean, if (setPw) pwVal else null, "")
+                    AndroidAuthTab.PASSWORD -> app.account.loginPassword(p, pwVal, "")
+                    AndroidAuthTab.RESET -> app.account.resetPassword(p, codeClean, pwVal, "")
+                    AndroidAuthTab.QR -> Result.failure(IllegalStateException("qr"))
                 }
-                submitting = false
-                res.onSuccess {
-                    app.onAccountLoggedIn()
-                    onAuthenticated()
-                }.onFailure { e ->
-                    error = AccountManager.formatError(ctx, e.message)
-                }
+            }
+            submitting = false
+            res.onSuccess {
+                app.onAccountLoggedIn()
+                onAuthenticated()
+            }.onFailure { e ->
+                error = AccountManager.formatError(ctx, e.message)
             }
         }
     }
@@ -792,7 +787,7 @@ fun AuthScreen(
                             placeholder = { Text(stringResource(R.string.auth_phone_placeholder)) },
                             leadingIcon = {
                                 Icon(
-                                    Icons.Outlined.Smartphone,
+                                    Icons.Outlined.Email,
                                     null,
                                     modifier = Modifier.size(19.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -802,7 +797,7 @@ fun AuthScreen(
                             enabled = !submitting,
                             shape = fieldShape,
                             colors = fieldColors,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                             modifier = Modifier.fillMaxWidth(),
                         )
 
@@ -1239,13 +1234,10 @@ fun ChangePasswordDialog(
                             enabled = cooldown <= 0 && !busy,
                             onClick = {
                                 error = null
-                                captchaPurpose = "sms"
-                                pendingCaptchaAction = { token ->
-                                    scope.launch {
-                                        val r = withContext(Dispatchers.IO) { app.account.sendSms(phone, token) }
-                                        r.onSuccess { cooldown = 60 }
-                                            .onFailure { error = AccountManager.formatError(ctx, it.message) }
-                                    }
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) { app.account.sendSms(phone, "") }
+                                    r.onSuccess { cooldown = 60 }
+                                        .onFailure { error = AccountManager.formatError(ctx, it.message) }
                                 }
                             },
                         ) {
@@ -1297,20 +1289,17 @@ fun ChangePasswordDialog(
                         }
                         val codeVal = smsCode.trim()
                         val pwVal = newPw
-                        captchaPurpose = "reset"
-                        pendingCaptchaAction = { token ->
-                            busy = true
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    app.account.resetPassword(phone, codeVal, pwVal, token)
-                                }
-                                busy = false
-                                res.onSuccess {
-                                    onDone(ctx.getString(R.string.account_password_updated))
-                                    onDismiss()
-                                }.onFailure { e ->
-                                    error = AccountManager.formatError(ctx, e.message)
-                                }
+                        busy = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                app.account.resetPassword(phone, codeVal, pwVal, "")
+                            }
+                            busy = false
+                            res.onSuccess {
+                                onDone(ctx.getString(R.string.account_password_updated))
+                                onDismiss()
+                            }.onFailure { e ->
+                                error = AccountManager.formatError(ctx, e.message)
                             }
                         }
                         return@Button

@@ -4,7 +4,6 @@ import { api, toProblem, type AccountState } from "../lib/api";
 import { useT } from "../lib/i18n";
 import { encodeQrMatrix } from "../lib/qr";
 import { store, useStore } from "../lib/store";
-import { CaptchaModal } from "./CaptchaModal";
 import { IconCheck, IconQr, IconRefresh, IconShield, IconWarn } from "./Icons";
 import { Logo } from "./Logo";
 
@@ -77,6 +76,11 @@ export function formatAuthError(raw: unknown, t: ReturnType<typeof useT>): strin
   }
 }
 
+export function isValidEmailLocal(email: string): boolean {
+  const s = email.trim();
+  return s.length >= 5 && s.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+}
+
 export function validatePasswordLocal(pw: string): boolean {
   if (pw.length < 8 || pw.length > 20) return false;
   return /[A-Z]/.test(pw) && /[a-z]/.test(pw) && /\d/.test(pw) && /[^A-Za-z0-9]/.test(pw);
@@ -123,10 +127,6 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
     account?.notice ? formatAuthError(account.notice, t) : null,
   );
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [captchaReq, setCaptchaReq] = useState<{
-    purpose: "sms" | "login" | "reset";
-    onToken: (token: string) => Promise<void>;
-  } | null>(null);
 
   // 扫码登录状态
   const [qrPayload, setQrPayload] = useState("");
@@ -221,124 +221,102 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
     };
   }, [mode, qrStatus, onAuthenticated, t]);
 
-  const sendCode = () => {
+  const sendCode = async () => {
     const authApi = api.account;
     if (!authApi || sendingSms || cooldown > 0) return;
     const trimmed = phone.trim();
-    if (!trimmed) {
+    if (!isValidEmailLocal(trimmed)) {
       setError(t("auth.err.invalidPhone"));
       return;
     }
     setError(null);
     setInfoMsg(null);
-    setCaptchaReq({
-      purpose: "sms",
-      onToken: async (captchaToken) => {
-        setSendingSms(true);
-        try {
-          await authApi.sendSms(trimmed, captchaToken);
-          setCooldown(60);
-          setInfoMsg(t("auth.smsSent"));
-        } catch (e) {
-          const raw = toProblem(e);
-          const detail = raw.kind === "failed" ? raw.detail : "";
-          const m = detail.match(/AUTH:cooldown:(\d+)/);
-          if (m) setCooldown(Number(m[1]) || 60);
-          setError(formatAuthError(e, t));
-        } finally {
-          setSendingSms(false);
-        }
-      },
-    });
+    setSendingSms(true);
+    try {
+      await authApi.sendSms(trimmed, "");
+      setCooldown(60);
+      setInfoMsg(t("auth.smsSent"));
+    } catch (e) {
+      const raw = toProblem(e);
+      const detail = raw.kind === "failed" ? raw.detail : "";
+      const m = detail.match(/AUTH:cooldown:(\d+)/);
+      if (m) setCooldown(Number(m[1]) || 60);
+      setError(formatAuthError(e, t));
+    } finally {
+      setSendingSms(false);
+    }
   };
 
-  const submitSms = (e: React.FormEvent) => {
+  const submitSms = async (e: React.FormEvent) => {
     e.preventDefault();
     const authApi = api.account;
     if (!authApi || submitting) return;
     setError(null);
     setInfoMsg(null);
-    if (!phone.trim()) return setError(t("auth.err.invalidPhone"));
+    const p = phone.trim();
+    if (!isValidEmailLocal(p)) return setError(t("auth.err.invalidPhone"));
     if (!/^\d{4,8}$/.test(smsCode.trim())) return setError(t("auth.err.otpInvalid"));
     if (alsoSetPassword) {
       if (!validatePasswordLocal(password)) return setError(t("auth.err.passwordRule"));
       if (password !== confirmPassword) return setError(t("auth.err.passwordMismatch"));
     }
-    const p = phone.trim();
     const c = smsCode.trim();
     const pw = alsoSetPassword ? password : null;
-    setCaptchaReq({
-      purpose: "login",
-      onToken: async (captchaToken) => {
-        setSubmitting(true);
-        try {
-          const st = await authApi.verifySms(p, c, pw, captchaToken);
-          store.setAccount(st);
-          onAuthenticated(st);
-        } catch (err) {
-          setError(formatAuthError(err, t));
-        } finally {
-          setSubmitting(false);
-        }
-      },
-    });
+    setSubmitting(true);
+    try {
+      const st = await authApi.verifySms(p, c, pw, "");
+      store.setAccount(st);
+      onAuthenticated(st);
+    } catch (err) {
+      setError(formatAuthError(err, t));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const submitPassword = (e: React.FormEvent) => {
+  const submitPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     const authApi = api.account;
     if (!authApi || submitting) return;
     setError(null);
     setInfoMsg(null);
-    if (!phone.trim()) return setError(t("auth.err.invalidPhone"));
-    if (!password) return setError(t("auth.err.invalidCredentials"));
     const p = phone.trim();
-    const pw = password;
-    setCaptchaReq({
-      purpose: "login",
-      onToken: async (captchaToken) => {
-        setSubmitting(true);
-        try {
-          const st = await authApi.loginPassword(p, pw, captchaToken);
-          store.setAccount(st);
-          onAuthenticated(st);
-        } catch (err) {
-          setError(formatAuthError(err, t));
-        } finally {
-          setSubmitting(false);
-        }
-      },
-    });
+    if (!isValidEmailLocal(p)) return setError(t("auth.err.invalidPhone"));
+    if (!password) return setError(t("auth.err.invalidCredentials"));
+    setSubmitting(true);
+    try {
+      const st = await authApi.loginPassword(p, password, "");
+      store.setAccount(st);
+      onAuthenticated(st);
+    } catch (err) {
+      setError(formatAuthError(err, t));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const submitReset = (e: React.FormEvent) => {
+  const submitReset = async (e: React.FormEvent) => {
     e.preventDefault();
     const authApi = api.account;
     if (!authApi || submitting) return;
     setError(null);
     setInfoMsg(null);
-    if (!phone.trim()) return setError(t("auth.err.invalidPhone"));
+    const p = phone.trim();
+    if (!isValidEmailLocal(p)) return setError(t("auth.err.invalidPhone"));
     if (!/^\d{4,8}$/.test(smsCode.trim())) return setError(t("auth.err.otpInvalid"));
     if (!validatePasswordLocal(password)) return setError(t("auth.err.passwordRule"));
     if (password !== confirmPassword) return setError(t("auth.err.passwordMismatch"));
-    const p = phone.trim();
     const c = smsCode.trim();
-    const pw = password;
-    setCaptchaReq({
-      purpose: "reset",
-      onToken: async (captchaToken) => {
-        setSubmitting(true);
-        try {
-          const st = await authApi.resetPassword(p, c, pw, captchaToken);
-          store.setAccount(st);
-          onAuthenticated(st);
-        } catch (err) {
-          setError(formatAuthError(err, t));
-        } finally {
-          setSubmitting(false);
-        }
-      },
-    });
+    setSubmitting(true);
+    try {
+      const st = await authApi.resetPassword(p, c, password, "");
+      store.setAccount(st);
+      onAuthenticated(st);
+    } catch (err) {
+      setError(formatAuthError(err, t));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const switchMode = (next: AuthMode) => {
@@ -489,9 +467,9 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <span>{t("auth.phone")}</span>
               <input
                 className="sp-input"
-                type="tel"
-                inputMode="tel"
-                autoComplete="tel"
+                type="email"
+                inputMode="email"
+                autoComplete="email"
                 placeholder={t("auth.phonePlaceholder")}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -574,9 +552,9 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <span>{t("auth.phone")}</span>
               <input
                 className="sp-input"
-                type="tel"
-                inputMode="tel"
-                autoComplete="tel"
+                type="email"
+                inputMode="email"
+                autoComplete="email"
                 placeholder={t("auth.phonePlaceholder")}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -621,8 +599,8 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <span>{t("auth.phone")}</span>
               <input
                 className="sp-input"
-                type="tel"
-                inputMode="tel"
+                type="email"
+                inputMode="email"
                 placeholder={t("auth.phonePlaceholder")}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -685,17 +663,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
 
       </div>
 
-      {captchaReq && (
-        <CaptchaModal
-          purpose={captchaReq.purpose}
-          onClose={() => setCaptchaReq(null)}
-          onVerified={(token) => {
-            const action = captchaReq;
-            setCaptchaReq(null);
-            void action.onToken(token);
-          }}
-        />
-      )}
+
     </>
   );
 }

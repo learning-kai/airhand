@@ -12,7 +12,6 @@ import { useT } from "../lib/i18n";
 import { problemText } from "../lib/messages";
 import { exportFrontendPrefs, store, useStore } from "../lib/store";
 import { formatAuthError, validatePasswordLocal } from "./AuthGate";
-import { CaptchaModal } from "./CaptchaModal";
 import { IconCheck, IconCloud, IconMonitor, IconRefresh, IconShield, IconWarn } from "./Icons";
 
 const DEFAULT_ACCOUNT_SYNC: WebDavConfig = {
@@ -37,8 +36,14 @@ const INTERVAL_OPTIONS = [0, 5, 15, 30, 60, 360, 1440];
 
 function maskPhoneDisplay(phone: string): string {
   const s = phone.trim();
+  if (!s) return "—";
+  if (s.includes("@")) {
+    const [local, domain] = s.split("@");
+    if (local.length <= 2) return `${local.slice(0, 1)}***@${domain}`;
+    return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
+  }
   if (/^\+861\d{10}$/.test(s)) return `+86 ${s.slice(3, 6)} ${s.slice(6, 10)} ${s.slice(10)}`;
-  return s || "—";
+  return s;
 }
 
 function formatSyncTime(ts: number): string {
@@ -76,10 +81,6 @@ export function AccountSettingsTab() {
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [kickingId, setKickingId] = useState<string | null>(null);
   const [sessionsNotice, setSessionsNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const [captchaReq, setCaptchaReq] = useState<{
-    purpose: "sms" | "reset";
-    onToken: (token: string) => Promise<void>;
-  } | null>(null);
 
   const loadSessions = async () => {
     if (!authApi || !account?.loggedIn) return;
@@ -262,22 +263,16 @@ export function AccountSettingsTab() {
     }
   };
 
-  const sendResetCode = () => {
+  const sendResetCode = async () => {
     if (!authApi || !account?.phone || cooldown > 0) return;
     setPwNotice(null);
-    const phone = account.phone;
-    setCaptchaReq({
-      purpose: "sms",
-      onToken: async (captchaToken) => {
-        try {
-          await authApi.sendSms(phone, captchaToken);
-          setCooldown(60);
-          setPwNotice({ ok: true, text: t("auth.smsSent") });
-        } catch (e) {
-          setPwNotice({ ok: false, text: formatAuthError(e, t) });
-        }
-      },
-    });
+    try {
+      await authApi.sendSms(account.phone, "");
+      setCooldown(60);
+      setPwNotice({ ok: true, text: t("auth.smsSent") });
+    } catch (e) {
+      setPwNotice({ ok: false, text: formatAuthError(e, t) });
+    }
   };
 
   const submitPasswordChange = async (e: React.FormEvent) => {
@@ -294,29 +289,21 @@ export function AccountSettingsTab() {
       if (!/^\d{4,8}$/.test(smsCode.trim())) {
         return setPwNotice({ ok: false, text: t("auth.err.otpInvalid") });
       }
-      const phone = account.phone;
-      const code = smsCode.trim();
-      const pw = newPw;
-      setCaptchaReq({
-        purpose: "reset",
-        onToken: async (captchaToken) => {
-          setPwBusy(true);
-          try {
-            const nextState = await authApi.resetPassword(phone, code, pw, captchaToken);
-            store.setAccount(nextState);
-            setCurPw("");
-            setNewPw("");
-            setConfirmPw("");
-            setSmsCode("");
-            setPwOpen(false);
-            setPwNotice({ ok: true, text: t("account.passwordUpdated") });
-          } catch (err) {
-            setPwNotice({ ok: false, text: formatAuthError(err, t) });
-          } finally {
-            setPwBusy(false);
-          }
-        },
-      });
+      setPwBusy(true);
+      try {
+        const nextState = await authApi.resetPassword(account.phone, smsCode.trim(), newPw, "");
+        store.setAccount(nextState);
+        setCurPw("");
+        setNewPw("");
+        setConfirmPw("");
+        setSmsCode("");
+        setPwOpen(false);
+        setPwNotice({ ok: true, text: t("account.passwordUpdated") });
+      } catch (err) {
+        setPwNotice({ ok: false, text: formatAuthError(err, t) });
+      } finally {
+        setPwBusy(false);
+      }
       return;
     }
     setPwBusy(true);
@@ -722,18 +709,6 @@ export function AccountSettingsTab() {
             </div>
           </div>
         </section>
-      )}
-
-      {captchaReq && (
-        <CaptchaModal
-          purpose={captchaReq.purpose}
-          onClose={() => setCaptchaReq(null)}
-          onVerified={(token) => {
-            const action = captchaReq;
-            setCaptchaReq(null);
-            void action.onToken(token);
-          }}
-        />
       )}
     </div>
   );

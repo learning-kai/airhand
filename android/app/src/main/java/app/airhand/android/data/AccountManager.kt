@@ -314,7 +314,7 @@ class AccountManager(
         val s = StoredSession(
             accessToken = token,
             userId = user.optString("id", ""),
-            phone = user.optString("phone", ""),
+            phone = user.optString("email", "").ifBlank { user.optString("phone", "") },
             passwordSet = res.optBoolean("password_set", user.optBoolean("password_set", false)),
             verifiedAt = now,
             expiresAt = now + expiresInSec * 1000L,
@@ -368,9 +368,10 @@ class AccountManager(
 
     fun sendSms(phone: String, captchaToken: String): Result<Int> = runCatching {
         val req = JSONObject()
+            .put("email", phone.trim())
             .put("phone", phone.trim())
             .put("captcha_token", captchaToken.trim())
-        val (code, res) = requestJson("POST", "/v1/auth/sms/send", body = req)
+        val (code, res) = requestJson("POST", "/v1/auth/email/send", body = req)
         if (code != 200 || !res.optBoolean("ok", false)) error(mapApiError(code, res))
         res.optInt("expires_in", 300)
     }
@@ -383,13 +384,14 @@ class AccountManager(
     ): Result<AccountState> = runCatching {
         val devName = runCatching { deviceNameProvider().trim().ifBlank { "Android" }.take(64) }.getOrDefault("Android")
         val req = JSONObject()
+            .put("email", phone.trim())
             .put("phone", phone.trim())
             .put("code", smsCode.trim())
             .put("captcha_token", captchaToken.trim())
             .put("device_name", devName)
             .put("platform", "android")
         if (!password.isNullOrEmpty()) req.put("password", password)
-        val (code, res) = requestJson("POST", "/v1/auth/sms/verify", body = req)
+        val (code, res) = requestJson("POST", "/v1/auth/email/verify", body = req)
         if (code != 200 || !res.optBoolean("ok", false)) error(mapApiError(code, res))
         parseAndStoreSession(res)
     }
@@ -397,6 +399,7 @@ class AccountManager(
     fun loginPassword(phone: String, password: String, captchaToken: String): Result<AccountState> = runCatching {
         val devName = runCatching { deviceNameProvider().trim().ifBlank { "Android" }.take(64) }.getOrDefault("Android")
         val req = JSONObject()
+            .put("email", phone.trim())
             .put("phone", phone.trim())
             .put("password", password)
             .put("captcha_token", captchaToken.trim())
@@ -415,6 +418,7 @@ class AccountManager(
     ): Result<AccountState> = runCatching {
         val devName = runCatching { deviceNameProvider().trim().ifBlank { "Android" }.take(64) }.getOrDefault("Android")
         val req = JSONObject()
+            .put("email", phone.trim())
             .put("phone", phone.trim())
             .put("code", smsCode.trim())
             .put("password", password)
@@ -471,7 +475,7 @@ class AccountManager(
         val (code, res) = requestJson("GET", "/v1/auth/qr/poll?id=$idEnc&secret=$secEnc")
         if (code != 200) error(mapApiError(code, res))
         val st = res.optString("status", "expired")
-        val phoneMasked = res.optString("phone_masked", "").ifBlank { null }
+        val phoneMasked = res.optString("email_masked", "").ifBlank { res.optString("phone_masked", "") }.ifBlank { null }
         val expiresIn = if (res.has("expires_in")) res.optInt("expires_in") else null
         val account = if (st == "approved") parseAndStoreSession(res) else null
         QrPollResult(
@@ -502,7 +506,7 @@ class AccountManager(
             qrId = res.optString("qr_id", qrId.trim()),
             deviceName = res.optString("device_name", "Windows PC"),
             platform = res.optString("platform", "windows"),
-            phone = res.optString("phone", sess.phone),
+            phone = res.optString("email", "").ifBlank { res.optString("phone", sess.phone) },
             expiresIn = res.optInt("expires_in", 180),
         )
     }
@@ -626,7 +630,7 @@ class AccountManager(
                 200 -> {
                     val updated = sess.copy(
                         userId = res.optString("id", sess.userId).ifBlank { sess.userId },
-                        phone = res.optString("phone", sess.phone).ifBlank { sess.phone },
+                        phone = res.optString("email", "").ifBlank { res.optString("phone", sess.phone) }.ifBlank { sess.phone },
                         passwordSet = res.optBoolean("password_set", sess.passwordSet),
                         verifiedAt = System.currentTimeMillis(),
                     )
@@ -680,8 +684,24 @@ class AccountManager(
             return hasUpper && hasLower && hasDigit && hasSpecial
         }
 
+        fun isValidEmail(email: String): Boolean {
+            val s = email.trim()
+            if (s.length < 5 || s.length > 254) return false
+            return Regex("""^[^\s@]+@[^\s@]+\.[^\s@]+$""").matches(s)
+        }
+
         fun maskPhone(phone: String): String {
             val s = phone.trim()
+            val at = s.indexOf('@')
+            if (at > 0 && at < s.length - 1) {
+                val local = s.substring(0, at)
+                val domain = s.substring(at + 1)
+                return if (local.length <= 2) {
+                    "${local.take(1)}***@$domain"
+                } else {
+                    "${local.take(2)}***${local.takeLast(1)}@$domain"
+                }
+            }
             if (s.matches(Regex("""^\+861\d{10}$"""))) {
                 return "+86 ${s.substring(3, 6)}****${s.substring(10)}"
             }
@@ -697,7 +717,7 @@ class AccountManager(
                 "user_disabled" -> "AUTH:user_disabled"
                 "session_revoked" -> "AUTH:session_revoked"
                 "unauthorized" -> "AUTH:unauthorized"
-                "invalid_phone" -> "AUTH:invalid_phone"
+                "invalid_phone", "invalid_email" -> "AUTH:invalid_phone"
                 "invalid_credentials" -> "AUTH:invalid_credentials"
                 "invalid_current_password" -> "AUTH:invalid_current_password"
                 "otp_expired" -> "AUTH:otp_expired"
@@ -706,7 +726,7 @@ class AccountManager(
                 "cooldown" -> "AUTH:cooldown:$retry"
                 "password_length" -> "AUTH:password_length"
                 "password_complexity" -> "AUTH:password_complexity:$detail"
-                "sms_unavailable", "sms_not_configured", "sms_verify_unavailable" -> "AUTH:sms_unavailable"
+                "sms_unavailable", "sms_not_configured", "sms_verify_unavailable", "email_unavailable", "email_not_configured" -> "AUTH:sms_unavailable"
                 "qr_expired", "qr_not_found" -> "AUTH:qr_expired"
                 "qr_already_used" -> "AUTH:qr_already_used"
                 "captcha_required" -> "AUTH:captcha_required"

@@ -11,7 +11,6 @@ import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
   IconChevron,
   IconClipboard,
-  IconCpu,
   IconExpand,
   IconFit,
   IconGamepad,
@@ -32,7 +31,7 @@ import {
   IconWarn,
 } from "./Icons";
 import { Popover } from "./Popover";
-import { QualityPanel, fmtKbps } from "./QualityPanel";
+import { QualityDrawerPrimary, QualityDrawerPro, fmtKbps } from "./QualityPanel";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
 export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: boolean }) {
@@ -66,7 +65,6 @@ const WINDOWS_COMBOS: Combo[] = [
   { label: "combo.printScreen", keys: ["PrintScreen"] },
 ];
 
-// Linux 桌面（GNOME / KDE 等）的常用快捷键
 const LINUX_COMBOS: Combo[] = [
   { label: "combo.super", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
@@ -78,7 +76,6 @@ const LINUX_COMBOS: Combo[] = [
   { label: "combo.printScreen", keys: ["PrintScreen"] },
 ];
 
-// macOS 的常用快捷键（Command 键在对方那边就是 MetaLeft）
 const MAC_COMBOS: Combo[] = [
   { label: "combo.cmdTab", keys: ["MetaLeft", "Tab"] },
   { label: "combo.spotlight", keys: ["MetaLeft", "Space"] },
@@ -89,7 +86,6 @@ const MAC_COMBOS: Combo[] = [
   { label: "combo.screenshotMac", keys: ["MetaLeft", "ShiftLeft", "Digit5"] },
 ];
 
-/** 被控端平台对应的快捷键。hello 之前不知道平台，按系统名称猜（Windows 报告 "Windows 11 ..."，macOS 报告 "macOS 15.3"） */
 const combosFor = (platform: Platform | null, os: string) => {
   if (platform === "mac") return MAC_COMBOS;
   if (platform === "linux") return LINUX_COMBOS;
@@ -97,29 +93,15 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "quality" | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "privacy" | "sessions" | "hud";
+type Menu = null | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "privacy" | "sessions" | "hud" | "safety";
 
-/** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
 
-/** 顶端热区的高度（和 .hot-edge 一致） */
 const HOT_EDGE = 6;
-/** 鼠标从这个高度以内移出网页，也算移到了顶端（例如 macOS 的菜单栏常驻、带刘海的屏幕，网页顶端上面还有一条） */
 const LEAVE_TOP = 48;
-/**
- * 工具栏周围这一圈内不收起：跨过热区和工具栏之间的空隙；macOS 上的网页版全屏时鼠标碰到顶端，
- * 系统菜单栏和浏览器的工具栏会滑下来盖住工具栏，鼠标往下移出它们时还在这一圈里
- * （桌面版全屏时菜单栏不出现，见 src-tauri/src/fullscreen.rs）
- */
 const KEEP_NEAR = 32;
 
-/**
- * 全屏时悬浮工具栏的显示 / 收起。不用 CSS :hover：macOS 的系统菜单栏盖住顶端时网页就不算悬停了，
- * 工具栏会马上收起。这里只在鼠标明确离开（在网页里移到了工具栏附近以外）时才收起。
- * `win`：工具栏在哪个窗口里（弹出窗口的工具栏也用它，见 PopoutView）
- */
 export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement | null>, win: Window = window) {
-  // 全屏中切换到别的连接时会重新挂载，这时鼠标还在工具栏上：先显示
   const [revealed, setRevealed] = useState(active);
   const shown = useRef(active);
   useEffect(() => {
@@ -136,12 +118,11 @@ export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement
       return !!r && x >= r.left - KEEP_NEAR && x <= r.right + KEEP_NEAR && y <= r.bottom + KEEP_NEAR;
     };
     const onPointer = (e: PointerEvent) => {
-      // 按着键拖动时（例如把远程的窗口拖到顶端）不弹出；触摸屏点一下顶端也能弹出
       if (e.clientY <= HOT_EDGE && (e.buttons === 0 || e.type === "pointerdown")) set(true);
       else if (shown.current && !near(e.clientX, e.clientY)) set(false);
     };
     const onLeave = (e: MouseEvent) => {
-      if (e.relatedTarget) return; // 还在网页里
+      if (e.relatedTarget) return;
       set(e.clientY <= LEAVE_TOP && e.buttons === 0);
     };
     const doc = win.document;
@@ -157,42 +138,147 @@ export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement
   return revealed;
 }
 
+/** 实时 RTT 延迟波形图（基于真实 s.stats.rttMs 滑动采样绘制） */
+function LatencySparkline({ rttMs, history }: { rttMs: number | null; history: number[] }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = canvas.clientWidth || 260;
+    const h = canvas.clientHeight || 66;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // 柔和水平基准线
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+    ctx.lineWidth = 1;
+    for (let i = 1; i <= 2; i++) {
+      const y = Math.round((h / 3) * i) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const pts = history.length >= 2 ? history : rttMs != null ? [rttMs, rttMs] : [];
+    if (pts.length < 2) return;
+
+    const maxVal = Math.max(20, ...pts) * 1.2;
+    const minVal = 0;
+    const span = Math.max(1, maxVal - minVal);
+    const padTop = 10;
+    const padBot = 6;
+    const usableH = h - padTop - padBot;
+
+    const coords = pts.map((v, i) => ({
+      x: (i / (pts.length - 1)) * w,
+      y: padTop + usableH - ((Math.max(minVal, v) - minVal) / span) * usableH,
+    }));
+
+    const grad = ctx.createLinearGradient(0, padTop, 0, h);
+    grad.addColorStop(0, "rgba(77, 163, 255, 0.28)");
+    grad.addColorStop(1, "rgba(77, 163, 255, 0.0)");
+
+    ctx.beginPath();
+    ctx.moveTo(coords[0].x, h);
+    ctx.lineTo(coords[0].x, coords[0].y);
+    for (let i = 1; i < coords.length; i++) {
+      const prev = coords[i - 1];
+      const cur = coords[i];
+      const cx = (prev.x + cur.x) / 2;
+      ctx.quadraticCurveTo(prev.x, prev.y, cx, (prev.y + cur.y) / 2);
+    }
+    const last = coords[coords.length - 1];
+    ctx.lineTo(last.x, last.y);
+    ctx.lineTo(last.x, h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(coords[0].x, coords[0].y);
+    for (let i = 1; i < coords.length; i++) {
+      const prev = coords[i - 1];
+      const cur = coords[i];
+      const cx = (prev.x + cur.x) / 2;
+      ctx.quadraticCurveTo(prev.x, prev.y, cx, (prev.y + cur.y) / 2);
+    }
+    ctx.lineTo(last.x, last.y);
+    ctx.strokeStyle = "#4da3ff";
+    ctx.lineWidth = 1.75;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // 末端实时采样点
+    ctx.beginPath();
+    ctx.arc(last.x - 1, last.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#8bc4ff";
+    ctx.fill();
+  }, [history, rttMs]);
+
+  return <canvas ref={canvasRef} className="hud-spark-canvas" />;
+}
+
 export function SessionView({ s }: { s: RemoteSession }) {
-  // 订阅语言切换（文案直接用导入的 t）
   useT();
   useSession(s);
   const immersive = useStore((st) => st.immersive);
   const multi = useStore((st) => st.sessions.length > 1);
+  const localCursor = useStore((st) => st.localCursor);
+  const scrollStyle = useStore((st) => st.scrollStyle);
   const title = useSessionTitle(s);
+
   const [menu, setMenu] = useState<Menu>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [proOpen, setProOpen] = useState(false);
+  const [autoHideHud, setAutoHideHud] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
-  // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
   const [pairing, setPairing] = useState("");
+  const [rttHistory, setRttHistory] = useState<number[]>([]);
+
   const needsPairing =
     s.state === "closed" &&
     (s.closedReason?.kind === "pairingRequired" ||
       s.closedReason?.kind === "pairingFailed" ||
       s.closedReason?.kind === "pairingUnavailable" ||
       s.closedReason?.kind === "hostKeyChanged");
-  const toolbarRef = useRef<HTMLElement>(null);
-  const revealed = useToolbarReveal(immersive, toolbarRef);
-  // 菜单关掉后键盘回到远程画面（例如按 Esc 关掉画质面板后接着打字）
+
+  const hudRef = useRef<HTMLElement>(null);
+  const hudAutoHide = immersive || autoHideHud;
+  const revealed = useToolbarReveal(hudAutoHide, hudRef);
+
   const closeMenu = useCallback(() => {
     setMenu(null);
     s.focus();
   }, [s]);
   const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
 
+  // 记录实时 RTT 波形历史（最多 48 个点）
+  const rttSample = s.stats.rttMs;
+  useEffect(() => {
+    if (rttSample == null || !Number.isFinite(rttSample)) return;
+    setRttHistory((prev) => {
+      const next = [...prev, rttSample];
+      return next.length > 48 ? next.slice(next.length - 48) : next;
+    });
+  }, [rttSample, s.stats.fps]);
+
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 2400);
-    return () => clearTimeout(t);
+    const id = window.setTimeout(() => setToast(null), 2400);
+    return () => clearTimeout(id);
   }, [toast]);
 
-  // 第一次锁定鼠标时（自动模式里被控端隐藏光标、进入游戏模式）提示怎么放开：
-  // 全屏时 Esc 发给了对方，指针也碰不到顶端叫出工具栏
   const pointerLocked = s.pointerLocked;
   const lockHinted = useRef(false);
   useEffect(() => {
@@ -219,102 +305,98 @@ export function SessionView({ s }: { s: RemoteSession }) {
     s.focus();
   };
 
+  const copyDeviceCode = async () => {
+    try {
+      await navigator.clipboard.writeText(fmtCode(s.code));
+      setToast(fmtCode(s.code));
+    } catch {
+      setToast(fmtCode(s.code));
+    }
+  };
+
   const st = s.stats;
   const live = s.state === "live";
-  const MouseIcon = MOUSE_ICONS[s.mouseMode];
-  // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
+  const rttAvg =
+    rttHistory.length > 0 ? Math.round(rttHistory.reduce((acc, v) => acc + v, 0) / rttHistory.length) : rtt;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
+  const pathLabel =
+    st.pathKind === "lan"
+      ? t("session.pathLan")
+      : st.pathKind === "tailscale"
+        ? t("session.pathTailscale")
+        : st.pathKind === "p2p" || st.direct
+          ? t("session.pathP2p")
+          : t("session.relayed");
+  const activeHz = st.targetFps ?? s.settings.fps;
+  const zoomed = s.scaleMode === "native" && s.zoom !== 1;
+  const hudVisible = !hudAutoHide || revealed || menu !== null || drawerOpen;
 
   return (
-    <div className={`session-view ${immersive ? "immersive" : ""}`}>
-      {immersive && <div className="hot-edge" />}
-      <header ref={toolbarRef} className={`toolbar ${revealed ? "revealed" : ""}`}>
-        {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
-        <div className="addr">
+    <div className={`session-view hud-layout ${immersive ? "immersive" : ""} ${drawerOpen ? "drawer-open" : ""}`}>
+      {hudAutoHide && <div className="hot-edge" />}
+
+      {/* 顶部悬浮暗色毛玻璃 HUD（居中遥测胶囊 + 右上快捷操作胶囊） */}
+      <header ref={hudRef} className={`hud-topbar ${hudVisible ? "visible" : "hidden"}`}>
+        <div className="hud-topbar-spacer" />
+
+        {/* 居中悬浮遥测胶囊 */}
+        <div className="hud-pill">
           {immersive && multi ? (
-            // 全屏时看不到标签栏：在这里切换到其它连接
-            <div className="menu-anchor addr-switch">
+            <div className="menu-anchor">
               <button
-                className={`addr-title switcher ${menu === "sessions" ? "on" : ""}`}
+                className={`hud-host-btn ${menu === "sessions" ? "on" : ""}`}
                 title={t("session.switchSession")}
                 onClick={() => toggleMenu("sessions")}
               >
                 <span className={`dot ${s.state}`} />
-                <span className="host">{title}</span>
-                <IconChevron size={14} />
+                <span className="hud-host-name">{title}</span>
+                <IconChevron size={13} />
               </button>
               {menu === "sessions" && <SessionSwitcher current={s} onClose={closeMenu} />}
             </div>
           ) : (
-            <div className="addr-title">
+            <div className="hud-host">
               <span className={`dot ${s.state}`} />
-              <span className="host">{title}</span>
+              <span className="hud-host-name">{title}</span>
             </div>
           )}
-          <span
-            className="addr-code"
-            title={s.safety ? `${t("session.safety", { code: s.safety })} · ${t("session.safetyHint")}` : undefined}
-          >
-            {fmtCode(s.code)}
-          </span>
+
+          <span className="hud-dot-sep">·</span>
 
           <div className="menu-anchor">
-            <div
-              className="addr-stats"
-              role={live ? "button" : undefined}
-              tabIndex={live ? 0 : undefined}
+            <button
+              type="button"
+              className={`hud-telemetry-btn ${menu === "hud" ? "on" : ""}`}
+              disabled={!live}
               title={live ? t("hud.toggle") : undefined}
-              style={live ? { cursor: "pointer" } : undefined}
               onClick={() => {
                 if (live) toggleMenu("hud");
               }}
             >
               {live ? (
                 <>
-                  <span>{Math.round(st.fps)} fps</span>
-                  <span>{fmtKbps(st.kbps)}</span>
-                  <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
-                  {st.width > 0 && (
-                    <span className="muted" title={t("session.pathTitle")}>
-                      {st.pathKind === "lan"
-                        ? t("session.pathLan")
-                        : st.pathKind === "tailscale"
-                          ? t("session.pathTailscale")
-                          : st.pathKind === "p2p" || st.direct
-                            ? t("session.pathP2p")
-                            : t("session.relayed")}
-                    </span>
-                  )}
+                  <span className="hud-path">{pathLabel}</span>
+                  <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt}ms` : "— ms"}</span>
+                  <span className="hud-dot-sep">·</span>
+                  <span>{Math.round(st.fps)}fps</span>
                   {s.syncActive && s.syncStats.videoDelayMs >= 5 && (
-                    <span className="muted" title={t("session.syncTitle")}>
+                    <span className="hud-sync-chip" title={t("session.syncTitle")}>
                       {t("session.sync", { ms: Math.round(s.syncStats.videoDelayMs) })}
-                    </span>
-                  )}
-                  {st.width > 0 && (
-                    <span className="muted stat-res">
-                      {st.width}×{st.height}
                     </span>
                   )}
                 </>
               ) : (
                 <span className="muted">{sessionStateText(s)}</span>
               )}
-            </div>
+            </button>
             {menu === "hud" && live && (
-              <Dropdown onClose={closeMenu} className="audio-menu">
-                <div className="dd-foot" style={{ fontFamily: "monospace", fontSize: 12, lineHeight: 1.6 }}>
-                  <div style={{ fontWeight: 600, marginBottom: 4 }}>{t("hud.title")}</div>
+              <Dropdown onClose={closeMenu} className="audio-menu hud-telemetry-pop">
+                <div className="dd-foot hud-mono">
+                  <div className="hud-pop-head">{t("hud.title")}</div>
                   <div>
-                    {t("hud.link")}:{" "}
-                    {st.pathKind === "lan"
-                      ? t("session.pathLan")
-                      : st.pathKind === "tailscale"
-                        ? t("session.pathTailscale")
-                        : st.pathKind === "p2p" || st.direct
-                          ? t("session.pathP2p")
-                          : t("session.relayed")}
+                    {t("hud.link")}: {pathLabel}
                     {st.nic ? ` · ${st.nic}` : ""}
                     {st.hostNic ? ` → ${st.hostNic}` : ""}
                   </div>
@@ -323,12 +405,17 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     {st.encoderKbps != null ? ` (enc ${fmtKbps(st.encoderKbps)})` : ""}
                   </div>
                   <div>
-                    {t("hud.fps")}: {st.fps.toFixed(1)} / {st.targetFps ?? s.settings.fps}
+                    {t("hud.fps")}: {st.fps.toFixed(1)} / {activeHz}
                     {st.hostFps != null ? ` (host ${st.hostFps.toFixed(1)})` : ""}
                   </div>
                   <div>
                     {t("hud.drops")}: cap {st.dropCapture} · net {st.dropNet}
                   </div>
+                  {st.width > 0 && (
+                    <div>
+                      {st.width}×{st.height}
+                    </div>
+                  )}
                   {st.stages && (
                     <>
                       <div className="dd-sep" />
@@ -358,39 +445,54 @@ export function SessionView({ s }: { s: RemoteSession }) {
                           nic: st.tunProxy.bypassNic ?? "—",
                         })}
                       </div>
-                      <div className="muted small">
-                        {st.tunProxy.directRules.join(" · ")}
-                      </div>
+                      <div className="muted small">{st.tunProxy.directRules.join(" · ")}</div>
                     </>
                   )}
                 </div>
               </Dropdown>
             )}
           </div>
-          {s.encoder && live && (
-            <span className={`tag ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
-              <IconCpu size={13} />
-              <span className="tag-text">
-                {CODEC_LABEL[s.encoder.codec]} · {s.encoder.hardware ? t("session.hwEncoding") : t("session.swEncoding")}
-              </span>
+
+          {live && s.encoder && (
+            <span className={`hud-badge codec ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
+              {CODEC_LABEL[s.encoder.codec]}
             </span>
           )}
+          {live && <span className="hud-badge hz">{activeHz}Hz</span>}
+
+          <span className="hud-pill-div" />
+
+          <div className="menu-anchor">
+            <button
+              className={`hud-pill-icon ${menu === "safety" ? "on" : ""}`}
+              title={s.safety ? `${t("session.safety", { code: s.safety })} · ${t("session.safetyHint")}` : fmtCode(s.code)}
+              onClick={() => toggleMenu("safety")}
+            >
+              <IconShield size={15} />
+            </button>
+            {menu === "safety" && (
+              <Dropdown onClose={closeMenu} className="audio-menu">
+                <div className="dd-foot">
+                  <div className="hud-pop-head">{fmtCode(s.code)}</div>
+                  {s.safety && <div className="muted small">{t("session.safety", { code: s.safety })}</div>}
+                  {s.safety && <div className="muted small">{t("session.safetyHint")}</div>}
+                </div>
+              </Dropdown>
+            )}
+          </div>
         </div>
 
-        <div className="tb-right">
+        {/* 右上悬浮快捷操作胶囊 */}
+        <div className="hud-actions">
           {(s.displays.length > 1 || s.extendState != null) && (
             <div className="menu-anchor">
               <button
-                className={`tb-btn ${s.extendState === "on" || s.extendState === "starting" ? "on" : ""}`}
+                className={`hud-icon-btn ${menu === "display" || s.extendState === "on" || s.extendState === "starting" ? "on" : ""}`}
                 onClick={() => toggleMenu("display")}
-                title={t("session.switchDisplay")}
+                title={showingAll ? t("session.allDisplays") : t("session.switchDisplay")}
               >
-                <IconMonitor size={17} />
-                <span>
-                  {showingAll ? t("session.allDisplays") : t("session.display", { n: s.currentDisplay + 1 })}
-                </span>
+                <IconMonitor size={16} />
                 {s.extendState === "failed" && <span className="tb-dot warn" />}
-                <IconChevron size={14} />
               </button>
               {menu === "display" && (
                 <Dropdown onClose={closeMenu} className="display-menu">
@@ -402,7 +504,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
                         <button
                           className={`dd-item ${(showingAll ? s.shown.includes(d.index) : d.index === s.currentDisplay) ? "active" : ""}`}
                           onClick={() => {
-                            // 点一个显示器：只看它；它在单独的窗口里时切到那个窗口
                             if (popped) {
                               setMenu(null);
                               s.focusPopout(d.index);
@@ -422,7 +523,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
                           </span>
                         </button>
                         {(popped || canPop) && (
-                          // 放到单独的窗口里 / 放回来（要在点击里开窗口：浏览器只在用户操作里让开）
                           <button
                             className="dd-icon"
                             title={popped ? t("session.popIn") : t("session.popOut")}
@@ -473,33 +573,17 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
 
           <div className="menu-anchor">
-            <button className={`tb-btn ${menu === "quality" ? "on" : ""}`} onClick={() => toggleMenu("quality")}>
-              <IconSliders size={17} />
-              <span>{t("session.quality")}</span>
-            </button>
-            {menu === "quality" && <QualityPanel s={s} onClose={closeMenu} />}
-          </div>
-
-          <div className="menu-anchor">
             <button
-              className={`tb-btn icon ${menu === "scale" || s.scaleMode === "native" ? "on" : ""}`}
-              title={t("scale.title")}
-              onClick={() => toggleMenu("scale")}
+              className={`hud-icon-btn ${menu === "keys" ? "on" : ""}`}
+              title={t("session.shortcuts")}
+              onClick={() => toggleMenu("keys")}
             >
-              <IconFit size={17} />
-            </button>
-            {menu === "scale" && <ScaleMenu s={s} onClose={closeMenu} />}
-          </div>
-          <span className="tb-sep" />
-          <div className="menu-anchor">
-            <button className={`tb-btn icon ${menu === "keys" ? "on" : ""}`} title={t("session.shortcuts")} onClick={() => toggleMenu("keys")}>
-              <IconKeyboard size={17} />
+              <IconKeyboard size={16} />
             </button>
             {menu === "keys" && (
               <Dropdown onClose={closeMenu}>
                 {s.hostActions.length > 0
-                  ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
-                    s.hostActions.map((a) => (
+                  ? s.hostActions.map((a) => (
                       <button
                         key={a}
                         className="dd-item"
@@ -549,11 +633,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
           <div className="menu-anchor">
             <button
-              className={`tb-btn icon ${menu === "clipboard" ? "on" : ""}`}
+              className={`hud-icon-btn ${menu === "clipboard" ? "on" : ""}`}
               title={t("session.clipboard")}
               onClick={() => toggleMenu("clipboard")}
             >
-              <IconClipboard size={17} />
+              <IconClipboard size={16} />
               {s.clipboardSync && <span className="tb-dot" />}
             </button>
             {menu === "clipboard" && (
@@ -607,13 +691,14 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>
+
           <div className="menu-anchor">
             <button
-              className={`tb-btn icon ${menu === "audio" ? "on" : ""}`}
+              className={`hud-icon-btn ${menu === "audio" ? "on" : ""}`}
               title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
               onClick={() => toggleMenu("audio")}
             >
-              {s.audioEnabled ? <IconVolume size={17} /> : <IconVolumeOff size={17} />}
+              {s.audioEnabled ? <IconVolume size={16} /> : <IconVolumeOff size={16} />}
               {(s.audioEnabled && s.audioError !== null) || (s.micState !== null && s.micState !== "unsupported" && micProblem(s)) ? (
                 <span className="tb-dot warn" />
               ) : (
@@ -681,15 +766,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>
+
           {s.privacyState !== null && (
-            // 防窥模式：对方说了它的状态才显示（Windows、macOS 被控端）；开不了的也显示，在菜单里说明为什么
             <div className="menu-anchor">
               <button
-                className={`tb-btn icon ${menu === "privacy" || privacyActive(s) ? "on" : ""}`}
+                className={`hud-icon-btn ${menu === "privacy" || privacyActive(s) ? "on" : ""}`}
                 title={s.privacyState === "on" ? t("session.privacyOn") : t("session.privacy")}
                 onClick={() => toggleMenu("privacy")}
               >
-                {privacyActive(s) ? <IconShield size={17} /> : <IconShieldOff size={17} />}
+                {privacyActive(s) ? <IconShield size={16} /> : <IconShieldOff size={16} />}
                 {s.privacyState === "failed" ? (
                   <span className="tb-dot warn" />
                 ) : (
@@ -721,37 +806,31 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
-            // 鼠标：自动 / 桌面 / 游戏（见 input.ts），还有画面里有光标时显不显示本机光标。手机是点触屏的，没有这些
-            <div className="menu-anchor">
-              <button
-                className={`tb-btn icon ${menu === "mouse" || s.mouseMode === "game" ? "on" : ""}`}
-                title={t("session.mouse", { mode: t(`mouse.${s.mouseMode}`) })}
-                onClick={() => toggleMenu("mouse")}
-              >
-                <MouseIcon size={17} />
-              </button>
-              {menu === "mouse" && <MouseMenu s={s} onClose={closeMenu} />}
-            </div>
-          )}
-          <span className="tb-sep" />
+
           <button
-            className={`tb-btn icon ${immersive ? "on" : ""}`}
+            className={`hud-icon-btn ${immersive ? "on" : ""}`}
             title={immersive ? t("session.exitFullscreen") : t("session.fullscreen")}
             onClick={fullscreen}
           >
-            {immersive ? <IconShrink size={17} /> : <IconExpand size={17} />}
+            {immersive ? <IconShrink size={16} /> : <IconExpand size={16} />}
           </button>
-          <span className="tb-sep" />
-          <button className="tb-btn icon danger" title={t("session.disconnect")} onClick={() => closeTab(s.id)}>
-            <IconPower size={17} />
+
+          <button
+            className={`hud-icon-btn ${drawerOpen ? "on" : ""}`}
+            title={t("session.quality")}
+            onClick={() => {
+              setMenu(null);
+              setDrawerOpen((v) => !v);
+            }}
+          >
+            <IconSliders size={16} />
           </button>
         </div>
       </header>
 
+      {/* 全出血远控画布 */}
       <div
         className={`stage ${dropping ? "dropping" : ""}`}
-        // 拖到画面上的文件（文件夹也行）：放进对方的剪贴板，在对方那里粘贴（见 files.ts）。桌面版的窗口里拖放由 Tauri 接管
         onDragOver={(e) => {
           if (api.kind !== "web" || !live || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
@@ -772,6 +851,242 @@ export function SessionView({ s }: { s: RemoteSession }) {
         <CanvasHost s={s} interactive={s.state === "live"} />
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
+        {/* 右侧边缘拉手：一键唤出 / 收起控制抽屉 */}
+        <button
+          type="button"
+          className={`hud-edge-handle ${drawerOpen ? "open" : ""}`}
+          title={t("session.quality")}
+          aria-label={t("session.quality")}
+          aria-expanded={drawerOpen}
+          onClick={() => {
+            setMenu(null);
+            setDrawerOpen((v) => {
+              if (v) s.focus();
+              return !v;
+            });
+          }}
+        >
+          <span className="hud-edge-bar" />
+        </button>
+
+        {/* 右侧暗色毛玻璃全高控制抽屉 */}
+        <aside className={`hud-drawer ${drawerOpen ? "open" : ""}`} aria-hidden={!drawerOpen}>
+          <div className="hud-drawer-head">
+            <div className="hud-drawer-brand">
+              <span className="hud-brand-title">AirHand</span>
+              <span className={`hud-conn-pill ${s.state}`}>
+                <span className={`dot ${s.state}`} />
+                <span>{live ? pathLabel : sessionStateText(s)}</span>
+              </span>
+            </div>
+            <button
+              className="hud-icon-btn danger"
+              title={t("session.disconnect")}
+              onClick={() => closeTab(s.id)}
+            >
+              <IconPower size={16} />
+            </button>
+          </div>
+
+          <div className="hud-drawer-body">
+            {/* 实时延迟波形卡片 */}
+            <div className="hud-spark-card">
+              <div className="hud-spark-top">
+                <span className="hud-spark-title">{t("quality.title")}</span>
+                <span className={`hud-spark-avg rtt ${rttClass}`}>
+                  {rttAvg != null ? `${rttAvg}ms avg` : "— ms"}
+                </span>
+              </div>
+              <LatencySparkline rttMs={st.rttMs} history={rttHistory} />
+              <div className="hud-spark-foot">
+                <span>{live ? `${Math.round(st.fps)} fps` : "—"}</span>
+                <span>{live ? fmtKbps(st.kbps) : "—"}</span>
+                {st.stages ? (
+                  <span>
+                    enc {st.stages.encodeMs.p50.toFixed(1)} · dec {st.decodeMs.toFixed(1)}ms
+                  </span>
+                ) : (
+                  <span>{st.width > 0 ? `${st.width}×${st.height}` : "—"}</span>
+                )}
+              </div>
+            </div>
+
+            {/* 画质预设分段条 + 对数码率滑块 */}
+            <QualityDrawerPrimary s={s} />
+
+            {/* 快速开关组 */}
+            <div className="hud-section">
+              <label className="hud-toggle-row">
+                <span className="hud-toggle-left">
+                  {s.audioEnabled ? <IconVolume size={16} /> : <IconVolumeOff size={16} />}
+                  <span className="hud-toggle-text">{t("session.playSound")}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={s.audioEnabled}
+                  onChange={(e) => s.setAudioEnabled(e.target.checked)}
+                />
+              </label>
+
+              {s.privacyState !== null && (
+                <label className={`hud-toggle-row ${privacyUsable(s) ? "" : "disabled"}`} title={privacyHint(s)}>
+                  <span className="hud-toggle-left">
+                    {privacyActive(s) ? <IconShield size={16} /> : <IconShieldOff size={16} />}
+                    <span className="hud-toggle-text">{t("privacy.toggle")}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={privacyActive(s)}
+                    disabled={!privacyUsable(s)}
+                    onChange={(e) => s.setPrivacy(e.target.checked)}
+                  />
+                </label>
+              )}
+
+              {s.canShowAll && (
+                <label className="hud-toggle-row">
+                  <span className="hud-toggle-left">
+                    <IconMonitor size={16} />
+                    <span className="hud-toggle-text">{t("session.showAll")}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={s.allDisplays}
+                    onChange={(e) => {
+                      s.setAllDisplays(e.target.checked);
+                      s.focus();
+                    }}
+                  />
+                </label>
+              )}
+
+              <label className="hud-toggle-row">
+                <span className="hud-toggle-left">
+                  <IconFit size={16} />
+                  <span className="hud-toggle-text">{t("session.fullscreen")}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={autoHideHud}
+                  onChange={(e) => setAutoHideHud(e.target.checked)}
+                />
+              </label>
+            </div>
+
+            {/* 设备码与端到端安全指纹卡片 */}
+            <div className="hud-security-card">
+              <div className="hud-security-head">
+                <IconShield size={15} />
+                <span>{s.safety ? t("session.safety", { code: s.safety }) : fmtCode(s.code)}</span>
+              </div>
+              <button type="button" className="hud-code-copy" onClick={() => void copyDeviceCode()}>
+                <span className="hud-code-val">{fmtCode(s.code)}</span>
+                <IconClipboard size={14} />
+              </button>
+            </div>
+
+            {/* 可折叠专业设置区 */}
+            <div className="hud-pro-wrap">
+              <button
+                type="button"
+                className={`hud-pro-trigger ${proOpen ? "open" : ""}`}
+                onClick={() => setProOpen((v) => !v)}
+              >
+                <span>{t("quality.title")}</span>
+                <IconChevron size={15} />
+              </button>
+              {proOpen && (
+                <div className="hud-pro-content">
+                  <QualityDrawerPro s={s} />
+
+                  {/* 画面缩放 */}
+                  <div className="hud-pro-item">
+                    <div className="hud-pro-label">{t("scale.title")}</div>
+                    <div className="hud-seg compact">
+                      {SCALE_MODES.map((m) => (
+                        <button
+                          key={m}
+                          className={s.scaleMode === m && (m === "fit" || s.zoom === 1) ? "active" : ""}
+                          onClick={() => s.setScaleMode(m)}
+                        >
+                          {t(`scale.${m}`)}
+                        </button>
+                      ))}
+                      {ZOOM_LEVELS.map((zoom) => (
+                        <button
+                          key={zoom}
+                          className={s.scaleMode === "native" && s.zoom === zoom ? "active" : ""}
+                          onClick={() => s.setScaleMode("native", zoom)}
+                        >
+                          {zoom * 100}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 滚屏方式 */}
+                  <div className="hud-pro-item">
+                    <div className="hud-pro-label">{t("scale.scrollStyle")}</div>
+                    <div className="hud-seg compact">
+                      {SCROLL_STYLES.map((m) => (
+                        <button
+                          key={m}
+                          className={scrollStyle === m ? "active" : ""}
+                          disabled={zoomed}
+                          title={zoomed ? t("scale.zoomScrollbar") : undefined}
+                          onClick={() => store.setScrollStyle(m)}
+                        >
+                          {t(`scroll.${m}`)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 鼠标模式 */}
+                  {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
+                    <>
+                      <div className="hud-pro-item">
+                        <div className="hud-pro-label">{t("mouse.title")}</div>
+                        <div className="hud-seg compact">
+                          {MOUSE_MODES.map((m) => {
+                            const MIcon = MOUSE_ICONS[m];
+                            return (
+                              <button
+                                key={m}
+                                className={s.mouseMode === m ? "active" : ""}
+                                title={t(`mouse.${m}.hint`)}
+                                onClick={() => s.setMouseMode(m)}
+                              >
+                                <MIcon size={13} />
+                                <span>{t(`mouse.${m}`)}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <label className={`hud-toggle-row compact ${s.mouseMode === "game" ? "disabled" : ""}`}>
+                        <span className="hud-toggle-text">{t("mouse.localCursor")}</span>
+                        <input
+                          type="checkbox"
+                          className="switch"
+                          checked={localCursor}
+                          disabled={s.mouseMode === "game"}
+                          onChange={(e) => store.setLocalCursor(e.target.checked)}
+                        />
+                      </label>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </aside>
+
+        {/* 连接中 / 断开 / 配对覆盖层 */}
         {s.state !== "live" && (
           <div className="stage-overlay">
             {s.state === "closed" ? (
@@ -872,107 +1187,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
   );
 }
 
-/** 鼠标菜单：三种模式（点了马上生效，游戏模式马上锁定指针），画面里有光标时显不显示本机光标，怎么放开鼠标 */
-function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
-  const localCursor = useStore((st) => st.localCursor);
-  const game = s.mouseMode === "game";
-  return (
-    <Dropdown onClose={onClose} className="mouse-menu">
-      <div className="dd-title pop-title">{t("mouse.title")}</div>
-      {MOUSE_MODES.map((m) => {
-        const Icon = MOUSE_ICONS[m];
-        return (
-          <button
-            key={m}
-            className={`dd-item mode ${s.mouseMode === m ? "active" : ""}`}
-            onClick={() => {
-              // 在点击里换：游戏模式要马上锁定指针，浏览器只在用户操作里让锁定
-              s.setMouseMode(m);
-              onClose();
-            }}
-          >
-            <Icon size={18} />
-            <span>
-              {t(`mouse.${m}`)}
-              <span className="muted small block">{t(`mouse.${m}.hint`)}</span>
-            </span>
-          </button>
-        );
-      })}
-      <div className="dd-sep" />
-      <label className={`dd-item toggle ${game ? "disabled" : ""}`}>
-        <span>
-          {t("mouse.localCursor")}
-          <span className="muted small block">{t(game ? "mouse.localCursor.game" : "mouse.localCursor.hint")}</span>
-        </span>
-        <input
-          type="checkbox"
-          className="switch"
-          checked={localCursor}
-          disabled={game}
-          onChange={(e) => store.setLocalCursor(e.target.checked)}
-        />
-      </label>
-      <div className="dd-sep" />
-      <div className="dd-foot muted small">{t("mouse.footer")}</div>
-    </Dropdown>
-  );
-}
-
-/** 显示方式：适应窗口 / 原始大小 / 本地放大，以及原始大小时的滚屏方式（见 scroll-style.ts） */
-function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
-  const scrollStyle = useStore((st) => st.scrollStyle);
-  // 放大时只用滚动条（自动滚动、边缘滚动只用在 1:1）：滚屏方式先不能选，原因写在 title 里
-  const zoomed = s.scaleMode === "native" && s.zoom !== 1;
-  return (
-    <Dropdown onClose={onClose} className="scale-menu">
-      {SCALE_MODES.map((m) => (
-        <button
-          key={m}
-          className={`dd-item ${s.scaleMode === m && (m === "fit" || s.zoom === 1) ? "active" : ""}`}
-          aria-pressed={s.scaleMode === m && (m === "fit" || s.zoom === 1)}
-          onClick={() => {
-            s.setScaleMode(m);
-            onClose();
-          }}
-        >
-          {t(`scale.${m}`)}
-        </button>
-      ))}
-      <div className="dd-sep" />
-      {ZOOM_LEVELS.map((zoom) => (
-        <button
-          key={zoom}
-          className={`dd-item ${s.scaleMode === "native" && s.zoom === zoom ? "active" : ""}`}
-          aria-pressed={s.scaleMode === "native" && s.zoom === zoom}
-          onClick={() => {
-            s.setScaleMode("native", zoom);
-            onClose();
-          }}
-        >
-          {t("scale.zoomPercent", { percent: zoom * 100 })}
-        </button>
-      ))}
-      <div className="dd-sep" />
-      <div className="dd-title pop-title">{t("scale.scrollStyle")}</div>
-      {SCROLL_STYLES.map((m) => (
-        <button
-          key={m}
-          className={`dd-item ${scrollStyle === m ? "active" : ""}`}
-          disabled={zoomed}
-          title={zoomed ? t("scale.zoomScrollbar") : undefined}
-          onClick={() => {
-            store.setScrollStyle(m);
-            onClose();
-          }}
-        >
-          {t(`scroll.${m}`)}
-        </button>
-      ))}
-    </Dropdown>
-  );
-}
-
 function audioHint(s: RemoteSession): string {
   if (!s.audioEnabled) return t("audio.muted");
   if (s.audioError !== null) return t("notice.audioFailed", { detail: s.audioError });
@@ -980,7 +1194,6 @@ function audioHint(s: RemoteSession): string {
   return st ? t("audio.jitter", { ms: Math.round(st.targetMs) }) : t("audio.remote");
 }
 
-/** 麦克风打开了、但声音没发过去（本机采集不了，或者对方现在接不了） */
 function micProblem(s: RemoteSession): boolean {
   return s.micError !== null || (s.micEnabled && s.micState !== "ready");
 }
@@ -1008,17 +1221,14 @@ function micHint(s: RemoteSession): string {
   }
 }
 
-/** 防窥模式开着或者正在打开 */
 function privacyActive(s: RemoteSession): boolean {
   return s.privacyState === "on" || s.privacyState === "starting";
 }
 
-/** 对方能开防窥模式（Windows 装了虚拟显示器驱动、Mac 允许了辅助功能，设置也允许） */
 function privacyUsable(s: RemoteSession): boolean {
   return s.privacyState !== "unavailable" && s.privacyState !== "notAllowed";
 }
 
-/** 防窥模式现在怎么样。对方是 Mac 时不换虚拟显示器，开不了的原因也不一样 */
 function privacyHint(s: RemoteSession): string {
   const mac = s.hostPlatform === "mac";
   switch (s.privacyState) {
@@ -1048,7 +1258,6 @@ function syncHint(s: RemoteSession): string {
   return t("sync.videoDelayed", { ms: Math.round(videoDelayMs), before });
 }
 
-/** 全屏时切换到其它连接（标签栏藏起来了），仍然保持全屏 */
 function SessionSwitcher({ current, onClose }: { current: RemoteSession; onClose: () => void }) {
   const sessions = useStore((st) => st.sessions);
   return (

@@ -373,7 +373,7 @@ pub fn map_api_error(status: u16, val: &Value) -> String {
         "user_disabled" => "AUTH:user_disabled".to_string(),
         "session_revoked" => "AUTH:session_revoked".to_string(),
         "unauthorized" => "AUTH:unauthorized".to_string(),
-        "invalid_phone" => "AUTH:invalid_phone".to_string(),
+        "invalid_phone" | "invalid_email" => "AUTH:invalid_phone".to_string(),
         "invalid_credentials" => "AUTH:invalid_credentials".to_string(),
         "invalid_current_password" => "AUTH:invalid_current_password".to_string(),
         "otp_expired" => "AUTH:otp_expired".to_string(),
@@ -382,7 +382,7 @@ pub fn map_api_error(status: u16, val: &Value) -> String {
         "cooldown" => format!("AUTH:cooldown:{}", retry.unwrap_or(60)),
         "password_length" => "AUTH:password_length".to_string(),
         "password_complexity" => format!("AUTH:password_complexity:{detail}"),
-        "sms_unavailable" | "sms_not_configured" | "sms_verify_unavailable" => {
+        "sms_unavailable" | "sms_not_configured" | "sms_verify_unavailable" | "email_unavailable" | "email_not_configured" => {
             "AUTH:sms_unavailable".to_string()
         }
         "qr_expired" | "qr_not_found" => "AUTH:qr_expired".to_string(),
@@ -410,8 +410,10 @@ fn parse_and_store_session(val: &Value) -> Result<AccountState> {
         .unwrap_or("")
         .to_string();
     let phone = user
-        .get("phone")
+        .get("email")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| user.get("phone").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     let password_set = val
@@ -501,18 +503,21 @@ pub fn captcha_verify(
 
 pub fn send_sms(phone: &str, captcha_token: &str) -> Result<SmsSendResult> {
     let body = json!({
+        "email": phone.trim(),
         "phone": phone.trim(),
         "captcha_token": captcha_token.trim(),
     });
-    let (status, val) = request_json("POST", "/v1/auth/sms/send", None, Some(&body))?;
+    let (status, val) = request_json("POST", "/v1/auth/email/send", None, Some(&body))?;
     if status != 200 || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         bail!("{}", map_api_error(status, &val));
     }
     Ok(SmsSendResult {
         ok: true,
         phone: val
-            .get("phone")
+            .get("email")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| val.get("phone").and_then(|v| v.as_str()))
             .unwrap_or(phone.trim())
             .to_string(),
         expires_in: val.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(300),
@@ -527,6 +532,7 @@ pub fn verify_sms(
     captcha_token: &str,
 ) -> Result<AccountState> {
     let mut body = json!({
+        "email": phone.trim(),
         "phone": phone.trim(),
         "code": code.trim(),
         "captcha_token": captcha_token.trim(),
@@ -536,7 +542,7 @@ pub fn verify_sms(
     if let Some(pw) = password.filter(|s| !s.is_empty()) {
         body["password"] = Value::String(pw.to_string());
     }
-    let (status, val) = request_json("POST", "/v1/auth/sms/verify", None, Some(&body))?;
+    let (status, val) = request_json("POST", "/v1/auth/email/verify", None, Some(&body))?;
     if status != 200 || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         bail!("{}", map_api_error(status, &val));
     }
@@ -545,6 +551,7 @@ pub fn verify_sms(
 
 pub fn login_password(phone: &str, password: &str, captcha_token: &str) -> Result<AccountState> {
     let body = json!({
+        "email": phone.trim(),
         "phone": phone.trim(),
         "password": password,
         "captcha_token": captcha_token.trim(),
@@ -565,6 +572,7 @@ pub fn reset_password(
     captcha_token: &str,
 ) -> Result<AccountState> {
     let body = json!({
+        "email": phone.trim(),
         "phone": phone.trim(),
         "code": code.trim(),
         "password": password,
@@ -659,8 +667,10 @@ pub fn qr_poll(qr_id: &str, poll_secret: &str) -> Result<QrPollResult> {
         .unwrap_or("expired")
         .to_string();
     let phone_masked = val
-        .get("phone_masked")
+        .get("email_masked")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| val.get("phone_masked").and_then(|v| v.as_str()))
         .map(ToString::to_string);
     let expires_in = val.get("expires_in").and_then(|v| v.as_u64());
     let account = if st == "approved" {
@@ -695,7 +705,11 @@ pub fn verify_session() -> AccountState {
             {
                 session.user_id = id.to_string();
             }
-            if let Some(phone) = val.get("phone").and_then(|v| v.as_str())
+            if let Some(phone) = val
+                .get("email")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| val.get("phone").and_then(|v| v.as_str()))
                 && !phone.is_empty()
             {
                 session.phone = phone.to_string();
