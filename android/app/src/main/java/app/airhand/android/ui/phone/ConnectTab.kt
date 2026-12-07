@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
@@ -34,6 +35,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -61,6 +64,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -94,6 +98,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -128,6 +133,7 @@ import app.airhand.android.data.SavedDevice
 import app.airhand.android.host.HostState
 import app.airhand.android.ui.CodeInput
 import app.airhand.android.ui.ContentMaxWidth
+import app.airhand.android.ui.DeviceArtworkPlate
 import app.airhand.android.ui.QrImportDialog
 import app.airhand.android.ui.QrScannerActivity
 import app.airhand.android.ui.QrShareDialog
@@ -388,6 +394,8 @@ fun ConnectTab(
         }
     }
 
+    var selectedDeviceCode by rememberSaveable { mutableStateOf<String?>(null) }
+    val isDualPane = LocalConfiguration.current.screenWidthDp >= 840 && devices.isNotEmpty()
     val busyCode = session?.code.takeIf { phase is RemoteSession.Phase.Connecting }
     val waitingCode = session?.code.takeIf { phase is RemoteSession.Phase.WaitingHost }
     val filteredDevices = remember(devices, deviceQuery) {
@@ -403,8 +411,13 @@ fun ConnectTab(
         }
     }
 
+    val selectedDevice = remember(filteredDevices, selectedDeviceCode) {
+        filteredDevices.firstOrNull { it.code == selectedDeviceCode } ?: filteredDevices.firstOrNull()
+    }
+
+    Row(modifier.fillMaxSize()) {
     LazyColumn(
-        modifier.fillMaxSize(),
+        modifier = if (isDualPane) Modifier.width(390.dp).fillMaxHeight() else Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
         contentPadding = PaddingValues(bottom = 28.dp),
     ) {
@@ -764,12 +777,17 @@ fun ConnectTab(
                         }
                         DeviceRow(
                             d = d,
+                            selected = isDualPane && selectedDevice?.code == d.code,
                             connecting = busyCode == d.code,
                             waiting = waitingCode == d.code,
                             error = if (errorCode == d.code && code != d.code) error else null,
                             onClick = {
-                                if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
-                                connect(d.code, monitorMode = false, viewOnly = false)
+                                if (isDualPane) {
+                                    selectedDeviceCode = d.code
+                                } else {
+                                    if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
+                                    connect(d.code, monitorMode = false, viewOnly = false)
+                                }
                             },
                             onViewOnly = {
                                 if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
@@ -818,6 +836,54 @@ fun ConnectTab(
                 }
             }
         }
+    }
+    if (isDualPane && selectedDevice != null) {
+        VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+        StudioDeviceInspectorPane(
+            d = selectedDevice,
+            connecting = busyCode == selectedDevice.code,
+            waiting = waitingCode == selectedDevice.code,
+            error = if (errorCode == selectedDevice.code && code != selectedDevice.code) error else null,
+            onConnect = { connect(selectedDevice.code, monitorMode = false, viewOnly = false) },
+            onViewOnly = { connect(selectedDevice.code, monitorMode = false, viewOnly = true) },
+            onMonitor = if (OsKind.of(selectedDevice.hostOs).let { it != OsKind.ANDROID && it != OsKind.IOS }) {
+                { connect(selectedDevice.code, monitorMode = true) }
+            } else {
+                null
+            },
+            onCancel = { app.endSession() },
+            onRename = { renaming = selectedDevice },
+            onUnlock = if (OsKind.of(selectedDevice.hostOs) == OsKind.WINDOWS) ({ unlocking = selectedDevice }) else null,
+            onExplorer = if (OsKind.of(selectedDevice.hostOs).let { it != OsKind.ANDROID && it != OsKind.IOS }) {
+                { explorerDevice = selectedDevice }
+            } else {
+                null
+            },
+            onTerminal = if (OsKind.of(selectedDevice.hostOs).let { it != OsKind.ANDROID && it != OsKind.IOS }) {
+                { terminalDevice = selectedDevice to null }
+            } else {
+                null
+            },
+            onPower = if (OsKind.of(selectedDevice.hostOs) == OsKind.WINDOWS) {
+                { action ->
+                    if (action == "lock") {
+                        executeDevicePower(selectedDevice, action)
+                    } else {
+                        confirmingPower = selectedDevice to action
+                    }
+                }
+            } else {
+                null
+            },
+            onCopy = {
+                app.clipboard.write(Code.format(selectedDevice.code))
+                scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
+            },
+            onShareQr = { sharingDevice = selectedDevice },
+            onDelete = { deleting = selectedDevice },
+            modifier = Modifier.weight(1f).fillMaxHeight(),
+        )
+    }
     }
 
     // 对方要配对码、或者对方的身份变了（用户确认是重装了之后重新配对）：输入对方托盘菜单里的配对码再连
@@ -1082,6 +1148,7 @@ private fun EmptyDevices() {
 private fun DeviceRow(
     d: SavedDevice,
     modifier: Modifier = Modifier,
+    selected: Boolean = false,
     connecting: Boolean,
     waiting: Boolean,
     error: String?,
@@ -1103,11 +1170,19 @@ private fun DeviceRow(
     Row(
         modifier
             .fillMaxWidth()
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(start = 16.dp, top = 11.dp, bottom = 11.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OsAvatar(d.hostOs, size = 38.dp)
+        DeviceArtworkPlate(
+            os = d.hostOs,
+            name = d.title(),
+            live = connecting || waiting,
+            modifier = Modifier.size(width = 50.dp, height = 36.dp),
+            cornerRadius = 8.dp,
+            contentPadding = 3.dp,
+        )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -1691,6 +1766,292 @@ private fun PreConnectQualityDeck(
                     cornerRadius = CornerRadius(dropR, dropR),
                     style = Stroke(width = 1.dp.toPx()),
                 )
+            }
+        }
+    }
+}
+
+
+/** 平板端右侧双栏设备检视面板（Airhand Studio 工业风硬件蓝图 + 一键操作区） */
+@Composable
+private fun StudioDeviceInspectorPane(
+    d: SavedDevice,
+    connecting: Boolean,
+    waiting: Boolean,
+    error: String?,
+    onConnect: () -> Unit,
+    onViewOnly: () -> Unit,
+    onMonitor: (() -> Unit)?,
+    onCancel: () -> Unit,
+    onRename: () -> Unit,
+    onUnlock: (() -> Unit)?,
+    onExplorer: (() -> Unit)?,
+    onTerminal: (() -> Unit)?,
+    onPower: ((String) -> Unit)?,
+    onCopy: () -> Unit,
+    onShareQr: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ctx = LocalContext.current
+    val dark = LocalAirhandDark.current
+    val title = d.title().ifBlank { Code.format(d.code) }
+    val busy = connecting || waiting
+
+    Column(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = cardBorder(),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                DeviceArtworkPlate(
+                    os = d.hostOs,
+                    name = title,
+                    live = busy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(156.dp),
+                    cornerRadius = 12.dp,
+                    contentPadding = 14.dp,
+                )
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = Code.format(d.code),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = Mono,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (d.hostOs.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    border = cardBorder(),
+                                ) {
+                                    Text(
+                                        text = d.hostOs,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Row {
+                        IconButton(onClick = onRename) {
+                            Icon(Icons.Outlined.Edit, stringResource(R.string.device_rename), Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = onCopy) {
+                            Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy_code), Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = stringResource(R.string.my_devices),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = Messages.ago(ctx, d.lastUsed).ifBlank { "—" },
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                if (waiting) {
+                    Text(
+                        text = stringResource(R.string.device_waiting),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Brand.warnText(dark),
+                    )
+                } else if (error != null) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                // 主操作按钮：全屏控屏
+                Button(
+                    onClick = if (waiting) onCancel else onConnect,
+                    enabled = !connecting,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                ) {
+                    if (connecting) {
+                        CircularProgressIndicator(
+                            Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.connecting))
+                    } else if (waiting) {
+                        Text(stringResource(R.string.cancel))
+                    } else {
+                        Text(stringResource(R.string.connect))
+                    }
+                }
+
+                // 次级功能网格：仅观看 / 无线副屏 / 远端文件 / 远端终端
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onViewOnly,
+                        enabled = !busy,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Outlined.Visibility, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.view_only_enter), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (onMonitor != null) {
+                        OutlinedButton(
+                            onClick = onMonitor,
+                            enabled = !busy,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Outlined.Monitor, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.connect_second_monitor), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
+                if (onExplorer != null || onTerminal != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onExplorer != null) {
+                            OutlinedButton(
+                                onClick = onExplorer,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Outlined.FolderOpen, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.explorer_title), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onTerminal != null) {
+                            OutlinedButton(
+                                onClick = onTerminal,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.terminal_title), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onShareQr,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Outlined.QrCode2, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.qr_share_device), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (onUnlock != null) {
+                        OutlinedButton(
+                            onClick = onUnlock,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Outlined.LockOpen, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.win_unlock_title), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
+                if (onPower != null) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = { onPower("lock") },
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(stringResource(R.string.power_lock), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onPower("sleep") },
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(stringResource(R.string.power_sleep), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onPower("restart") },
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(stringResource(R.string.power_restart), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onPower("shutdown") },
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                stringResource(R.string.power_shutdown),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                TextButton(
+                    onClick = onDelete,
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Icon(Icons.Outlined.DeleteOutline, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }

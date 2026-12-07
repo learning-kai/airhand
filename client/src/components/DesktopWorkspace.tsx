@@ -13,6 +13,7 @@ import { OS } from "../lib/platform";
 import { presetSettings } from "../lib/presets";
 import { formatDeviceInvite } from "../lib/qrInvite";
 import { serverStatus, store, useStore, type NavPage, type SettingsSection } from "../lib/store";
+import { resolveTheme } from "../lib/theme";
 import {
   DropSettingsTab,
   GeneralSettingsTab,
@@ -30,6 +31,7 @@ import {
   IconGrid,
   IconQr,
   IconServer,
+  IconMoon,
   IconSettings,
   IconShield,
 } from "./Icons";
@@ -55,6 +57,8 @@ export function DesktopWorkspace() {
   const devices = selfCode ? rawDevices.filter((d) => d.code !== selfCode) : rawDevices;
   const update = useStore((s) => s.update);
   const status = useStore(serverStatus);
+  const themeMode = useStore((s) => s.themeMode);
+  const resolvedTheme = resolveTheme(themeMode);
   const web = api.kind === "web";
 
   const hasDrop = !web && !!api.scandrop;
@@ -131,6 +135,15 @@ export function DesktopWorkspace() {
         </nav>
 
         <div className="ws-sidebar-foot">
+          <button
+            type="button"
+            className="ws-theme-btn"
+            onClick={() => store.setThemeMode(resolvedTheme === "light" ? "dark" : "light")}
+            title={resolvedTheme === "light" ? "Carbon Dark" : "Ceramic Daylight"}
+          >
+            <IconMoon size={13} />
+            <span>{resolvedTheme === "light" ? "深色 · Carbon" : "浅色 · Ceramic"}</span>
+          </button>
           {account?.enabled && account.loggedIn && (
             <button
               type="button"

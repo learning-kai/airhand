@@ -1,4 +1,4 @@
-// 主题系统：支持跟随系统（auto）、浅色（light）、深色（dark），并在主窗口与 ScanDrop 浮窗之间实时同步。
+// 主题系统：支持跟随系统（auto）、陶瓷日间白（light，默认）、曜石碳黑（dark），并在主窗口与 ScanDrop 浮窗之间实时同步。
 export const THEME_MODES = ["auto", "light", "dark"] as const;
 export type ThemeMode = (typeof THEME_MODES)[number];
 export type ResolvedTheme = "light" | "dark";
@@ -20,17 +20,17 @@ export function loadThemeMode(): ThemeMode {
     // ignore
   }
   const injected = typeof window !== "undefined" ? window.__AIRHAND_THEME__ : undefined;
-  return THEME_MODES.find((m) => m === injected) ?? "auto";
+  return THEME_MODES.find((m) => m === injected) ?? "light";
 }
 
 export function resolveTheme(mode: ThemeMode): ResolvedTheme {
   if (mode === "light" || mode === "dark") return mode;
   try {
-    if (globalThis.matchMedia?.("(prefers-color-scheme: light)").matches) return "light";
+    if (globalThis.matchMedia?.("(prefers-color-scheme: dark)").matches) return "dark";
   } catch {
     // ignore
   }
-  return "dark";
+  return "light";
 }
 
 export function applyThemeDom(mode: ThemeMode): ResolvedTheme {
@@ -60,7 +60,7 @@ export function initThemeSync(getMode: () => ThemeMode, onExternalMode?: (mode: 
     broadcastThemeToNative(initial);
   }
 
-  const mq = typeof globalThis.matchMedia === "function" ? globalThis.matchMedia("(prefers-color-scheme: light)") : null;
+  const mq = typeof globalThis.matchMedia === "function" ? globalThis.matchMedia("(prefers-color-scheme: dark)") : null;
   const onMediaChange = () => {
     const cur = getMode();
     if (cur === "auto") applyThemeDom("auto");

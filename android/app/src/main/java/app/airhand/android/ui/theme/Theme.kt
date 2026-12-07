@@ -20,24 +20,38 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import app.airhand.android.data.ThemeMode
 
-val LocalAirhandDark = staticCompositionLocalOf { true }
+val LocalAirhandDark = staticCompositionLocalOf { false }
 
-/** 品牌色与磨砂浮层令牌：支持深色极光玻璃与浅色清爽毛砂双主题自适应 */
+/**
+ * Airhand Client Studio 视觉令牌：
+ * - 主界面采用 Ceramic Daylight White（陶瓷日间白）与 Carbon Dark（曜石碳黑）双主题；
+ * - 远控会话浮层（HUD / 软键盘 / 快捷胶囊）保留暗色磨砂玻璃层级，确保画面沉浸零干扰。
+ */
 object Brand {
-    val c1 = Color(0xFF7B5CFF)
-    val c2 = Color(0xFF4C7DFF)
-    val c3 = Color(0xFF12D3EE)
-    val accent = Color(0xFF6B85FF)
-    val good = Color(0xFF35D49A)
-    val goodLight = Color(0xFF057A55)
-    val warn = Color(0xFFF5B84A)
-    val warnLight = Color(0xFFB45309)
-    val bad = Color(0xFFFF5D6C)
-    val badLight = Color(0xFFBE123C)
+    // 保留语义梯度与品牌色（兼容既有引用，收敛为工业钴蓝/青灰）
+    val c1 = Color(0xFF111827)
+    val c2 = Color(0xFF2563EB)
+    val c3 = Color(0xFF0284C7)
+    val accent = Color(0xFF2563EB)
+    val cobalt = Color(0xFF2563EB)
+    val cobaltDark = Color(0xFF3B82F6)
+    val lan = Color(0xFF0284C7)
+    val lanDark = Color(0xFF0EA5E9)
+    val good = Color(0xFF10B981)
+    val goodLight = Color(0xFF059669)
+    val warn = Color(0xFFF59E0B)
+    val warnLight = Color(0xFFD97706)
+    val bad = Color(0xFFEF4444)
+    val badLight = Color(0xFFDC2626)
+
     fun goodText(dark: Boolean): Color = if (dark) good else goodLight
     fun warnText(dark: Boolean): Color = if (dark) warn else warnLight
     fun badText(dark: Boolean): Color = if (dark) bad else badLight
-    val gradient = Brush.linearGradient(listOf(c1, c2, c3))
+    fun cobaltText(dark: Boolean): Color = if (dark) cobaltDark else cobalt
+    fun lanText(dark: Boolean): Color = if (dark) lanDark else lan
+    fun plateBg(dark: Boolean): Color = if (dark) Color(0xFF101114) else Color(0xFFF8F9FB)
+
+    val gradient = Brush.linearGradient(listOf(Color(0xFF111827), Color(0xFF2563EB)))
     val pillGradient = Brush.linearGradient(listOf(Color(0xE8171C2B), Color(0xE80E121D)))
     val hudSurface = Color(0xCC0D111C)
     val hudBorder = Color(0x36FFFFFF)
@@ -54,71 +68,77 @@ object Brand {
     fun pillBorder(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.24f) else Color(0x99CBD5E1)
     fun hudBg(dark: Boolean): Color = if (dark) Color(0xBF0D111C) else Color(0xC4FFFFFF)
     fun hudBorderColor(dark: Boolean): Color = if (dark) Color(0x3DFFFFFF) else Color(0x99CBD5E1)
-    fun hudTextPrimary(dark: Boolean): Color = if (dark) Color.White else Color(0xFF0F172A)
-    fun hudTextSecondary(dark: Boolean): Color = if (dark) Color(0xFFC8D1E6) else Color(0xFF334155)
-    fun hudIconTint(dark: Boolean): Color = if (dark) Color(0xFFE6ECFA) else Color(0xFF0F172A)
-    fun hudIconBg(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0F172A).copy(alpha = 0.08f)
+    fun hudTextPrimary(dark: Boolean): Color = if (dark) Color.White else Color(0xFF101828)
+    fun hudTextSecondary(dark: Boolean): Color = if (dark) Color(0xFFC8D1E6) else Color(0xFF475467)
+    fun hudIconTint(dark: Boolean): Color = if (dark) Color(0xFFE6ECFA) else Color(0xFF101828)
+    fun hudIconBg(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF101828).copy(alpha = 0.08f)
     fun sheetGlassColor(dark: Boolean): Color = if (dark) Color(0xD8131724) else Color(0xD6FFFFFF)
     fun sheetBorderColor(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.20f) else Color(0xB3CBD5E1)
     fun keyBarBgColor(dark: Boolean): Color = if (dark) Color(0xD2111521) else Color(0xD2EEF2F9)
     fun keyBarDividerColor(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.14f) else Color(0xFFD5DCEB)
     fun keyCapBgColor(dark: Boolean): Color = if (dark) Color(0xD8242B40) else Color(0xDCFFFFFF)
     fun keyCapBorderColor(dark: Boolean): Color = if (dark) Color(0x30FFFFFF) else Color(0xB3CBD5E1)
-    fun keyCapTextColor(dark: Boolean): Color = if (dark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    fun keyCapTextColor(dark: Boolean): Color = if (dark) Color(0xFFF1F5F9) else Color(0xFF101828)
     fun noticeBgColor(dark: Boolean): Color = if (dark) Color(0xD61C1810) else Color(0xD8FFFBEB)
     fun noticeTextColor(dark: Boolean): Color = if (dark) Color.White else Color(0xFF78350F)
 }
 
+/** Carbon Dark（曜石碳黑） */
 private val Dark = darkColorScheme(
-    primary = Brand.accent,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF26305E),
-    onPrimaryContainer = Color(0xFFDDE1FF),
-    secondary = Brand.c3,
-    onSecondary = Color(0xFF00363D),
-    secondaryContainer = Color(0xFF173A45),
-    onSecondaryContainer = Color(0xFFB8EEF7),
-    background = Color(0xFF090B11),
-    onBackground = Color(0xFFEEF1F8),
-    surface = Color(0xFF090B11),
-    onSurface = Color(0xFFEEF1F8),
-    surfaceVariant = Color(0xFF191E2C),
-    onSurfaceVariant = Color(0xFFB8C0D6),
-    surfaceContainerLowest = Color(0xFF06080D),
-    surfaceContainerLow = Color(0xFF0F121B),
-    surfaceContainer = Color(0xFF141824),
-    surfaceContainerHigh = Color(0xFF1B2030),
-    surfaceContainerHighest = Color(0xFF232A3E),
-    outline = Color(0xFF3C445B),
-    outlineVariant = Color(0xFF252C3F),
-    error = Brand.bad,
+    primary = Color(0xFFF3F4F6),
+    onPrimary = Color(0xFF0B0C0E),
+    primaryContainer = Color(0xFF1C2333),
+    onPrimaryContainer = Color(0xFF93C5FD),
+    secondary = Color(0xFF0EA5E9),
+    onSecondary = Color(0xFF082F49),
+    secondaryContainer = Color(0xFF112A3A),
+    onSecondaryContainer = Color(0xFFBAE6FD),
+    background = Color(0xFF0B0C0E),
+    onBackground = Color(0xFFF3F4F6),
+    surface = Color(0xFF0B0C0E),
+    onSurface = Color(0xFFF3F4F6),
+    surfaceVariant = Color(0xFF1C1E22),
+    onSurfaceVariant = Color(0xFFA1A7B3),
+    surfaceContainerLowest = Color(0xFF08090B),
+    surfaceContainerLow = Color(0xFF111215),
+    surfaceContainer = Color(0xFF141518),
+    surfaceContainerHigh = Color(0xFF1C1E22),
+    surfaceContainerHighest = Color(0xFF24262C),
+    outline = Color(0xFF363942),
+    outlineVariant = Color(0xFF27292E),
+    error = Color(0xFFEF4444),
     onError = Color.White,
-    errorContainer = Color(0xFF4A1A22),
-    onErrorContainer = Color(0xFFFFDADC),
+    errorContainer = Color(0xFF3F161A),
+    onErrorContainer = Color(0xFFFECACA),
 )
 
+/** Ceramic Daylight White（陶瓷日间白） */
 private val Light = lightColorScheme(
-    primary = Color(0xFF4256E0),
+    primary = Color(0xFF111827),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFDEE1FF),
-    onPrimaryContainer = Color(0xFF00105B),
-    secondary = Color(0xFF00838F),
-    secondaryContainer = Color(0xFFCCF2F7),
-    onSecondaryContainer = Color(0xFF002024),
-    background = Color(0xFFF3F5FA),
-    onBackground = Color(0xFF111420),
-    surface = Color(0xFFF3F5FA),
-    onSurface = Color(0xFF111420),
-    surfaceVariant = Color(0xFFE6EAF4),
-    onSurfaceVariant = Color(0xFF3F4A60),
+    primaryContainer = Color(0xFFEFF6FF),
+    onPrimaryContainer = Color(0xFF1D4ED8),
+    secondary = Color(0xFF0284C7),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFF0F9FF),
+    onSecondaryContainer = Color(0xFF075985),
+    background = Color(0xFFF5F6F8),
+    onBackground = Color(0xFF101828),
+    surface = Color(0xFFF5F6F8),
+    onSurface = Color(0xFF101828),
+    surfaceVariant = Color(0xFFF2F4F7),
+    onSurfaceVariant = Color(0xFF475467),
     surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFFAFBFD),
+    surfaceContainerLow = Color(0xFFFAFAFB),
     surfaceContainer = Color.White,
-    surfaceContainerHigh = Color(0xFFEEF1F8),
-    surfaceContainerHighest = Color(0xFFE4E8F3),
-    outline = Color(0xFF6B748C),
-    outlineVariant = Color(0xFFD5DCEB),
-    error = Color(0xFFBE123C),
+    surfaceContainerHigh = Color(0xFFF2F4F7),
+    surfaceContainerHighest = Color(0xFFEAECF0),
+    outline = Color(0xFFD0D5DD),
+    outlineVariant = Color(0xFFE4E7EC),
+    error = Color(0xFFDC2626),
+    onError = Color.White,
+    errorContainer = Color(0xFFFEF2F2),
+    onErrorContainer = Color(0xFF991B1B),
 )
 
 val Mono = FontFamily.Monospace
@@ -148,9 +168,9 @@ fun AirhandTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () 
         MaterialTheme(
             colorScheme = if (dark) Dark else Light,
             typography = base.copy(
-                headlineMedium = base.headlineMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp),
-                titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp),
-                titleMedium = base.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                headlineMedium = base.headlineMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.4).sp),
+                titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp),
+                titleMedium = base.titleMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.15).sp),
                 titleSmall = base.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 labelLarge = base.labelLarge.copy(fontWeight = FontWeight.SemiBold),
             ),

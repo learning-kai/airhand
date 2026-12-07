@@ -666,6 +666,82 @@ internal fun TabletSessionHud(
                             }
                         }
 
+                        // 2.5 常用快捷入口：将文件快传置顶为高频一级功能（保留右侧悬浮抽屉原有暗色磨砂风格）
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("常用功能", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Surface(
+                                    onClick = {
+                                        onDrawerOpenChange(false)
+                                        onOpenSubMenu("DROP")
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0x2E4DA3FF),
+                                    border = BorderStroke(1.dp, Color(0x664DA3FF)),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Description,
+                                            contentDescription = null,
+                                            tint = AccentBlue,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = stringResource(R.string.cat_drop),
+                                            color = TextPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (os != OsKind.ANDROID && os != OsKind.IOS) {
+                                    Surface(
+                                        onClick = {
+                                            onDrawerOpenChange(false)
+                                            onOpenSubMenu("EXPLORER")
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = GlassCard,
+                                        border = BorderStroke(1.dp, GlassBorderSoft),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Row(
+                                            Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.FolderOpen,
+                                                contentDescription = null,
+                                                tint = TextPrimary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.explorer_title),
+                                                color = TextPrimary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // 3. 快速开关组
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("快速开关", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)

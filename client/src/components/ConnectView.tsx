@@ -21,6 +21,7 @@ import {
   IconDrop,
   IconEye,
   IconFolder,
+  IconGrid,
   IconLock,
   IconMonitor,
   IconMoon,
@@ -38,6 +39,7 @@ import { Popover } from "./Popover";
 import { RemoteExplorerModal } from "./RemoteExplorerModal";
 import { RemoteTerminalModal } from "./RemoteTerminalModal";
 import { targetFromDevice, type RemoteTarget } from "../lib/remoteTools";
+import { DeviceArtwork, inferDeviceKind } from "./DeviceArtwork";
 
 /** 根据主机系统名归类，用于设备行头像差异化色彩与分类筛选 */
 function osKey(os?: string): "win" | "mac" | "linux" | "android" | "ios" | "other" {
@@ -1283,8 +1285,9 @@ function ThisPcPanel({ onShowQr }: { onShowQr: () => void }) {
 }
 
 type OsFilter = "all" | "win" | "mac" | "linux" | "mobile";
+type DevicesViewMode = "grid" | "list";
 
-/** 设备列表页：采用和设置中心完全一致的一行一行分组容器（st-card + st-row） */
+/** 设备列表页：Airhand Studio 双栏硬件工作台（左侧硬件插画网格/列表 + 右侧 330px 设备详情检视面板） */
 export function MyDevices({
   onOpen,
   onViewOnly,
@@ -1305,6 +1308,8 @@ export function MyDevices({
   const sessions = useStore((s) => s.sessions);
   const [query, setQuery] = useState("");
   const [osFilter, setOsFilter] = useState<OsFilter>("all");
+  const [viewMode, setViewMode] = useState<DevicesViewMode>("grid");
+  const [selectedCode, setSelectedCode] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
   const [menuCode, setMenuCode] = useState<string | null>(null);
@@ -1373,6 +1378,8 @@ export function MyDevices({
     return k === osFilter;
   });
 
+  const selectedDevice = filtered.find((d) => d.code === selectedCode) ?? filtered[0] ?? null;
+
   return (
     <div className="st-stack">
       <div className="uu-dir-toolbar">
@@ -1398,15 +1405,39 @@ export function MyDevices({
             </button>
           ))}
         </div>
-        <label className="nt-search uu-dir-search">
-          <IconSearch size={14} />
-          <input
-            value={query}
-            placeholder={t("devices.search")}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
-          />
-        </label>
+        <div className="studio-toolbar-right">
+          <div className="ws-subtabs studio-view-toggle" role="tablist" aria-label="View mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "grid"}
+              className={`ws-subtab ${viewMode === "grid" ? "active" : ""}`}
+              onClick={() => setViewMode("grid")}
+              title="硬件卡片"
+            >
+              <IconGrid size={13} />
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "list"}
+              className={`ws-subtab ${viewMode === "list" ? "active" : ""}`}
+              onClick={() => setViewMode("list")}
+              title="紧凑列表"
+            >
+              <IconMonitor size={13} />
+            </button>
+          </div>
+          <label className="nt-search uu-dir-search">
+            <IconSearch size={14} />
+            <input
+              value={query}
+              placeholder={t("devices.search")}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            />
+          </label>
+        </div>
       </div>
 
       {powerNotice && (
@@ -1439,45 +1470,90 @@ export function MyDevices({
           <p className="nt-empty muted small">{t("devices.noMatch")}</p>
         </div>
       ) : (
-        <section className="st-section">
-          <div className="st-section-title">{t("devices.title")} · {filtered.length}</div>
-          <div className="st-card device-row-list">
-            {filtered.map((d) => (
-              <DeviceRowItem
-                key={d.code}
-                d={d}
-                session={open.get(d.code)}
-                disabled={disabled}
-                editing={editing === d.code}
-                menuOpen={menuCode === d.code}
-                powerBusy={powerBusy}
-                onToggleMenu={() => setMenuCode((cur) => (cur === d.code ? null : d.code))}
-                onCloseMenu={() => setMenuCode((cur) => (cur === d.code ? null : cur))}
-                onOpen={() => onOpen(d)}
-                onViewOnly={() => {
-                  setMenuCode(null);
-                  onViewOnly(d);
-                }}
-                onExplorer={() => {
-                  setMenuCode(null);
-                  setExplorerTarget(targetFromDevice(d));
-                }}
-                onTerminal={() => {
-                  setMenuCode(null);
-                  setTerminalTarget({ target: targetFromDevice(d) });
-                }}
-                onPower={(action) => requestPower(d, action)}
-                onShare={() => onShare(d)}
-                onEdit={(on) => setEditing(on ? d.code : null)}
-                onForget={() => {
-                  forgetDevice(d.code);
-                  setRemoved(d);
-                }}
-              />
-            ))}
+        <div className="desk-devices-split">
+          <div className="desk-devices-main">
+            {viewMode === "grid" ? (
+              <div className="hw-grid">
+                {filtered.map((d) => (
+                  <DeviceHardwareCard
+                    key={d.code}
+                    d={d}
+                    session={open.get(d.code)}
+                    selected={selectedDevice?.code === d.code}
+                    disabled={disabled}
+                    onSelect={() => setSelectedCode(d.code)}
+                    onOpen={() => onOpen(d)}
+                  />
+                ))}
+              </div>
+            ) : (
+              <section className="st-section">
+                <div className="st-section-title">
+                  {t("devices.title")} · {filtered.length}
+                </div>
+                <div className="st-card device-row-list">
+                  {filtered.map((d) => (
+                    <DeviceRowItem
+                      key={d.code}
+                      d={d}
+                      session={open.get(d.code)}
+                      disabled={disabled}
+                      editing={editing === d.code}
+                      menuOpen={menuCode === d.code}
+                      powerBusy={powerBusy}
+                      onToggleMenu={() => setMenuCode((cur) => (cur === d.code ? null : d.code))}
+                      onCloseMenu={() => setMenuCode((cur) => (cur === d.code ? null : cur))}
+                      onSelect={() => setSelectedCode(d.code)}
+                      onOpen={() => onOpen(d)}
+                      onViewOnly={() => {
+                        setMenuCode(null);
+                        onViewOnly(d);
+                      }}
+                      onExplorer={() => {
+                        setMenuCode(null);
+                        setExplorerTarget(targetFromDevice(d));
+                      }}
+                      onTerminal={() => {
+                        setMenuCode(null);
+                        setTerminalTarget({ target: targetFromDevice(d) });
+                      }}
+                      onPower={(action) => requestPower(d, action)}
+                      onShare={() => onShare(d)}
+                      onEdit={(on) => setEditing(on ? d.code : null)}
+                      onForget={() => {
+                        forgetDevice(d.code);
+                        setRemoved(d);
+                      }}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
-        </section>
+
+          {selectedDevice && (
+            <DeviceDetailInspector
+              d={selectedDevice}
+              session={open.get(selectedDevice.code)}
+              disabled={disabled}
+              editing={editing === selectedDevice.code}
+              powerBusy={powerBusy}
+              onOpen={() => onOpen(selectedDevice)}
+              onViewOnly={() => onViewOnly(selectedDevice)}
+              onExplorer={() => setExplorerTarget(targetFromDevice(selectedDevice))}
+              onTerminal={() => setTerminalTarget({ target: targetFromDevice(selectedDevice) })}
+              onPower={(action) => requestPower(selectedDevice, action)}
+              onShare={() => onShare(selectedDevice)}
+              onEdit={(on) => setEditing(on ? selectedDevice.code : null)}
+              onForget={() => {
+                forgetDevice(selectedDevice.code);
+                setRemoved(selectedDevice);
+              }}
+            />
+          )}
+        </div>
       )}
+
       {explorerTarget && (
         <RemoteExplorerModal
           target={explorerTarget}
@@ -1532,6 +1608,237 @@ export function MyDevices({
   );
 }
 
+function DeviceHardwareCard({
+  d,
+  session,
+  selected,
+  disabled,
+  onSelect,
+  onOpen,
+}: {
+  d: SavedDevice;
+  session: RemoteSession | undefined;
+  selected: boolean;
+  disabled: boolean;
+  onSelect: () => void;
+  onOpen: () => void;
+}) {
+  const t = useT();
+  useSession(session);
+  const title = deviceTitle(d);
+  const off = disabled && !session;
+  const kind = inferDeviceKind(d.os, title);
+  const live = session?.state === "live";
+  const status = session
+    ? session.state === "live"
+      ? t("devices.open")
+      : sessionStateText(session)
+    : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      className={`hw-card ${selected ? "selected" : ""} ${live ? "live" : ""}`}
+      onClick={onSelect}
+      onDoubleClick={() => !off && onOpen()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !off) onOpen();
+      }}
+    >
+      <div className="hw-plate">
+        <DeviceArtwork kind={kind} live={live} className="hw-art" />
+        <span className={`hw-led ${live ? "live" : ""}`} />
+        {d.os && <span className="hw-os-tag">{d.os}</span>}
+      </div>
+      <div className="hw-card-body">
+        <div className="hw-card-head">
+          <div className="hw-card-title ellipsis">{title}</div>
+          <span className="hw-card-code mono">{fmtCode(d.code)}</span>
+        </div>
+        <div className="hw-card-foot">
+          <span className="hw-card-sub ellipsis">{status}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={off}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen();
+            }}
+          >
+            <span>{session ? t("devices.open") : t("connect.go")}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DeviceDetailInspector({
+  d,
+  session,
+  disabled,
+  editing,
+  powerBusy,
+  onOpen,
+  onViewOnly,
+  onExplorer,
+  onTerminal,
+  onPower,
+  onShare,
+  onEdit,
+  onForget,
+}: {
+  d: SavedDevice;
+  session: RemoteSession | undefined;
+  disabled: boolean;
+  editing: boolean;
+  powerBusy: boolean;
+  onOpen: () => void;
+  onViewOnly: () => void;
+  onExplorer: () => void;
+  onTerminal: () => void;
+  onPower: (action: PowerAction) => void;
+  onShare: () => void;
+  onEdit: (on: boolean) => void;
+  onForget: () => void;
+}) {
+  const t = useT();
+  useSession(session);
+  const title = deviceTitle(d);
+  const off = disabled && !session;
+  const kind = inferDeviceKind(d.os, title);
+  const live = session?.state === "live";
+  const isWin = osKey(d.os) === "win";
+  const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
+  const p = d.quality ? matchPreset(d.quality) : null;
+  const status = session
+    ? session.state === "live"
+      ? t("devices.open")
+      : sessionStateText(session)
+    : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
+
+  const finish = (value: string | null) => {
+    if (value !== null) renameDevice(d.code, value);
+    onEdit(false);
+  };
+
+  return (
+    <aside className="desk-inspector" aria-label="Device details">
+      <div className="hw-plate hw-plate-lg">
+        <DeviceArtwork kind={kind} live={live} className="hw-art hw-art-lg" />
+        <span className={`hw-led ${live ? "live" : ""}`} />
+      </div>
+
+      <div className="insp-header">
+        {editing ? (
+          <input
+            className="device-rename"
+            autoFocus
+            defaultValue={title}
+            maxLength={60}
+            onFocus={(e) => e.target.select()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") finish(e.currentTarget.value);
+              else if (e.key === "Escape") finish(null);
+            }}
+            onBlur={(e) => finish(e.currentTarget.value)}
+          />
+        ) : (
+          <div className="insp-title-row">
+            <h3 className="ellipsis">{title}</h3>
+            <button type="button" className="icon-btn" title={t("devices.rename")} onClick={() => onEdit(true)}>
+              <IconPencil size={13} />
+            </button>
+          </div>
+        )}
+        <div className="insp-code-row">
+          <span className="mono">{fmtCode(d.code)}</span>
+          {d.os && <span className="insp-pill">{d.os}</span>}
+          {live && <span className="insp-pill live">{t("devices.open")}</span>}
+        </div>
+      </div>
+
+      <div className="insp-specs">
+        <div className="insp-spec-row">
+          <span>状态</span>
+          <span>{status}</span>
+        </div>
+        <div className="insp-spec-row">
+          <span>画质预设</span>
+          <span>{d.quality ? (p ? presetName(p) : t("connect.customQuality")) : presetName("balanced")}</span>
+        </div>
+      </div>
+
+      <div className="insp-actions">
+        <button type="button" className="btn btn-primary insp-btn-full" disabled={off} onClick={onOpen}>
+          <IconBolt size={14} />
+          <span>{session ? t("devices.open") : t("connect.go")}</span>
+        </button>
+
+        <div className="insp-action-grid">
+          <button type="button" className="btn btn-sm" disabled={off} onClick={onViewOnly}>
+            <IconEye size={13} />
+            <span>{t("viewOnly.enter")}</span>
+          </button>
+          <button type="button" className="btn btn-sm" onClick={onShare}>
+            <IconQr size={13} />
+            <span>{t("qr.shareDevice")}</span>
+          </button>
+          {isDesktop && (
+            <>
+              <button type="button" className="btn btn-sm" disabled={off} onClick={onExplorer}>
+                <IconFolder size={13} />
+                <span>{t("explorer.title")}</span>
+              </button>
+              <button type="button" className="btn btn-sm" disabled={off} onClick={onTerminal}>
+                <IconTerminal size={13} />
+                <span>{t("terminal.title")}</span>
+              </button>
+            </>
+          )}
+        </div>
+
+        {isWin && (
+          <div className="insp-power-box">
+            <div className="insp-sub-label">远程电源</div>
+            <div className="insp-power-row">
+              <button type="button" className="btn btn-sm" disabled={off || powerBusy} onClick={() => onPower("lock")} title={t("power.lock")}>
+                <IconLock size={13} />
+                <span>{t("power.lock")}</span>
+              </button>
+              <button type="button" className="btn btn-sm" disabled={off || powerBusy} onClick={() => onPower("sleep")} title={t("power.sleep")}>
+                <IconMoon size={13} />
+                <span>{t("power.sleep")}</span>
+              </button>
+              <button type="button" className="btn btn-sm" disabled={off || powerBusy} onClick={() => onPower("restart")} title={t("power.restart")}>
+                <IconRefresh size={13} />
+                <span>{t("power.restart")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm insp-btn-danger"
+                disabled={off || powerBusy}
+                onClick={() => onPower("shutdown")}
+                title={t("power.shutdown")}
+              >
+                <IconPower size={13} />
+                <span>{t("power.shutdown")}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        <button type="button" className="btn btn-sm insp-forget-btn" onClick={onForget}>
+          <IconClose size={13} />
+          <span>{t("devices.forget")}</span>
+        </button>
+      </div>
+    </aside>
+  );
+}
+
 function DeviceRowItem({
   d,
   session,
@@ -1541,6 +1848,7 @@ function DeviceRowItem({
   powerBusy,
   onToggleMenu,
   onCloseMenu,
+  onSelect,
   onOpen,
   onViewOnly,
   onExplorer,
@@ -1558,6 +1866,7 @@ function DeviceRowItem({
   powerBusy: boolean;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
+  onSelect: () => void;
   onOpen: () => void;
   onViewOnly: () => void;
   onExplorer: () => void;
@@ -1573,6 +1882,8 @@ function DeviceRowItem({
   const off = disabled && !session;
   const isWin = osKey(d.os) === "win";
   const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
+  const kind = inferDeviceKind(d.os, title);
+  const live = session?.state === "live";
   const status = session
     ? session.state === "live"
       ? t("devices.open")
@@ -1590,12 +1901,15 @@ function DeviceRowItem({
       tabIndex={0}
       className={`st-row device-row-item ${session ? "open" : ""} ${off ? "disabled" : ""} ${editing ? "editing" : ""}`}
       title={[title !== d.name && d.name, d.os, fmtCode(d.code)].filter(Boolean).join(" · ")}
-      onClick={() => !off && !editing && onOpen()}
+      onClick={() => {
+        onSelect();
+      }}
+      onDoubleClick={() => !off && !editing && onOpen()}
       onKeyDown={(e) => e.key === "Enter" && !off && !editing && onOpen()}
     >
       <div className="device-row-left">
-        <span className="avatar" data-os={osKey(d.os)}>
-          {title.slice(0, 1).toUpperCase()}
+        <span className="hw-mini-plate">
+          <DeviceArtwork kind={kind} live={live} className="hw-art-mini" />
         </span>
         <div className="device-meta">
           {editing ? (

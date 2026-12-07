@@ -14,8 +14,34 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import app.airhand.android.data.ThemeMode
+import app.airhand.android.ui.theme.LocalAirhandDark
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.automirrored.outlined.ScreenShare
@@ -320,96 +346,229 @@ private fun PhoneHome(
         if (r == SnackbarResult.ActionPerformed) onTab(MainActivity.TAB_SETTINGS)
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-                val navColors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                    indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    val isTabletRail = LocalConfiguration.current.screenWidthDp >= 600
+    val isDark = LocalAirhandDark.current
+    val serverState by app.controller.server.collectAsState()
+
+    val toggleTheme = {
+        app.updateSettings {
+            it.copy(themeMode = if (isDark) ThemeMode.LIGHT else ThemeMode.DARK)
+        }
+    }
+
+    Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        if (isTabletRail) {
+            Column(
+                modifier = Modifier
+                    .width(72.dp)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Logo(32.dp)
+                Spacer(Modifier.height(18.dp))
+
+                StudioRailItem(
+                    selected = tab == MainActivity.TAB_CONNECT,
+                    label = stringResource(R.string.tab_connect),
+                    onClick = { onTab(MainActivity.TAB_CONNECT) },
+                    icon = { Icon(if (tab == MainActivity.TAB_CONNECT) Icons.Filled.Devices else Icons.Outlined.Devices, null, Modifier.size(20.dp)) },
                 )
-                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
-                    NavigationBarItem(
-                        selected = tab == MainActivity.TAB_CONNECT,
-                        onClick = { onTab(MainActivity.TAB_CONNECT) },
-                        colors = navColors,
-                        icon = { Icon(if (tab == MainActivity.TAB_CONNECT) Icons.Filled.Devices else Icons.Outlined.Devices, null) },
-                        label = { Text(stringResource(R.string.tab_connect)) },
-                    )
-                    NavigationBarItem(
-                        selected = tab == MainActivity.TAB_TRANSFER,
-                        onClick = { onTab(MainActivity.TAB_TRANSFER) },
-                        colors = navColors,
-                        icon = {
-                            BadgedBox(badge = { if (dropState.connected) Badge(containerColor = Brand.good) }) {
-                                Icon(if (tab == MainActivity.TAB_TRANSFER) Icons.Filled.Folder else Icons.Outlined.Folder, null)
-                            }
-                        },
-                        label = { Text(stringResource(R.string.tab_transfer)) },
-                    )
-                    NavigationBarItem(
-                        selected = tab == MainActivity.TAB_SHARE,
-                        onClick = { onTab(MainActivity.TAB_SHARE) },
-                        colors = navColors,
-                        icon = {
-                            BadgedBox(badge = { if (host.running) Badge(containerColor = Brand.good) }) {
-                                @Suppress("DEPRECATION")
-                                Icon(
-                                    if (tab == MainActivity.TAB_SHARE) Icons.AutoMirrored.Filled.ScreenShare
-                                    else Icons.AutoMirrored.Outlined.ScreenShare,
-                                    null,
-                                )
-                            }
-                        },
-                        label = { Text(stringResource(R.string.tab_share)) },
-                    )
-                    NavigationBarItem(
-                        selected = tab == MainActivity.TAB_SETTINGS,
-                        onClick = { onTab(MainActivity.TAB_SETTINGS) },
-                        colors = navColors,
-                        icon = { Icon(if (tab == MainActivity.TAB_SETTINGS) Icons.Filled.Settings else Icons.Outlined.Settings, null) },
-                        label = { Text(stringResource(R.string.tab_settings)) },
+                Spacer(Modifier.height(6.dp))
+                StudioRailItem(
+                    selected = tab == MainActivity.TAB_TRANSFER,
+                    label = stringResource(R.string.tab_transfer),
+                    badgeDot = dropState.connected,
+                    onClick = { onTab(MainActivity.TAB_TRANSFER) },
+                    icon = { Icon(if (tab == MainActivity.TAB_TRANSFER) Icons.Filled.Folder else Icons.Outlined.Folder, null, Modifier.size(20.dp)) },
+                )
+                Spacer(Modifier.height(6.dp))
+                StudioRailItem(
+                    selected = tab == MainActivity.TAB_SHARE,
+                    label = stringResource(R.string.tab_share),
+                    badgeDot = host.running,
+                    onClick = { onTab(MainActivity.TAB_SHARE) },
+                    icon = {
+                        @Suppress("DEPRECATION")
+                        Icon(
+                            if (tab == MainActivity.TAB_SHARE) Icons.AutoMirrored.Filled.ScreenShare
+                            else Icons.AutoMirrored.Outlined.ScreenShare,
+                            null,
+                            Modifier.size(20.dp),
+                        )
+                    },
+                )
+                Spacer(Modifier.height(6.dp))
+                StudioRailItem(
+                    selected = tab == MainActivity.TAB_SETTINGS,
+                    label = stringResource(R.string.tab_settings),
+                    onClick = { onTab(MainActivity.TAB_SETTINGS) },
+                    icon = { Icon(if (tab == MainActivity.TAB_SETTINGS) Icons.Filled.Settings else Icons.Outlined.Settings, null, Modifier.size(20.dp)) },
+                )
+
+                Spacer(Modifier.weight(1f))
+
+                IconButton(onClick = toggleTheme) {
+                    Icon(
+                        imageVector = if (isDark) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp),
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(serverColor(serverState))
+                )
             }
-        },
-    ) { padding ->
-        val m = Modifier.padding(padding)
-        AnimatedContent(
-            targetState = tab,
-            transitionSpec = {
-                val forward = targetState > initialState
-                val enterSlide = slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) {
-                    if (forward) it / 10 else -it / 10
+            VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        Scaffold(
+            modifier = Modifier.weight(1f),
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                if (!isTabletRail) {
+                    Column {
+                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                        val navColors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            indicatorColor = MaterialTheme.colorScheme.primary,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
+                            NavigationBarItem(
+                                selected = tab == MainActivity.TAB_CONNECT,
+                                onClick = { onTab(MainActivity.TAB_CONNECT) },
+                                colors = navColors,
+                                icon = { Icon(if (tab == MainActivity.TAB_CONNECT) Icons.Filled.Devices else Icons.Outlined.Devices, null) },
+                                label = { Text(stringResource(R.string.tab_connect)) },
+                            )
+                            NavigationBarItem(
+                                selected = tab == MainActivity.TAB_TRANSFER,
+                                onClick = { onTab(MainActivity.TAB_TRANSFER) },
+                                colors = navColors,
+                                icon = {
+                                    BadgedBox(badge = { if (dropState.connected) Badge(containerColor = Brand.good) }) {
+                                        Icon(if (tab == MainActivity.TAB_TRANSFER) Icons.Filled.Folder else Icons.Outlined.Folder, null)
+                                    }
+                                },
+                                label = { Text(stringResource(R.string.tab_transfer)) },
+                            )
+                            NavigationBarItem(
+                                selected = tab == MainActivity.TAB_SHARE,
+                                onClick = { onTab(MainActivity.TAB_SHARE) },
+                                colors = navColors,
+                                icon = {
+                                    BadgedBox(badge = { if (host.running) Badge(containerColor = Brand.good) }) {
+                                        @Suppress("DEPRECATION")
+                                        Icon(
+                                            if (tab == MainActivity.TAB_SHARE) Icons.AutoMirrored.Filled.ScreenShare
+                                            else Icons.AutoMirrored.Outlined.ScreenShare,
+                                            null,
+                                        )
+                                    }
+                                },
+                                label = { Text(stringResource(R.string.tab_share)) },
+                            )
+                            NavigationBarItem(
+                                selected = tab == MainActivity.TAB_SETTINGS,
+                                onClick = { onTab(MainActivity.TAB_SETTINGS) },
+                                colors = navColors,
+                                icon = { Icon(if (tab == MainActivity.TAB_SETTINGS) Icons.Filled.Settings else Icons.Outlined.Settings, null) },
+                                label = { Text(stringResource(R.string.tab_settings)) },
+                            )
+                        }
+                    }
                 }
-                val exitSlide = slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) {
-                    if (forward) -it / 12 else it / 12
-                }
-                (enterSlide + fadeIn(tween(240, easing = FastOutSlowInEasing)))
-                    .togetherWith(exitSlide + fadeOut(tween(150, easing = FastOutSlowInEasing)))
             },
-            label = "homeTabSharedAxis",
-        ) { activeTab ->
-            when (activeTab) {
-                MainActivity.TAB_TRANSFER -> TransferTab(
-                    modifier = m,
-                    snackbar = snackbar,
-                    onOpenSettings = { onTab(MainActivity.TAB_SETTINGS) },
-                    onScannedInvite = handleInvite,
-                )
-                MainActivity.TAB_SHARE -> ShareTab(m, snackbar)
-                MainActivity.TAB_SETTINGS -> SettingsTab(m, snackbar, onScannedInvite = handleInvite)
-                else -> ConnectTab(
-                    modifier = m,
-                    snackbar = snackbar,
-                    onOpenSettings = { onTab(MainActivity.TAB_SETTINGS) },
-                    onScannedInvite = handleInvite,
-                )
+        ) { padding ->
+            val m = Modifier.padding(padding)
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    val forward = targetState > initialState
+                    val enterSlide = slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) {
+                        if (forward) it / 10 else -it / 10
+                    }
+                    val exitSlide = slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) {
+                        if (forward) -it / 12 else it / 12
+                    }
+                    (enterSlide + fadeIn(tween(240, easing = FastOutSlowInEasing)))
+                        .togetherWith(exitSlide + fadeOut(tween(150, easing = FastOutSlowInEasing)))
+                },
+                label = "homeTabSharedAxis",
+            ) { activeTab ->
+                when (activeTab) {
+                    MainActivity.TAB_TRANSFER -> TransferTab(
+                        modifier = m,
+                        snackbar = snackbar,
+                        onOpenSettings = { onTab(MainActivity.TAB_SETTINGS) },
+                        onScannedInvite = handleInvite,
+                    )
+                    MainActivity.TAB_SHARE -> ShareTab(m, snackbar)
+                    MainActivity.TAB_SETTINGS -> SettingsTab(m, snackbar, onScannedInvite = handleInvite)
+                    else -> ConnectTab(
+                        modifier = m,
+                        snackbar = snackbar,
+                        onOpenSettings = { onTab(MainActivity.TAB_SETTINGS) },
+                        onScannedInvite = handleInvite,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun StudioRailItem(
+    selected: Boolean,
+    label: String,
+    badgeDot: Boolean = false,
+    onClick: () -> Unit,
+    icon: @Composable () -> Unit,
+) {
+    val bg = if (selected) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent
+    val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        modifier = Modifier
+            .width(56.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 40.dp, height = 30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(bg),
+            contentAlignment = Alignment.Center,
+        ) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.material3.LocalContentColor provides fg,
+            ) {
+                BadgedBox(badge = { if (badgeDot) Badge(containerColor = Brand.good) }) {
+                    icon()
+                }
+            }
+        }
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
     }
 }
