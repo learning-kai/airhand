@@ -249,6 +249,8 @@ function DevicesPage() {
   const codec = bestCodec(decoders);
 
   const openDevice = (d: SavedDevice) => void openSession(d.code, d.quality ?? presetSettings(preset, codec));
+  const openDeviceViewOnly = (d: SavedDevice) =>
+    void openSession(d.code, d.quality ?? presetSettings(preset, codec), { viewOnly: true });
 
   const shareDevice = (d: SavedDevice) => {
     try {
@@ -280,7 +282,7 @@ function DevicesPage() {
         </button>
       }
     >
-      <MyDevices onOpen={openDevice} onShare={shareDevice} disabled={busy || !online} />
+      <MyDevices onOpen={openDevice} onViewOnly={openDeviceViewOnly} onShare={shareDevice} disabled={busy || !online} />
     </PageShell>
   );
 }

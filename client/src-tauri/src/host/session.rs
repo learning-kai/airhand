@@ -43,6 +43,7 @@ use tracing::{info, warn};
 
 use super::audio::{self, AudioSubscription};
 use super::capture;
+use super::{fs, term};
 use super::cursor::SharedCursor;
 use super::ending;
 use super::gate::DesktopGate;
@@ -77,7 +78,7 @@ const WAKE_WAIT: Duration = Duration::from_secs(3);
 const AWDL_CHECK: Duration = Duration::from_secs(5);
 /// Windows：轮询会话是否处于锁屏状态（`WTS_SESSIONSTATE_LOCK`）的间隔
 #[cfg(windows)]
-const LOCK_CHECK: Duration = Duration::from_secs(1);
+const LOCK_CHECK: Duration = Duration::from_millis(500);
 /// 首帧前等待防窥虚拟显示器隔离并稳定目标分辨率的最长时限
 const PRIVACY_STABILIZE_WAIT: Duration = Duration::from_secs(6);
 
@@ -254,6 +255,8 @@ struct Desktop {
     pipelines: Vec<Option<Pipeline>>,
     /// 注入输入的线程：注入可能很慢（X11 上输入文字），会话的任务不等它
     injector: InjectorThread,
+    /// 远端交互式终端管理器（会话结束或 Drop 时自动终止子进程）
+    terms: term::TermManager,
     sound: Option<AudioSubscription>,
     /// 该控制端是否要求被控端本机静音（仅在控制端播放声音）
     mute_host_audio: bool,
@@ -422,6 +425,7 @@ impl Desktop {
             cursor: Arc::default(),
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
             injector,
+            terms: term::TermManager::default(),
             sound: None,
             mute_host_audio: false,
             sync_clip_text: true,
@@ -491,11 +495,15 @@ impl Desktop {
         self.out.send(&HostMsg::LockState { locked })?;
         self.lock_sent = Some(locked);
         if unlocked_now {
-            // 人工或自动解锁成功后立即重置防爆破失败计数，并通知控制端撤下冷却提示
+            // 人工或自动解锁成功后立即重置防爆破失败计数、通知控制端撤下冷却提示，
+            // 并立即强制补发一帧关键帧，避免高延迟/丢包下桌面从 Winlogon 切回 Default 后画面短暂定格在锁屏界面。
             super::unlock::reset_failures();
             let _ = self
                 .out
                 .send(&notice(Notice::UnlockCooldown { retry_after_secs: 0 }));
+            for p in self.pipelines.iter().flatten() {
+                p.request_keyframe(None);
+            }
         }
         Ok(())
     }
@@ -1099,6 +1107,42 @@ impl Platform for Desktop {
                     #[cfg(not(windows))]
                     crate::scandrop::open_from_remote();
                 }
+                Request::Power(action) => {
+                    info!(session_id = self.session_id, ?action, "executing remote power action (lightweight session)");
+                    power::execute_action(action);
+                }
+                Request::Fs { req_id, req } => {
+                    if !super::allow_remote_fs() {
+                        let _ = self.out.send(&HostMsg::Fs {
+                            req_id,
+                            resp: airhand_proto::remote::FsResp::Err {
+                                message: "remote file explorer is disabled in host settings".into(),
+                            },
+                        });
+                    } else {
+                        let out = self.out.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let resp = fs::handle_fs(req);
+                            let _ = out.send(&HostMsg::Fs { req_id, resp });
+                        });
+                    }
+                }
+                Request::Term(ctrl) => {
+                    if !super::allow_remote_term() {
+                        let term_id = match &ctrl {
+                            airhand_proto::remote::TermCtrl::Open { term_id, .. }
+                            | airhand_proto::remote::TermCtrl::Input { term_id, .. }
+                            | airhand_proto::remote::TermCtrl::Resize { term_id, .. }
+                            | airhand_proto::remote::TermCtrl::Close { term_id } => *term_id,
+                        };
+                        let _ = self.out.send(&HostMsg::Term(airhand_proto::remote::TermHost::Error {
+                            term_id,
+                            message: "remote terminal is disabled in host settings".into(),
+                        }));
+                    } else {
+                        self.terms.handle(ctrl, &self.out);
+                    }
+                }
                 _ => {}
             }
             return Ok(());
@@ -1234,6 +1278,8 @@ impl Platform for Desktop {
                             info!(session_id, ?outcome, ?method, "windows unlock finished");
                             match outcome {
                                 super::unlock::UnlockOutcome::Unlocked => {
+                                    // 立即推送解锁态与清零冷却，不等下一次 LOCK_CHECK 轮询
+                                    let _ = out.send(&HostMsg::LockState { locked: false });
                                     let _ = out.send(&notice(Notice::UnlockCooldown {
                                         retry_after_secs: 0,
                                     }));
@@ -1243,7 +1289,12 @@ impl Platform for Desktop {
                                         retry_after_secs,
                                     }));
                                 }
-                                super::unlock::UnlockOutcome::Failed => {}
+                                super::unlock::UnlockOutcome::Failed => {
+                                    // 失败或中止时也立即发送 retry_after_secs=0 通知控制端结束 unlockBusy，避免界面干等超时
+                                    let _ = out.send(&notice(Notice::UnlockCooldown {
+                                        retry_after_secs: 0,
+                                    }));
+                                }
                             }
                         });
                 }
@@ -1261,6 +1312,43 @@ impl Platform for Desktop {
                 }
                 #[cfg(not(windows))]
                 crate::scandrop::open_from_remote();
+            }
+            Request::Power(action) => {
+                self.presence.confirmed(self.session_id);
+                info!(session_id = self.session_id, ?action, "executing remote power action");
+                power::execute_action(action);
+            }
+            Request::Fs { req_id, req } => {
+                if !super::allow_remote_fs() {
+                    let _ = self.out.send(&HostMsg::Fs {
+                        req_id,
+                        resp: airhand_proto::remote::FsResp::Err {
+                            message: "remote file explorer is disabled in host settings".into(),
+                        },
+                    });
+                } else {
+                    let out = self.out.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let resp = fs::handle_fs(req);
+                        let _ = out.send(&HostMsg::Fs { req_id, resp });
+                    });
+                }
+            }
+            Request::Term(ctrl) => {
+                if !super::allow_remote_term() {
+                    let term_id = match &ctrl {
+                        airhand_proto::remote::TermCtrl::Open { term_id, .. }
+                        | airhand_proto::remote::TermCtrl::Input { term_id, .. }
+                        | airhand_proto::remote::TermCtrl::Resize { term_id, .. }
+                        | airhand_proto::remote::TermCtrl::Close { term_id } => *term_id,
+                    };
+                    let _ = self.out.send(&HostMsg::Term(airhand_proto::remote::TermHost::Error {
+                        term_id,
+                        message: "remote terminal is disabled in host settings".into(),
+                    }));
+                } else {
+                    self.terms.handle(ctrl, &self.out);
+                }
             }
         }
         Ok(())

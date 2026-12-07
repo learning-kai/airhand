@@ -382,6 +382,15 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_kind: Option<crate::direct::PathKind>,
     },
+    /// 远端文件系统请求响应
+    Fs {
+        req_id: u32,
+        resp: airhand_proto::remote::FsResp,
+    },
+    /// 远端交互式终端事件
+    Term {
+        event: airhand_proto::remote::TermHost,
+    },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }
@@ -1020,6 +1029,12 @@ pub(super) async fn run(
                         display,
                         detail,
                     });
+                }
+                HostMsg::Fs { req_id, resp } => {
+                    let _ = out.event(SessionEvent::Fs { req_id, resp });
+                }
+                HostMsg::Term(event) => {
+                    let _ = out.event(SessionEvent::Term { event });
                 }
             }
         }

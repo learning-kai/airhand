@@ -99,6 +99,12 @@ pub enum ToAgent {
     SetLockOnEnd {
         on: bool,
     },
+    SetAllowRemoteFs {
+        on: bool,
+    },
+    SetAllowRemoteTerm {
+        on: bool,
+    },
     /// 托盘菜单、控制台里选的更新通道和要不要自动检查更新（见 `crate::update`）：写进 config.toml。
     /// 检查和安装由托盘做，服务里的被控端只管记下来
     SetUpdate {
@@ -317,6 +323,17 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
             let hub = hub.clone();
             let _ =
                 tokio::task::spawn_blocking(move || crate::host::set_lock_on_end(&hub, on)).await;
+        }
+        ToAgent::SetAllowRemoteFs { on } => {
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::host::set_allow_remote_fs(&hub, on))
+                .await;
+        }
+        ToAgent::SetAllowRemoteTerm { on } => {
+            let hub = hub.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || crate::host::set_allow_remote_term(&hub, on))
+                    .await;
         }
         ToAgent::SetUpdate { channel, check } => {
             let r = tokio::task::spawn_blocking(move || crate::config::save_update(channel, check))

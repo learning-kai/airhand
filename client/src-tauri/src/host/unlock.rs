@@ -32,10 +32,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationSelectionItemPattern, TreeScope_Children, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_ListItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemPatternId, UIA_TextControlTypeId,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TextControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -44,7 +43,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::Interface;
@@ -54,13 +54,16 @@ use super::input::{INJECTED, keymap};
 use super::power;
 
 const MAX_SECRET_BYTES: usize = 256;
-const CURTAIN_WAIT_MS: u64 = 550;
-const UIA_STEP_WAIT_MS: u64 = 400;
-const UIA_POLL_INTERVAL_MS: u64 = 300;
+const WAKE_SETTLE_MS: u64 = 120;
+const CURTAIN_WAIT_MS: u64 = 420;
+const UIA_STEP_WAIT_MS: u64 = 320;
+const UIA_POLL_INTERVAL_MS: u64 = 220;
 const UIA_MAX_PASSES: usize = 10;
-const CHAR_PACE_MS: u64 = 20;
-const AUTO_SUBMIT_POLL_STEPS: usize = 7; // 700 ms: 给 Windows Hello PIN 自动提交留足时间
-const POST_ENTER_POLL_STEPS: usize = 15; // 1500 ms: 等待密码提交解锁完成
+/// UIA 准备阶段总时长硬预算：防止 LogonUI 动画/人脸扫描期间 FindAll 慢调用累积拖垮解锁体验
+const UIA_TOTAL_BUDGET: Duration = Duration::from_secs(6);
+const CHAR_PACE_MS: u64 = 18;
+const AUTO_SUBMIT_POLL_STEPS: usize = 14; // 1400 ms: 给 Windows Hello PIN 自动提交留足时间（解锁后 100ms 内即返回）
+const POST_ENTER_POLL_STEPS: usize = 45; // 4500 ms: 兼容现代待机唤醒 / 微软账户 / 域登录慢校验（解锁后 100ms 内即返回）
 const POLL_STEP_MS: u64 = 100;
 /// 防爆破/防 Windows 账户锁定冷却窗口（10 分钟）与窗口内允许的连续失败上限（达到 2 次即熔断，避免触发 Windows Hello 锁号）
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -308,6 +311,29 @@ pub(crate) fn is_signin_options_label(text: &str) -> bool {
         "параметры входа",
     ];
     OPTIONS_KWS.iter().any(|kw| lower.contains(kw))
+}
+
+/// 判断按钮是否为 Windows 锁屏错密/生物识别超时提示屏上的「确定 / OK / 重试」按钮：
+/// 该页面没有输入框，必须先点掉才能回到 PIN / 密码输入框。
+pub(crate) fn is_dismiss_button_label(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "确定"
+            | "確定"
+            | "ok"
+            | "重试"
+            | "重試"
+            | "再试一次"
+            | "再試一次"
+            | "try again"
+            | "retry"
+            | "取消"
+            | "cancel"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,12 +629,6 @@ fn classify_element(uia: &IUIAutomation, el: &IUIAutomationElement) -> Option<Cr
     None
 }
 
-fn is_signin_options_element(uia: &IUIAutomation, el: &IUIAutomationElement) -> bool {
-    element_labels(uia, el)
-        .iter()
-        .any(|lbl| is_signin_options_label(lbl))
-}
-
 fn element_rect(el: &IUIAutomationElement) -> Option<RECT> {
     unsafe {
         let r = el.CurrentBoundingRectangle().ok()?;
@@ -649,84 +669,160 @@ fn find_by_control_types(
     out
 }
 
-/// 查找 `LogonUI` 中当前可见的密码/PIN 输入框（返回 `(元素, 凭据类型, 是否密码框)`）。
-fn find_active_edit(
-    uia: &IUIAutomation,
-    root: &IUIAutomationElement,
-) -> Option<(IUIAutomationElement, Option<CredKind>, bool)> {
-    let edits = find_by_control_types(uia, root, &[UIA_EditControlTypeId.0]);
-    let mut fallback: Option<(IUIAutomationElement, Option<CredKind>, bool)> = None;
-    for el in edits {
-        if !element_visible(&el) {
-            continue;
-        }
-        let is_pwd = unsafe { el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) };
-        let kind = classify_element(uia, &el);
-        if kind.is_some() {
-            return Some((el, kind, is_pwd));
-        }
-        if is_pwd && fallback.as_ref().is_none_or(|(_, _, p)| !*p) {
-            fallback = Some((el, None, true));
-        } else if fallback.is_none() {
-            fallback = Some((el, None, is_pwd));
-        }
-    }
-    fallback
+/// 单次扫描 LogonUI 作用域内交互控件，避免每轮多次全桌面 `TreeScope_Descendants` 遍历造成数秒卡顿。
+struct LogonSnapshot {
+    active_edit: Option<(IUIAutomationElement, Option<CredKind>, bool)>,
+    target_tile: Option<IUIAutomationElement>,
+    other_tile: Option<IUIAutomationElement>,
+    signin_options: Option<IUIAutomationElement>,
+    dismiss_button: Option<IUIAutomationElement>,
 }
 
-/// 查找「登录选项 / Sign-in options」按钮、链接或文本。
-fn find_signin_options(
-    uia: &IUIAutomation,
-    root: &IUIAutomationElement,
-) -> Option<IUIAutomationElement> {
-    let candidates = find_by_control_types(
-        uia,
-        root,
-        &[
-            UIA_ButtonControlTypeId.0,
-            UIA_HyperlinkControlTypeId.0,
-            UIA_ListItemControlTypeId.0,
-            UIA_TextControlTypeId.0,
-        ],
-    );
-    for el in candidates {
-        if !element_visible(&el) {
-            continue;
-        }
-        if is_signin_options_element(uia, &el) {
+/// 优先以当前前台窗口（`LogonUI` 主窗口）作为 UIA 扫描根，缩小子树规模；取不到时回退桌面根节点。
+fn logon_scan_root(uia: &IUIAutomation) -> Option<IUIAutomationElement> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null()
+            && let Ok(el) = uia.ElementFromHandle(fg)
+        {
             return Some(el);
         }
+        uia.GetRootElement().ok()
     }
-    None
 }
 
-/// 查找已展开的凭据磁贴或直达切换按钮（PIN 或密码），跳过 `Edit` 输入框本身。
-fn find_credential_tile(
+/// O(1) 极速路径：直接检查当前焦点元素是否已经是合规的 PIN / 密码输入框，省去整棵 UIA 树遍历与幕布等待。
+fn focused_matching_edit(
+    uia: &IUIAutomation,
+    wanted: CredKind,
+    method: UnlockMethod,
+) -> Option<IUIAutomationElement> {
+    unsafe {
+        let el = uia.GetFocusedElement().ok()?;
+        let ct = el.CurrentControlType().ok()?;
+        if ct != UIA_EditControlTypeId || !element_visible(&el) {
+            return None;
+        }
+        let is_pwd = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+        let kind = classify_element(uia, &el);
+        let ok = match kind {
+            Some(k) if k == wanted => true,
+            None if is_pwd && method == UnlockMethod::Auto => true,
+            _ => false,
+        };
+        ok.then_some(el)
+    }
+}
+
+/// 检查当前是否仍存在可见的密码/PIN 输入框（用于判断 Windows Hello PIN 是否已自动提交进入“欢迎”加载态）。
+fn has_visible_edit_quick(uia: &IUIAutomation) -> Option<bool> {
+    unsafe {
+        if let Ok(el) = uia.GetFocusedElement()
+            && el.CurrentControlType().ok() == Some(UIA_EditControlTypeId)
+            && element_visible(&el)
+        {
+            return Some(true);
+        }
+    }
+    let root = logon_scan_root(uia)?;
+    let edits = find_by_control_types(uia, &root, &[UIA_EditControlTypeId.0]);
+    Some(edits.into_iter().any(|el| element_visible(&el)))
+}
+
+fn scan_logon_controls(
     uia: &IUIAutomation,
     root: &IUIAutomationElement,
     wanted: CredKind,
-) -> Option<IUIAutomationElement> {
-    let candidates = find_by_control_types(
+) -> LogonSnapshot {
+    let elements = find_by_control_types(
         uia,
         root,
         &[
-            UIA_ListItemControlTypeId.0,
+            UIA_EditControlTypeId.0,
             UIA_ButtonControlTypeId.0,
-            UIA_RadioButtonControlTypeId.0,
             UIA_HyperlinkControlTypeId.0,
-            UIA_CustomControlTypeId.0,
-            UIA_PaneControlTypeId.0,
+            UIA_ListItemControlTypeId.0,
+            UIA_RadioButtonControlTypeId.0,
+            UIA_TextControlTypeId.0,
         ],
     );
-    for el in candidates {
+    let mut snap = LogonSnapshot {
+        active_edit: None,
+        target_tile: None,
+        other_tile: None,
+        signin_options: None,
+        dismiss_button: None,
+    };
+    let mut fallback_edit: Option<(IUIAutomationElement, Option<CredKind>, bool)> = None;
+    let other = wanted.other();
+
+    for el in elements {
         if !element_visible(&el) {
             continue;
         }
-        if classify_element(uia, &el) == Some(wanted) {
-            return Some(el);
+        let Ok(ct) = (unsafe { el.CurrentControlType() }) else {
+            continue;
+        };
+        if ct == UIA_EditControlTypeId {
+            let is_pwd = unsafe { el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) };
+            let kind = classify_element(uia, &el);
+            if kind == Some(wanted) {
+                snap.active_edit = Some((el, kind, is_pwd));
+            } else if kind.is_some() && snap.active_edit.is_none() {
+                snap.active_edit = Some((el, kind, is_pwd));
+            } else if is_pwd && fallback_edit.as_ref().is_none_or(|(_, _, p)| !*p) {
+                fallback_edit = Some((el, None, true));
+            } else if fallback_edit.is_none() {
+                fallback_edit = Some((el, None, is_pwd));
+            }
+            continue;
+        }
+
+        let labels = element_labels(uia, &el);
+        if labels.is_empty() {
+            continue;
+        }
+        if snap.signin_options.is_none()
+            && [
+                UIA_ButtonControlTypeId,
+                UIA_HyperlinkControlTypeId,
+                UIA_ListItemControlTypeId,
+                UIA_TextControlTypeId,
+            ]
+            .contains(&ct)
+            && labels.iter().any(|l| is_signin_options_label(l))
+        {
+            snap.signin_options = Some(el);
+            continue;
+        }
+        if ct == UIA_ButtonControlTypeId
+            && snap.dismiss_button.is_none()
+            && labels.iter().any(|l| is_dismiss_button_label(l))
+        {
+            snap.dismiss_button = Some(el);
+            continue;
+        }
+        if [
+            UIA_ListItemControlTypeId,
+            UIA_ButtonControlTypeId,
+            UIA_RadioButtonControlTypeId,
+            UIA_HyperlinkControlTypeId,
+        ]
+        .contains(&ct)
+        {
+            let kind = labels.iter().find_map(|l| classify_label(l));
+            if kind == Some(wanted) && snap.target_tile.is_none() {
+                snap.target_tile = Some(el);
+            } else if kind == Some(other) && snap.other_tile.is_none() {
+                snap.other_tile = Some(el);
+            }
         }
     }
-    None
+
+    if snap.active_edit.is_none() {
+        snap.active_edit = fallback_edit;
+    }
+    snap
 }
 
 /// 激活一个 UIA 按钮/磁贴：
@@ -809,50 +905,59 @@ fn edit_matches_policy(
 
 /// 使用 UI Automation 轮询检查 `LogonUI` 状态，在卡住 Windows Hello 人脸/指纹或切错方式时，
 /// 耐心展开「登录选项」并切换到目标 PIN/密码输入框并验证其出现后再允许输入；若始终无输入框则安全中止。
-fn ensure_logon_credential_field(secret: &str, method: UnlockMethod) -> CredentialPrep {
-    let _com = ComGuard::init();
-    let uia: IUIAutomation = match unsafe {
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL))
-    } {
-        Ok(u) => u,
-        Err(e) => {
-            debug!("UIA unavailable on Winlogon desktop, falling back to direct typing: {e}");
-            return CredentialPrep::UiaUnavailable;
-        }
-    };
-
+fn ensure_logon_credential_field(
+    uia: &IUIAutomation,
+    secret: &str,
+    method: UnlockMethod,
+) -> CredentialPrep {
     let wanted = infer_preferred_kind(secret, method);
+    let started = Instant::now();
     let mut opened_options = false;
     let mut clicked_options_coords = false;
-    let mut retried_curtain = false;
+    let mut retried_curtain = 0u8;
+    let mut dismiss_clicks = 0u8;
     let mut tile_clicks = 0u8;
 
     for pass in 0..UIA_MAX_PASSES {
         if !desktop::is_session_locked() {
             return CredentialPrep::AlreadyUnlocked;
         }
+        if pass > 0 && started.elapsed() >= UIA_TOTAL_BUDGET {
+            warn!(pass, elapsed_ms = started.elapsed().as_millis() as u64, "UIA credential prep reached time budget");
+            break;
+        }
         let _ = desktop::follow();
-        let Ok(root) = (unsafe { uia.GetRootElement() }) else {
+
+        // 0. 极速路径：若当前焦点已是匹配的目标输入框，跳过整棵树遍历直接允许输入
+        if let Some(focused) = focused_matching_edit(uia, wanted, method) {
+            debug!(pass, ?wanted, "fast-path: focused element already matches target credential edit");
+            focus_edit(&focused);
+            return CredentialPrep::ReadyToType;
+        }
+
+        let Some(root) = logon_scan_root(uia) else {
             return CredentialPrep::UiaUnavailable;
         };
 
-        let active = find_active_edit(&uia, &root);
-        let active_kind = active.as_ref().map(|(_, k, _)| *k).flatten();
-        let active_pwd = active.as_ref().map(|(_, _, p)| *p).unwrap_or(false);
+        let snap = scan_logon_controls(uia, &root, wanted);
+        let active_kind = snap.active_edit.as_ref().and_then(|(_, k, _)| *k);
+        let active_pwd = snap.active_edit.as_ref().is_some_and(|(_, _, p)| *p);
         debug!(
             pass,
             ?method,
             ?wanted,
-            has_edit = active.is_some(),
+            has_edit = snap.active_edit.is_some(),
             ?active_kind,
             active_pwd,
+            has_tile = snap.target_tile.is_some(),
+            has_opts = snap.signin_options.is_some(),
+            has_dismiss = snap.dismiss_button.is_some(),
             opened_options,
             "inspected LogonUI credential state"
         );
 
         // 1. 已经处于完全匹配的目标输入框：直接聚焦并允许输入
-        if let Some((ref edit, Some(kind), _)) = active
+        if let Some((ref edit, Some(kind), _)) = snap.active_edit
             && kind == wanted
         {
             focus_edit(edit);
@@ -860,20 +965,20 @@ fn ensure_logon_credential_field(secret: &str, method: UnlockMethod) -> Credenti
         }
 
         // 2. 优先查找已展开的目标凭据磁贴（或人脸界面下直达的「PIN / 使用 PIN」按钮）
-        if let Some(target_tile) = find_credential_tile(&uia, &root, wanted)
+        if let Some(ref target_tile) = snap.target_tile
             && tile_clicks < 3
         {
             info!(pass, ?wanted, "switching Windows lock-screen credential provider to target tile");
             tile_clicks += 1;
             let force_click = tile_clicks >= 2;
             if force_click {
-                if let Some(r) = element_rect(&target_tile) {
+                if let Some(r) = element_rect(target_tile) {
                     let _ = click_screen_point((r.left + r.right) / 2, (r.top + r.bottom) / 2);
                 } else {
-                    let _ = activate_element(&target_tile, true);
+                    let _ = activate_element(target_tile, true);
                 }
             } else {
-                let _ = activate_element(&target_tile, true);
+                let _ = activate_element(target_tile, true);
             }
             if sleep_checking_unlocked(UIA_STEP_WAIT_MS) {
                 return CredentialPrep::AlreadyUnlocked;
@@ -881,18 +986,32 @@ fn ensure_logon_credential_field(secret: &str, method: UnlockMethod) -> Credenti
             continue;
         }
 
-        // 3. 尚未展开「登录选项」：查找并点击它（解决 Windows Hello 人脸识别界面无输入框的问题）
+        // 3. 若当前停留在错密/人脸超时等「确定 / OK / 重试」提示页（无输入框），先点掉回到输入框
+        if snap.active_edit.is_none()
+            && let Some(ref dismiss) = snap.dismiss_button
+            && dismiss_clicks < 2
+        {
+            info!(pass, "dismissing LogonUI error/retry dialog button before unlocking");
+            dismiss_clicks += 1;
+            let _ = activate_element(dismiss, true);
+            if sleep_checking_unlocked(UIA_STEP_WAIT_MS) {
+                return CredentialPrep::AlreadyUnlocked;
+            }
+            continue;
+        }
+
+        // 4. 尚未展开「登录选项」：查找并点击它（解决 Windows Hello 人脸识别界面无输入框的问题）
         if (!opened_options || (!clicked_options_coords && pass >= 2))
-            && let Some(opts) = find_signin_options(&uia, &root)
+            && let Some(ref opts) = snap.signin_options
         {
             if !opened_options {
                 info!(pass, ?wanted, "opening Windows Sign-in options to escape Face/wrong provider");
-                let _ = activate_element(&opts, true);
+                let _ = activate_element(opts, true);
                 opened_options = true;
             } else {
                 // 若第一次 Invoke 未展开磁贴，改用物理坐标再点一次（Win11 XAML Hyperlink/Text 兜底）
                 info!(pass, ?wanted, "re-clicking Windows Sign-in options via screen coordinates");
-                if let Some(r) = element_rect(&opts) {
+                if let Some(r) = element_rect(opts) {
                     let _ = click_screen_point((r.left + r.right) / 2, (r.top + r.bottom) / 2);
                 }
                 clicked_options_coords = true;
@@ -903,41 +1022,48 @@ fn ensure_logon_credential_field(secret: &str, method: UnlockMethod) -> Credenti
             continue;
         }
 
-        // 4. Auto 模式下若已展开登录选项仍找不到目标磁贴，允许回退到另一种文本凭据（PIN <-> 密码）
+        // 5. Auto 模式下若已展开登录选项仍找不到目标磁贴，允许回退到另一种文本凭据（PIN <-> 密码）
         if opened_options
             && method == UnlockMethod::Auto
-            && active.is_none()
-            && let Some(other_tile) = find_credential_tile(&uia, &root, wanted.other())
+            && snap.active_edit.is_none()
+            && let Some(ref other_tile) = snap.other_tile
             && tile_clicks < 3
         {
             info!(pass, fallback = ?wanted.other(), "target tile absent in Auto mode; falling back to other text credential");
             tile_clicks += 1;
-            let _ = activate_element(&other_tile, true);
+            let _ = activate_element(other_tile, true);
             if sleep_checking_unlocked(UIA_STEP_WAIT_MS) {
                 return CredentialPrep::AlreadyUnlocked;
             }
             continue;
         }
 
-        // 5. 若前两轮什么控件都没看到（锁屏幕布动画未退或刚唤醒屏幕），补发一次无害 LeftCtrl
-        if active.is_none() && !opened_options && !retried_curtain && pass >= 1 {
-            debug!(pass, "LogonUI controls not visible yet; re-sending ControlLeft to dismiss curtain");
-            let _ = tap_key("ControlLeft");
-            retried_curtain = true;
+        // 6. Auto 模式下存在无标签密码框且屏幕上无「登录选项」与目标磁贴：可安全接受
+        if let Some((ref edit, None, true)) = snap.active_edit
+            && method == UnlockMethod::Auto
+            && snap.signin_options.is_none()
+            && snap.target_tile.is_none()
+        {
+            focus_edit(edit);
+            return CredentialPrep::ReadyToType;
+        }
+
+        // 7. 什么控件都没看到（锁屏幕布动画未退、刚从熄屏唤醒、或锁屏壁纸小组件挡住）：
+        // 第 1 次补发 Escape（既能收幕布也能关闭错误弹窗且绝不输入字符），第 2 次补发 ControlLeft + 屏幕安全区轻点
+        if snap.active_edit.is_none() && !opened_options && retried_curtain < 2 {
+            retried_curtain += 1;
+            if retried_curtain == 1 {
+                debug!(pass, "LogonUI controls not visible yet; sending Escape to dismiss curtain/dialog");
+                let _ = tap_key("Escape");
+            } else {
+                debug!(pass, "LogonUI still on curtain; re-nudging display and sending ControlLeft");
+                power::nudge_display_on_current_thread(true);
+                let _ = tap_key("ControlLeft");
+            }
             if sleep_checking_unlocked(CURTAIN_WAIT_MS) {
                 return CredentialPrep::AlreadyUnlocked;
             }
             continue;
-        }
-
-        // 6. Auto 模式下存在无标签密码框且屏幕上无「登录选项」与目标磁贴：可安全接受
-        if pass >= 1
-            && let Some((ref edit, None, true)) = active
-            && method == UnlockMethod::Auto
-            && find_signin_options(&uia, &root).is_none()
-        {
-            focus_edit(edit);
-            return CredentialPrep::ReadyToType;
         }
 
         if sleep_checking_unlocked(UIA_POLL_INTERVAL_MS) {
@@ -947,18 +1073,25 @@ fn ensure_logon_credential_field(secret: &str, method: UnlockMethod) -> Credenti
 
     // 最终验收：必须确认存在合规的文本输入框才允许输入，否则坚决中止绝不盲输（防止卡人脸时乱敲导致误锁）
     let _ = desktop::follow();
-    if let Ok(root) = (unsafe { uia.GetRootElement() })
-        && let Some((edit, kind, is_pwd)) = find_active_edit(&uia, &root)
-        && edit_matches_policy(kind, is_pwd, wanted, method, opened_options)
-    {
-        focus_edit(&edit);
+    if let Some(focused) = focused_matching_edit(uia, wanted, method) {
+        focus_edit(&focused);
         return CredentialPrep::ReadyToType;
+    }
+    if let Some(root) = logon_scan_root(uia) {
+        let snap = scan_logon_controls(uia, &root, wanted);
+        if let Some((edit, kind, is_pwd)) = snap.active_edit
+            && edit_matches_policy(kind, is_pwd, wanted, method, opened_options)
+        {
+            focus_edit(&edit);
+            return CredentialPrep::ReadyToType;
+        }
     }
 
     warn!(
         ?method,
         ?wanted,
         opened_options,
+        elapsed_ms = started.elapsed().as_millis() as u64,
         "aborting auto-unlock before typing: target PIN/password input field never appeared (Windows Hello Face or dialog may be active)"
     );
     CredentialPrep::NotReady
@@ -1041,30 +1174,72 @@ enum AttemptOutcome {
     FailedAfterTyping,
 }
 
-fn perform_unlock_sequence(raw: &str, submit: bool, method: UnlockMethod) -> AttemptOutcome {
-    // 1. 用左 Ctrl 收起锁屏幕布（不产生空格或可打印字符，即使输入框已聚焦也不会误输入）
-    if !tap_key("ControlLeft") {
-        warn!("unlock aborted: failed to dismiss lock curtain via SendInput");
-        return AttemptOutcome::AbortedBeforeTyping;
+fn release_stuck_modifiers() {
+    let mut batch = Vec::with_capacity(6);
+    for code in [
+        "ShiftLeft",
+        "ShiftRight",
+        "ControlLeft",
+        "ControlRight",
+        "AltLeft",
+        "AltRight",
+    ] {
+        if let Some(inp) = key_input(code, false) {
+            batch.push(inp);
+        }
     }
-    if sleep_checking_unlocked(CURTAIN_WAIT_MS) {
+    let _ = send_inputs(&batch);
+}
+
+fn perform_unlock_sequence(raw: &str, submit: bool, method: UnlockMethod) -> AttemptOutcome {
+    // 0. 在当前已附着到 Winlogon 的线程上同步轻推一次显示器点亮，避免首次按键仅用于唤醒熄屏而被系统吞掉
+    power::nudge_display_on_current_thread(true);
+    if sleep_checking_unlocked(WAKE_SETTLE_MS) {
         return AttemptOutcome::Unlocked;
     }
 
-    // 2. 通过 UI Automation 自动识别并切换到 PIN / 密码输入框（处理人脸/指纹或上次选错登录选项的情况）
-    let _ = desktop::follow();
-    match ensure_logon_credential_field(raw, method) {
-        CredentialPrep::AlreadyUnlocked => return AttemptOutcome::Unlocked,
-        CredentialPrep::NotReady => return AttemptOutcome::AbortedBeforeTyping,
-        CredentialPrep::ReadyToType | CredentialPrep::UiaUnavailable => {}
+    let _com = ComGuard::init();
+    let uia: Option<IUIAutomation> = unsafe {
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL))
+            .ok()
+    };
+    let wanted = infer_preferred_kind(raw, method);
+
+    // 1. 若焦点尚未在目标输入框上，发左 Ctrl 安全收起锁屏幕布；已在输入框上则直接跳过 420ms 幕布等待！
+    let already_focused = uia
+        .as_ref()
+        .and_then(|u| focused_matching_edit(u, wanted, method));
+    if let Some(edit) = already_focused {
+        debug!(?wanted, "unlock fast-path: credential input already focused, skipping curtain wait");
+        focus_edit(&edit);
+    } else {
+        if !tap_key("ControlLeft") {
+            warn!("unlock aborted: failed to dismiss lock curtain via SendInput");
+            return AttemptOutcome::AbortedBeforeTyping;
+        }
+        if sleep_checking_unlocked(CURTAIN_WAIT_MS) {
+            return AttemptOutcome::Unlocked;
+        }
+
+        // 2. 通过 UI Automation 极速识别并切换到 PIN / 密码输入框（处理人脸/指纹、错密确定弹窗或上次选错登录选项）
+        let _ = desktop::follow();
+        if let Some(ref u) = uia {
+            match ensure_logon_credential_field(u, raw, method) {
+                CredentialPrep::AlreadyUnlocked => return AttemptOutcome::Unlocked,
+                CredentialPrep::NotReady => return AttemptOutcome::AbortedBeforeTyping,
+                CredentialPrep::ReadyToType | CredentialPrep::UiaUnavailable => {}
+            }
+        }
     }
 
-    // 3. 清空输入框中可能残留的字符（Ctrl+A -> Backspace）
+    // 3. 释放可能卡住的修饰键（高延迟丢包或 Win+L 后残留），清空输入框中可能残留的字符（Ctrl+A -> Backspace）
     let _ = desktop::follow();
+    release_stuck_modifiers();
     let _ = send_chord("ControlLeft", "KeyA");
-    thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(25));
     let _ = tap_key("Backspace");
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(50));
 
     // 4. 逐字符注入 PIN / 密码
     let caps = caps_lock_on();
@@ -1089,13 +1264,17 @@ fn perform_unlock_sequence(raw: &str, submit: bool, method: UnlockMethod) -> Att
         return AttemptOutcome::Unlocked;
     }
 
-    // 6. 登录密码或未自动提交的 PIN：按用户开关决定是否补按一次 Enter
-    if submit && desktop::is_session_locked() {
+    // 6. 检查输入框是否仍在屏幕上：若输入框已消失说明系统正在“欢迎”校验中，无需误补 Enter，直接等待解锁完成
+    let still_showing_edit = uia
+        .as_ref()
+        .and_then(has_visible_edit_quick)
+        .unwrap_or(true);
+    if submit && still_showing_edit && desktop::is_session_locked() {
         let _ = desktop::follow();
         let _ = tap_key("Enter");
-        if wait_until_unlocked(POST_ENTER_POLL_STEPS) {
-            return AttemptOutcome::Unlocked;
-        }
+    }
+    if wait_until_unlocked(POST_ENTER_POLL_STEPS) {
+        return AttemptOutcome::Unlocked;
     }
 
     if !desktop::is_session_locked() {
@@ -1201,6 +1380,13 @@ mod tests {
         assert!(is_signin_options_label("Sign-in options"));
         assert!(is_signin_options_label("Other ways to sign in"));
         assert!(!is_signin_options_label("PIN"));
+
+        assert!(is_dismiss_button_label("确定"));
+        assert!(is_dismiss_button_label("OK"));
+        assert!(is_dismiss_button_label("Try again"));
+        assert!(is_dismiss_button_label("再试一次"));
+        assert!(!is_dismiss_button_label("登录选项"));
+        assert!(!is_dismiss_button_label("PIN"));
 
         // 严格防误输策略校验：显式选 PIN 时绝不往密码框盲输；无标签非密码框绝不盲输
         assert!(edit_matches_policy(Some(CredKind::Pin), true, CredKind::Pin, UnlockMethod::Pin, false));

@@ -250,7 +250,7 @@ pub(crate) async fn candidates(
     }
     if !bound
         && local.is_ipv6()
-        && let Some(IpAddr::V6(v6)) = route_ip(PUBLIC_V6)
+        && let Some(IpAddr::V6(v6)) = route_ip_physical(PUBLIC_V6)
         && stun::is_global_v6(v6)
     {
         push_unique(SocketAddr::new(IpAddr::V6(v6), local.port()));
@@ -261,11 +261,19 @@ pub(crate) async fn candidates(
         push_unique(observed);
     }
 
-    // 2. UPnP Full Cone 映射 + 中转观测地址 + 物理局域网私网 IPv4 保底槽位（最多 2 个，防被挤出） + 国内多线 STUN 反射 IPv4
+    // 2. UPnP Full Cone 映射 + 物理局域网私网 IPv4 保底槽位（最多 2 个，防被挤出）+ 国内多线 STUN 反射 IPv4 + 中转观测地址。
+    // 若中转走代理导致 observed 与 STUN 真实宽带出口不在同一 /16，优先将局域网与 STUN 真实公网 IPv4 排在前面！
     if let Some(mapped) = upnp_addr {
         push_unique(mapped);
     }
-    push_unique(observed);
+    let observed_looks_proxied = matches!(observed.ip(), IpAddr::V4(o4) if !stun_res.public_v4.is_empty()
+        && stun_res.public_v4.iter().all(|s| match s.ip() {
+            IpAddr::V4(s4) => s4.octets()[0] != o4.octets()[0] || s4.octets()[1] != o4.octets()[1],
+            _ => false,
+        }));
+    if !observed_looks_proxied {
+        push_unique(observed);
+    }
     if let Some(ifaces) = &ifaces {
         for lan in interfaces::private_lan_v4s(ifaces, local.port(), 2) {
             push_unique(lan);
@@ -274,9 +282,16 @@ pub(crate) async fn candidates(
     for a in &stun_res.public_v4 {
         push_unique(*a);
     }
+    if observed_looks_proxied {
+        push_unique(observed);
+    }
 
-    // 3. Tailscale Mesh 隧道地址（Android 11+ 无 getifaddrs 权限及代理 TUN 绑定时通过独立 mesh_port 发现）
-    let ts_port = if bound { mesh_port } else { Some(local.port()) };
+    // 3. Tailscale Mesh 隧道地址（Android 11+ 无 getifaddrs 权限及代理 TUN / 物理网卡绑定时通过独立 mesh_port 发现）
+    let ts_port = if punch.bypasses_system_route() || bound {
+        mesh_port
+    } else {
+        Some(local.port())
+    };
     if let Some(ts_port) = ts_port
         && ts_port != 0
         && !is_loopback
@@ -294,7 +309,7 @@ pub(crate) async fn candidates(
         }
     }
 
-    // 4. 系统默认路由出口地址（避开海外目标，减少代理 TUN 干扰）
+    // 4. 底层物理路由出口地址（Android 下经 android_setsocknetwork 绕过 VPN TUN 恢复真实 Wi-Fi LAN & 5G IPv6）
     if bound {
         push_unique(local);
     } else {
@@ -302,7 +317,7 @@ pub(crate) async fn candidates(
             if to.is_ipv6() && local.is_ipv4() {
                 continue;
             }
-            if let Some(ip) = route_ip(to) {
+            if let Some(ip) = route_ip_physical(to) {
                 push_unique(SocketAddr::new(ip, local.port()));
             }
         }
@@ -346,14 +361,29 @@ fn route_ip(to: SocketAddr) -> Option<IpAddr> {
     usable_ip(ip).then_some(ip)
 }
 
-/// 可用的单播地址。排除未指定/组播/广播/IPv6 链路本地，以及代理 TUN 常用的 Fake-IP 网段（198.18.0.0/15）。
+/// 绕过 VPN / 代理 TUN 询问物理网络出口 IP（Android 下绑定物理 Wi-Fi/蜂窝网络句柄），
+/// 避免开启 Clash/sing-box VPN 时误取到 `172.19.0.1` 而丢掉真实局域网 IPv4 和公网 IPv6。
+pub(super) fn route_ip_physical(to: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if to.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let s = std::net::UdpSocket::bind(bind).ok()?;
+    #[cfg(target_os = "android")]
+    crate::udp::bind_socket_to_android_physical(&s);
+    s.connect(to).ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    usable_ip(ip).then_some(ip)
+}
+
+/// 可用的单播地址。排除未指定/组播/广播/IPv6 链路本地，以及所有代理 TUN 常用的 Fake-IP 网段（198.18.0.0/15、28.0.0.0/8 等）。
 pub(crate) fn usable_ip(ip: IpAddr) -> bool {
+    if crate::nic::is_fake_ip(ip) {
+        return false;
+    }
     match ip {
-        IpAddr::V4(ip) => {
-            let o = ip.octets();
-            let is_fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || is_fake_ip)
-        }
+        IpAddr::V4(ip) => !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()),
         IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_multicast() || ip.is_unicast_link_local()),
     }
 }

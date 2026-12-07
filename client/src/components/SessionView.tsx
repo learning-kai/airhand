@@ -1,6 +1,6 @@
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
-import { api, MOUSE_MODES, type MouseMode, type Platform, type VirtualDisplaySpec } from "../lib/api";
+import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction, type VirtualDisplaySpec } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
@@ -12,10 +12,14 @@ import {
   IconChevron,
   IconClipboard,
   IconExpand,
+  IconEye,
   IconFit,
+  IconFolder,
   IconGamepad,
   IconKeyboard,
+  IconLock,
   IconMonitor,
+  IconMoon,
   IconMouse,
   IconPointer,
   IconPopIn,
@@ -26,12 +30,16 @@ import {
   IconShieldOff,
   IconShrink,
   IconSliders,
+  IconTerminal,
   IconVolume,
   IconVolumeOff,
   IconWarn,
 } from "./Icons";
 import { Popover } from "./Popover";
 import { QualityDrawerPrimary, QualityDrawerPro, fmtKbps } from "./QualityPanel";
+import { RemoteExplorerModal } from "./RemoteExplorerModal";
+import { RemoteTerminalModal } from "./RemoteTerminalModal";
+import { targetFromSession } from "../lib/remoteTools";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
 export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: boolean }) {
@@ -93,7 +101,7 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "privacy" | "sessions" | "hud" | "safety";
+type Menu = null | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "privacy" | "power" | "sessions" | "hud" | "safety";
 
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
 
@@ -242,6 +250,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [proOpen, setProOpen] = useState(false);
   const [autoHideHud, setAutoHideHud] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [confirmPower, setConfirmPower] = useState<PowerAction | null>(null);
+  const [powerBusy, setPowerBusy] = useState(false);
+  const [explorerOpen, setExplorerOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState<{ open: boolean; cwd?: string }>({ open: false });
   const [dropping, setDropping] = useState(false);
   const [pairing, setPairing] = useState("");
   const [rttHistory, setRttHistory] = useState<number[]>([]);
@@ -316,6 +328,33 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
   const st = s.stats;
   const live = s.state === "live";
+  const isWinHost = s.hostPlatform === "windows" || (!s.hostPlatform && /windows/i.test(s.hostOs));
+  const isDesktopHost = s.hostPlatform !== "android" && s.hostPlatform !== "ios";
+
+  const runPower = async (action: PowerAction) => {
+    setMenu(null);
+    setConfirmPower(null);
+    if (powerBusy) return;
+    setPowerBusy(true);
+    const label = t(`power.${action}` as const);
+    try {
+      await s.sendPower(action);
+      setToast(t("power.sent", { name: title, action: label }));
+    } catch (e) {
+      setToast(t("power.failed", { action: label, reason: errorText(e) }));
+    } finally {
+      setPowerBusy(false);
+    }
+  };
+
+  const triggerPower = (action: PowerAction) => {
+    setMenu(null);
+    if (action === "lock") {
+      void runPower(action);
+    } else {
+      setConfirmPower(action);
+    }
+  };
   const showingAll = s.allDisplays && s.shown.length > 1;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
   const rttAvg =
@@ -459,6 +498,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </span>
           )}
           {live && <span className="hud-badge hz">{activeHz}Hz</span>}
+          {s.viewOnly && (
+            <span
+              className="hud-badge"
+              style={{ background: "rgba(245, 158, 11, 0.18)", color: "#f6cf87", borderColor: "rgba(245, 158, 11, 0.42)", display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <IconEye size={12} />
+              <span>{t("viewOnly.badge")}</span>
+            </span>
+          )}
 
           <span className="hud-pill-div" />
 
@@ -807,6 +855,63 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </div>
           )}
 
+          {live && isDesktopHost && (
+            <button
+              className="hud-icon-btn"
+              title={t("explorer.title")}
+              onClick={() => {
+                setMenu(null);
+                setExplorerOpen(true);
+              }}
+            >
+              <IconFolder size={16} />
+            </button>
+          )}
+
+          <button
+            className={`hud-icon-btn ${s.viewOnly ? "on" : ""}`}
+            title={s.viewOnly ? t("viewOnly.on") : t("viewOnly.toggle")}
+            onClick={() => {
+              const next = !s.viewOnly;
+              s.setViewOnly(next);
+              setToast(t(next ? "viewOnly.on" : "viewOnly.off"));
+            }}
+          >
+            <IconEye size={16} />
+            {s.viewOnly && <span className="tb-dot" />}
+          </button>
+
+          {live && isWinHost && (
+            <div className="menu-anchor">
+              <button
+                className={`hud-icon-btn ${menu === "power" ? "on" : ""}`}
+                title={t("power.menu")}
+                disabled={powerBusy}
+                onClick={() => toggleMenu("power")}
+              >
+                <IconLock size={15} />
+              </button>
+              {menu === "power" && (
+                <Dropdown onClose={closeMenu}>
+                  <div className="dd-title pop-title">{t("power.menu")}</div>
+                  <button className="dd-item" onClick={() => triggerPower("lock")}>
+                    <span className="dd-main"><IconLock size={15} /><span>{t("power.lock")}</span></span>
+                  </button>
+                  <button className="dd-item" onClick={() => triggerPower("sleep")}>
+                    <span className="dd-main"><IconMoon size={15} /><span>{t("power.sleep")}</span></span>
+                  </button>
+                  <div className="dd-sep" />
+                  <button className="dd-item" onClick={() => triggerPower("restart")}>
+                    <span className="dd-main"><IconRefresh size={15} /><span>{t("power.restart")}</span></span>
+                  </button>
+                  <button className="dd-item" style={{ color: "var(--err, #ef4444)" }} onClick={() => triggerPower("shutdown")}>
+                    <span className="dd-main"><IconPower size={15} /><span>{t("power.shutdown")}</span></span>
+                  </button>
+                </Dropdown>
+              )}
+            </div>
+          )}
+
           <button
             className={`hud-icon-btn ${immersive ? "on" : ""}`}
             title={immersive ? t("session.exitFullscreen") : t("session.fullscreen")}
@@ -832,7 +937,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
       <div
         className={`stage ${dropping ? "dropping" : ""}`}
         onDragOver={(e) => {
-          if (api.kind !== "web" || !live || !e.dataTransfer.types.includes("Files")) return;
+          if (api.kind !== "web" || !live || s.viewOnly || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           if (!dropping) setDropping(true);
@@ -841,14 +946,14 @@ export function SessionView({ s }: { s: RemoteSession }) {
           if (e.currentTarget === e.target) setDropping(false);
         }}
         onDrop={(e) => {
-          if (api.kind !== "web" || !live) return;
+          if (api.kind !== "web" || !live || s.viewOnly) return;
           e.preventDefault();
           setDropping(false);
           const files = LocalFiles.fromDataTransfer(e.dataTransfer);
           if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
         }}
       >
-        <CanvasHost s={s} interactive={s.state === "live"} />
+        <CanvasHost s={s} interactive={s.state === "live" && !s.viewOnly} />
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
         {/* 右侧边缘拉手：一键唤出 / 收起控制抽屉 */}
@@ -965,6 +1070,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
               <label className="hud-toggle-row">
                 <span className="hud-toggle-left">
+                  <IconEye size={16} />
+                  <span className="hud-toggle-text">{t("viewOnly.toggle")}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={s.viewOnly}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    s.setViewOnly(next);
+                    setToast(t(next ? "viewOnly.on" : "viewOnly.off"));
+                  }}
+                />
+              </label>
+
+              <label className="hud-toggle-row">
+                <span className="hud-toggle-left">
                   <IconFit size={16} />
                   <span className="hud-toggle-text">{t("session.fullscreen")}</span>
                 </span>
@@ -1001,6 +1123,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </button>
               {proOpen && (
                 <div className="hud-pro-content">
+                  {live && isDesktopHost && (
+                    <div className="hud-pro-item">
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+                        onClick={() => {
+                          setMenu(null);
+                          setDrawerOpen(false);
+                          setTerminalOpen({ open: true });
+                        }}
+                      >
+                        <IconTerminal size={15} />
+                        <span>{t("terminal.title")}</span>
+                      </button>
+                    </div>
+                  )}
                   <QualityDrawerPro s={s} />
 
                   {/* 画面缩放 */}
@@ -1182,6 +1321,52 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
         {toast && <div className="toast">{toast}</div>}
+        {explorerOpen && live && (
+          <RemoteExplorerModal
+            target={targetFromSession(s)}
+            onClose={() => {
+              setExplorerOpen(false);
+              s.focus();
+            }}
+            onOpenTerminal={(cwd) => {
+              setExplorerOpen(false);
+              setTerminalOpen({ open: true, cwd });
+            }}
+          />
+        )}
+        {terminalOpen.open && live && (
+          <RemoteTerminalModal
+            target={targetFromSession(s)}
+            initialCwd={terminalOpen.cwd}
+            onClose={() => {
+              setTerminalOpen({ open: false });
+              s.focus();
+            }}
+          />
+        )}
+        {confirmPower && (
+          <div
+            className="modal-backdrop"
+            data-tauri-drag-region="false"
+            onPointerDown={(e) => e.target === e.currentTarget && setConfirmPower(null)}
+          >
+            <div className="modal" role="alertdialog" aria-modal="true">
+              <div className="modal-icon">
+                <IconPower size={20} />
+              </div>
+              <h3>{t("power.confirmTitle", { action: t(`power.${confirmPower}` as const) })}</h3>
+              <p>{t("power.confirmBody", { name: title, action: t(`power.${confirmPower}` as const) })}</p>
+              <div className="modal-actions">
+                <button className="ghost-btn" onClick={() => setConfirmPower(null)}>
+                  {t("confirm.cancel")}
+                </button>
+                <button className="danger-btn" autoFocus onClick={() => void runPower(confirmPower)}>
+                  {t("power.confirmOk", { action: t(`power.${confirmPower}` as const) })}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

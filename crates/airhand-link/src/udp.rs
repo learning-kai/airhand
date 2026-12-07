@@ -83,6 +83,143 @@ pub struct InterfaceRoute {
     pub index: u32,
 }
 
+/// 物理默认网关的双栈接口绑定信息：用于创建 `[::]:0`（`IPV6_V6ONLY = 0`）双栈直连 socket，
+/// 在彻底绕过 Clash / Mihomo / sing-box 等代理 TUN 规则的同时，完整保留 IPv4 + 公网 IPv6 双栈 P2P 与 UPnP！
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PhysicalRoutes {
+    pub v4: Option<InterfaceRoute>,
+    pub v6: Option<InterfaceRoute>,
+}
+
+#[cfg(feature = "client")]
+impl PhysicalRoutes {
+    pub fn single(route: InterfaceRoute) -> Self {
+        if route.ip.is_ipv6() {
+            Self {
+                v4: None,
+                v6: Some(route),
+            }
+        } else {
+            Self {
+                v4: Some(route),
+                v6: None,
+            }
+        }
+    }
+
+    pub fn for_peer(self, peer: SocketAddr) -> Option<InterfaceRoute> {
+        if peer.is_ipv6() {
+            self.v6.or(self.v4)
+        } else {
+            self.v4.or(self.v6)
+        }
+    }
+}
+
+/// 绑定双栈 `[::]:0` 物理直连 UDP socket：同时设置 IPv4 与 IPv6 物理网卡出接口（绕过代理 TUN），
+/// 避免单栈绑定导致 IPv6 P2P 被禁用或 IPv6 中转时 IPv4 打洞失败。若系统不支持双栈选项，自动回退单栈绑定。
+#[cfg(feature = "client")]
+pub fn bind_physical_dual(routes: PhysicalRoutes, peer: SocketAddr) -> io::Result<UdpSocket> {
+    #[cfg(windows)]
+    {
+        let any6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
+        let dual = bind_configured(any6, true, |s| {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, WSAGetLastError,
+                setsockopt,
+            };
+            if let Some(r4) = routes.v4 {
+                let idx = r4.index.to_be();
+                let rc = unsafe {
+                    setsockopt(
+                        s.as_raw_socket() as _,
+                        IPPROTO_IP,
+                        IP_UNICAST_IF,
+                        (&raw const idx).cast(),
+                        size_of::<u32>() as i32,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+                }
+            }
+            if let Some(r6) = routes.v6 {
+                let idx = r6.index;
+                let rc = unsafe {
+                    setsockopt(
+                        s.as_raw_socket() as _,
+                        IPPROTO_IPV6,
+                        IPV6_UNICAST_IF,
+                        (&raw const idx).cast(),
+                        size_of::<u32>() as i32,
+                    )
+                };
+                if rc != 0 {
+                    debug!(
+                        err = %io::Error::from_raw_os_error(unsafe { WSAGetLastError() }),
+                        "IPV6_UNICAST_IF on dual-stack socket failed, continuing with IPv4 physical bind"
+                    );
+                }
+            }
+            Ok(())
+        });
+        if let Ok(sock) = dual {
+            return Ok(sock);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let any6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
+        let dual = bind_configured(any6, true, |s| {
+            use std::os::fd::AsRawFd;
+            if let Some(r4) = routes.v4 {
+                let idx = r4.index;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        s.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_BOUND_IF,
+                        (&raw const idx).cast(),
+                        size_of::<u32>() as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if let Some(r6) = routes.v6 {
+                let idx = r6.index;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        s.as_raw_fd(),
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_BOUND_IF,
+                        (&raw const idx).cast(),
+                        size_of::<u32>() as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    debug!(
+                        err = %io::Error::last_os_error(),
+                        "IPV6_BOUND_IF on dual-stack socket failed, continuing with IPv4 physical bind"
+                    );
+                }
+            }
+            Ok(())
+        });
+        if let Ok(sock) = dual {
+            return Ok(sock);
+        }
+    }
+    if let Some(primary) = routes.for_peer(peer) {
+        bind_interface(primary)
+    } else {
+        bind((std::net::Ipv6Addr::UNSPECIFIED, 0).into(), true)
+    }
+}
+
 #[cfg(feature = "client")]
 pub fn bind_interface(route: InterfaceRoute) -> io::Result<UdpSocket> {
     let addr = SocketAddr::new(route.ip, 0);

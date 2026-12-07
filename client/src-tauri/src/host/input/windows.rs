@@ -100,6 +100,8 @@ fn trigger_send_sas() -> bool {
 pub(crate) const INJECTED: usize = 0x4169_7248; // "AirH"
 
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
+/// 键盘或鼠标按键注入使用更短的桌面复核间隔：锁屏/解锁/UAC 切换瞬间 SendInput 仍可能返回 >0 但落入旧桌面
+const FOLLOW_EVERY_INTERACTIVE: Duration = Duration::from_millis(40);
 const METRICS_TTL: Duration = Duration::from_secs(2);
 
 pub struct WinInjector {
@@ -357,7 +359,19 @@ impl WinInjector {
         if self.batch.is_empty() {
             return;
         }
-        if self.last_follow.elapsed() >= FOLLOW_EVERY {
+        let interactive = self.batch.iter().any(|inp| {
+            inp.r#type == INPUT_KEYBOARD
+                || (inp.r#type == INPUT_MOUSE
+                    && unsafe { inp.Anonymous.mi.dwFlags }
+                        != (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+                    && unsafe { inp.Anonymous.mi.dwFlags } != MOUSEEVENTF_MOVE)
+        });
+        let follow_interval = if interactive {
+            FOLLOW_EVERY_INTERACTIVE
+        } else {
+            FOLLOW_EVERY
+        };
+        if self.last_follow.elapsed() >= follow_interval {
             crate::host::desktop::follow();
             self.last_follow = Instant::now();
         }

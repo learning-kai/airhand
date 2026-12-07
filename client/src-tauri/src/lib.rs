@@ -142,6 +142,28 @@ impl Hosting {
         }
     }
 
+    fn set_allow_remote_fs(&self, hub: &StatusHub, on: bool) {
+        match self {
+            Hosting::InProcess(_) => {
+                let hub = hub.clone();
+                std::thread::spawn(move || host::set_allow_remote_fs(&hub, on));
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetAllowRemoteFs { on }),
+        }
+    }
+
+    fn set_allow_remote_term(&self, hub: &StatusHub, on: bool) {
+        match self {
+            Hosting::InProcess(_) => {
+                let hub = hub.clone();
+                std::thread::spawn(move || host::set_allow_remote_term(&hub, on));
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetAllowRemoteTerm { on }),
+        }
+    }
+
     /// 菜单里切换"不自动睡眠"（macOS，见 `host::power`）。`hub`：本进程里的被控端用的状态（就是托盘的）
     fn set_prevent_sleep(&self, hub: &StatusHub, on: bool) {
         match self {
@@ -635,6 +657,22 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
             // 勾选项被点击时系统会自动翻转勾选状态：先按原来的设置重建菜单，改好了（被控端确认后）再刷新
             state.hub.send_modify(|_| {});
         }
+        "allow_remote_fs" => {
+            let state = app.state::<AppState>();
+            let current = state.hub.borrow().host.allow_remote_fs;
+            if let (Some(current), Some(h)) = (current, &state.services.lock().unwrap().host) {
+                h.set_allow_remote_fs(&state.hub, !current);
+            }
+            state.hub.send_modify(|_| {});
+        }
+        "allow_remote_term" => {
+            let state = app.state::<AppState>();
+            let current = state.hub.borrow().host.allow_remote_term;
+            if let (Some(current), Some(h)) = (current, &state.services.lock().unwrap().host) {
+                h.set_allow_remote_term(&state.hub, !current);
+            }
+            state.hub.send_modify(|_| {});
+        }
         #[cfg(windows)]
         "windows_sign_in" => {
             use windows::Win32::UI::Shell::ShellExecuteW;
@@ -817,6 +855,8 @@ struct TraySnapshot {
     controller_count: usize,
     controller_names: Vec<String>,
     lock_on_end: Option<bool>,
+    allow_remote_fs: Option<bool>,
+    allow_remote_term: Option<bool>,
     prevent_sleep: Option<bool>,
     autostart: Option<bool>,
     service_mode: bool,
@@ -871,6 +911,8 @@ fn build_tray_snapshot(st: &status::AppStatus) -> TraySnapshot {
         controller_count: st.host.controllers.len(),
         controller_names,
         lock_on_end: st.host.lock_on_end,
+        allow_remote_fs: st.host.allow_remote_fs,
+        allow_remote_term: st.host.allow_remote_term,
         prevent_sleep: st.host.prevent_sleep,
         autostart,
         service_mode: st.service.is_some(),
@@ -910,6 +952,8 @@ async fn tray_action(app: AppHandle, action: String) -> Result<(), Problem> {
         "forget_paired",
         "kick_all",
         "lock_on_end",
+        "allow_remote_fs",
+        "allow_remote_term",
         "prevent_sleep",
         "autostart",
         "start_service",

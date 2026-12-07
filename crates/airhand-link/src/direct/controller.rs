@@ -113,9 +113,10 @@ pub(crate) async fn run(s: Session) {
             }
         },
     };
-    let bound = endpoint
-        .local_addr()
-        .is_ok_and(|a| !a.ip().is_unspecified());
+    let bypasses_route = punch.bypasses_system_route()
+        || endpoint
+            .local_addr()
+            .is_ok_and(|a| !a.ip().is_unspecified());
     let mut next: Option<DirectOffer> = None;
     loop {
         let offer = match next.take() {
@@ -130,7 +131,7 @@ pub(crate) async fn run(s: Session) {
             .addrs
             .iter()
             .any(|a| classify_peer(super::canonical(*a)) == PathKind::Tailscale);
-        let mesh = if bound
+        let mesh = if bypasses_route
             && !observed.ip().is_loopback()
             && (peer_has_ts || super::has_tailscale_route())
         {
@@ -296,8 +297,8 @@ pub(crate) async fn run(s: Session) {
     }
 }
 
-/// 若存在局域网私网 IPv4 候选，收到公网 Pong 时最多宽限这么久再拨公网，优先让物理私网 IPv4 胜出防 Hairpin 抢跑
-const LAN_PREFER_GRACE: Duration = Duration::from_millis(45);
+/// 若双方均存在局域网私网 IPv4 候选，收到公网 Pong 时最多宽限这么久再拨公网，优先让物理私网 IPv4 胜出防 Hairpin 抢跑
+const LAN_PREFER_GRACE: Duration = Duration::from_millis(25);
 
 fn is_rfc1918_v4(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_private())
@@ -379,7 +380,8 @@ async fn connect_with_diag(
     } else {
         BIRTHDAY_DELAY_NORMAL
     };
-    let has_lan_candidate = addrs.iter().any(|a| is_rfc1918_v4(a.ip()));
+    let local_has_lan = super::route_ip_physical(super::PUBLIC_V4).is_some_and(is_rfc1918_v4);
+    let has_lan_candidate = local_has_lan && addrs.iter().any(|a| is_rfc1918_v4(a.ip()));
     let started_at = Instant::now();
     let send_punch = |addr: SocketAddr| -> &Punch {
         if classify_peer(addr) == PathKind::Tailscale
@@ -442,7 +444,7 @@ async fn connect_with_diag(
             }
         };
 
-        let punch_sleep = tokio::time::sleep(Duration::from_millis(40));
+        let punch_sleep = tokio::time::sleep(Duration::from_millis(25));
         tokio::pin!(punch_sleep);
         let lan_grace = tokio::time::sleep(LAN_PREFER_GRACE);
         tokio::pin!(lan_grace);
@@ -564,9 +566,14 @@ async fn connect_with_diag(
                             p.send_disco_ping(addr, &host, round, false, false);
                         }
                     }
+                    let next_gap = match punch_count {
+                        2 => Duration::from_millis(35),
+                        3 => Duration::from_millis(50),
+                        _ => PUNCH_EVERY,
+                    };
                     punch_sleep
                         .as_mut()
-                        .reset(tokio::time::Instant::now() + PUNCH_EVERY);
+                        .reset(tokio::time::Instant::now() + next_gap);
                 }
 
                 _ = &mut legacy_wave1, if !legacy_wave1_fired => {

@@ -291,6 +291,22 @@ pub enum Command {
         #[serde(default)]
         spec: Option<airhand_proto::session::VirtualDisplaySpec>,
     },
+    /// 向被控端发送远程电源控制操作（锁屏 / 睡眠 / 重启 / 关机）
+    Power {
+        sid: u32,
+        action: airhand_proto::session::PowerAction,
+    },
+    /// 远端文件系统浏览/读写请求（走大块通道）
+    Fs {
+        sid: u32,
+        req_id: u32,
+        req: airhand_proto::remote::FsReq,
+    },
+    /// 远端交互式终端操作（打开 / 输入 / 缩放 / 关闭）
+    Term {
+        sid: u32,
+        ctrl: airhand_proto::remote::TermCtrl,
+    },
 }
 
 impl Command {
@@ -315,7 +331,10 @@ impl Command {
             | Command::OpenScanDrop { sid }
             | Command::MuteHostAudio { sid, .. }
             | Command::ClipboardPolicy { sid, .. }
-            | Command::Extend { sid, .. } => *sid,
+            | Command::Extend { sid, .. }
+            | Command::Power { sid, .. }
+            | Command::Fs { sid, .. }
+            | Command::Term { sid, .. } => *sid,
         }
     }
 }
@@ -954,6 +973,28 @@ impl ControllerService {
                     spec: spec.map(airhand_proto::session::VirtualDisplaySpec::sanitized),
                 },
             ),
+            Command::Power { sid, action } => (sid, ControllerMsg::Power { action }),
+            Command::Term { sid, ctrl } => {
+                if let airhand_proto::remote::TermCtrl::Input { ref data, .. } = ctrl
+                    && data.len() > airhand_proto::remote::TERM_MAX_INPUT
+                {
+                    return Err(Problem::failed("terminal input chunk too large"));
+                }
+                (sid, ControllerMsg::Term(ctrl))
+            }
+            Command::Fs { sid, req_id, req } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                let msg = ControllerMsg::Fs { req_id, req };
+                let b = framing::encode_with_spare(&msg, airhand_proto::handshake::SEAL_OVERHEAD);
+                if b.len() > airhand_proto::MAX_BULK_MSG {
+                    return Err(Problem::failed("fs request exceeds bulk message limit"));
+                }
+                s.bulk
+                    .try_send(Bytes::from(b))
+                    .map_err(|_| Problem::failed("bulk channel busy"))?;
+                return Ok(());
+            }
             Command::Mic { sid, enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;

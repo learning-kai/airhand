@@ -114,10 +114,11 @@ impl DirectHub {
     ) -> Result<(Arc<Self>, OwnedTask<()>)> {
         let cert = Cert::generate()?;
         endpoint.set_server_config(Some(tls::server_config(&cert)?));
-        let bound = endpoint
-            .local_addr()
-            .is_ok_and(|a| !a.ip().is_unspecified());
-        let mesh = if bound
+        let bypasses_route = punch.bypasses_system_route()
+            || endpoint
+                .local_addr()
+                .is_ok_and(|a| !a.ip().is_unspecified());
+        let mesh = if bypasses_route
             && !relay.remote_address().ip().is_loopback()
             && super::has_tailscale_route()
         {
@@ -561,7 +562,10 @@ async fn punch_and_accept_with_mesh(
                     punch_count += 1;
                     for &a in &punch_targets {
                         let p = send_punch(a);
-                        if punch_count.is_multiple_of(2) {
+                        if punch_count <= 3 {
+                            p.send_disco_ping(a, &host_cert, round, true, false);
+                            p.send_disco_ping_stun(a, &host_cert, round, true, false);
+                        } else if punch_count.is_multiple_of(2) {
                             p.send_disco_ping_stun(a, &host_cert, round, true, false);
                         } else {
                             p.send_disco_ping(a, &host_cert, round, true, false);
@@ -632,8 +636,8 @@ async fn chosen(arrived: &mut mpsc::Receiver<Connection>) -> Option<(Connection,
     }
 }
 
-/// 直连建好初期按此间隔快速发前 10 个探针（150ms 内完成 3 样本定标），随后恢复 250ms 稳态
-const FAST_PROBE_EVERY: Duration = Duration::from_millis(50);
+/// 直连建好初期按此间隔快速发前 10 个探针（50ms 内完成快速定标秒切直连），随后恢复 250ms 稳态
+const FAST_PROBE_EVERY: Duration = Duration::from_millis(25);
 const FAST_PROBE_TICKS: u8 = 10;
 
 /// 直连通着的时候：两条路上探测，按 [`Selector`] 换路，直到直连断了。`first`：控制端在它上面开的第一条流。

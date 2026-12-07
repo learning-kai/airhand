@@ -199,7 +199,7 @@ class BackgroundTransferManager(private val app: AirhandApp) {
             app = app,
             code = target.code,
             resume = target.resume,
-            viewOnly = true,
+            initialViewOnly = true,
             hostKey = target.hostKey,
             pairing = null,
             monitorMode = false,

@@ -2,11 +2,11 @@
 // - ConnectView（远程控制页）：不显示最近连接，左右两张等高大卡片（「允许控制本机」+「控制远程设备」）完整占满当前页，紧凑无多余留白；
 // - MyDevices（设备列表页）：采用和设置中心一致的一行一行圆角分组列表（st-card + 细分割线），右侧配清晰操作按钮。
 import { useEffect, useId, useRef, useState } from "react";
-import { api, toProblem, type DiscoveredHost, type SavedDevice } from "../lib/api";
-import { fmtCode, forgetDevice, openDirectSession, openHostQrModal, openSession, renameDevice, resetDraft, restoreDevice } from "../lib/actions";
+import { api, toProblem, type DiscoveredHost, type PowerAction, type SavedDevice } from "../lib/api";
+import { fmtCode, forgetDevice, openDirectSession, openHostQrModal, openSession, renameDevice, resetDraft, restoreDevice, sendDevicePower } from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
-import { problemText, sessionStateText } from "../lib/messages";
+import { errorText, problemText, sessionStateText } from "../lib/messages";
 import { bestCodec } from "../lib/codec";
 import { CODEC_LABEL, PRESETS, matchPreset, presetDesc, presetName, presetSettings, type PresetId } from "../lib/presets";
 import { parseAnyInvite } from "../lib/qrInvite";
@@ -20,14 +20,24 @@ import {
   IconClose,
   IconDrop,
   IconEye,
+  IconFolder,
+  IconLock,
   IconMonitor,
+  IconMoon,
+  IconMore,
   IconPencil,
+  IconPower,
   IconQr,
   IconRefresh,
   IconSearch,
   IconShield,
+  IconTerminal,
   IconWarn,
 } from "./Icons";
+import { Popover } from "./Popover";
+import { RemoteExplorerModal } from "./RemoteExplorerModal";
+import { RemoteTerminalModal } from "./RemoteTerminalModal";
+import { targetFromDevice, type RemoteTarget } from "../lib/remoteTools";
 
 /** 根据主机系统名归类，用于设备行头像差异化色彩与分类筛选 */
 function osKey(os?: string): "win" | "mac" | "linux" | "android" | "ios" | "other" {
@@ -1277,10 +1287,12 @@ type OsFilter = "all" | "win" | "mac" | "linux" | "mobile";
 /** 设备列表页：采用和设置中心完全一致的一行一行分组容器（st-card + st-row） */
 export function MyDevices({
   onOpen,
+  onViewOnly,
   onShare,
   disabled,
 }: {
   onOpen: (d: SavedDevice) => void;
+  onViewOnly: (d: SavedDevice) => void;
   onShare: (d: SavedDevice) => void;
   disabled: boolean;
 }) {
@@ -1295,12 +1307,51 @@ export function MyDevices({
   const [osFilter, setOsFilter] = useState<OsFilter>("all");
   const [editing, setEditing] = useState<string | null>(null);
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
+  const [menuCode, setMenuCode] = useState<string | null>(null);
+  const [confirmPower, setConfirmPower] = useState<{ device: SavedDevice; action: PowerAction } | null>(null);
+  const [powerNotice, setPowerNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [powerBusy, setPowerBusy] = useState(false);
+  const [explorerTarget, setExplorerTarget] = useState<RemoteTarget | null>(null);
+  const [terminalTarget, setTerminalTarget] = useState<{ target: RemoteTarget; cwd?: string } | null>(null);
 
   useEffect(() => {
     if (!removed) return;
     const timer = window.setTimeout(() => setRemoved(null), 6000);
     return () => clearTimeout(timer);
   }, [removed]);
+
+  useEffect(() => {
+    if (!powerNotice) return;
+    const timer = window.setTimeout(() => setPowerNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [powerNotice]);
+
+  const executePower = async (device: SavedDevice, action: PowerAction) => {
+    setConfirmPower(null);
+    setMenuCode(null);
+    if (powerBusy) return;
+    setPowerBusy(true);
+    const name = deviceTitle(device);
+    const label = t(`power.${action}` as const);
+    setPowerNotice({ ok: true, text: t("power.sending", { name, action: label }) });
+    try {
+      await sendDevicePower(device, action);
+      setPowerNotice({ ok: true, text: t("power.sent", { name, action: label }) });
+    } catch (e) {
+      setPowerNotice({ ok: false, text: t("power.failed", { action: label, reason: errorText(e) }) });
+    } finally {
+      setPowerBusy(false);
+    }
+  };
+
+  const requestPower = (device: SavedDevice, action: PowerAction) => {
+    setMenuCode(null);
+    if (action === "lock") {
+      void executePower(device, action);
+    } else {
+      setConfirmPower({ device, action });
+    }
+  };
 
   if (devices.length === 0 && !removed) {
     return (
@@ -1358,6 +1409,15 @@ export function MyDevices({
         </label>
       </div>
 
+      {powerNotice && (
+        <div className={`undo-bar ${powerNotice.ok ? "" : "err"}`} role="status">
+          <span>{powerNotice.text}</span>
+          <button type="button" className="text-btn" onClick={() => setPowerNotice(null)}>
+            ✕
+          </button>
+        </div>
+      )}
+
       {removed && (
         <div className="undo-bar" role="status">
           <span>{t("devices.removed", { name: deviceTitle(removed) })}</span>
@@ -1389,7 +1449,24 @@ export function MyDevices({
                 session={open.get(d.code)}
                 disabled={disabled}
                 editing={editing === d.code}
+                menuOpen={menuCode === d.code}
+                powerBusy={powerBusy}
+                onToggleMenu={() => setMenuCode((cur) => (cur === d.code ? null : d.code))}
+                onCloseMenu={() => setMenuCode((cur) => (cur === d.code ? null : cur))}
                 onOpen={() => onOpen(d)}
+                onViewOnly={() => {
+                  setMenuCode(null);
+                  onViewOnly(d);
+                }}
+                onExplorer={() => {
+                  setMenuCode(null);
+                  setExplorerTarget(targetFromDevice(d));
+                }}
+                onTerminal={() => {
+                  setMenuCode(null);
+                  setTerminalTarget({ target: targetFromDevice(d) });
+                }}
+                onPower={(action) => requestPower(d, action)}
                 onShare={() => onShare(d)}
                 onEdit={(on) => setEditing(on ? d.code : null)}
                 onForget={() => {
@@ -1401,6 +1478,56 @@ export function MyDevices({
           </div>
         </section>
       )}
+      {explorerTarget && (
+        <RemoteExplorerModal
+          target={explorerTarget}
+          onClose={() => setExplorerTarget(null)}
+          onOpenTerminal={(cwd) => {
+            const tgt = explorerTarget;
+            setExplorerTarget(null);
+            setTerminalTarget({ target: tgt, cwd });
+          }}
+        />
+      )}
+      {terminalTarget && (
+        <RemoteTerminalModal
+          target={terminalTarget.target}
+          initialCwd={terminalTarget.cwd}
+          onClose={() => setTerminalTarget(null)}
+        />
+      )}
+      {confirmPower && (
+        <div
+          className="modal-backdrop"
+          data-tauri-drag-region="false"
+          onPointerDown={(e) => e.target === e.currentTarget && setConfirmPower(null)}
+        >
+          <div className="modal" role="alertdialog" aria-modal="true">
+            <div className="modal-icon">
+              <IconPower size={20} />
+            </div>
+            <h3>{t("power.confirmTitle", { action: t(`power.${confirmPower.action}` as const) })}</h3>
+            <p>
+              {t("power.confirmBody", {
+                name: deviceTitle(confirmPower.device),
+                action: t(`power.${confirmPower.action}` as const),
+              })}
+            </p>
+            <div className="modal-actions">
+              <button className="ghost-btn" onClick={() => setConfirmPower(null)}>
+                {t("confirm.cancel")}
+              </button>
+              <button
+                className="danger-btn"
+                autoFocus
+                onClick={() => void executePower(confirmPower.device, confirmPower.action)}
+              >
+                {t("power.confirmOk", { action: t(`power.${confirmPower.action}` as const) })}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1410,7 +1537,15 @@ function DeviceRowItem({
   session,
   disabled,
   editing,
+  menuOpen,
+  powerBusy,
+  onToggleMenu,
+  onCloseMenu,
   onOpen,
+  onViewOnly,
+  onExplorer,
+  onTerminal,
+  onPower,
   onShare,
   onEdit,
   onForget,
@@ -1419,7 +1554,15 @@ function DeviceRowItem({
   session: RemoteSession | undefined;
   disabled: boolean;
   editing: boolean;
+  menuOpen: boolean;
+  powerBusy: boolean;
+  onToggleMenu: () => void;
+  onCloseMenu: () => void;
   onOpen: () => void;
+  onViewOnly: () => void;
+  onExplorer: () => void;
+  onTerminal: () => void;
+  onPower: (action: PowerAction) => void;
   onShare: () => void;
   onEdit: (on: boolean) => void;
   onForget: () => void;
@@ -1428,6 +1571,8 @@ function DeviceRowItem({
   useSession(session);
   const title = deviceTitle(d);
   const off = disabled && !session;
+  const isWin = osKey(d.os) === "win";
+  const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
   const status = session
     ? session.state === "live"
       ? t("devices.open")
@@ -1483,6 +1628,77 @@ function DeviceRowItem({
 
       {!editing && (
         <div className="device-row-right" onClick={(e) => e.stopPropagation()}>
+          <div className="menu-anchor">
+            <button
+              type="button"
+              className={`icon-btn ${menuOpen ? "on" : ""}`}
+              title={t("devices.more")}
+              onClick={onToggleMenu}
+            >
+              <IconMore size={14} />
+            </button>
+            {menuOpen && (
+              <Popover className="dropdown" onClose={onCloseMenu}>
+                <button type="button" className="dd-item" disabled={off} onClick={onViewOnly}>
+                  <span className="dd-main">
+                    <IconEye size={14} />
+                    <span>{t("viewOnly.enter")}</span>
+                  </span>
+                </button>
+                {isDesktop && (
+                  <>
+                    <button type="button" className="dd-item" disabled={off} onClick={onExplorer}>
+                      <span className="dd-main">
+                        <IconFolder size={14} />
+                        <span>{t("explorer.title")}</span>
+                      </span>
+                    </button>
+                    <button type="button" className="dd-item" disabled={off} onClick={onTerminal}>
+                      <span className="dd-main">
+                        <IconTerminal size={14} />
+                        <span>{t("terminal.title")}</span>
+                      </span>
+                    </button>
+                  </>
+                )}
+                {isWin && (
+                  <>
+                    <div className="dd-sep" />
+                    <button type="button" className="dd-item" disabled={off || powerBusy} onClick={() => onPower("lock")}>
+                      <span className="dd-main">
+                        <IconLock size={14} />
+                        <span>{t("power.lock")}</span>
+                      </span>
+                    </button>
+                    <button type="button" className="dd-item" disabled={off || powerBusy} onClick={() => onPower("sleep")}>
+                      <span className="dd-main">
+                        <IconMoon size={14} />
+                        <span>{t("power.sleep")}</span>
+                      </span>
+                    </button>
+                    <button type="button" className="dd-item" disabled={off || powerBusy} onClick={() => onPower("restart")}>
+                      <span className="dd-main">
+                        <IconRefresh size={14} />
+                        <span>{t("power.restart")}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="dd-item"
+                      style={{ color: "var(--err, #ef4444)" }}
+                      disabled={off || powerBusy}
+                      onClick={() => onPower("shutdown")}
+                    >
+                      <span className="dd-main">
+                        <IconPower size={14} />
+                        <span>{t("power.shutdown")}</span>
+                      </span>
+                    </button>
+                  </>
+                )}
+              </Popover>
+            )}
+          </div>
           <button type="button" className="icon-btn" title={t("qr.shareDevice")} onClick={onShare}>
             <IconQr size={14} />
           </button>

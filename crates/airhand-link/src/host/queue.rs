@@ -81,7 +81,9 @@ impl Place {
             | HostMsg::LockState { .. }
             | HostMsg::TextInputFocus { .. }
             | HostMsg::Extend { .. }
-            | HostMsg::Files(_) => queued(None),
+            | HostMsg::Files(_)
+            | HostMsg::Fs { .. }
+            | HostMsg::Term(_) => queued(None),
         }
     }
 

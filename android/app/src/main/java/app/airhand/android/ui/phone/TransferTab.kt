@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -77,8 +78,10 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.AirhandInvite
 import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Code
+import app.airhand.android.core.OsKind
 import app.airhand.android.core.QrInvite
 import app.airhand.android.core.TransferHistory
+import app.airhand.android.data.SavedDevice
 import app.airhand.android.host.HostState
 import app.airhand.android.ui.ChoiceDialog
 import app.airhand.android.ui.ContentMaxWidth
@@ -87,6 +90,8 @@ import app.airhand.android.ui.PageHeader
 import app.airhand.android.ui.QrImportDialog
 import app.airhand.android.ui.QrScannerActivity
 import app.airhand.android.ui.QrShareDialog
+import app.airhand.android.ui.RemoteExplorerDialog
+import app.airhand.android.ui.RemoteTerminalDialog
 import app.airhand.android.ui.SettingsGroupCard
 import app.airhand.android.ui.theme.Brand
 import kotlinx.coroutines.Dispatchers
@@ -137,6 +142,8 @@ fun TransferTab(
     var showPasteDialog by remember { mutableStateOf(false) }
     var showPairModal by remember { mutableStateOf(false) }
     var showBgTargetDialog by remember { mutableStateOf(false) }
+    var explorerTarget by remember { mutableStateOf<SavedDevice?>(null) }
+    var terminalTarget by remember { mutableStateOf<Pair<SavedDevice, String?>?>(null) }
     var channel by remember(liveSession != null, bgEnabledAndReady, dropState.active) {
         mutableStateOf(
             if (liveSession != null || (bgEnabledAndReady && !dropState.active)) {
@@ -304,6 +311,61 @@ fun TransferTab(
 
         // 模块 1：主传输工作台（支持活跃远控会话、未远控轻量后台通道、与 ScanDrop 房间；配对与二维码归入独立入口）
         item {
+            val desktopTarget: SavedDevice? = liveSession?.let { ls ->
+                if (ls.os != OsKind.ANDROID && ls.os != OsKind.IOS) {
+                    devices.firstOrNull { it.code == ls.code || (ls.hostKey != null && it.hostKey.equals(ls.hostKey, ignoreCase = true)) }
+                        ?: SavedDevice(
+                            code = ls.code,
+                            alias = null,
+                            hostName = ls.hostName.value,
+                            hostOs = ls.hostOs.value,
+                            resume = null,
+                            hostKey = ls.hostKey,
+                            lastUsed = System.currentTimeMillis(),
+                        )
+                } else null
+            } ?: bgTarget
+                ?: devices.firstOrNull { OsKind.of(it.hostOs).let { o -> o != OsKind.ANDROID && o != OsKind.IOS } }
+
+            if (desktopTarget != null) {
+                SettingsGroupCard(modifier = Modifier.widthIn(max = ContentMaxWidth)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { explorerTarget = desktopTarget }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.FolderOpen,
+                            null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "${stringResource(R.string.explorer_title)} · ${desktopTarget.title().ifBlank { Code.format(desktopTarget.code) }}",
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                stringResource(R.string.explorer_open_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(onClick = { terminalTarget = desktopTarget to null }) {
+                            Icon(Icons.Outlined.Terminal, stringResource(R.string.terminal_title))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+
             val activeRemote = liveSession?.takeIf { activeChannel == TransferChannel.REMOTE }
             val activeBgTarget = bgTarget?.takeIf {
                 activeChannel == TransferChannel.REMOTE && activeRemote == null && settings.quickTransferBackground
@@ -745,6 +807,25 @@ fun TransferTab(
                 }
             }
         }
+    }
+
+    explorerTarget?.let { d ->
+        RemoteExplorerDialog(
+            device = d,
+            onDismiss = { explorerTarget = null },
+            onOpenTerminal = { cwd ->
+                explorerTarget = null
+                terminalTarget = d to cwd.ifBlank { null }
+            },
+        )
+    }
+
+    terminalTarget?.let { (d, cwd) ->
+        RemoteTerminalDialog(
+            device = d,
+            initialCwd = cwd,
+            onDismiss = { terminalTarget = null },
+        )
     }
 
     if (showPairModal) {

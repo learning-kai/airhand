@@ -1076,5 +1076,50 @@
     <string name="account_sync_backup_ok">已更新账号云端配置</string>
     <string name="account_sync_restore_ok">已从账号云端恢复配置与设备</string>
     <string name="account_sync_devices_count">共享 %1$d 台设备</string>
+
+    <!-- 远端电源控制与仅观看模式 -->
+    <string name="power_menu">电源控制</string>
+    <string name="power_lock">锁屏</string>
+    <string name="power_sleep">睡眠</string>
+    <string name="power_restart">重启</string>
+    <string name="power_shutdown">关机</string>
+    <string name="power_sending">正在向 %2$s 发送「%1$s」指令…</string>
+    <string name="power_sent">已向 %2$s 发送「%1$s」指令</string>
+    <string name="power_failed">发送「%1$s」失败：%2$s</string>
+    <string name="power_confirm_title">确认对远端电脑执行「%1$s」？</string>
+    <string name="power_confirm_body">即将对 %2$s 执行「%1$s」，可能导致当前连接断开或未保存的工作丢失。</string>
+    <string name="view_only_enter">仅观看</string>
+    <string name="view_only_toggle">仅观看</string>
+    <string name="view_only_on">已开启仅观看模式（不操作）</string>
+    <string name="view_only_off">已恢复可控制模式</string>
+    <string name="view_only_badge">仅观看 · 不操作</string>
+
+    <!-- 远端资源管理器、在线预览与远端终端 -->
+    <string name="explorer_title">远端文件</string>
+    <string name="explorer_open_desc">访问远端电脑盘符与任意路径，支持常见格式直接预览、下载与上传</string>
+    <string name="explorer_path_hint">输入任意路径，如 C:\\Users 或 /home</string>
+    <string name="explorer_go">前往</string>
+    <string name="explorer_up">上一级</string>
+    <string name="explorer_mkdir">新建文件夹</string>
+    <string name="explorer_upload">上传</string>
+    <string name="explorer_preview">直接预览</string>
+    <string name="explorer_download">下载保存</string>
+    <string name="explorer_rename">重命名</string>
+    <string name="explorer_delete">删除</string>
+    <string name="explorer_delete_confirm">确认永久删除远端「%1$s」？</string>
+    <string name="explorer_empty">此目录为空</string>
+    <string name="explorer_downloaded">已保存 %1$s 到下载/Airhand</string>
+    <string name="explorer_uploaded">已上传 %1$d 个文件</string>
+    <string name="explorer_preview_too_large">文件大于预览上限（%1$s），请下载后查看</string>
+    <string name="explorer_preview_truncated">文件较大，仅展示前 512 KB 文本</string>
+    <string name="explorer_root_desktop">桌面</string>
+    <string name="explorer_root_downloads">下载</string>
+    <string name="explorer_root_documents">文档</string>
+    <string name="explorer_root_home">主目录</string>
+    <string name="terminal_title">远端终端</string>
+    <string name="terminal_connecting">正在连接远端终端…</string>
+    <string name="terminal_clear">清屏</string>
+    <string name="terminal_input_hint">输入命令并发送…</string>
+    <string name="terminal_send">发送</string>
 </resources>
 

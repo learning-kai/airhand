@@ -42,11 +42,18 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DevicesOther
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Monitor
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -124,6 +131,8 @@ import app.airhand.android.ui.ContentMaxWidth
 import app.airhand.android.ui.QrImportDialog
 import app.airhand.android.ui.QrScannerActivity
 import app.airhand.android.ui.QrShareDialog
+import app.airhand.android.ui.RemoteExplorerDialog
+import app.airhand.android.ui.RemoteTerminalDialog
 import app.airhand.android.ui.cardBorder
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
@@ -245,8 +254,39 @@ fun ConnectTab(
     var deleting by remember { mutableStateOf<SavedDevice?>(null) }
     var importQrOpen by remember { mutableStateOf(false) }
     var sharingDevice by remember { mutableStateOf<SavedDevice?>(null) }
+    var confirmingPower by remember { mutableStateOf<Pair<SavedDevice, String>?>(null) }
+    var explorerDevice by remember { mutableStateOf<SavedDevice?>(null) }
+    var terminalDevice by remember { mutableStateOf<Pair<SavedDevice, String?>?>(null) }
+    var powerBusy by remember { mutableStateOf(false) }
     var deviceQuery by rememberSaveable { mutableStateOf("") }
     val clipHasText = rememberClipHasText()
+
+    fun devicePowerLabel(action: String): String = when (action) {
+        "lock" -> ctx.getString(R.string.power_lock)
+        "sleep" -> ctx.getString(R.string.power_sleep)
+        "restart" -> ctx.getString(R.string.power_restart)
+        else -> ctx.getString(R.string.power_shutdown)
+    }
+
+    fun executeDevicePower(d: SavedDevice, action: String) {
+        if (powerBusy) return
+        powerBusy = true
+        val label = devicePowerLabel(action)
+        val targetName = d.title().ifBlank { Code.format(d.code) }
+        scope.launch {
+            snackbar.showSnackbar(ctx.getString(R.string.power_sending, label, targetName))
+        }
+        scope.launch {
+            val res = app.sendRemotePower(d, action)
+            powerBusy = false
+            val msg = if (res.isSuccess) {
+                ctx.getString(R.string.power_sent, label, targetName)
+            } else {
+                ctx.getString(R.string.power_failed, label, res.exceptionOrNull()?.message ?: "error")
+            }
+            snackbar.showSnackbar(msg)
+        }
+    }
 
     val directScanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
@@ -286,7 +326,7 @@ fun ConnectTab(
         if (phase is RemoteSession.Phase.Live && s.directAddr == null && Code.parse(code) == s.code) code = ""
     }
 
-    fun connect(c: String, monitorMode: Boolean = false) {
+    fun connect(c: String, monitorMode: Boolean = false, viewOnly: Boolean = false) {
         val parsed = Code.parse(c)
         if (parsed == null) {
             error = ctx.getString(R.string.problem_invalid_code)
@@ -295,13 +335,14 @@ fun ConnectTab(
         }
         // 已经在连这台了（连点两下、输入法重复提交）
         val cur = app.session.value
-        if (cur != null && cur.directAddr == null && cur.code == parsed && cur.monitorMode == monitorMode && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
+        val effViewOnly = viewOnly || monitorMode
+        if (cur != null && cur.directAddr == null && cur.code == parsed && cur.monitorMode == monitorMode && cur.viewOnly == effViewOnly && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
         error = null
         errorCode = null
         val knownOs = devices.firstOrNull { it.code == parsed }?.hostOs?.let(OsKind::of)
         app.startSession(
             parsed,
-            viewOnly = monitorMode,
+            viewOnly = effViewOnly,
             monitorMode = monitorMode,
             initialExtend = if (monitorMode) nativeMonitorSpec(knownOs) else null,
         )
@@ -728,7 +769,11 @@ fun ConnectTab(
                             error = if (errorCode == d.code && code != d.code) error else null,
                             onClick = {
                                 if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
-                                connect(d.code, monitorMode = false)
+                                connect(d.code, monitorMode = false, viewOnly = false)
+                            },
+                            onViewOnly = {
+                                if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
+                                connect(d.code, monitorMode = false, viewOnly = true)
                             },
                             onMonitor = if (OsKind.of(d.hostOs).let { it != OsKind.ANDROID && it != OsKind.IOS }) {
                                 {
@@ -741,6 +786,27 @@ fun ConnectTab(
                             onCancel = { app.endSession() },
                             onRename = { renaming = d },
                             onUnlock = if (OsKind.of(d.hostOs) == OsKind.WINDOWS) ({ unlocking = d }) else null,
+                            onExplorer = if (OsKind.of(d.hostOs).let { it != OsKind.ANDROID && it != OsKind.IOS }) {
+                                { explorerDevice = d }
+                            } else {
+                                null
+                            },
+                            onTerminal = if (OsKind.of(d.hostOs).let { it != OsKind.ANDROID && it != OsKind.IOS }) {
+                                { terminalDevice = d to null }
+                            } else {
+                                null
+                            },
+                            onPower = if (OsKind.of(d.hostOs) == OsKind.WINDOWS) {
+                                { action ->
+                                    if (action == "lock") {
+                                        executeDevicePower(d, action)
+                                    } else {
+                                        confirmingPower = d to action
+                                    }
+                                }
+                            } else {
+                                null
+                            },
                             onCopy = {
                                 app.clipboard.write(Code.format(d.code))
                                 scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
@@ -874,6 +940,41 @@ fun ConnectTab(
             onDismiss = { importQrOpen = false },
         )
     }
+    explorerDevice?.let { d ->
+        RemoteExplorerDialog(
+            device = d,
+            onDismiss = { explorerDevice = null },
+            onOpenTerminal = { cwd ->
+                explorerDevice = null
+                terminalDevice = d to cwd.ifBlank { null }
+            },
+        )
+    }
+
+    terminalDevice?.let { (d, cwd) ->
+        RemoteTerminalDialog(
+            device = d,
+            initialCwd = cwd,
+            onDismiss = { terminalDevice = null },
+        )
+    }
+
+    confirmingPower?.let { (d, action) ->
+        val label = devicePowerLabel(action)
+        val targetName = d.title().ifBlank { Code.format(d.code) }
+        ConfirmDialog(
+            title = stringResource(R.string.power_confirm_title, label),
+            text = stringResource(R.string.power_confirm_body, label, targetName),
+            confirm = label,
+            destructive = true,
+            onDismiss = { confirmingPower = null },
+            onConfirm = {
+                confirmingPower = null
+                executeDevicePower(d, action)
+            },
+        )
+    }
+
     sharingDevice?.let { d ->
         val cfg = app.settings.value
         val locked = BuildConfig.LOCK_SERVERS
@@ -985,10 +1086,14 @@ private fun DeviceRow(
     waiting: Boolean,
     error: String?,
     onClick: () -> Unit,
+    onViewOnly: () -> Unit,
     onMonitor: (() -> Unit)?,
     onCancel: () -> Unit,
     onRename: () -> Unit,
     onUnlock: (() -> Unit)?,
+    onExplorer: (() -> Unit)?,
+    onTerminal: (() -> Unit)?,
+    onPower: ((String) -> Unit)?,
     onCopy: () -> Unit,
     onShareQr: () -> Unit,
     onDelete: () -> Unit,
@@ -1046,6 +1151,49 @@ private fun DeviceRow(
                 Box {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, stringResource(R.string.more)) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.view_only_enter)) },
+                            leadingIcon = { Icon(Icons.Outlined.Visibility, null) },
+                            onClick = { menu = false; onViewOnly() },
+                        )
+                        if (onExplorer != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.explorer_title)) },
+                                leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
+                                onClick = { menu = false; onExplorer() },
+                            )
+                        }
+                        if (onTerminal != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.terminal_title)) },
+                                leadingIcon = { Icon(Icons.Outlined.Terminal, null) },
+                                onClick = { menu = false; onTerminal() },
+                            )
+                        }
+                        if (onPower != null) {
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.power_lock)) },
+                                leadingIcon = { Icon(Icons.Outlined.Lock, null) },
+                                onClick = { menu = false; onPower("lock") },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.power_sleep)) },
+                                leadingIcon = { Icon(Icons.Outlined.Bedtime, null) },
+                                onClick = { menu = false; onPower("sleep") },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.power_restart)) },
+                                leadingIcon = { Icon(Icons.Outlined.RestartAlt, null) },
+                                onClick = { menu = false; onPower("restart") },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.power_shutdown), color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Outlined.PowerSettingsNew, null, tint = MaterialTheme.colorScheme.error) },
+                                onClick = { menu = false; onPower("shutdown") },
+                            )
+                            HorizontalDivider()
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.device_rename)) },
                             leadingIcon = { Icon(Icons.Outlined.Edit, null) },

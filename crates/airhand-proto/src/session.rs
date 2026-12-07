@@ -254,6 +254,17 @@ pub enum HostMsg {
         #[n(2)]
         detail: Option<String>,
     },
+    /// 远端文件系统请求响应（资源管理器 / 预览 / 读写）
+    #[n(19)]
+    Fs {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        resp: crate::remote::FsResp,
+    },
+    /// 远端交互式终端事件（打开、输出、退出、错误）
+    #[n(20)]
+    Term(#[n(0)] crate::remote::TermHost),
 }
 
 /// 扩展虚拟显示器的默认刷新率（Hz）
@@ -419,7 +430,10 @@ impl HostMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             HostMsg::Files(Some(m)) => m.lane(),
-            HostMsg::CursorImage { .. } | HostMsg::Clipboard { .. } => SessionLane::Bulk,
+            HostMsg::CursorImage { .. }
+            | HostMsg::Clipboard { .. }
+            | HostMsg::Fs { .. }
+            | HostMsg::Term(_) => SessionLane::Bulk,
             HostMsg::Files(None) => SessionLane::Control,
             HostMsg::Hello(_)
             | HostMsg::Displays { .. }
@@ -805,6 +819,16 @@ open_enum! {
     }
 }
 
+open_enum! {
+    /// 远程电源控制操作（Windows 被控端：锁屏 / 睡眠 / 重启 / 关机）
+    pub enum PowerAction {
+        Lock = 0 => "lock",
+        Sleep = 1 => "sleep",
+        Restart = 2 => "restart",
+        Shutdown = 3 => "shutdown",
+    }
+}
+
 impl Default for UnlockMethod {
     fn default() -> Self {
         Self::Auto
@@ -942,6 +966,23 @@ pub enum ControllerMsg {
         #[n(1)]
         files: bool,
     },
+    /// 控制端请求被控端执行电源控制操作（锁屏 / 睡眠 / 重启 / 关机，仅在已通过端到端加密认证的会话上生效）
+    #[n(20)]
+    Power {
+        #[n(0)]
+        action: PowerAction,
+    },
+    /// 控制端请求浏览或读写远端文件系统
+    #[n(21)]
+    Fs {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        req: crate::remote::FsReq,
+    },
+    /// 控制端请求打开/输入/缩放/关闭远端终端
+    #[n(22)]
+    Term(#[n(0)] crate::remote::TermCtrl),
 }
 
 impl ControllerMsg {
@@ -949,7 +990,7 @@ impl ControllerMsg {
         match self {
             Self::Files(Some(m)) => m.lane(),
             Self::Files(None) => SessionLane::Control,
-            Self::Clipboard { .. } => SessionLane::Bulk,
+            Self::Clipboard { .. } | Self::Fs { .. } => SessionLane::Bulk,
             Self::Input { .. }
             | Self::Settings(_)
             | Self::RequestKeyframe { .. }
@@ -964,7 +1005,9 @@ impl ControllerMsg {
             | Self::OpenScanDrop
             | Self::MuteHostAudio { .. }
             | Self::Extend { .. }
-            | Self::ClipboardPolicy { .. } => SessionLane::Control,
+            | Self::ClipboardPolicy { .. }
+            | Self::Power { .. }
+            | Self::Term(_) => SessionLane::Control,
         }
     }
 }
@@ -1791,5 +1834,25 @@ mod tests {
         let lock_bytes = minicbor::to_vec(&lock_msg).unwrap();
         let lock_dec: HostMsg = minicbor::decode(&lock_bytes).unwrap();
         assert!(matches!(lock_dec, HostMsg::LockState { locked: true }));
+    }
+
+    #[test]
+    fn power_action_roundtrips_cbor_and_json() {
+        for (action, wire) in [
+            (PowerAction::Lock, "lock"),
+            (PowerAction::Sleep, "sleep"),
+            (PowerAction::Restart, "restart"),
+            (PowerAction::Shutdown, "shutdown"),
+        ] {
+            let msg = ControllerMsg::Power { action };
+            assert_eq!(msg.lane(), SessionLane::Control);
+            let bytes = minicbor::to_vec(&msg).unwrap();
+            let decoded: ControllerMsg = minicbor::decode(&bytes).unwrap();
+            assert!(matches!(decoded, ControllerMsg::Power { action: a } if a == action));
+            let json_val = serde_json::to_value(action).unwrap();
+            assert_eq!(json_val, wire);
+            let back: PowerAction = serde_json::from_value(json_val).unwrap();
+            assert_eq!(back, action);
+        }
     }
 }

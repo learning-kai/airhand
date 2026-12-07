@@ -71,6 +71,8 @@ struct PunchSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     /// 若连中转时命中了校园网 DPI 回退，此处记录中转服务器规范化地址（永久有效，不因 TTL 过期）
     relay_masked: Option<SocketAddr>,
+    /// 该 socket 是否已绕过系统默认路由/代理 TUN 绑定至物理网卡（用于决定是否另建 Tailscale mesh socket）
+    bypasses_system_route: bool,
     /// 需要对 QUIC Long Header 启用伪装的 P2P 对端地址表（收到对端伪装包、Disco 协商或主动标记时写入）
     masked_peers: Mutex<HashMap<SocketAddr, Instant>>,
     stun_active: AtomicUsize,
@@ -553,6 +555,15 @@ impl Punch {
         }
     }
 
+    /// 当前主 socket 是否绕过系统默认路由直接绑定了底层物理网卡（Windows/macOS 物理网卡或 Android 物理网络）
+    pub(crate) fn bypasses_system_route(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if crate::udp::android_physical_network() != 0 {
+            return true;
+        }
+        self.0.bypasses_system_route
+    }
+
     /// 测试用：这个 socket 只往 `addr` 发包（`None`：恢复正常），发给别处的悄悄丢掉。
     /// 让被控端只能和中转说话，就模拟出直连突然断了
     #[cfg(feature = "test-hooks")]
@@ -578,10 +589,11 @@ pub(crate) fn bind_with_mask(peer: SocketAddr, mask_relay: bool) -> io::Result<B
 pub(crate) fn bind_relay(
     peer: SocketAddr,
     mask_relay: bool,
-    route: Option<crate::udp::InterfaceRoute>,
+    routes: Option<crate::udp::PhysicalRoutes>,
 ) -> io::Result<Bound> {
-    let socket = match route {
-        Some(route) => crate::udp::bind_interface(route)?,
+    let bypasses_system_route = routes.is_some();
+    let socket = match routes {
+        Some(routes) => crate::udp::bind_physical_dual(routes, peer)?,
         None => crate::udp::bind((Ipv6Addr::UNSPECIFIED, 0).into(), true).or_else(|_| {
             let any: SocketAddr = if peer.is_ipv6() {
                 (Ipv6Addr::UNSPECIFIED, 0).into()
@@ -595,6 +607,7 @@ pub(crate) fn bind_relay(
         socket,
         mask_relay.then(|| crate::obfs::canonical_addr(peer)),
         None,
+        bypasses_system_route,
     )
 }
 
@@ -610,7 +623,7 @@ pub(crate) fn bind_system_route(peer: SocketAddr) -> io::Result<Bound> {
             crate::udp::bind_system_route(any, false)
         },
     )?;
-    wrap_socket(socket, None, None)
+    wrap_socket(socket, None, None, false)
 }
 
 /// 将已绑定好的标准 UDP socket（例如 Birthday Paradox 胜出的辅 socket）包装成带 ECN/DPI 伪装与 Disco 的 `quinn` socket
@@ -619,13 +632,14 @@ pub(crate) fn wrap_std(
     initial_masked_peer: Option<SocketAddr>,
 ) -> io::Result<Bound> {
     crate::udp::enlarge_socket(&socket);
-    wrap_socket(socket, None, initial_masked_peer)
+    wrap_socket(socket, None, initial_masked_peer, false)
 }
 
 fn wrap_socket(
     socket: std::net::UdpSocket,
     relay_masked: Option<SocketAddr>,
     initial_masked_peer: Option<SocketAddr>,
+    bypasses_system_route: bool,
 ) -> io::Result<Bound> {
     let runtime =
         quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
@@ -636,6 +650,7 @@ fn wrap_socket(
     let socket = Arc::new(PunchSocket {
         inner: runtime.wrap_udp_socket(socket)?,
         relay_masked,
+        bypasses_system_route,
         masked_peers: Mutex::new(initial_map),
         stun_active: AtomicUsize::new(0),
         stun_waiters: Mutex::default(),
@@ -654,6 +669,7 @@ pub(crate) fn wrap_async_for_test(
     let socket = Arc::new(PunchSocket {
         inner,
         relay_masked: None,
+        bypasses_system_route: false,
         masked_peers: Mutex::default(),
         stun_active: AtomicUsize::new(0),
         stun_waiters: Mutex::default(),

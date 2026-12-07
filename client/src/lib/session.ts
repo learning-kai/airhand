@@ -35,6 +35,7 @@ import {
   type SessionEvent,
   type MicState,
   type Platform,
+  type PowerAction,
   type PrivacyState,
   type ExtendState,
   type PathKind,
@@ -192,6 +193,8 @@ export class RemoteSession {
   audioEnabled = true;
   /** 静音被控端本机扬声器（仅在控制端播放声音） */
   muteHostAudio = store.get().muteHostAudio;
+  /** 仅观看模式：禁用鼠标、键盘、快捷键、文件拖放等远端输入操作 */
+  viewOnly = false;
   /** 音画同步开关（用户设置；实际只在播放声音时生效） */
   avSync = false;
   /** 对方能不能接本机的麦克风（hello 之后对方会说）；对方的版本旧、还没说时为 null：不显示麦克风 */
@@ -241,6 +244,14 @@ export class RemoteSession {
   /** 变化计数，供 React useSyncExternalStore 使用 */
   version = 0;
   private listeners = new Set<() => void>();
+  private rawEventListeners = new Set<(ev: SessionEvent) => void>();
+
+  /** 订阅原始会话事件（供远端文件管理器与终端复用活跃会话） */
+  addEventListener(cb: (ev: SessionEvent) => void): () => void {
+    if (!this.rawEventListeners) this.rawEventListeners = new Set();
+    this.rawEventListeners.add(cb);
+    return () => void this.rawEventListeners.delete(cb);
+  }
 
   /** 画面和声音（在 Worker 里） */
   private readonly view: MediaView;
@@ -346,9 +357,11 @@ export class RemoteSession {
     saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand">,
     pairing?: string | null,
     directAddr?: string,
+    viewOnly = false,
   ) {
     this.code = code;
     this.directAddr = directAddr;
+    this.viewOnly = viewOnly;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
     if (saved) {
@@ -690,6 +703,9 @@ export class RemoteSession {
   // ───────────────────────── 事件 ─────────────────────────
 
   private onEvent(ev: SessionEvent) {
+    if (this.rawEventListeners) {
+      for (const cb of this.rawEventListeners) cb(ev);
+    }
     switch (ev.type) {
       case "hello":
         this.state = "live";
@@ -1510,9 +1526,30 @@ export class RemoteSession {
 
   setInteractive(v: boolean) {
     this.interactive = v;
-    this.input.interactive = v;
-    if (!v) this.releaseAll();
+    const allow = v && !this.viewOnly;
+    this.input.interactive = allow;
+    for (const d of this.popouts.values()) d.input.interactive = allow;
+    if (!allow) this.releaseAll();
     this.layout();
+  }
+
+  /** 切换仅观看模式（开启后屏蔽一切鼠标/键盘/组合键输入并立刻释放已按下按键） */
+  setViewOnly(on: boolean) {
+    if (this.viewOnly === on) return;
+    this.viewOnly = on;
+    const allow = this.interactive && !this.viewOnly;
+    this.input.interactive = allow;
+    for (const d of this.popouts.values()) d.input.interactive = allow;
+    if (on) this.releaseAll();
+    this.emit();
+  }
+
+  /** 向远端被控端发送电源控制命令（锁屏 / 睡眠 / 重启 / 关机） */
+  async sendPower(action: PowerAction): Promise<void> {
+    if (this.sid === null || this.state !== "live") {
+      throw new Error("session not live");
+    }
+    await api.command({ cmd: "power", sid: this.sid, action });
   }
 
   updateSettings(s: QualitySettings) {
@@ -1716,7 +1753,7 @@ export class RemoteSession {
    * 返回公告了没有
    */
   offerFiles(files: LocalFiles): boolean {
-    if (this.sid === null || !this.clipboardSync) return false;
+    if (this.sid === null || !this.clipboardSync || this.viewOnly) return false;
     api.offerFiles(this.sid, files).catch((e) => {
       // 对方的版本旧，不支持剪贴板里的文件
       this.notice = { kind: "filesUnsupported" };
@@ -1770,6 +1807,7 @@ export class RemoteSession {
 
   /** 发送一组按键（例如 Win、Alt+Tab 等无法在本地直接按下的组合键） */
   sendCombo(codes: string[]) {
+    if (this.viewOnly) return;
     const evs: InputEvent[] = [];
     for (const code of codes) evs.push({ type: "key", code, down: true });
     for (const code of [...codes].reverse()) evs.push({ type: "key", code, down: false });
@@ -1778,11 +1816,12 @@ export class RemoteSession {
 
   /** 系统操作（对方是手机时的返回、主页……；只发对方在 hello 里列出的） */
   sendSystem(action: SystemAction) {
+    if (this.viewOnly) return;
     if (this.hostActions.includes(action)) this.enqueue([{ type: "system", action }], true);
   }
 
   sendText(text: string) {
-    if (!text) return;
+    if (!text || this.viewOnly) return;
     // 统一换行，按 Unicode 码点分块，不能把 UTF-16 代理对切成两条无效的 JSON 字符串。
     const t = text.replace(/\r\n/g, "\n").replace(/\n/g, "\r");
     let piece = "", count = 0;

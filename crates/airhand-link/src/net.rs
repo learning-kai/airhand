@@ -42,7 +42,7 @@ use tracing::{info, warn};
 
 use crate::direct::Punch;
 use crate::problem::Problem;
-use crate::udp::InterfaceRoute;
+use crate::udp::{InterfaceRoute, PhysicalRoutes};
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
@@ -328,7 +328,7 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-type RelayAddress = (SocketAddr, Option<InterfaceRoute>);
+type RelayAddress = (SocketAddr, Option<PhysicalRoutes>);
 
 #[cfg(windows)]
 async fn interface_addresses(name: &str, addrs: Vec<SocketAddr>) -> Result<Vec<RelayAddress>> {
@@ -345,9 +345,14 @@ async fn interface_addresses(name: &str, addrs: Vec<SocketAddr>) -> Result<Vec<R
             routes[usize::from(ip.is_ipv6())].get_or_insert(InterfaceRoute { ip, index });
         }
     }
+    let phys = PhysicalRoutes {
+        v4: routes[0],
+        v6: routes[1],
+    };
     let addrs: Vec<_> = addrs
         .into_iter()
-        .filter_map(|addr| routes[usize::from(addr.is_ipv6())].map(|route| (addr, Some(route))))
+        .filter(|addr| routes[usize::from(addr.is_ipv6())].is_some())
+        .map(|addr| (addr, Some(phys)))
         .collect();
     anyhow::ensure!(
         !addrs.is_empty(),
@@ -361,7 +366,7 @@ type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
 
 /// 连上服务器的一个地址（QUIC + TLS）。`masked` 为 true 时对 Long Header 握手包启用无特征伪装以绕过校园网 DPI
 async fn attempt(
-    (addr, route): RelayAddress,
+    (addr, routes): RelayAddress,
     masked: bool,
     sni: Arc<str>,
     expected: Option<[u8; 32]>,
@@ -369,7 +374,7 @@ async fn attempt(
 ) -> Result<Attempt> {
     let seen = Arc::new(Seen::default());
     let (socket, punch, runtime) =
-        crate::direct::bind_relay(addr, masked, route).with_context(|| match route {
+        crate::direct::bind_relay(addr, masked, routes).with_context(|| match routes.and_then(|r| r.for_peer(addr)) {
             Some(route) => format!("can't bind a UDP socket to {}", route.ip),
             None => "can't create a UDP socket".into(),
         })?;
@@ -599,16 +604,25 @@ async fn handshake(
         }
 
         // 无论 Clash / Mihomo 是关闭、规则还是全局模式（甚至使用自定义无关键字 TUN 名称），
-        // 只要探测到了真实默认网关物理网卡，始终优先绑定物理网卡直连，将系统默认路由置于末尾兜底！
+        // 只要探测到了真实默认网关物理网卡，始终优先双栈绑定物理网卡直连（保留 IPv4 + 公网 IPv6 双栈打洞），
+        // 并将系统默认路由置于末尾兜底！
         if let Some(phys) = discovery.physical {
+            let phys_routes = PhysicalRoutes {
+                v4: phys.v4,
+                v6: phys.v6,
+            };
             let mut candidates: Vec<RelayAddress> = Vec::new();
             for &addr in &resolved_addrs {
                 if crate::nic::is_fake_ip(addr.ip()) {
                     continue;
                 }
-                let route = if addr.is_ipv6() { phys.v6 } else { phys.v4 };
-                if let Some(route) = route {
-                    candidates.push((addr, Some(route)));
+                let has_family = if addr.is_ipv6() {
+                    phys.v6.is_some()
+                } else {
+                    phys.v4.is_some()
+                };
+                if has_family {
+                    candidates.push((addr, Some(phys_routes)));
                 }
             }
             if !candidates.is_empty() {

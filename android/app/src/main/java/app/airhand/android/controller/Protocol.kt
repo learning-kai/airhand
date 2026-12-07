@@ -330,6 +330,13 @@ object Commands {
     /** Windows 锁屏远程解锁：仅在被控端处于锁屏状态时由其本地注入 PIN / 登录密码 */
     fun unlock(sid: Int, secret: String, submit: Boolean = true, method: String = "auto"): JSONObject =
         cmd("unlock", sid).put("secret", secret).put("submit", submit).put("method", method)
+    /** 远端电源控制（lock / sleep / restart / shutdown） */
+    fun power(sid: Int, action: String): JSONObject = cmd("power", sid).put("action", action)
+    /** 远端文件系统浏览 / 读写 / 预览请求 */
+    fun fs(sid: Int, reqId: Int, req: JSONObject): JSONObject =
+        cmd("fs", sid).put("reqId", reqId).put("req", req)
+    /** 远端交互式终端控制（open / input / resize / close） */
+    fun term(sid: Int, ctrl: JSONObject): JSONObject = cmd("term", sid).put("ctrl", ctrl)
     fun clipboard(sid: Int, text: String): JSONObject = cmd("clipboard", sid).put("text", text)
     fun filesBusy(sid: Int): JSONObject = cmd("filesBusy", sid)
     fun disconnect(sid: Int): JSONObject = cmd("disconnect", sid)

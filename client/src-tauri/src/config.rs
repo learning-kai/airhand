@@ -196,6 +196,10 @@ pub struct Settings {
     /// 远程控制结束后锁屏（`lock_on_end`，被控端，见 `host::ending`）。模板里没有它：在托盘菜单里切换时写入
     /// （[`save_lock_on_end`]，马上生效，不用重新启动）
     pub lock_on_end: bool,
+    /// 允许远端访问文件浏览器（`allow_remote_fs`，默认开启）
+    pub allow_remote_fs: bool,
+    /// 允许远端交互式终端（`allow_remote_term`，默认关闭以保护普通用户安全）
+    pub allow_remote_term: bool,
     /// 不自动睡眠（`prevent_sleep`，macOS 被控端，见 `host::power`）。模板里没有它：在菜单栏图标的菜单里切换时写入
     /// （[`save_prevent_sleep`]，马上生效，不用重新启动）
     pub prevent_sleep: bool,
@@ -253,6 +257,8 @@ impl Default for Settings {
             privacy_mode: true,
             extend_display: true,
             lock_on_end: true,
+            allow_remote_fs: true,
+            allow_remote_term: false,
             prevent_sleep: false,
             pause_awdl: false,
             update_channel: crate::update::Channel::Stable,
@@ -380,6 +386,12 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("lock_on_end").and_then(|v| v.as_bool()) {
         s.lock_on_end = v;
+    }
+    if let Some(v) = doc.get("allow_remote_fs").and_then(|v| v.as_bool()) {
+        s.allow_remote_fs = v;
+    }
+    if let Some(v) = doc.get("allow_remote_term").and_then(|v| v.as_bool()) {
+        s.allow_remote_term = v;
     }
     if let Some(v) = doc.get("prevent_sleep").and_then(|v| v.as_bool()) {
         s.prevent_sleep = v;
@@ -1143,6 +1155,12 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("lock_on_end").and_then(Item::as_bool) {
         put_lock_on_end(&mut doc, on);
     }
+    if let Some(on) = old.get("allow_remote_fs").and_then(Item::as_bool) {
+        put_allow_remote_fs(&mut doc, on);
+    }
+    if let Some(on) = old.get("allow_remote_term").and_then(Item::as_bool) {
+        put_allow_remote_term(&mut doc, on);
+    }
     if let Some(on) = old.get("prevent_sleep").and_then(Item::as_bool) {
         put_prevent_sleep(&mut doc, on);
     }
@@ -1572,6 +1590,32 @@ pub fn save_lock_on_end(on: bool) -> Result<()> {
 /// 写入 `lock_on_end`（模板里没有：默认锁屏。加上时带一段说明）
 fn put_lock_on_end(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "lock_on_end", toml_edit::value(on), lock_on_end_note);
+}
+
+pub fn save_allow_remote_fs(on: bool) -> Result<()> {
+    edit_file(|doc| {
+        put_allow_remote_fs(doc, on);
+    })
+}
+
+fn put_allow_remote_fs(doc: &mut DocumentMut, on: bool) {
+    put_setting(doc, "allow_remote_fs", toml_edit::value(on), || {
+        "# Allow remote file explorer access (default true)
+".to_string()
+    });
+}
+
+pub fn save_allow_remote_term(on: bool) -> Result<()> {
+    edit_file(|doc| {
+        put_allow_remote_term(doc, on);
+    })
+}
+
+fn put_allow_remote_term(doc: &mut DocumentMut, on: bool) {
+    put_setting(doc, "allow_remote_term", toml_edit::value(on), || {
+        "# Allow remote interactive terminal access (default false)
+".to_string()
+    });
 }
 
 /// `lock_on_end` 前面的说明

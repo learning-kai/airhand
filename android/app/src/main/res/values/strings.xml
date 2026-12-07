@@ -1083,5 +1083,50 @@
     <string name="account_sync_backup_ok">Account cloud profile updated</string>
     <string name="account_sync_restore_ok">Restored devices &amp; preferences from cloud</string>
     <string name="account_sync_devices_count">Shared by %1$d devices</string>
+
+    <!-- Remote power control & view-only mode -->
+    <string name="power_menu">Power</string>
+    <string name="power_lock">Lock PC</string>
+    <string name="power_sleep">Sleep</string>
+    <string name="power_restart">Restart</string>
+    <string name="power_shutdown">Shut down</string>
+    <string name="power_sending">Sending %1$s to %2$s…</string>
+    <string name="power_sent">Sent %1$s to %2$s</string>
+    <string name="power_failed">Failed to %1$s: %2$s</string>
+    <string name="power_confirm_title">%1$s remote PC?</string>
+    <string name="power_confirm_body">This will %1$s %2$s and may disconnect your session or lose unsaved work.</string>
+    <string name="view_only_enter">View only</string>
+    <string name="view_only_toggle">View-only</string>
+    <string name="view_only_on">View-only mode on (input blocked)</string>
+    <string name="view_only_off">Control enabled</string>
+    <string name="view_only_badge">View only</string>
+
+    <!-- Remote file explorer, inline preview & remote terminal -->
+    <string name="explorer_title">Remote files</string>
+    <string name="explorer_open_desc">Browse remote drives &amp; folders, preview common formats, upload or download</string>
+    <string name="explorer_path_hint">Any path, e.g. C:\\Users or /home</string>
+    <string name="explorer_go">Go</string>
+    <string name="explorer_up">Up</string>
+    <string name="explorer_mkdir">New folder</string>
+    <string name="explorer_upload">Upload</string>
+    <string name="explorer_preview">Preview</string>
+    <string name="explorer_download">Download</string>
+    <string name="explorer_rename">Rename</string>
+    <string name="explorer_delete">Delete</string>
+    <string name="explorer_delete_confirm">Permanently delete remote \"%1$s\"?</string>
+    <string name="explorer_empty">Empty folder</string>
+    <string name="explorer_downloaded">Saved %1$s to Downloads/Airhand</string>
+    <string name="explorer_uploaded">Uploaded %1$d file(s)</string>
+    <string name="explorer_preview_too_large">File exceeds preview limit (%1$s) — download to view</string>
+    <string name="explorer_preview_truncated">Showing first 512 KB of text</string>
+    <string name="explorer_root_desktop">Desktop</string>
+    <string name="explorer_root_downloads">Downloads</string>
+    <string name="explorer_root_documents">Documents</string>
+    <string name="explorer_root_home">Home</string>
+    <string name="terminal_title">Remote terminal</string>
+    <string name="terminal_connecting">Connecting to remote terminal…</string>
+    <string name="terminal_clear">Clear</string>
+    <string name="terminal_input_hint">Type command and tap send…</string>
+    <string name="terminal_send">Send</string>
 </resources>
 

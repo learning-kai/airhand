@@ -254,6 +254,12 @@ where
             msg = rx.recv() => match msg {
                 Some(ServerMsg::Incoming { session_id, peer, observed, init }) => {
                     info!(session_id, name = %peer.name, ip = %peer.ip, "controller wants to connect");
+                    // 收到入站会话请求立即预热双栈 STUN（与 Noise 握手和编码器初始化并行，消除冷启动 STUN 等待）
+                    crate::direct::spawn_prefetch(
+                        sig.punch.clone(),
+                        sig.endpoint.clone(),
+                        sig.conn.remote_address(),
+                    );
                     let run = session(Incoming {
                         conn: sig.conn.clone(),
                         router: router.clone(),

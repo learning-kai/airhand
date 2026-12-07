@@ -320,6 +320,45 @@ export const IconEye = (p: P) =>
 export const IconExternal = (p: P) =>
   base(p, <path d="M14 4.5h5.5V10M19.5 4.5L11 13M16.5 13.5v4a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h4" />);
 
+/** 锁（锁屏） */
+export const IconLock = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="5" y="11" width="14" height="9.5" rx="2.2" />
+      <path d="M8 11V7.5a4 4 0 0 1 8 0V11" />
+    </>,
+  );
+
+/** 月亮（睡眠） */
+export const IconMoon = (p: P) =>
+  base(p, <path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z" />);
+
+/** 三个点（更多操作） */
+export const IconMore = (p: P) =>
+  base(
+    p,
+    <>
+      <circle cx="12" cy="5.5" r="1.3" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="18.5" r="1.3" fill="currentColor" stroke="none" />
+    </>,
+  );
+
+/** 文件夹（远端文件浏览器） */
+export const IconFolder = (p: P) =>
+  base(p, <path d="M3.5 7a2 2 0 0 1 2-2h4.2l2 2.2h6.8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />);
+
+/** 终端（远端命令行） */
+export const IconTerminal = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="3" y="4.5" width="18" height="15" rx="2.2" />
+      <path d="M7.5 9.5l3 2.5-3 2.5M12.5 14.5h4" />
+    </>,
+  );
+
 // 窗口按钮：细线图标（10×10），与 Windows 11 的标题栏按钮一致
 function win(children: React.ReactNode) {
   return (

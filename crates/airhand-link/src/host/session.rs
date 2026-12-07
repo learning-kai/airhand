@@ -224,6 +224,15 @@ pub enum Request {
     Extend(Option<airhand_proto::session::VirtualDisplaySpec>),
     /// 控制端同步的剪贴板策略（普通剪贴板文本/文件是否允许由被控端推送；不影响悬浮窗主动拖入）
     ClipboardPolicy { text: bool, files: bool },
+    /// 控制端请求执行远程电源操作（锁屏 / 睡眠 / 重启 / 关机）
+    Power(airhand_proto::session::PowerAction),
+    /// 控制端请求浏览或读写远端文件系统
+    Fs {
+        req_id: u32,
+        req: airhand_proto::remote::FsReq,
+    },
+    /// 控制端请求操作远端交互式终端
+    Term(airhand_proto::remote::TermCtrl),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

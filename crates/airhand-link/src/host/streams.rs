@@ -353,6 +353,14 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::MuteHostAudio { muted } => Request::MuteHostAudio(muted),
         ControllerMsg::Extend { spec } => Request::Extend(spec),
         ControllerMsg::ClipboardPolicy { text, files } => Request::ClipboardPolicy { text, files },
+        ControllerMsg::Power { action } => {
+            if !action.is_known() {
+                return None;
+            }
+            Request::Power(action)
+        }
+        ControllerMsg::Fs { req_id, req } => Request::Fs { req_id, req },
+        ControllerMsg::Term(ctrl) => Request::Term(ctrl),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })

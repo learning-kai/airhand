@@ -244,7 +244,30 @@ impl Platform for Phone {
             | Request::OpenScanDrop
             | Request::MuteHostAudio(_)
             | Request::Extend(_)
-            | Request::ClipboardPolicy { .. } => {}
+            | Request::ClipboardPolicy { .. }
+            | Request::Power(_) => {}
+            Request::Fs { req_id, .. } => {
+                let _ = self.out.send(&HostMsg::Fs {
+                    req_id,
+                    resp: airhand_proto::remote::FsResp::Err {
+                        message: "remote file explorer is only supported on desktop hosts".into(),
+                    },
+                });
+            }
+            Request::Term(ctrl) => {
+                let term_id = match ctrl {
+                    airhand_proto::remote::TermCtrl::Open { term_id, .. }
+                    | airhand_proto::remote::TermCtrl::Input { term_id, .. }
+                    | airhand_proto::remote::TermCtrl::Resize { term_id, .. }
+                    | airhand_proto::remote::TermCtrl::Close { term_id } => term_id,
+                };
+                let _ = self
+                    .out
+                    .send(&HostMsg::Term(airhand_proto::remote::TermHost::Error {
+                        term_id,
+                        message: "remote terminal is only supported on desktop hosts".into(),
+                    }));
+            }
         }
         Ok(())
     }

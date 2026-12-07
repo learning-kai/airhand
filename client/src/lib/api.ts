@@ -302,6 +302,8 @@ export interface ConnectOptions {
   muteHostAudio?: boolean;
   /** 开始时要不要扩展虚拟显示器（无线副屏）：重连时带上现在的规格；不带是不要 */
   extend?: VirtualDisplaySpec | null;
+  /** 仅用于文件传输 / 远程控制命令（不请求画面/音频，不唤醒屏幕） */
+  transferOnly?: boolean;
 }
 
 /** 扩展虚拟显示器（无线副屏）规格，与 airhand_proto::session::VirtualDisplaySpec 对应 */
@@ -356,6 +358,50 @@ export type MicState = "unsupported" | "noDevice" | "ready" | "busy" | "failed" 
  * failed = 刚才没能打开（已恢复原样）。
  */
 export type PrivacyState = "unavailable" | "notAllowed" | "off" | "starting" | "on" | "failed";
+
+export type PowerAction = "lock" | "sleep" | "restart" | "shutdown";
+
+export interface FsRoot {
+  label: string;
+  path: string;
+  kind: "drive" | "shortcut" | string;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  mtime: number | null;
+}
+
+export type FsReq =
+  | { op: "roots" }
+  | { op: "list"; path: string }
+  | { op: "read"; path: string; offset: number; len: number }
+  | { op: "write"; path: string; offset: number; data: string; truncate: boolean }
+  | { op: "mkdir"; path: string }
+  | { op: "delete"; path: string }
+  | { op: "rename"; from: string; to: string };
+
+export type FsResp =
+  | { kind: "roots"; roots: FsRoot[]; home: string; sep: string }
+  | { kind: "listing"; path: string; parent?: string | null; entries: FsEntry[] }
+  | { kind: "data"; data: string; offset: number; total: number; eof: boolean }
+  | { kind: "ok"; written: number }
+  | { kind: "err"; message: string };
+
+export type TermCtrl =
+  | { op: "open"; termId: number; cols: number; rows: number; cwd?: string | null; shell?: string | null }
+  | { op: "input"; termId: number; data: string }
+  | { op: "resize"; termId: number; cols: number; rows: number }
+  | { op: "close"; termId: number };
+
+export type TermHost =
+  | { kind: "opened"; termId: number; shell: string; cwd: string }
+  | { kind: "output"; termId: number; data: string }
+  | { kind: "exited"; termId: number; code?: number | null }
+  | { kind: "error"; termId: number; message: string };
 
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type SystemAction =
@@ -447,6 +493,10 @@ export type SessionEvent =
   | { type: "fileError"; name: string; error: FileError }
   /** 被控端文本输入框焦点变化（移动端控制电脑时自动弹出/收起软键盘） */
   | { type: "textInputFocus"; active: boolean }
+  /** 远端文件系统浏览/读写响应 */
+  | { type: "fs"; reqId: number; resp: FsResp }
+  /** 远端交互式终端事件 */
+  | { type: "term"; event: TermHost }
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -498,6 +548,12 @@ export type Command =
   | { cmd: "clipboardCleared"; sid: number }
   /** 收到了第 seq 帧画面（累积确认；控制台的 Worker 收到画面时自己发，走二进制，见 ack.ts） */
   | { cmd: "ack"; sid: number; seq: number; stream?: number }
+  /** 远端电源控制（锁屏 / 睡眠 / 重启 / 关机） */
+  | { cmd: "power"; sid: number; action: PowerAction }
+  /** 远端文件系统请求 */
+  | { cmd: "fs"; sid: number; reqId: number; req: FsReq }
+  /** 远端交互式终端控制 */
+  | { cmd: "term"; sid: number; ctrl: TermCtrl }
   | { cmd: "disconnect"; sid: number };
 
 /** WebDAV 本地连接配置与同步偏好（与 Rust 端 webdav::WebDavConfig 对应） */
@@ -721,6 +777,8 @@ export interface TraySnapshot {
   controllerCount: number;
   controllerNames?: string[];
   lockOnEnd: boolean | null;
+  allowRemoteFs?: boolean | null;
+  allowRemoteTerm?: boolean | null;
   preventSleep: boolean | null;
   autostart: boolean | null;
   serviceMode: boolean;

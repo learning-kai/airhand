@@ -57,6 +57,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -71,19 +72,24 @@ import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardCommandKey
 import androidx.compose.material.icons.outlined.KeyboardHide
 import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.StayCurrentLandscape
 import androidx.compose.material.icons.outlined.StayCurrentPortrait
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -204,7 +210,7 @@ private fun initialMode(setting: TouchMode, os: OsKind) = when (setting) {
     TouchMode.AUTO -> if (os == OsKind.ANDROID || os == OsKind.IOS) UiMode.TOUCH else UiMode.TRACKPAD
 }
 
-private enum class Page { MAIN, DISPLAY_AUDIO, MOUSE_TOUCH, KEYBOARD, ON_SCREEN_KEYS, DROP, HELP }
+private enum class Page { MAIN, DISPLAY_AUDIO, MOUSE_TOUCH, KEYBOARD, ON_SCREEN_KEYS, DROP, POWER, HELP }
 
 /**
  * 手机上的远程画面。
@@ -297,8 +303,12 @@ private fun PhoneSessionControls(
     val unlockBusy by session.unlockBusy.collectAsState()
     val devices by app.devices.flow.collectAsState()
     val vaultRev by app.unlockVault.revision.collectAsState()
+    val sessionHostKey = session.currentHostKey()
     val savedDevice = devices.firstOrNull { it.code == session.code }
-    val hasUnlockCred = remember(vaultRev, savedDevice?.hostKey, session.code) { session.hasSavedUnlock() }
+        ?: sessionHostKey?.let { hk -> devices.firstOrNull { it.hostKey?.equals(hk, ignoreCase = true) == true } }
+    val hasUnlockCred = remember(vaultRev, savedDevice?.code, savedDevice?.hostKey, sessionHostKey, session.code) {
+        session.hasSavedUnlock()
+    }
     var unlockDialog by remember { mutableStateOf(false) }
     // 连上之后以对方报告的平台为准
     val os = hello?.platform?.takeIf { it != OsKind.UNKNOWN } ?: OsKind.of(hostOs)
@@ -310,6 +320,11 @@ private fun PhoneSessionControls(
     var drawerOpen by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(Page.MAIN) }
     var confirmExit by remember { mutableStateOf(false) }
+    var confirmPower by remember { mutableStateOf<String?>(null) }
+    val viewOnlyOn by session.viewOnlyState.collectAsState()
+    var hudExplorerOpen by remember { mutableStateOf(false) }
+    var hudTerminalOpen by remember { mutableStateOf(false) }
+    var hudTerminalCwd by remember { mutableStateOf<String?>(null) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
     // 防窥模式 / 扩展副屏没能打开：菜单关着时也要让用户知道（关掉提示之后再失败一次时重新显示）
     LaunchedEffect(privacy) { if (privacy != PrivacyState.FAILED) dismissed = dismissed - PRIVACY_NOTICE }
@@ -366,16 +381,22 @@ private fun PhoneSessionControls(
     LaunchedEffect(displays, currentDisplay) {
         displays.firstOrNull { it.index == currentDisplay }?.let { view.setRemoteSize(it.width, it.height) }
     }
-    LaunchedEffect(gm) {
+    LaunchedEffect(gm, viewOnlyOn) {
         view.gestures.cancel()
         view.gestures.mode = gm
-        view.showCursor = gm == Gestures.Mode.TRACKPAD || gm == Gestures.Mode.TOUCH
+        view.showCursor = !viewOnlyOn && (gm == Gestures.Mode.TRACKPAD || gm == Gestures.Mode.TOUCH)
     }
 
     // 键盘：由菜单打开，或在电脑点击文本输入框时自动弹出；用系统的返回收起时同步状态
     val imeVisible = WindowInsets.isImeVisible
     var imeWasVisible by remember { mutableStateOf(false) }
     var keyboardAutoOpened by remember { mutableStateOf(false) }
+    LaunchedEffect(viewOnlyOn) {
+        if (viewOnlyOn && keyboardOpen.value) {
+            keyboardOpen.value = false
+            keyboardAutoOpened = false
+        }
+    }
     LaunchedEffect(keyboardOpen.value) { if (keyboardOpen.value) view.showKeyboard() else view.hideKeyboard() }
     LaunchedEffect(imeVisible) {
         if (imeWasVisible && !imeVisible) {
@@ -387,7 +408,7 @@ private fun PhoneSessionControls(
     LaunchedEffect(session, settings.autoShowKeyboard, settings.externalKeyboardToRemote) {
         session.textInputFocus.collect { active ->
             if (active) {
-                if (!live || menu || editor != null || !settings.autoShowKeyboard) return@collect
+                if (!live || menu || editor != null || session.viewOnly || !settings.autoShowKeyboard) return@collect
                 val cfg = ctx.resources.configuration
                 val hwKbControllingRemote = settings.externalKeyboardToRemote &&
                     cfg.keyboard != Configuration.KEYBOARD_NOKEYS &&
@@ -459,6 +480,31 @@ private fun PhoneSessionControls(
             ) {
                 // 横屏开着键盘时不显示状态信息：本来就没剩多高了
                 if (settings.showStats && !covered && !(imeVisible && landscape)) StatsHud(session, displayHz)
+                if (viewOnlyOn && live && !covered) {
+                    Surface(
+                        onClick = {
+                            page = Page.MAIN
+                            menu = true
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color(0xCC92400E),
+                        border = BorderStroke(1.dp, Color(0x99F59E0B)),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Outlined.Visibility, null, tint = Color(0xFFFEF3C7), modifier = Modifier.size(14.dp))
+                            Text(
+                                stringResource(R.string.view_only_badge),
+                                color = Color(0xFFFEF3C7),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
                 messages.forEach { (key, text) ->
                     Box(Modifier.padding(horizontal = 44.dp)) {
                         NoticePill(text) { dismissed = dismissed + key }
@@ -547,21 +593,33 @@ private fun PhoneSessionControls(
                 onDrawerOpenChange = { drawerOpen = it },
                 onToggleStats = { app.updateSettings { it.copy(showStats = !it.showStats) } },
                 onKeyboard = {
-                    keyboardAutoOpened = false
-                    keyboardOpen.value = !keyboardOpen.value
+                    if (!viewOnlyOn) {
+                        keyboardAutoOpened = false
+                        keyboardOpen.value = !keyboardOpen.value
+                    }
                 },
                 onRotate = onRotate,
                 onUpdateSettings = { update -> app.updateSettings(update) },
                 onOpenSubMenu = { target ->
-                    page = when (target) {
-                        "DISPLAY_AUDIO" -> Page.DISPLAY_AUDIO
-                        "MOUSE_TOUCH" -> Page.MOUSE_TOUCH
-                        "KEYBOARD" -> Page.KEYBOARD
-                        "DROP" -> Page.DROP
-                        "ON_SCREEN_KEYS" -> Page.ON_SCREEN_KEYS
-                        else -> Page.MAIN
+                    when (target) {
+                        "EXPLORER" -> hudExplorerOpen = true
+                        "TERMINAL" -> {
+                            hudTerminalCwd = null
+                            hudTerminalOpen = true
+                        }
+                        else -> {
+                            page = when (target) {
+                                "DISPLAY_AUDIO" -> Page.DISPLAY_AUDIO
+                                "MOUSE_TOUCH" -> Page.MOUSE_TOUCH
+                                "KEYBOARD" -> Page.KEYBOARD
+                                "DROP" -> Page.DROP
+                                "ON_SCREEN_KEYS" -> Page.ON_SCREEN_KEYS
+                                "POWER" -> Page.POWER
+                                else -> Page.MAIN
+                            }
+                            menu = true
+                        }
                     }
-                    menu = true
                 },
                 onDisconnect = { confirmExit = true },
             )
@@ -617,14 +675,27 @@ private fun PhoneSessionControls(
                 when (activePage) {
                     Page.MAIN -> MainMenu(
                         session, name, landscape, gameOn,
+                        os = os,
+                        viewOnlyOn = viewOnlyOn,
+                        onToggleViewOnly = {
+                            val next = !viewOnlyOn
+                            session.setViewOnly(next)
+                            android.widget.Toast.makeText(
+                                ctx,
+                                if (next) R.string.view_only_on else R.string.view_only_off,
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        },
                         onRotate = {
                             menu = false
                             onRotate()
                         },
                         onKeyboard = {
                             menu = false
-                            keyboardAutoOpened = false
-                            keyboardOpen.value = true
+                            if (!viewOnlyOn) {
+                                keyboardAutoOpened = false
+                                keyboardOpen.value = true
+                            }
                         },
                         onPage = { page = it },
                         onClose = { menu = false },
@@ -705,6 +776,26 @@ private fun PhoneSessionControls(
                     }
                     Page.DROP -> SubPage(stringResource(R.string.cat_drop), { page = Page.MAIN }) {
                         DropCategoryPage(session)
+                    }
+                    Page.POWER -> SubPage(stringResource(R.string.power_menu), { page = Page.MAIN }) {
+                        PowerCategoryPage(
+                            onSelect = { action ->
+                                menu = false
+                                if (action == "lock") {
+                                    val ok = session.sendPower(action)
+                                    val label = ctx.getString(powerLabelRes(action))
+                                    val target = name.ifBlank { Code.format(session.code) }
+                                    android.widget.Toast.makeText(
+                                        ctx,
+                                        if (ok) ctx.getString(R.string.power_sent, label, target)
+                                        else ctx.getString(R.string.power_failed, label, "not live"),
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else {
+                                    confirmPower = action
+                                }
+                            },
+                        )
                     }
                     Page.HELP -> SubPage(stringResource(R.string.cat_help_info), { page = Page.MAIN }) {
                         SessionInfoSection(session)
@@ -794,10 +885,65 @@ private fun PhoneSessionControls(
         )
     }
 
+    confirmPower?.let { action ->
+        val label = stringResource(powerLabelRes(action))
+        val target = name.ifBlank { Code.format(session.code) }
+        ConfirmDialog(
+            title = stringResource(R.string.power_confirm_title, label),
+            text = stringResource(R.string.power_confirm_body, label, target),
+            confirm = label,
+            destructive = true,
+            onDismiss = { confirmPower = null },
+            onConfirm = {
+                confirmPower = null
+                val ok = session.sendPower(action)
+                android.widget.Toast.makeText(
+                    ctx,
+                    if (ok) ctx.getString(R.string.power_sent, label, target)
+                    else ctx.getString(R.string.power_failed, label, "not live"),
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
+        )
+    }
+
+    if (hudExplorerOpen || hudTerminalOpen) {
+        val hudDev = remember(session.code) {
+            app.devices.get(session.code) ?: app.airhand.android.data.SavedDevice(
+                code = session.code,
+                alias = null,
+                hostName = session.hostName.value,
+                hostOs = session.hostOs.value,
+                resume = null,
+                hostKey = session.hostKey,
+                lastUsed = System.currentTimeMillis(),
+            )
+        }
+        if (hudExplorerOpen) {
+            app.airhand.android.ui.RemoteExplorerDialog(
+                device = hudDev,
+                onDismiss = { hudExplorerOpen = false },
+                onOpenTerminal = { cwd ->
+                    hudExplorerOpen = false
+                    hudTerminalCwd = cwd.ifBlank { null }
+                    hudTerminalOpen = true
+                },
+            )
+        }
+        if (hudTerminalOpen) {
+            app.airhand.android.ui.RemoteTerminalDialog(
+                device = hudDev,
+                initialCwd = hudTerminalCwd,
+                onDismiss = { hudTerminalOpen = false },
+            )
+        }
+    }
+
     if (unlockDialog) {
+        val unlockCode = session.effectiveUnlockCode()
         WindowsUnlockDialog(
-            code = session.code,
-            deviceTitle = name.ifBlank { Code.format(session.code) },
+            code = unlockCode,
+            deviceTitle = name.ifBlank { Code.format(unlockCode) },
             hostKey = session.currentHostKey(),
             initialAutoUnlock = savedDevice?.autoUnlock == true,
             initialAutoSubmit = savedDevice?.unlockAutoSubmit ?: true,
@@ -1447,6 +1593,9 @@ private fun MainMenu(
     name: String,
     landscape: Boolean,
     gameOn: Boolean,
+    os: OsKind,
+    viewOnlyOn: Boolean,
+    onToggleViewOnly: () -> Unit,
     onRotate: () -> Unit,
     onKeyboard: () -> Unit,
     onPage: (Page) -> Unit,
@@ -1548,7 +1697,62 @@ private fun MainMenu(
         Action(Icons.Outlined.Mouse, stringResource(R.string.cat_mouse_touch), cell, active = mouseLock) { onPage(Page.MOUSE_TOUCH) }
         Action(Icons.Outlined.KeyboardCommandKey, stringResource(R.string.cat_keyboard), cell) { onPage(Page.KEYBOARD) }
         Action(Icons.Outlined.SportsEsports, stringResource(R.string.cat_on_screen_keys), cell, active = gameOn) { onPage(Page.ON_SCREEN_KEYS) }
+        Action(Icons.Outlined.Visibility, stringResource(R.string.view_only_toggle), cell, active = viewOnlyOn, onClick = onToggleViewOnly)
+        if (os == OsKind.WINDOWS) {
+            Action(Icons.Outlined.PowerSettingsNew, stringResource(R.string.power_menu), cell) { onPage(Page.POWER) }
+        }
         Action(Icons.AutoMirrored.Outlined.HelpOutline, stringResource(R.string.cat_help_info), cell) { onPage(Page.HELP) }
+    }
+}
+
+private fun powerLabelRes(action: String): Int = when (action) {
+    "lock" -> R.string.power_lock
+    "sleep" -> R.string.power_sleep
+    "restart" -> R.string.power_restart
+    else -> R.string.power_shutdown
+}
+
+@Composable
+private fun PowerCategoryPage(onSelect: (String) -> Unit) {
+    val c = MaterialTheme.colorScheme
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val items = listOf(
+            Triple("lock", R.string.power_lock, Icons.Outlined.Lock),
+            Triple("sleep", R.string.power_sleep, Icons.Outlined.Bedtime),
+            Triple("restart", R.string.power_restart, Icons.Outlined.RestartAlt),
+            Triple("shutdown", R.string.power_shutdown, Icons.Outlined.PowerSettingsNew),
+        )
+        items.forEach { (action, labelRes, icon) ->
+            val danger = action == "shutdown" || action == "restart"
+            Surface(
+                onClick = { onSelect(action) },
+                shape = RoundedCornerShape(16.dp),
+                color = if (danger) c.errorContainer.copy(alpha = 0.25f) else c.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (danger) c.error.copy(alpha = 0.35f) else c.outlineVariant.copy(alpha = 0.5f),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(icon, null, tint = if (danger) c.error else c.primary, modifier = Modifier.size(22.dp))
+                    Text(
+                        stringResource(labelRes),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (danger) c.error else c.onSurface,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2863,6 +3067,9 @@ private fun DropCategoryPage(session: RemoteSession) {
     var sendingText by remember { mutableStateOf<String?>(null) }
     var optionsExpanded by remember { mutableStateOf(false) }
     var showRoomQr by remember { mutableStateOf(false) }
+    var showExplorer by remember { mutableStateOf(false) }
+    var showTerminalCwd by remember { mutableStateOf<String?>(null) }
+    var showTerminal by remember { mutableStateOf(false) }
     var historyFilter by remember { mutableIntStateOf(0) } // 0=全部 1=已收 2=已发
 
     val useScanDrop = channel == 1
@@ -3067,6 +3274,17 @@ private fun DropCategoryPage(session: RemoteSession) {
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.weight(1f),
                     )
+                    if (session.os != OsKind.ANDROID && session.os != OsKind.IOS) {
+                        TextButton(
+                            onClick = { showExplorer = true },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Icon(Icons.Outlined.FolderOpen, null, Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.explorer_title), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                     TextButton(
                         onClick = {
                             if (session.openScanDrop()) {
@@ -3078,6 +3296,38 @@ private fun DropCategoryPage(session: RemoteSession) {
                     ) {
                         Text(stringResource(R.string.drop_scandrop_open_pc), style = MaterialTheme.typography.labelSmall)
                     }
+                }
+            }
+
+            if (showExplorer || showTerminal) {
+                val sessionDev = remember(session.code) {
+                    airhandApp.devices.get(session.code) ?: app.airhand.android.data.SavedDevice(
+                        code = session.code,
+                        alias = null,
+                        hostName = session.hostName.value,
+                        hostOs = session.hostOs.value,
+                        resume = null,
+                        hostKey = session.hostKey,
+                        lastUsed = System.currentTimeMillis(),
+                    )
+                }
+                if (showExplorer) {
+                    app.airhand.android.ui.RemoteExplorerDialog(
+                        device = sessionDev,
+                        onDismiss = { showExplorer = false },
+                        onOpenTerminal = { cwd ->
+                            showExplorer = false
+                            showTerminalCwd = cwd.ifBlank { null }
+                            showTerminal = true
+                        },
+                    )
+                }
+                if (showTerminal) {
+                    app.airhand.android.ui.RemoteTerminalDialog(
+                        device = sessionDev,
+                        initialCwd = showTerminalCwd,
+                        onDismiss = { showTerminal = false },
+                    )
                 }
             }
         } else {

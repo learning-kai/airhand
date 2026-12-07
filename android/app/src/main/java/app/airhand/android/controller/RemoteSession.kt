@@ -80,8 +80,8 @@ class RemoteSession(
     private val app: AirhandApp,
     val code: String,
     resume: String?,
-    /** 只看画面（电视）：不发送任何输入 */
-    val viewOnly: Boolean,
+    /** 只看画面（电视 / 仅观看模式）：不发送任何输入 */
+    initialViewOnly: Boolean,
     /** 之前记下的对方公钥（我的设备）：只认它，对不上是 hostKeyChanged。null：第一次连 */
     hostKey: String? = null,
     /** 配对码（对方要求配对、或者对方的身份变了要重新配对时用户输入的），只用于这一次连接 */
@@ -118,6 +118,17 @@ class RemoteSession(
 
     private val _phase = MutableStateFlow<Phase>(Phase.Connecting)
     val phase: StateFlow<Phase> = _phase.asStateFlow()
+
+    private val _viewOnly = MutableStateFlow(initialViewOnly)
+    val viewOnlyState: StateFlow<Boolean> = _viewOnly.asStateFlow()
+    val viewOnly: Boolean get() = _viewOnly.value
+
+    fun setViewOnly(on: Boolean) {
+        if (monitorMode) return
+        if (_viewOnly.value == on) return
+        _viewOnly.value = on
+        if (on) sender.release()
+    }
 
     private val _connectStage = MutableStateFlow(ConnectStage.CONNECTING)
     val connectStage: StateFlow<ConnectStage> = _connectStage.asStateFlow()
@@ -243,6 +254,12 @@ class RemoteSession(
 
     /** 被控端点击了可编辑输入框 / 离开了输入框（供手机/平板端自动弹出或收起软键盘） */
     val textInputFocus: SharedFlow<Boolean> = _textInputFocus.asSharedFlow()
+
+    private val _fsEvents = MutableSharedFlow<Pair<Int, JSONObject>>(extraBufferCapacity = 64)
+    val fsEvents: SharedFlow<Pair<Int, JSONObject>> = _fsEvents.asSharedFlow()
+
+    private val _termEvents = MutableSharedFlow<JSONObject>(extraBufferCapacity = 128)
+    val termEvents: SharedFlow<JSONObject> = _termEvents.asSharedFlow()
 
     /** 对方的平台：连上之后以对方报告的为准，之前按系统名称猜 */
     val os: OsKind get() = hello.value?.platform?.takeIf { it != OsKind.UNKNOWN } ?: OsKind.of(hostOs.value)
@@ -610,6 +627,7 @@ class RemoteSession(
             }
         }
         _phase.value = Phase.Live
+        if (hostLocked.value) maybeAutoUnlock()
         if (firstFrameDecoded) scheduleAudio()
         checkSettleReady()
     }
@@ -1049,16 +1067,17 @@ class RemoteSession(
                     "missingPermissions" -> if (!n.screen && !n.input) m.remove("permissions") else m["permissions"] = n
                     // 对方 Mac 走 Wi-Fi、AWDL 开着：插上网线、暂停了 AWDL 时撤下
                     "awdl" -> if (n.active) m["awdl"] = n else m.remove("awdl")
-                    // 锁屏自动解锁防爆破冷却：retryAfterSecs == 0 时撤下，> 0 时同时结束解锁忙碌态
+                    // 锁屏自动解锁结果/防爆破冷却：retryAfterSecs > 0 显示冷却并结束忙碌态；
+                    // retryAfterSecs == 0 撤下冷却，且同样立即结束 unlockBusy（被控端主动回执解锁结束或失败）
                     "unlockCooldown" -> {
                         if (n.retryAfterSecs > 0L) {
                             m["unlockCooldown"] = n
-                            unlockBusy.value = false
-                            unlockBusyJob?.cancel()
-                            unlockBusyJob = null
                         } else {
                             m.remove("unlockCooldown")
                         }
+                        unlockBusy.value = false
+                        unlockBusyJob?.cancel()
+                        unlockBusyJob = null
                     }
                     else -> m[n.kind] = n
                 }
@@ -1136,6 +1155,19 @@ class RemoteSession(
             "textInputFocus" -> {
                 _textInputFocus.tryEmit(e.optBoolean("active"))
             }
+            "fs" -> {
+                val reqId = e.optInt("reqId", -1)
+                val resp = e.optJSONObject("resp")
+                if (reqId >= 0 && resp != null) {
+                    _fsEvents.tryEmit(reqId to resp)
+                }
+            }
+            "term" -> {
+                val ev = e.optJSONObject("event")
+                if (ev != null) {
+                    _termEvents.tryEmit(ev)
+                }
+            }
             "directDiag" -> {
                 val diag = DirectDiag(
                     round = e.optInt("round"),
@@ -1186,8 +1218,36 @@ class RemoteSession(
     /** 当前已确认的对方公钥（优先本会话握手确认的公钥，其次已保存设备的公钥）。 */
     fun currentHostKey(): String? = hostKey ?: app.devices.get(code)?.hostKey
 
+    /** 按 code 或已校验的 hostKey 查找对应的已保存设备（兼容局域网 / Tailscale 直连与 6 位码去重后的跨通道解锁）。 */
+    private fun resolveDevice() =
+        app.devices.get(code)
+            ?: currentHostKey()?.lowercase()?.let { hk ->
+                app.devices.flow.value.firstOrNull { it.hostKey?.equals(hk, ignoreCase = true) == true }
+            }
+
+    /** 读写锁屏凭据保险箱时使用的主设备 code（优先匹配已存有凭据的 code，否则使用归并后的设备 code）。 */
+    fun effectiveUnlockCode(): String {
+        val hk = currentHostKey()
+        val devCode = resolveDevice()?.code
+        if (hk != null) {
+            if (app.unlockVault.hasCredential(code, hk)) return code
+            if (devCode != null && devCode != code && app.unlockVault.hasCredential(devCode, hk)) return devCode
+        }
+        return devCode ?: code
+    }
+
+    private fun loadSavedUnlockSecret(): String? {
+        val hk = currentHostKey() ?: return null
+        app.unlockVault.load(code, hk)?.let { return it }
+        val devCode = resolveDevice()?.code
+        if (devCode != null && devCode != code) {
+            app.unlockVault.load(devCode, hk)?.let { return it }
+        }
+        return null
+    }
+
     /** 是否已为当前 Windows 主机保存了与当前公钥绑定的锁屏凭据。 */
-    fun hasSavedUnlock(): Boolean = app.unlockVault.hasCredential(code, currentHostKey())
+    fun hasSavedUnlock(): Boolean = loadSavedUnlockSecret() != null
 
     /**
      * 检测到 Windows 锁屏时，若用户为该设备打开了「连接时自动解锁」开关且本地保险箱存有匹配凭据，
@@ -1195,10 +1255,9 @@ class RemoteSession(
      */
     private fun maybeAutoUnlock() {
         if (viewOnly || closed || sid < 0 || autoUnlockTriedThisLock) return
-        val dev = app.devices.get(code) ?: return
+        val dev = resolveDevice() ?: return
         if (!dev.autoUnlock) return
-        val hk = currentHostKey() ?: return
-        val secret = app.unlockVault.load(code, hk) ?: return
+        val secret = loadSavedUnlockSecret() ?: return
         autoUnlockTriedThisLock = true
         sendUnlock(secret, dev.unlockAutoSubmit, dev.unlockMethod.wire)
     }
@@ -1206,9 +1265,8 @@ class RemoteSession(
     /** 用户手动点击「一键解锁电脑」：无论自动解锁开关是否开启都立即执行一次解锁。 */
     fun unlockNow(): Boolean {
         if (viewOnly || closed || sid < 0 || unlockBusy.value) return false
-        val hk = currentHostKey() ?: return false
-        val secret = app.unlockVault.load(code, hk) ?: return false
-        val dev = app.devices.get(code)
+        val secret = loadSavedUnlockSecret() ?: return false
+        val dev = resolveDevice()
         val submit = dev?.unlockAutoSubmit ?: true
         val method = dev?.unlockMethod?.wire ?: "auto"
         sendUnlock(secret, submit, method)
@@ -1225,6 +1283,30 @@ class RemoteSession(
             delay(UNLOCK_BUSY_TIMEOUT_MS)
             unlockBusy.value = false
         }
+    }
+
+    /** 向远端 Windows 主机发送电源控制指令（lock / sleep / restart / shutdown）。 */
+    fun sendPower(action: String): Boolean {
+        val h = handle
+        val s = sid
+        if (h == 0L || s < 0 || closed) return false
+        return !Native.ctlCall(h, Commands.power(s, action).toString()).contains("\"err\"")
+    }
+
+    /** 发送远端文件系统请求（走大块通道）。 */
+    fun sendFs(reqId: Int, req: JSONObject): Boolean {
+        val h = handle
+        val s = sid
+        if (h == 0L || s < 0 || closed) return false
+        return !Native.ctlCall(h, Commands.fs(s, reqId, req).toString()).contains("\"err\"")
+    }
+
+    /** 发送远端终端控制命令（open / input / resize / close）。 */
+    fun sendTerm(ctrl: JSONObject): Boolean {
+        val h = handle
+        val s = sid
+        if (h == 0L || s < 0 || closed) return false
+        return !Native.ctlCall(h, Commands.term(s, ctrl).toString()).contains("\"err\"")
     }
 
     /** 现在能不能把手机上的文件放进对方的剪贴板（连着） */
@@ -1732,8 +1814,8 @@ class RemoteSession(
 
         /** 放大的手势停下来这么久才按新的大小要分辨率 */
         private const val ZOOM_SETTLE_MS = 400L
-        /** 单次锁屏解锁注入的最长等待复位时间 */
-        private const val UNLOCK_BUSY_TIMEOUT_MS = 3_500L
+        /** 单次锁屏解锁注入的兜底复位时间（高延迟 RTT + 唤醒 + Windows 校验最长窗口，正常由被控端即时回执提前结束） */
+        private const val UNLOCK_BUSY_TIMEOUT_MS = 12_000L
 
         /** 首帧解码后的有界稳态预热窗口（确保直连、编码器/分辨率切换、BBR 与音频同步稳定后再揭幕） */
         private const val MAX_SETTLE_AFTER_FIRST_FRAME_MS = 2_200L

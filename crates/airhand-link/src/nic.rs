@@ -456,8 +456,7 @@ fn resolve_a_blocking(host: &str, port: u16, route: Option<InterfaceRoute>) -> V
     let Ok(sock) = crate::udp::bind_lightweight(route) else {
         return Vec::new();
     };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(750)));
-    let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
     let txid: u16 = rand::random();
     let Some(query) = build_dns_a_query(host, txid) else {
         return Vec::new();
@@ -468,22 +467,40 @@ fn resolve_a_blocking(host: &str, port: u16, route: Option<InterfaceRoute>) -> V
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
     ];
+    // 并发扇出到 4 台公共 DNS（走物理网卡绕过代理 DNS），首包即返，消除串行 4×750ms 超时卡顿
+    let mut sent = 0usize;
     for dns in DNS_SERVERS {
-        if sock.send_to(&query, dns).is_err() {
-            continue;
+        if sock.send_to(&query, dns).is_ok() {
+            sent += 1;
         }
-        let mut buf = [0u8; 512];
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
-            let ips = parse_dns_a_response(&buf[..n], txid);
-            let real: Vec<SocketAddr> = ips
-                .into_iter()
-                .filter(|ip| !is_fake_ip(IpAddr::V4(*ip)) && !ip.is_unspecified())
-                .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
-                .collect();
-            if !real.is_empty() {
-                debug!(%host, %dns, addrs = ?real, "resolved real server IP over physical NIC bypassing proxy DNS");
-                return real;
+    }
+    if sent == 0 {
+        return Vec::new();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut buf = [0u8; 512];
+    loop {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let _ = sock.set_read_timeout(Some(rem));
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                let ips = parse_dns_a_response(&buf[..n], txid);
+                let real: Vec<SocketAddr> = ips
+                    .into_iter()
+                    .filter(|ip| !is_fake_ip(IpAddr::V4(*ip)) && !ip.is_unspecified())
+                    .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+                    .collect();
+                if !real.is_empty() {
+                    debug!(%host, dns = %from, addrs = ?real, "resolved real server IP over physical NIC bypassing proxy DNS");
+                    return real;
+                }
             }
+            Err(_) => break,
         }
     }
     Vec::new()

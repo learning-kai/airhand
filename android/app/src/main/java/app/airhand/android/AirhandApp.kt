@@ -261,7 +261,7 @@ class AirhandApp : Application() {
             this,
             code,
             saved?.resume,
-            viewOnly = viewOnly || monitorMode,
+            initialViewOnly = viewOnly || monitorMode,
             hostKey = saved?.hostKey,
             pairing = pairing,
             monitorMode = monitorMode,
@@ -298,7 +298,7 @@ class AirhandApp : Application() {
             this,
             code = addr,
             resume = null,
-            viewOnly = viewOnly || monitorMode,
+            initialViewOnly = viewOnly || monitorMode,
             hostKey = hostKey,
             pairing = pairing,
             monitorMode = monitorMode,
@@ -323,6 +323,63 @@ class AirhandApp : Application() {
             backgroundTransfer.refresh()
         }
     }
+
+    /**
+     * 从设备列表直接向远端 Windows 主机发送电源控制命令（lock / sleep / restart / shutdown）：
+     * - 若当前已有对应设备的活跃远控会话，直接复用发送；
+     * - 否则建立一次性轻量 transferOnly 加密控制通道（不拉流、不亮屏），发完后短暂等待并关闭。
+     */
+    suspend fun sendRemotePower(d: app.airhand.android.data.SavedDevice, action: String): Result<Unit> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val cur = _session.value
+            val sameLive = cur != null &&
+                cur.phase.value == RemoteSession.Phase.Live &&
+                (cur.code == d.code || (d.hostKey != null && cur.hostKey.equals(d.hostKey, ignoreCase = true)))
+            if (sameLive) {
+                return@withContext if (cur!!.sendPower(action)) Result.success(Unit)
+                else Result.failure(IllegalStateException("send failed"))
+            }
+            val direct = d.code.takeIf { it.contains(':') }
+            val temp = RemoteSession(
+                this@AirhandApp,
+                code = d.code,
+                resume = d.resume,
+                initialViewOnly = false,
+                hostKey = d.hostKey,
+                directAddr = direct,
+                transferOnly = true,
+            )
+            try {
+                temp.start()
+                val deadline = android.os.SystemClock.elapsedRealtime() + 12_000L
+                while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                    when (val p = temp.phase.value) {
+                        RemoteSession.Phase.Live -> {
+                            val ok = temp.sendPower(action)
+                            kotlinx.coroutines.delay(400L)
+                            return@withContext if (ok) Result.success(Unit)
+                            else Result.failure(IllegalStateException("send failed"))
+                        }
+                        is RemoteSession.Phase.Failed -> {
+                            return@withContext Result.failure(IllegalStateException(app.airhand.android.ui.Messages.problem(this@AirhandApp, p.reason)))
+                        }
+                        is RemoteSession.Phase.Ended -> {
+                            return@withContext Result.failure(IllegalStateException(app.airhand.android.ui.Messages.problem(this@AirhandApp, p.reason)))
+                        }
+                        is RemoteSession.Phase.WaitingHost -> {
+                            return@withContext Result.failure(IllegalStateException(getString(R.string.device_waiting)))
+                        }
+                        RemoteSession.Phase.Closed -> {
+                            return@withContext Result.failure(IllegalStateException("closed"))
+                        }
+                        else -> kotlinx.coroutines.delay(80L)
+                    }
+                }
+                Result.failure(IllegalStateException("timeout"))
+            } finally {
+                temp.close()
+            }
+        }
 
     /** 忘掉配对过的控制端：在共享就交给 Rust（它改完发回来再保存），没在共享就直接改保存的 */
     fun forgetPaired() {

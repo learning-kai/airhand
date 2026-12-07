@@ -6,7 +6,7 @@
 //! * 数学识别顺序对称型 NAT（同 IP 递增端口）与校园/企业多出口 IP 池 NAT（同端口多 IP），
 //!   自动合成少量低优先级预测候选，提高对端端口受限 NAT（NAT3）的放行概率。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -58,7 +58,8 @@ const STUN_CACHE_TTL: Duration = Duration::from_secs(30);
 
 static STUN_CACHE: LazyLock<Mutex<HashMap<u16, (Instant, Vec<SocketAddr>)>>> =
     LazyLock::new(Mutex::default);
-static STUN_IN_FLIGHT: LazyLock<Mutex<HashSet<u16>>> = LazyLock::new(Mutex::default);
+static STUN_IN_FLIGHT: LazyLock<Mutex<HashMap<u16, std::sync::Arc<tokio::sync::Notify>>>> =
+    LazyLock::new(Mutex::default);
 
 const MAX_PORT_PREDICTIONS: usize = 8;
 const MAX_POOL_PREDICTIONS: usize = 12;
@@ -282,17 +283,24 @@ pub(super) fn spawn_prefetch(punch: Punch, endpoint: Endpoint, relay_addr: Socke
     {
         return;
     }
-    if !STUN_IN_FLIGHT.lock().unwrap().insert(port) {
-        return;
-    }
+    let notify = {
+        let mut inflight = STUN_IN_FLIGHT.lock().unwrap();
+        if inflight.contains_key(&port) {
+            return;
+        }
+        let n = std::sync::Arc::new(tokio::sync::Notify::new());
+        inflight.insert(port, n.clone());
+        n
+    };
     tokio::spawn(async move {
-        struct Guard(u16);
+        struct Guard(u16, std::sync::Arc<tokio::sync::Notify>);
         impl Drop for Guard {
             fn drop(&mut self) {
                 STUN_IN_FLIGHT.lock().unwrap().remove(&self.0);
+                self.1.notify_waiters();
             }
         }
-        let _guard = Guard(port);
+        let _guard = Guard(port, notify);
         let mapped = probe_raw(&punch, &endpoint, relay_addr).await;
         STUN_CACHE
             .lock()
@@ -302,8 +310,7 @@ pub(super) fn spawn_prefetch(punch: Punch, endpoint: Endpoint, relay_addr: Socke
 }
 
 /// 通过连中转的同一个 QUIC UDP socket 并行执行双栈 STUN 探测并预测 NAT 候选。
-/// 自动过滤代理 Fake-IP（198.18.0.0/15），优先走一级国内直连 STUN + 中转同机 STUN（`relay_addr:3478`），
-/// 若 30s 内已有预热缓存则 0ms 直接返回。
+/// 自动过滤代理 Fake-IP，优先零 DNS 并发直发 + 复用正在进行中的后台预热探测，30s 缓存命中 0ms 返回。
 pub(super) async fn probe(
     punch: &Punch,
     endpoint: &Endpoint,
@@ -311,11 +318,22 @@ pub(super) async fn probe(
     relay_addr: SocketAddr,
 ) -> ProbeResult {
     let port = endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
-    if port != 0
-        && let Some((at, mapped)) = STUN_CACHE.lock().unwrap().get(&port).cloned()
-        && at.elapsed() < STUN_CACHE_TTL
-    {
-        return classify_and_predict(&mapped, canonical(observed));
+    if port != 0 {
+        if let Some((at, mapped)) = STUN_CACHE.lock().unwrap().get(&port).cloned()
+            && at.elapsed() < STUN_CACHE_TTL
+        {
+            return classify_and_predict(&mapped, canonical(observed));
+        }
+        // 合并正在执行中的后台预热探测，避免冷启动时重复发包白等一轮
+        let waiter = STUN_IN_FLIGHT.lock().unwrap().get(&port).cloned();
+        if let Some(notify) = waiter {
+            let _ = tokio::time::timeout(PROBE_TIMEOUT, notify.notified()).await;
+            if let Some((at, mapped)) = STUN_CACHE.lock().unwrap().get(&port).cloned()
+                && at.elapsed() < STUN_CACHE_TTL
+            {
+                return classify_and_predict(&mapped, canonical(observed));
+            }
+        }
     }
     let mapped = probe_raw(punch, endpoint, relay_addr).await;
     if port != 0 {
@@ -343,41 +361,38 @@ async fn probe_raw(
     let allow_v6 = endpoint
         .local_addr()
         .map(|a| a.is_ipv6())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && super::route_ip_physical(super::PUBLIC_V6)
+            .is_some_and(|ip| matches!(ip, IpAddr::V6(v6) if is_global_v6(v6)));
 
-    // 1. 先并行解析一级国内双栈 STUN（严格剔除 Fake-IP 198.18.0.0/15 与非公网地址）
-    let (mut targets, mut v4_targets, mut has_v6_target) =
-        resolve_targets(PRIMARY_STUN_SERVERS, allow_v6).await;
+    // 1. 零 DNS 立即扇出：t=0ms 直接并发探测中转同机 STUN 与国内字面量 IPv4 STUN，绝不等待慢 DNS！
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    let mut has_v6_target = false;
+    let mut probe_tasks = JoinSet::new();
 
-    // 中转服务器若同机跑 Tailscale DERP/STUN（UDP 3478），作为零 DNS 直连 STUN 观测点一并探测
     let relay_stun = SocketAddr::new(canonical(relay_addr).ip(), RELAY_COLOCATED_STUN_PORT);
     if is_usable_stun_target(relay_stun)
         && (relay_stun.is_ipv4() || allow_v6)
         && !targets.contains(&relay_stun)
     {
-        if relay_stun.is_ipv4() {
-            v4_targets += 1;
-        } else {
+        if relay_stun.is_ipv6() {
             has_v6_target = true;
         }
         targets.push(relay_stun);
+        spawn_probe_task(&mut probe_tasks, punch, relay_stun);
     }
-
-    // 若路由器/Clash Fake-IP 劫持了全部或大部分一级 STUN 域名，启用零 DNS 国内字面量 IP STUN 兜底
-    if v4_targets < 2 {
-        for &(octets, port) in LITERAL_STUN_V4 {
-            let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port);
-            if !targets.contains(&a) {
-                targets.push(a);
-            }
+    for &(octets, port) in LITERAL_STUN_V4 {
+        let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port);
+        if !targets.contains(&a) {
+            targets.push(a);
+            spawn_probe_task(&mut probe_tasks, punch, a);
         }
     }
 
-    // 2. 并行从同一 QUIC socket 发一级 STUN Binding Request；若 250ms 内未凑齐 2 个公网 IPv4 反射，再按需启用二级全球/443 STUN
-    let mut probe_tasks = JoinSet::new();
-    for &target in &targets {
-        spawn_probe_task(&mut probe_tasks, punch, target);
-    }
+    // 同步启动一级国内双栈 STUN 域名解析（获取 IPv6 反射与最新域名 IP），与零 DNS 探测完全并行
+    let primary_dns = resolve_targets(PRIMARY_STUN_SERVERS, allow_v6);
+    tokio::pin!(primary_dns);
+    let mut primary_dns_done = false;
 
     let mut mapped = Vec::new();
     let mut v4_hits = 0usize;
@@ -392,9 +407,35 @@ async fn probe_raw(
         if !fallback_started && v4_hits < 2 {
             stop_at = stop_at.min(fallback_at);
         }
-        let next = tokio::time::timeout_at(stop_at, probe_tasks.join_next()).await;
-        match next {
-            Ok(Some(res)) => {
+        enum Step {
+            Dns((Vec<SocketAddr>, usize, bool)),
+            Probe(Option<Result<Option<SocketAddr>, tokio::task::JoinError>>),
+            Timeout,
+        }
+        let step = tokio::select! {
+            res = &mut primary_dns, if !primary_dns_done => Step::Dns(res),
+            res = tokio::time::timeout_at(stop_at, probe_tasks.join_next()) => match res {
+                Ok(v) => Step::Probe(v),
+                Err(_) => Step::Timeout,
+            },
+        };
+        match step {
+            Step::Dns((dns_targets, _, dns_has_v6)) => {
+                primary_dns_done = true;
+                if dns_has_v6 {
+                    has_v6_target = true;
+                }
+                for a in dns_targets {
+                    if !targets.contains(&a) {
+                        targets.push(a);
+                        spawn_probe_task(&mut probe_tasks, punch, a);
+                    }
+                }
+                if v4_hits >= 2 && (!allow_v6 || !has_v6_target || v6_hits >= 1) {
+                    break;
+                }
+            }
+            Step::Probe(Some(res)) => {
                 if let Ok(Some(addr)) = res
                     && usable_ip(addr.ip())
                     && addr.port() != 0
@@ -406,7 +447,7 @@ async fn probe_raw(
                     }
                     mapped.push(addr);
                     if v4_hits >= 2 {
-                        if !has_v6_target || v6_hits >= 1 {
+                        if !allow_v6 || v6_hits >= 1 || (primary_dns_done && !has_v6_target) {
                             break;
                         }
                         if early_deadline.is_none() {
@@ -416,7 +457,7 @@ async fn probe_raw(
                     }
                 }
             }
-            Ok(None) | Err(_) => {
+            Step::Probe(None) | Step::Timeout => {
                 let now = tokio::time::Instant::now();
                 if !fallback_started && v4_hits < 2 && now < hard_deadline {
                     fallback_started = true;

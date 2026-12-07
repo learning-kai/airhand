@@ -87,6 +87,12 @@ pub struct HostStatus {
     /// 托盘还没连上服务里的被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
     pub lock_on_end: Option<bool>,
+    /// 允许远端文件浏览器访问（被控端安全开关，默认开启）
+    #[serde(default)]
+    pub allow_remote_fs: Option<bool>,
+    /// 允许远端交互式终端访问（被控端安全开关，默认关闭）
+    #[serde(default)]
+    pub allow_remote_term: Option<bool>,
     /// 不自动睡眠（macOS，菜单栏图标的菜单里切换，见 `host::power`）。`None`：这个平台没有这一项（Windows、Linux）、
     /// 被控端还没启动，菜单里不显示这一项
     #[serde(default)]
@@ -109,6 +115,8 @@ impl Default for HostStatus {
             pairing_locked: false,
             paired: 0,
             lock_on_end: None,
+            allow_remote_fs: None,
+            allow_remote_term: None,
             prevent_sleep: None,
             direct_port: None,
             direct_addrs: Vec::new(),

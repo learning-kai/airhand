@@ -207,6 +207,123 @@ mod imp {
                 send_monitor_on();
             });
     }
+
+    /// 启用当前进程的 `SeShutdownPrivilege`（SYSTEM 服务或当前用户执行睡眠/关机前确保权限就绪）
+    fn enable_shutdown_privilege() {
+        use windows::Win32::Foundation::LUID;
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+            TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+            .is_err()
+            {
+                return;
+            }
+            let mut luid = LUID::default();
+            if LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid).is_ok() {
+                let tp = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+            }
+            let _ = CloseHandle(token);
+        }
+    }
+
+    fn run_shutdown_exe(args: &[&str]) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join(r"System32\shutdown.exe");
+        match std::process::Command::new(&exe)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                info!(?args, "executed Windows power command via shutdown.exe");
+            }
+            Ok(out) => {
+                warn!(
+                    ?args,
+                    code = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "shutdown.exe returned non-zero status"
+                );
+            }
+            Err(e) => warn!(?args, "failed to launch shutdown.exe: {e}"),
+        }
+    }
+
+    fn suspend_system() {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::{BOOL, s};
+        type FnSetSuspendState = unsafe extern "system" fn(u8, u8, u8) -> BOOL;
+        enable_shutdown_privilege();
+        unsafe {
+            if let Ok(lib) = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                && let Some(proc) = GetProcAddress(lib, s!("SetSuspendState"))
+            {
+                let set_suspend: FnSetSuspendState = std::mem::transmute(proc);
+                if set_suspend(0, 0, 0).as_bool() {
+                    info!("Windows sleep initiated via SetSuspendState");
+                    return;
+                }
+            }
+        }
+        warn!("SetSuspendState failed or unavailable for sleep");
+    }
+
+    /// 在独立线程异步执行远程电源控制操作，避免阻塞会话控制循环。
+    pub fn execute_action(action: airhand_proto::session::PowerAction) {
+        use airhand_proto::session::PowerAction;
+        use windows::Win32::System::Shutdown::LockWorkStation;
+        let _ = std::thread::Builder::new()
+            .name("airhand-power-action".into())
+            .spawn(move || match action {
+                PowerAction::Lock => {
+                    let _ = crate::host::desktop::follow();
+                    if let Err(e) = unsafe { LockWorkStation() } {
+                        warn!("remote LockWorkStation failed: {e}");
+                    } else {
+                        info!("remote lock executed");
+                    }
+                }
+                PowerAction::Sleep => {
+                    // 给控制端约 250ms 接收控制流 ACK 后再进入睡眠
+                    std::thread::sleep(Duration::from_millis(250));
+                    suspend_system();
+                }
+                PowerAction::Restart => {
+                    info!("remote restart requested");
+                    run_shutdown_exe(&["/r", "/t", "1", "/f"]);
+                }
+                PowerAction::Shutdown => {
+                    info!("remote shutdown requested");
+                    run_shutdown_exe(&["/s", "/t", "1", "/f"]);
+                }
+                PowerAction::Unknown(v) => {
+                    warn!(v, "ignoring unknown remote power action");
+                }
+            });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -513,6 +630,16 @@ pub fn nudge_display_on_current_thread(wake_monitor_power: bool) {
     imp::nudge_on_current_thread(wake_monitor_power);
     #[cfg(not(windows))]
     let _ = wake_monitor_power;
+}
+
+/// 执行控制端经端到端加密会话发来的远程电源操作（锁屏 / 睡眠 / 重启 / 关机；当前仅 Windows 被控端支持）。
+pub fn execute_action(action: airhand_proto::session::PowerAction) {
+    #[cfg(windows)]
+    imp::execute_action(action);
+    #[cfg(not(windows))]
+    {
+        tracing::info!(?action, "ignoring remote power action on non-Windows host");
+    }
 }
 
 /// "不自动睡眠"：启动时按 config.toml 的 `prevent_sleep`，托盘菜单里切换的马上生效（[`set_prevent_sleep`]）

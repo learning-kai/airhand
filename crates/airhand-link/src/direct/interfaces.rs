@@ -133,38 +133,27 @@ fn is_mesh_vpn_iface(name: &str) -> bool {
         .any(|k| lower.contains(k))
 }
 
-/// 过滤代理 TUN（Clash/Mihomo/Sing-box）和容器/虚拟机桥接网卡，避免浪费直连候选槽位
+/// 过滤代理 TUN（Clash/Mihomo/Sing-box/Wintun/Surge/utun 等）和容器/虚拟机桥接网卡，避免浪费直连候选槽位
 fn is_junk_virtual_iface(name: &str) -> bool {
     if is_mesh_vpn_iface(name) {
         return false;
     }
+    if crate::nic::is_tun_proxy_name(name) || crate::nic::is_container_or_virtual_name(name) {
+        return true;
+    }
     let lower = name.to_ascii_lowercase();
-    const JUNK: &[&str] = &[
-        "clash",
-        "mihomo",
-        "flclash",
-        "sing-box",
-        "singbox",
-        "sing-tun",
-        "v2ray",
-        "xray",
-        "nekobox",
-        "nekoray",
-        "docker",
-        "veth",
-        "br-",
-        "wsl",
-        "vboxnet",
-        "vmnet",
-        "virbr",
-        "podman",
-        "hyper-v",
+    const EXTRA_JUNK: &[&str] = &[
+        "awdl",
+        "llw",
+        "anpi",
+        "teredo",
+        "isatap",
         "default switch",
         "cni0",
         "flannel",
         "calico",
     ];
-    JUNK.iter().any(|k| lower.contains(k))
+    EXTRA_JUNK.iter().any(|k| lower.contains(k))
 }
 
 #[cfg(test)]

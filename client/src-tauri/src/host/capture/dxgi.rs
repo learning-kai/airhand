@@ -694,6 +694,8 @@ pub struct DxgiCapturer {
     drawn_fresh: bool,
     /// 把光标那一块读回来用的 staging 纹理
     pointer_staging: PointerStaging,
+    /// 非首帧静止超时时定期核对当前输入桌面，避免某些驱动/虚拟屏在 Winlogon <-> Default 切换时不抛 ACCESS_LOST 而一直卡锁屏画面
+    last_desktop_check: Instant,
 }
 
 /// 把光标那一块从显卡上读回来用的 staging 纹理（够大就接着用）
@@ -805,6 +807,7 @@ impl DxgiCapturer {
                 last: None,
                 drawn_fresh: false,
                 pointer_staging: PointerStaging::default(),
+                last_desktop_check: Instant::now(),
             })
         }
     }
@@ -1015,6 +1018,13 @@ impl Capturer for DxgiCapturer {
                                 "first frame unavailable after reopen attempts; reopening"
                             ));
                         }
+                    }
+                } else if self.last_desktop_check.elapsed() >= Duration::from_millis(150) {
+                    self.last_desktop_check = Instant::now();
+                    if !crate::host::desktop::on_input_desktop() {
+                        return Err(anyhow!(
+                            "input desktop changed while idle; reopening desktop duplication"
+                        ));
                     }
                 }
                 if poll && !timeout.is_zero() {

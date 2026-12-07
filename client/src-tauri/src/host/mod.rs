@@ -8,6 +8,7 @@ mod cursor;
 pub(crate) mod desktop;
 pub mod encoder;
 pub(crate) mod ending;
+pub(crate) mod fs;
 pub mod gate;
 pub(crate) mod input;
 #[cfg(windows)]
@@ -21,6 +22,7 @@ mod power;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;
 mod session;
+pub(crate) mod term;
 #[cfg(windows)]
 pub(crate) mod unlock;
 pub mod virtual_display;
@@ -157,6 +159,43 @@ pub(crate) fn set_lock_on_end(hub: &StatusHub, on: bool) {
     hub.send_modify(|s| s.host.lock_on_end = Some(on));
 }
 
+static ALLOW_REMOTE_FS: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(config::settings().allow_remote_fs));
+static ALLOW_REMOTE_TERM: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(config::settings().allow_remote_term));
+
+pub(crate) fn allow_remote_fs() -> bool {
+    ALLOW_REMOTE_FS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn allow_remote_term() -> bool {
+    ALLOW_REMOTE_TERM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_allow_remote_fs(hub: &StatusHub, on: bool) {
+    match config::save_allow_remote_fs(on) {
+        Ok(()) => {
+            ALLOW_REMOTE_FS.store(on, std::sync::atomic::Ordering::Relaxed);
+            info!(on, "remote file explorer permission changed");
+        }
+        Err(e) => warn!("can't change remote file explorer permission: {e:#}"),
+    }
+    let cur = allow_remote_fs();
+    hub.send_modify(|s| s.host.allow_remote_fs = Some(cur));
+}
+
+pub(crate) fn set_allow_remote_term(hub: &StatusHub, on: bool) {
+    match config::save_allow_remote_term(on) {
+        Ok(()) => {
+            ALLOW_REMOTE_TERM.store(on, std::sync::atomic::Ordering::Relaxed);
+            info!(on, "remote terminal permission changed");
+        }
+        Err(e) => warn!("can't change remote terminal permission: {e:#}"),
+    }
+    let cur = allow_remote_term();
+    hub.send_modify(|s| s.host.allow_remote_term = Some(cur));
+}
+
 /// 菜单栏图标的菜单里切换"不自动睡眠"（macOS，见 [`power`]）：写进 config.toml，马上生效，菜单里跟着变。
 /// 写不进去就不改（理由同 [`set_lock_on_end`]）。要写文件：不在主线程、异步任务里调用
 pub(crate) fn set_prevent_sleep(hub: &StatusHub, on: bool) {
@@ -229,13 +268,19 @@ impl HostService {
         clock::init();
         virtual_display::install_panic_hook();
         let lock_on_end = Some(ending::lock_on_end());
+        let allow_fs = Some(allow_remote_fs());
+        let allow_term = Some(allow_remote_term());
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         hub.send_if_modified(|s| {
-            let changed =
-                s.host.lock_on_end != lock_on_end || s.host.prevent_sleep != prevent_sleep;
+            let changed = s.host.lock_on_end != lock_on_end
+                || s.host.prevent_sleep != prevent_sleep
+                || s.host.allow_remote_fs != allow_fs
+                || s.host.allow_remote_term != allow_term;
             s.host.lock_on_end = lock_on_end;
             s.host.prevent_sleep = prevent_sleep;
+            s.host.allow_remote_fs = allow_fs;
+            s.host.allow_remote_term = allow_term;
             changed
         });
         let gate = DesktopGate::load(hub.clone());

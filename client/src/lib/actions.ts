@@ -1,8 +1,9 @@
 // 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭控制台 / 切换为被控端（先确认）、全屏。
-import { api, toProblem, type HostShareInfo, type QualitySettings, type SavedDevice, type SyncActionResult, type WebDavConfig } from "./api";
+import { api, toProblem, type HostShareInfo, type PowerAction, type QualitySettings, type SavedDevice, type SyncActionResult, type WebDavConfig } from "./api";
 import * as devices from "./devices";
 import { setLang, t } from "./i18n";
 import { OS } from "./platform";
+import { presetSettings } from "./presets";
 import { formatDeviceInvite } from "./qrInvite";
 import { RemoteSession } from "./session";
 import { applyFrontendPrefs, emptyDraft, exportFrontendPrefs, store } from "./store";
@@ -19,6 +20,7 @@ let pending: RemoteSession | null = null;
 export interface OpenOptions {
   pairing?: string | null;
   hostKey?: string | null;
+  viewOnly?: boolean;
 }
 
 function sameOpenSession(
@@ -42,6 +44,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   const targetKey = opts.hostKey ?? saved?.hostKey ?? null;
   const dup = st.sessions.find((s) => sameOpenSession(s, { code, hostKey: targetKey }));
   if (dup) {
+    if (opts.viewOnly !== undefined) dup.setViewOnly(opts.viewOnly);
     if (st.view === "new") store.closeDraft();
     store.setView(dup.id);
     if (dup.state === "closed") {
@@ -55,7 +58,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   store.patchDraft({ digits: code.split(""), busy: true, error: null });
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
-  const s = new RemoteSession(code, settings, saved, opts.pairing);
+  const s = new RemoteSession(code, settings, saved, opts.pairing, undefined, !!opts.viewOnly);
   pending = s;
   try {
     await s.open();
@@ -91,6 +94,7 @@ export async function openDirectSession(
   const targetKey = opts.hostKey ?? saved?.hostKey ?? null;
   const dup = st.sessions.find((s) => sameOpenSession(s, { code: cleanAddr, directAddr: cleanAddr, hostKey: targetKey }));
   if (dup) {
+    if (opts.viewOnly !== undefined) dup.setViewOnly(opts.viewOnly);
     if (st.view === "new") store.closeDraft();
     store.setView(dup.id);
     if (dup.state === "closed") {
@@ -102,7 +106,7 @@ export async function openDirectSession(
   if (!st.draft) store.newTab();
   if (store.get().draft?.busy) return;
   store.patchDraft({ busy: true, error: null });
-  const s = new RemoteSession(cleanAddr, settings, saved, opts.pairing, cleanAddr);
+  const s = new RemoteSession(cleanAddr, settings, saved, opts.pairing, cleanAddr, !!opts.viewOnly);
   pending = s;
   try {
     await s.open();
@@ -143,6 +147,54 @@ export function reopenLast() {
   if (!r) return;
   store.newTab();
   void openSession(r.code, r.settings);
+}
+
+/**
+ * 从设备列表直接向远端 Windows 设备下发电源命令（锁屏 / 睡眠 / 重启 / 关机）：
+ * - 若当前已有活跃远控会话，直接复用发送；
+ * - 否则建立一条轻量 transferOnly 加密控制会话（不请求视频/音频、不唤醒屏幕），下发后短暂等待并断开。
+ */
+export async function sendDevicePower(d: SavedDevice, action: PowerAction): Promise<void> {
+  const dup = store
+    .get()
+    .sessions.find((s) => s.state === "live" && sameOpenSession(s, { code: d.code, hostKey: d.hostKey }));
+  if (dup) {
+    await dup.sendPower(action);
+    return;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = 2;
+  canvas.height = 2;
+  const view = api.view(canvas, {
+    size: () => {},
+    cursor: () => {},
+    undecodable: () => {},
+    recovered: () => {},
+    stats: () => {},
+  });
+  let sid: number | null = null;
+  try {
+    const opts = {
+      resume: d.resume,
+      hostKey: d.hostKey,
+      pairing: null,
+      settings: presetSettings("balanced", "h264"),
+      audio: false,
+      transferOnly: true,
+    };
+    const isDirect = d.code.includes(":");
+    const info = isDirect
+      ? await api.connectDirect(d.code, opts, view, () => {}, false)
+      : await api.connect(d.code, opts, view, () => {}, false);
+    sid = info.sid;
+    await api.command({ cmd: "power", sid, action });
+    await new Promise((r) => setTimeout(r, 380));
+  } finally {
+    if (sid !== null) {
+      await api.command({ cmd: "disconnect", sid }).catch(() => {});
+    }
+    view.dispose();
+  }
 }
 
 // ── 我的设备 ──

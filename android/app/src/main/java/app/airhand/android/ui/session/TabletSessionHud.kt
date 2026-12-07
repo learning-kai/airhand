@@ -52,15 +52,19 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material.icons.outlined.Monitor
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.StayCurrentLandscape
 import androidx.compose.material.icons.outlined.StayCurrentPortrait
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -182,6 +186,7 @@ internal fun TabletSessionHud(
     val quality by session.quality.collectAsState()
     val audioOn by session.audioOn.collectAsState()
     val privacy by session.privacyState.collectAsState()
+    val viewOnlyOn by session.viewOnlyState.collectAsState()
     val safety by session.safety.collectAsState()
     val hello by session.hello.collectAsState()
 
@@ -681,6 +686,19 @@ internal fun TabletSessionHud(
                                 )
                             }
                             HudToggleRow(
+                                icon = Icons.Outlined.Visibility,
+                                label = stringResource(R.string.view_only_toggle),
+                                checked = viewOnlyOn,
+                                onCheckedChange = { next ->
+                                    session.setViewOnly(next)
+                                    Toast.makeText(
+                                        ctx,
+                                        if (next) R.string.view_only_on else R.string.view_only_off,
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                            )
+                            HudToggleRow(
                                 icon = Icons.Outlined.PictureInPictureAlt,
                                 label = "平板小窗 PiP",
                                 checked = settings.tabletAutoPip,
@@ -855,9 +873,23 @@ internal fun TabletSessionHud(
                                         onOpenSubMenu("DROP")
                                     }
                                     if (os != OsKind.ANDROID && os != OsKind.IOS) {
+                                        HudQuickActionChip(Icons.Outlined.FolderOpen, stringResource(R.string.explorer_title)) {
+                                            onDrawerOpenChange(false)
+                                            onOpenSubMenu("EXPLORER")
+                                        }
+                                        HudQuickActionChip(Icons.Outlined.Terminal, stringResource(R.string.terminal_title)) {
+                                            onDrawerOpenChange(false)
+                                            onOpenSubMenu("TERMINAL")
+                                        }
                                         HudQuickActionChip(Icons.Outlined.SportsEsports, stringResource(R.string.cat_on_screen_keys)) {
                                             onDrawerOpenChange(false)
                                             onOpenSubMenu("ON_SCREEN_KEYS")
+                                        }
+                                    }
+                                    if (os == OsKind.WINDOWS) {
+                                        HudQuickActionChip(Icons.Outlined.PowerSettingsNew, stringResource(R.string.power_menu)) {
+                                            onDrawerOpenChange(false)
+                                            onOpenSubMenu("POWER")
                                         }
                                     }
                                     HudQuickActionChip(

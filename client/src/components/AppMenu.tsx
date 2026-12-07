@@ -682,6 +682,36 @@ export function HostSettingsTab() {
               />
             </div>
           )}
+          {tray.allowRemoteFs != null && (
+            <div className="st-row">
+              <label className="st-row-main" htmlFor={`${lockId}-fs`}>
+                <span className="st-row-title">{t("tray.allowRemoteFs")}</span>
+                <span className="st-row-desc">{t("tray.allowRemoteFsHint")}</span>
+              </label>
+              <input
+                id={`${lockId}-fs`}
+                type="checkbox"
+                className="switch"
+                checked={tray.allowRemoteFs}
+                onChange={() => runTray("allow_remote_fs")}
+              />
+            </div>
+          )}
+          {tray.allowRemoteTerm != null && (
+            <div className="st-row">
+              <label className="st-row-main" htmlFor={`${lockId}-term`}>
+                <span className="st-row-title">{t("tray.allowRemoteTerm")}</span>
+                <span className="st-row-desc">{t("tray.allowRemoteTermHint")}</span>
+              </label>
+              <input
+                id={`${lockId}-term`}
+                type="checkbox"
+                className="switch"
+                checked={tray.allowRemoteTerm}
+                onChange={() => runTray("allow_remote_term")}
+              />
+            </div>
+          )}
           {tray.preventSleep !== null && (
             <div className="st-row">
               <label className="st-row-main" htmlFor={sleepId}>

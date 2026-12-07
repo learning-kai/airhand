@@ -442,7 +442,7 @@ async fn e2e_roundtrip() {
             } => println!("扩展副屏: {state:?} {display:?} {detail:?}"),
             HostMsg::LockState { locked } => println!("锁屏状态: {locked}"),
             HostMsg::TextInputFocus { active } => println!("输入焦点: {active}"),
-            HostMsg::Stats(_) => {}
+            HostMsg::Stats(_) | HostMsg::Fs { .. } | HostMsg::Term(_) => {}
             HostMsg::Notice(notice) => {
                 println!("提示: {notice:?}");
                 match notice.expect("同一个版本的提示都认识") {
