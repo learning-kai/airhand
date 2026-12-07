@@ -37,32 +37,49 @@ const PENDING_TTL: Duration = Duration::from_secs(20);
 /// 一个会话：从服务器批准开始，到任何一端的控制通道结束为止
 pub(super) struct Session {
     /// 两端的连接（编号和连接）
-    host: (u64, quinn::Connection),
-    ctrl: (u64, quinn::Connection),
-    created: Instant,
+    pub(super) host: (u64, quinn::Connection),
+    pub(super) ctrl: (u64, quinn::Connection),
+    pub(super) created: Instant,
     /// 每一端开过哪些通道（第 i 位是 i 号通道），`[被控端, 控制端]`
     opened: [u8; 2],
     /// 每一端同时开着几条帧流（见模块说明），`[被控端, 控制端]`
-    frames: [u16; 2],
+    pub(super) frames: [u16; 2],
     /// 每一端同时开着几条文件流
-    files: [u16; 2],
+    pub(super) files: [u16; 2],
+    /// 这个会话的视频流/FEC一共转发了多少字节
+    pub(super) video_bytes: Arc<AtomicU64>,
     /// 这个会话的文件流一共转发了多少字节（会话结束时记进日志）
-    file_bytes: Arc<AtomicU64>,
+    pub(super) file_bytes: Arc<AtomicU64>,
+    /// 这个会话的音频数据报一共转发了多少字节
+    pub(super) audio_bytes: Arc<AtomicU64>,
+    /// 这个会话的控制/输入/大块通道一共转发了多少字节
+    pub(super) ctrl_bytes: Arc<AtomicU64>,
     /// 会话结束时告诉所有转发任务
     ended: watch::Sender<bool>,
     /// 被控端的一个会话槽位，会话结束时归还
     _slot: SlotGuard,
     label: String,
+    pub(super) host_code: u32,
+    pub(super) host_name: String,
+    pub(super) host_os: String,
+    pub(super) ctrl_name: String,
+    pub(super) ctrl_os: String,
 }
 
 const CONTROL: u8 = 1 << SessionLane::Control.number();
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         host: (u64, quinn::Connection),
         ctrl: (u64, quinn::Connection),
         slot: SlotGuard,
         label: String,
+        host_code: u32,
+        host_name: String,
+        host_os: String,
+        ctrl_name: String,
+        ctrl_os: String,
     ) -> Self {
         Self {
             host,
@@ -71,15 +88,23 @@ impl Session {
             opened: [0; 2],
             frames: [0; 2],
             files: [0; 2],
+            video_bytes: Arc::default(),
             file_bytes: Arc::default(),
+            audio_bytes: Arc::default(),
+            ctrl_bytes: Arc::default(),
             ended: watch::Sender::new(false),
             _slot: slot,
             label,
+            host_code,
+            host_name,
+            host_os,
+            ctrl_name,
+            ctrl_os,
         }
     }
 
     /// 两端的控制通道都到了
-    fn started(&self) -> bool {
+    pub(super) fn started(&self) -> bool {
         self.opened.iter().all(|o| o & CONTROL != 0)
     }
 
@@ -107,6 +132,8 @@ fn reject_with(mut recv: RecvStream, code: u32) {
 pub(super) struct Budget {
     /// 还能转发多少（`None`：不限）
     left: Option<u64>,
+    /// 接收方取消时立即叫停源流（文件流用）
+    stop_on_cancel: bool,
     /// 这个会话的、整个服务器的
     counted: [Arc<AtomicU64>; 2],
 }
@@ -132,7 +159,10 @@ async fn pipe(
     mut budget: Option<Budget>,
 ) {
     // 文件接收方可能在发送方等额度时取消，不能等下一次写入才叫停源流。
-    let stopped = budget.is_some().then(|| tx.stopped());
+    let stopped = budget
+        .as_ref()
+        .is_some_and(|b| b.stop_on_cancel)
+        .then(|| tx.stopped());
     let copy = async {
         let mut chunks = [const { Bytes::new() }; 16];
         loop {
@@ -201,6 +231,7 @@ impl Broker {
             }
         };
         sessions.insert(id, s);
+        self.sessions_started.fetch_add(1, Ordering::Relaxed);
         id
     }
 
@@ -208,6 +239,7 @@ impl Broker {
     pub(super) fn end_session(&self, id: u64) {
         let s = self.sessions.lock().remove(&id);
         if let Some(s) = s {
+            self.sessions_ended.fetch_add(1, Ordering::Relaxed);
             s.ended.send_replace(true);
             let file_bytes = s.file_bytes.load(Ordering::Relaxed);
             if file_bytes > 0 {
@@ -268,8 +300,16 @@ impl Broker {
     }
 
     #[inline]
-    fn forward_datagram(to: &quinn::Connection, d: Bytes) {
+    fn forward_datagram(
+        &self,
+        to: &quinn::Connection,
+        d: Bytes,
+        video_bytes: &AtomicU64,
+        audio_bytes: &AtomicU64,
+        ctrl_bytes: &AtomicU64,
+    ) {
         let kind = datagram::kind(&d);
+        let len = d.len() as u64;
         if !Self::should_forward_datagram(kind, d.len(), to.datagram_send_buffer_space()) {
             debug!(
                 len = d.len(),
@@ -278,30 +318,58 @@ impl Broker {
             );
             return;
         }
-        let _ = to.send_datagram(d);
+        if to.send_datagram(d).is_ok() {
+            match kind {
+                Some(datagram::VIDEO_FEC) => {
+                    video_bytes.fetch_add(len, Ordering::Relaxed);
+                    self.video_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+                Some(datagram::AUDIO) => {
+                    audio_bytes.fetch_add(len, Ordering::Relaxed);
+                    self.audio_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+                _ => {
+                    ctrl_bytes.fetch_add(len, Ordering::Relaxed);
+                    self.ctrl_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     pub(super) async fn relay_datagrams(self: Arc<Self>, conn: quinn::Connection, conn_id: u64) {
-        let mut peers: HashMap<u64, (quinn::Connection, watch::Receiver<bool>)> = HashMap::new();
+        type DatagramPeer = (
+            quinn::Connection,
+            watch::Receiver<bool>,
+            Arc<AtomicU64>,
+            Arc<AtomicU64>,
+            Arc<AtomicU64>,
+        );
+        let mut peers: HashMap<u64, DatagramPeer> = HashMap::new();
         let live = |ended: &watch::Receiver<bool>| matches!(ended.has_changed(), Ok(false));
         while let Ok(d) = conn.read_datagram().await {
             let Some(session_id) = datagram::session(&d) else {
                 continue;
             };
-            if let Some((to, ended)) = peers.get(&session_id)
+            if let Some((to, ended, vb, ab, cb)) = peers.get(&session_id)
                 && live(ended)
             {
-                Self::forward_datagram(to, d);
+                self.forward_datagram(to, d, vb, ab, cb);
                 continue;
             }
-            peers.retain(|_, (_, ended)| live(ended));
+            peers.retain(|_, (_, ended, _, _, _)| live(ended));
             let found = self.sessions.lock().get(&session_id).and_then(|s| {
                 let to = s.peer_of(conn_id)?.clone();
-                Some((to, s.ended.subscribe()))
+                Some((
+                    to,
+                    s.ended.subscribe(),
+                    s.video_bytes.clone(),
+                    s.audio_bytes.clone(),
+                    s.ctrl_bytes.clone(),
+                ))
             });
-            if let Some((to, ended)) = found {
-                Self::forward_datagram(&to, d);
-                peers.insert(session_id, (to, ended));
+            if let Some((to, ended, vb, ab, cb)) = found {
+                self.forward_datagram(&to, d, &vb, &ab, &cb);
+                peers.insert(session_id, (to, ended, vb, ab, cb));
             }
         }
     }
@@ -412,9 +480,22 @@ impl Broker {
                     s.opened[side] |= bit;
                 }
                 let peer = s.peer_of(conn_id).expect("one of the two ends").clone();
-                let budget = file_budget.map(|left| Budget {
-                    left,
-                    counted: [s.file_bytes.clone(), self.file_bytes.clone()],
+                let budget = Some(match lane {
+                    SessionLane::File => Budget {
+                        left: file_budget.flatten(),
+                        stop_on_cancel: true,
+                        counted: [s.file_bytes.clone(), self.file_bytes.clone()],
+                    },
+                    SessionLane::Video(_) => Budget {
+                        left: None,
+                        stop_on_cancel: false,
+                        counted: [s.video_bytes.clone(), self.video_bytes.clone()],
+                    },
+                    SessionLane::Control | SessionLane::Bulk => Budget {
+                        left: None,
+                        stop_on_cancel: false,
+                        counted: [s.ctrl_bytes.clone(), self.ctrl_bytes.clone()],
+                    },
                 });
                 Some(Ok((peer, s.ended.subscribe(), side, budget)))
             })

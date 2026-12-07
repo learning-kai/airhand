@@ -24,6 +24,7 @@
 
 mod broker;
 mod codes;
+mod telemetry;
 mod tls;
 
 use std::net::SocketAddr;
@@ -343,6 +344,7 @@ async fn main() -> Result<()> {
         file_limit,
     })?;
     tokio::spawn(broker.clone().janitor());
+    telemetry::spawn_from_env(broker.clone(), listen);
     {
         let broker = broker.clone();
         tokio::spawn(async move {

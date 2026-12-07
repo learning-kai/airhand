@@ -165,8 +165,73 @@ pub struct Broker {
     /// 每个来源（[`limiter_key`]）现在有几条连接
     conns: Ranked<HashMap<std::net::IpAddr, usize>>,
     next_conn: AtomicU64,
+    started_at: Instant,
+    /// 启动以来视频流 / FEC 一共转发了多少字节
+    video_bytes: Arc<AtomicU64>,
     /// 启动以来文件流一共转发了多少字节（见 [`relay`]）
     file_bytes: Arc<AtomicU64>,
+    /// 启动以来音频数据报一共转发了多少字节
+    audio_bytes: Arc<AtomicU64>,
+    /// 启动以来控制/输入/大块通道一共转发了多少字节
+    ctrl_bytes: Arc<AtomicU64>,
+    sessions_started: AtomicU64,
+    sessions_ended: AtomicU64,
+}
+
+/// 实时遥测快照（推送给 auth-server 管理控制台）
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub relay_addr: String,
+    pub server_name: Option<String>,
+    pub uptime_sec: u64,
+    pub hosts_online: usize,
+    pub sessions_active: usize,
+    pub sessions_starting: usize,
+    pub fixed_codes: usize,
+    pub retired_codes: usize,
+    pub total_video_bytes: u64,
+    pub total_file_bytes: u64,
+    pub total_audio_bytes: u64,
+    pub total_ctrl_bytes: u64,
+    pub sessions_started_total: u64,
+    pub sessions_ended_total: u64,
+    pub hosts: Vec<TelemetryHost>,
+    pub sessions: Vec<TelemetrySession>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryHost {
+    pub code: u32,
+    pub name: String,
+    pub os: String,
+    pub ip: String,
+    pub rtt_ms: u32,
+    pub uptime_sec: u64,
+    pub active_sessions: usize,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetrySession {
+    pub session_id: u64,
+    pub host_code: u32,
+    pub host_name: String,
+    pub host_os: String,
+    pub host_ip: String,
+    pub ctrl_name: String,
+    pub ctrl_os: String,
+    pub ctrl_ip: String,
+    pub started: bool,
+    pub duration_sec: u64,
+    pub host_rtt_ms: u32,
+    pub ctrl_rtt_ms: u32,
+    pub loss_pct: f64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
+    pub audio_bytes: u64,
+    pub ctrl_bytes: u64,
+    pub frame_streams: u16,
+    pub file_streams: u16,
 }
 
 /// 服务器现在的状况（[`Broker::stats`]）
@@ -208,7 +273,13 @@ impl Broker {
             new_codes: Limiter::new(Rank::NewCodes, limits::NEW_CODE_WINDOW),
             conns: Ranked::default_with(Rank::Conns),
             next_conn: AtomicU64::new(1),
+            started_at: Instant::now(),
+            video_bytes: Arc::default(),
             file_bytes: Arc::default(),
+            audio_bytes: Arc::default(),
+            ctrl_bytes: Arc::default(),
+            sessions_started: AtomicU64::new(0),
+            sessions_ended: AtomicU64::new(0),
         }))
     }
 
@@ -269,6 +340,94 @@ impl Broker {
     /// 启动以来文件流（剪贴板里的文件）一共经中转转发了多少字节
     pub fn relayed_file_bytes(&self) -> u64 {
         self.file_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 采集当前中继服务器的完整实时遥测快照（严格按锁序单独加锁，不跨 await）
+    pub fn telemetry_snapshot(
+        &self,
+        relay_addr: &str,
+        server_name: Option<&str>,
+    ) -> TelemetrySnapshot {
+        let now = Instant::now();
+        let hosts: Vec<TelemetryHost> = {
+            let map = self.hosts.lock();
+            map.iter()
+                .map(|(&code, h)| TelemetryHost {
+                    code,
+                    name: h.name.clone(),
+                    os: h.os.clone(),
+                    ip: h.conn.remote_address().ip().to_canonical().to_string(),
+                    rtt_ms: h.conn.rtt().as_millis().min(u32::MAX as u128) as u32,
+                    uptime_sec: now.saturating_duration_since(h.connected_at).as_secs(),
+                    active_sessions: h.sessions.load(Ordering::Relaxed),
+                    ready: h.ready,
+                })
+                .collect()
+        };
+        let (sessions, sessions_starting) = {
+            let map = self.sessions.lock();
+            let mut starting = 0usize;
+            let mut list = Vec::with_capacity(map.len());
+            for (&session_id, s) in map.iter() {
+                let started = s.started();
+                if !started {
+                    starting += 1;
+                }
+                let h_stats = s.host.1.stats();
+                let c_stats = s.ctrl.1.stats();
+                let sent = h_stats.path.sent_packets + c_stats.path.sent_packets;
+                let lost = h_stats.path.lost_packets + c_stats.path.lost_packets;
+                let loss_pct = if sent > 0 {
+                    ((lost as f64) * 100.0 / (sent as f64)).min(100.0)
+                } else {
+                    0.0
+                };
+                list.push(TelemetrySession {
+                    session_id,
+                    host_code: s.host_code,
+                    host_name: s.host_name.clone(),
+                    host_os: s.host_os.clone(),
+                    host_ip: s.host.1.remote_address().ip().to_canonical().to_string(),
+                    ctrl_name: s.ctrl_name.clone(),
+                    ctrl_os: s.ctrl_os.clone(),
+                    ctrl_ip: s.ctrl.1.remote_address().ip().to_canonical().to_string(),
+                    started,
+                    duration_sec: now.saturating_duration_since(s.created).as_secs(),
+                    host_rtt_ms: s.host.1.rtt().as_millis().min(u32::MAX as u128) as u32,
+                    ctrl_rtt_ms: s.ctrl.1.rtt().as_millis().min(u32::MAX as u128) as u32,
+                    loss_pct,
+                    video_bytes: s.video_bytes.load(Ordering::Relaxed),
+                    file_bytes: s.file_bytes.load(Ordering::Relaxed),
+                    audio_bytes: s.audio_bytes.load(Ordering::Relaxed),
+                    ctrl_bytes: s.ctrl_bytes.load(Ordering::Relaxed),
+                    frame_streams: s.frames[0].saturating_add(s.frames[1]),
+                    file_streams: s.files[0].saturating_add(s.files[1]),
+                });
+            }
+            (list, starting)
+        };
+        let (fixed_codes, retired_codes) = {
+            let bindings = self.bindings.lock();
+            (bindings.len(), bindings.retired_len())
+        };
+        TelemetrySnapshot {
+            relay_addr: relay_addr.to_string(),
+            server_name: server_name.map(str::to_string),
+            uptime_sec: now.saturating_duration_since(self.started_at).as_secs(),
+            hosts_online: hosts.len(),
+            sessions_active: sessions.len(),
+            sessions_starting,
+            fixed_codes,
+            retired_codes,
+            total_video_bytes: self.video_bytes.load(Ordering::Relaxed),
+            total_file_bytes: self.file_bytes.load(Ordering::Relaxed),
+            total_audio_bytes: self.audio_bytes.load(Ordering::Relaxed),
+            total_ctrl_bytes: self.ctrl_bytes.load(Ordering::Relaxed),
+            sessions_started_total: self.sessions_started.load(Ordering::Relaxed),
+            sessions_ended_total: self.sessions_ended.load(Ordering::Relaxed),
+            hosts,
+            sessions,
+        }
     }
 
     pub async fn handle_incoming(self: Arc<Self>, incoming: quinn::Incoming) {
@@ -368,7 +527,7 @@ impl Broker {
                 self.host_loop(&host, recv, &mut buf, &mut host_code).await
             }
             _ => {
-                self.controller_loop(conn_id, peer, name, tx, recv, &mut buf)
+                self.controller_loop(conn_id, peer, name, os, tx, recv, &mut buf)
                     .await
             }
         };

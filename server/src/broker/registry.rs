@@ -39,11 +39,12 @@ pub(super) struct HostEntry {
     secrets: Secrets,
     /// 被控端发过 [`ClientMsg::Release`]：断开后不再保留这个控制码
     pub(super) released: bool,
-    name: String,
-    os: String,
+    pub(super) name: String,
+    pub(super) os: String,
     tx: SignalTx,
-    conn: quinn::Connection,
-    sessions: Arc<AtomicUsize>,
+    pub(super) conn: quinn::Connection,
+    pub(super) sessions: Arc<AtomicUsize>,
+    pub(super) connected_at: Instant,
 }
 
 pub(super) struct Reserved {
@@ -66,6 +67,7 @@ struct Ctrl<'a> {
     ip: IpAddr,
     peer: SocketAddr,
     name: &'a str,
+    os: &'a str,
     tx: &'a SignalTx,
 }
 
@@ -350,6 +352,7 @@ impl Broker {
                 tx: host.tx.clone(),
                 conn: host.conn.clone(),
                 sessions: Arc::new(AtomicUsize::new(0)),
+                connected_at: Instant::now(),
             },
         );
         Ok((code, barrier))
@@ -471,6 +474,7 @@ impl Broker {
         conn_id: u64,
         peer: SocketAddr,
         name: String,
+        os: String,
         tx: SignalTx,
         mut recv: RecvStream,
         buf: &mut Vec<u8>,
@@ -480,6 +484,7 @@ impl Broker {
             ip: limiter_key(peer.ip()),
             peer,
             name: &name,
+            os: &os,
             tx: &tx,
         };
         // 这条连接在等哪些被控端上线（最早的在前面）
@@ -585,6 +590,11 @@ impl Broker {
             (ctrl.conn_id, ctrl.tx.conn.clone()),
             slot,
             label.clone(),
+            code,
+            host.name.clone(),
+            host.os.clone(),
+            ctrl.name.to_string(),
+            ctrl.os.to_string(),
         ));
         let incoming = ServerMsg::Incoming {
             session_id,
