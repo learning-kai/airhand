@@ -243,6 +243,31 @@ impl Paths {
             .map_or(PathKind::Relay, |d| classify_peer(d.remote_address()))
     }
 
+    /// 采集当前会话的真实直连路径遥测：`(path_kind, rtt_ms, loss_pct_x100, direct_total_bytes)`。
+    /// 仅当直连通道已建立且媒体计划正在使用直连时返回非 Relay 类型。
+    pub fn direct_telemetry(&self) -> (PathKind, u32, u16, u64) {
+        let st = self.0.state.lock().unwrap();
+        let using_direct = matches!(
+            st.plan,
+            MediaPlan::Direct | MediaPlan::Overlap { target: Via::Direct, .. }
+        );
+        if using_direct && let Some(d) = st.direct.as_ref() {
+            let kind = classify_peer(d.conn.remote_address());
+            let rtt_ms = d.conn.rtt().as_millis().min(u32::MAX as u128) as u32;
+            let stats = d.conn.stats();
+            let sent = stats.path.sent_packets;
+            let lost = stats.path.lost_packets;
+            let loss_x100 = if sent > 0 {
+                ((lost as u128 * 10_000) / (sent as u128)).min(10_000) as u16
+            } else {
+                0
+            };
+            let bytes = stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes);
+            return (kind, rtt_ms, loss_x100, bytes);
+        }
+        (PathKind::Relay, 0, 0, 0)
+    }
+
     pub fn relay(&self) -> &Connection {
         &self.0.relay
     }

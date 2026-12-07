@@ -12,7 +12,7 @@
 //! 两端的控制通道一直没都到的会话由 [`Broker::janitor`] 清掉。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_proto::files::{self, reset};
@@ -54,6 +54,14 @@ pub(super) struct Session {
     pub(super) audio_bytes: Arc<AtomicU64>,
     /// 这个会话的控制/输入/大块通道一共转发了多少字节
     pub(super) ctrl_bytes: Arc<AtomicU64>,
+    /// 客户端上报的直连路径类型：0=Relay/未直连, 1=P2p, 2=Lan, 3=Tailscale
+    pub(super) direct_path: AtomicU8,
+    /// 客户端上报的直连 RTT（毫秒）
+    pub(super) direct_rtt_ms: AtomicU32,
+    /// 客户端上报的直连丢包率（百分之一百分点，如 25 = 0.25%）
+    pub(super) direct_loss_x100: AtomicU16,
+    /// 客户端上报的直连累计总字节数（tx + rx）
+    pub(super) direct_bytes: AtomicU64,
     /// 会话结束时告诉所有转发任务
     ended: watch::Sender<bool>,
     /// 被控端的一个会话槽位，会话结束时归还
@@ -92,6 +100,10 @@ impl Session {
             file_bytes: Arc::default(),
             audio_bytes: Arc::default(),
             ctrl_bytes: Arc::default(),
+            direct_path: AtomicU8::new(0),
+            direct_rtt_ms: AtomicU32::new(0),
+            direct_loss_x100: AtomicU16::new(0),
+            direct_bytes: AtomicU64::new(0),
             ended: watch::Sender::new(false),
             _slot: slot,
             label,
@@ -253,6 +265,34 @@ impl Broker {
             } else {
                 info!(session_id = id, "{}: session ended", s.label);
             }
+        }
+    }
+
+    /// 更新客户端上报的会话直连遥测（仅允许该会话两端的连接上报）
+    pub(super) fn record_direct_telemetry(
+        &self,
+        conn_id: u64,
+        session_id: u64,
+        path_kind: u8,
+        direct_rtt_ms: u32,
+        direct_loss_pct_x100: u16,
+        direct_bytes: u64,
+    ) {
+        let sessions = self.sessions.lock();
+        let Some(s) = sessions.get(&session_id) else {
+            return;
+        };
+        if s.host.0 != conn_id && s.ctrl.0 != conn_id {
+            return;
+        }
+        s.direct_path.store(path_kind.min(3), Ordering::Relaxed);
+        s.direct_rtt_ms.store(direct_rtt_ms, Ordering::Relaxed);
+        s.direct_loss_x100
+            .store(direct_loss_pct_x100.min(10_000), Ordering::Relaxed);
+        let prev = s.direct_bytes.swap(direct_bytes, Ordering::Relaxed);
+        if direct_bytes > prev {
+            self.direct_bytes
+                .fetch_add(direct_bytes - prev, Ordering::Relaxed);
         }
     }
 

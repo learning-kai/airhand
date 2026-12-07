@@ -1018,52 +1018,53 @@
         <div class="kpi-strip">
           <div class="kpi-cell">
             <div class="kpi-head">
-              <span class="micro-label">活跃会话分布 (中继 vs 信令/直连)</span>
-              <span class="mono" style="font-size:11px; color:var(--sig-p2p);" id="kpi-direct-links">0 活跃</span>
+              <span class="micro-label">P2P / LAN 直连旁路率</span>
+              <span class="mono" style="font-size:11px; color:var(--sig-p2p);" id="kpi-direct-links">0/0 直连</span>
             </div>
             <div class="kpi-val-row">
-              <div class="kpi-big" id="kpi-direct-pct">0<span class="kpi-unit">条</span></div>
-              <span class="mono" style="font-size:11px; color:var(--text-2);" id="kpi-counts-inline">中继 0 · 信令/直连 0</span>
+              <div class="kpi-big" id="kpi-direct-pct">0.0<span class="kpi-unit">%</span></div>
+              <span class="mono" style="font-size:11px; color:var(--text-2);" id="kpi-counts-inline">P2P 0 · LAN 0 · 中继 0</span>
             </div>
             <div class="seg-bar">
               <div id="kpi-bar-p2p" style="width:0%; background:var(--sig-p2p);"></div>
+              <div id="kpi-bar-lan" style="width:0%; background:var(--sig-lan);"></div>
               <div id="kpi-bar-relay" style="width:0%; background:var(--sig-relay);"></div>
             </div>
           </div>
 
           <div class="kpi-cell">
             <div class="kpi-head">
-              <span class="micro-label">实时 QUIC 中继吞吐</span>
+              <span class="micro-label">实时中继 vs 直连旁路吞吐</span>
               <span class="mono" style="font-size:10px; color:var(--muted);" id="kpi-relay-state-tag">WAIT</span>
             </div>
             <div class="kpi-val-row">
               <div>
                 <span class="kpi-big" style="color:var(--sig-relay);" id="kpi-relay-mbps">0.0</span>
-                <span class="kpi-unit">Mbps</span>
+                <span class="kpi-unit">Mbps 中继</span>
               </div>
               <div style="text-align:right;">
-                <span class="kpi-big" style="font-size:18px; color:var(--sig-lan);" id="kpi-hosts-online">0</span>
-                <span class="kpi-unit">台在线主机</span>
+                <span class="kpi-big" style="font-size:18px; color:var(--sig-p2p);" id="kpi-direct-mbps">0.0</span>
+                <span class="kpi-unit">Mbps 直连</span>
               </div>
             </div>
             <div class="kpi-sub">
-              <span>固定控制码: <strong class="mono" id="kpi-fixed-codes">0</strong></span>
+              <span>在线主机: <strong class="mono" id="kpi-hosts-online">0</strong> · 固定码 <strong class="mono" id="kpi-fixed-codes">0</strong></span>
               <span class="mono" style="color:var(--text-2);" id="kpi-starting-cnt">握手中 0</span>
             </div>
           </div>
 
           <div class="kpi-cell">
             <div class="kpi-head">
-              <span class="micro-label">近 24h 中继转发总量</span>
+              <span class="micro-label">近 24h 中继 vs 直连流量</span>
               <span class="mono" style="font-size:10px; color:var(--muted);">SQLite 实时汇总</span>
             </div>
             <div class="kpi-val-row">
               <div class="kpi-big" style="color:var(--sig-relay);" id="kpi-24h-relay-total">0 B</div>
-              <span class="mono small muted" id="kpi-24h-peak-mbps">峰值 0.0 Mbps</span>
+              <span class="mono small" style="color:var(--sig-p2p);" id="kpi-24h-direct-total">直连 0 B</span>
             </div>
             <div class="kpi-sub">
               <span id="kpi-relay-addr-sub">未接入中继节点</span>
-              <span class="mono" id="kpi-24h-video-sub">视频 0 B</span>
+              <span class="mono" id="kpi-24h-peak-mbps">中继峰值 0.0 Mbps</span>
             </div>
           </div>
 
@@ -1090,19 +1091,25 @@
               <div class="row">
                 <div class="seg-group" id="topo-filter-group">
                   <button class="seg-btn active" data-filter="all" onclick="setLinkFilter('all')">全部</button>
+                  <button class="seg-btn" data-filter="p2p" onclick="setLinkFilter('p2p')">
+                    <span style="width:6px;height:6px;border-radius:50%;background:var(--sig-p2p);"></span>P2P 直连
+                  </button>
+                  <button class="seg-btn" data-filter="lan" onclick="setLinkFilter('lan')">
+                    <span style="width:6px;height:6px;border-radius:50%;background:var(--sig-lan);"></span>LAN 直连
+                  </button>
                   <button class="seg-btn" data-filter="relay" onclick="setLinkFilter('relay')">
                     <span style="width:6px;height:6px;border-radius:50%;background:var(--sig-relay);"></span>QUIC 中继
                   </button>
                   <button class="seg-btn" data-filter="signaling" onclick="setLinkFilter('signaling')">
-                    <span style="width:6px;height:6px;border-radius:50%;background:var(--sig-p2p);"></span>信令 / 未经中继
+                    <span style="width:6px;height:6px;border-radius:50%;background:var(--muted);"></span>信令待机
                   </button>
                 </div>
               </div>
 
               <div class="legend-bar">
+                <span class="legend-item"><span class="legend-line" style="background:var(--sig-p2p);"></span>P2P 直连</span>
+                <span class="legend-item"><span class="legend-line" style="background:var(--sig-lan);"></span>LAN 局域网</span>
                 <span class="legend-item"><span class="legend-line" style="background:var(--sig-relay);"></span>QUIC 中继转发</span>
-                <span class="legend-item"><span class="legend-line" style="background:var(--sig-p2p);"></span>信令在线 / 直连旁路</span>
-                <span class="legend-item"><span class="legend-line" style="background:var(--sig-lan);"></span>在线被控端</span>
               </div>
             </div>
 
@@ -1201,12 +1208,12 @@
           <div class="panel">
             <div class="panel-head">
               <div>
-                <h2 class="panel-title">近 24 小时 QUIC UDP 中继分时段流量统计</h2>
-                <div class="panel-sub">来自 SQLite telemetry_hourly 真实采集数据；悬停柱状图查看每小时分通道转发量与峰值带宽</div>
+                <h2 class="panel-title">近 24 小时 P2P/LAN 直连 vs QUIC 中继流量对比</h2>
+                <div class="panel-sub">来自 SQLite telemetry_hourly 真实采集数据；悬停柱状图查看每小时真实直连旁路率与峰值带宽</div>
               </div>
               <div class="row small text-2">
-                <span class="legend-item"><span style="width:9px;height:9px;background:var(--sig-relay);border-radius:2px;"></span>视频 / 音频中继</span>
-                <span class="legend-item"><span style="width:9px;height:9px;background:var(--sig-lan);border-radius:2px;"></span>文件 / 控制信令</span>
+                <span class="legend-item"><span style="width:9px;height:9px;background:var(--sig-p2p);border-radius:2px;"></span>P2P / LAN 直连</span>
+                <span class="legend-item"><span style="width:9px;height:9px;background:var(--sig-relay);border-radius:2px;"></span>QUIC UDP 中继</span>
               </div>
             </div>
             <div id="hourly-svg-wrap" style="width:100%; height:210px;"></div>
@@ -1862,7 +1869,13 @@
           source: ctrlId,
           target: hostId,
           host_code: sess.host_code,
-          type: sess.mode === "relay" ? "relay" : "signaling",
+          type: sess.mode || "signaling",
+          direct_path: sess.direct_path || "none",
+          direct_rtt_ms: sess.direct_rtt_ms || 0,
+          direct_loss_pct: sess.direct_loss_pct || 0,
+          direct_bytes: sess.direct_bytes || 0,
+          direct_mbps: sess.direct_mbps || 0,
+          relay_mbps: sess.relay_mbps || 0,
           started: !!sess.started,
           duration_sec: sess.duration_sec || 0,
           host_rtt_ms: sess.host_rtt_ms || 0,
@@ -1948,19 +1961,25 @@
       const h24 = (t && t.hourly_24h) || [];
 
       const total = linksData.length;
+      const p2pLinks = linksData.filter(l => l.type === "p2p");
+      const lanLinks = linksData.filter(l => l.type === "lan");
       const relayLinks = linksData.filter(l => l.type === "relay");
-      const sigLinks = linksData.filter(l => l.type !== "relay");
+      const directCnt = p2pLinks.length + lanLinks.length;
+      const directPct = total ? (directCnt / total) * 100 : 0;
 
       $("sidebarRelayBadge").textContent = connected && relay.addr ? `RELAY ${relay.addr}` : "RELAY 未接入";
 
-      $("kpi-direct-links").textContent = `${total} 活跃`;
-      $("kpi-direct-pct").innerHTML = `${total}<span class="kpi-unit">条</span>`;
-      $("kpi-counts-inline").textContent = `中继 ${relayLinks.length} · 信令/直连 ${sigLinks.length}`;
-      $("kpi-bar-p2p").style.width = total ? `${(sigLinks.length / total) * 100}%` : "0%";
+      $("kpi-direct-links").textContent = `${directCnt}/${total} 直连`;
+      $("kpi-direct-pct").innerHTML = `${directPct.toFixed(1)}<span class="kpi-unit">%</span>`;
+      $("kpi-counts-inline").textContent = `P2P ${p2pLinks.length} · LAN ${lanLinks.length} · 中继 ${relayLinks.length}`;
+      $("kpi-bar-p2p").style.width = total ? `${(p2pLinks.length / total) * 100}%` : "0%";
+      $("kpi-bar-lan").style.width = total ? `${(lanLinks.length / total) * 100}%` : "0%";
       $("kpi-bar-relay").style.width = total ? `${(relayLinks.length / total) * 100}%` : "0%";
 
       const relayMbps = connected ? Number(relay.current_relay_mbps || 0) : 0;
+      const directMbps = connected ? Number(relay.current_direct_mbps || 0) : 0;
       $("kpi-relay-mbps").textContent = relayMbps.toFixed(1);
+      $("kpi-direct-mbps").textContent = directMbps.toFixed(1);
       $("kpi-hosts-online").textContent = connected ? (relay.hosts_online || 0) : 0;
       $("kpi-fixed-codes").textContent = connected ? (relay.fixed_codes || 0) : 0;
       $("kpi-starting-cnt").textContent = `握手中 ${connected ? (relay.sessions_starting || 0) : 0}`;
@@ -1968,9 +1987,9 @@
 
       const peak24 = h24.reduce((m, x) => Math.max(m, Number(x.peak_mbps || 0)), 0);
       $("kpi-24h-relay-total").textContent = fmtBytes(ch24.total_bytes || 0);
-      $("kpi-24h-peak-mbps").textContent = `峰值 ${peak24.toFixed(1)} Mbps`;
+      $("kpi-24h-direct-total").textContent = `直连 ${fmtBytes(ch24.direct_bytes || 0)}`;
       $("kpi-relay-addr-sub").textContent = relay.addr ? `节点 ${relay.addr}` : "未接入中继节点";
-      $("kpi-24h-video-sub").textContent = `视频 ${fmtBytes(ch24.video_bytes || 0)}`;
+      $("kpi-24h-peak-mbps").textContent = `中继峰值 ${peak24.toFixed(1)} Mbps`;
 
       $("kpi-boot-relay-total").textContent = fmtBytes(relay.total_relay_bytes || 0);
       $("kpi-relay-uptime").textContent = connected ? `UPTIME ${fmtDurSec(relay.uptime_sec || 0)}` : "UPTIME —";
@@ -2016,12 +2035,15 @@
       if (link.type === "relay") {
         return { mode: "relay", d: `M ${a.x} ${a.y} L ${RELAY_CENTER.x} ${RELAY_CENTER.y} L ${b.x} ${b.y}`, labelX: (a.x + RELAY_CENTER.x) / 2, labelY: (a.y + RELAY_CENTER.y) / 2 - 10, a, b };
       }
+      if (link.type === "lan") {
+        return { mode: "lan", d: `M ${a.x} ${a.y} L ${b.x} ${b.y}`, labelX: (a.x + b.x) / 2, labelY: (a.y + b.y) / 2 - 10, a, b };
+      }
       const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
       const dx = midX - RELAY_CENTER.x, dy = midY - RELAY_CENTER.y;
       const dist = Math.hypot(dx, dy) || 1;
       const push = dist < 170 ? (170 - dist) * 0.75 + 24 : 26;
       const ctrlX = midX + (dx / dist) * push, ctrlY = midY + (dy / dist) * push;
-      return { mode: "signaling", d: `M ${a.x} ${a.y} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${b.x} ${b.y}`, ctrlX, ctrlY, labelX: 0.25 * a.x + 0.5 * ctrlX + 0.25 * b.x, labelY: 0.25 * a.y + 0.5 * ctrlY + 0.25 * b.y - 8, a, b };
+      return { mode: link.type, d: `M ${a.x} ${a.y} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${b.x} ${b.y}`, ctrlX, ctrlY, labelX: 0.25 * a.x + 0.5 * ctrlX + 0.25 * b.x, labelY: 0.25 * a.y + 0.5 * ctrlY + 0.25 * b.y - 8, a, b };
     }
 
     function deviceIconSvg(type) {
@@ -2073,7 +2095,7 @@
           (nocState.selectedType === "node" && (link.source === nocState.selectedId || link.target === nocState.selectedId)) ||
           (nocState.selectedType === "server" && link.type === "relay");
 
-        const col = link.type === "relay" ? "var(--sig-relay)" : "var(--sig-p2p)";
+        const col = link.type === "relay" ? "var(--sig-relay)" : (link.type === "lan" ? "var(--sig-lan)" : (link.type === "p2p" ? "var(--sig-p2p)" : "var(--muted)"));
         link._color = col;
 
         const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
@@ -2087,11 +2109,17 @@
 
         const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
         path.setAttribute("d", geom.d); path.setAttribute("fill", "none"); path.setAttribute("stroke", col); path.setAttribute("stroke-width", isSel ? "2.2" : "1.5");
-        if (link.type === "relay") path.setAttribute("stroke-dasharray", "5 4");
+        if (link.type === "relay" || link.type === "signaling") path.setAttribute("stroke-dasharray", "5 4");
         g.appendChild(path);
 
         if (!isHidden) {
-          const txt = link.type === "relay" ? `${link.id} · ${link.bitrate.toFixed(1)}M` : `${link.id} · 信令/直连`;
+          const txt = link.type === "p2p"
+            ? `${link.id} · ${link.direct_path === "tailscale" ? "TS" : "P2P"} ${link.bitrate.toFixed(1)}M`
+            : link.type === "lan"
+              ? `${link.id} · LAN ${link.bitrate.toFixed(1)}M`
+              : link.type === "relay"
+                ? `${link.id} · 中继 ${link.bitrate.toFixed(1)}M`
+                : `${link.id} · 信令待机`;
           const w = txt.length * 6.5 + 14;
           const tag = document.createElementNS("http://www.w3.org/2000/svg", "g");
           tag.setAttribute("transform", `translate(${geom.labelX.toFixed(1)}, ${geom.labelY.toFixed(1)})`);
@@ -2138,6 +2166,9 @@
             if (g.mode === "relay") {
               if (t < 0.5) { const lt = t * 2; x = g.a.x + (RELAY_CENTER.x - g.a.x) * lt; y = g.a.y + (RELAY_CENTER.y - g.a.y) * lt; }
               else { const lt = (t - 0.5) * 2; x = RELAY_CENTER.x + (g.b.x - RELAY_CENTER.x) * lt; y = RELAY_CENTER.y + (g.b.y - RELAY_CENTER.y) * lt; }
+            } else if (g.mode === "lan") {
+              x = g.a.x + (g.b.x - g.a.x) * t;
+              y = g.a.y + (g.b.y - g.a.y) * t;
             } else {
               const inv = 1 - t;
               x = inv * inv * g.a.x + 2 * inv * t * g.ctrlX + t * t * g.b.x;
@@ -2247,9 +2278,14 @@
       if (!link) return;
       const a = getEp(link.source), b = getEp(link.target);
       const isRelay = link.type === "relay";
-      const meta = isRelay
-        ? { cls: "badge-relay", label: "QUIC UDP 中继转发", col: "var(--sig-relay)" }
-        : { cls: "badge-p2p", label: "信令在线 / 未经中继", col: "var(--sig-p2p)" };
+      const isDirect = link.type === "p2p" || link.type === "lan";
+      const meta = link.type === "lan"
+        ? { cls: "badge-lan", label: "LAN 局域网直连", col: "var(--sig-lan)" }
+        : link.type === "p2p"
+          ? { cls: "badge-p2p", label: link.direct_path === "tailscale" ? "Tailscale 直连" : "P2P UDP 直连", col: "var(--sig-p2p)" }
+          : isRelay
+            ? { cls: "badge-relay", label: "QUIC UDP 中继转发", col: "var(--sig-relay)" }
+            : { cls: "badge-neutral", label: "信令在线 / 待机", col: "var(--muted)" };
 
       pane.innerHTML = `
         <div class="inspector-sec">
@@ -2269,34 +2305,39 @@
               <span>HOST ${esc(b?.ip || "—")} (${link.host_rtt_ms}ms)</span>
             </div>
             <div style="border-top:1px dashed var(--border); padding-top:5px; color:var(--text);">
-              ${isRelay
-                ? `当前正在经由 ${esc(relay.addr || "QUIC 中继")} 转发媒体/文件流量（帧流 ${link.frame_streams} · 文件流 ${link.file_streams}）。`
-                : `会话控制通道已建立，当前无视频/文件经中继转发（画面走 P2P 直连或处于静止待机）。`}
+              ${link.type === "lan"
+                ? `端到端 LAN 局域网直连已建立（实测直连 RTT ${link.direct_rtt_ms}ms），媒体流完全旁路中心中继。`
+                : link.type === "p2p"
+                  ? `端到端 ${link.direct_path === "tailscale" ? "Tailscale" : "P2P UDP"} 直连已打通（实测直连 RTT ${link.direct_rtt_ms}ms），媒体流完全旁路中心中继。`
+                  : isRelay
+                    ? `当前正在经由 ${esc(relay.addr || "QUIC 中继")} 转发媒体/文件流量（帧流 ${link.frame_streams} · 文件流 ${link.file_streams}）。`
+                    : `会话控制通道已建立，当前无媒体流量或客户端尚未上报直连状态（需升级至含直连遥测的客户端）。`}
             </div>
           </div>
         </div>
 
         <div class="telemetry-grid">
           <div class="telemetry-cell">
-            <span class="micro-label">双端合计 RTT</span>
+            <span class="micro-label">${isDirect ? "直连端到端 RTT" : "中继双端 RTT"}</span>
             <div class="telemetry-val" style="color:${link.rtt > 80 ? "var(--sig-relay)" : "var(--text)"};">${link.rtt}<span class="kpi-unit">ms</span></div>
-            <div class="mono small muted">控 ${link.ctrl_rtt_ms}ms + 被 ${link.host_rtt_ms}ms</div>
+            <div class="mono small muted">${isDirect ? `中继备用 ${link.ctrl_rtt_ms + link.host_rtt_ms}ms` : `控 ${link.ctrl_rtt_ms}ms + 被 ${link.host_rtt_ms}ms`}</div>
           </div>
           <div class="telemetry-cell">
-            <span class="micro-label">QUIC 丢包率</span>
+            <span class="micro-label">${isDirect ? "直连 QUIC 丢包率" : "中继 QUIC 丢包率"}</span>
             <div class="telemetry-val" style="color:${link.loss > 0.5 ? "var(--sig-relay)" : "var(--text)"};">${link.loss.toFixed(2)}<span class="kpi-unit">%</span></div>
             <div class="mono small muted">quinn path stats</div>
           </div>
           <div class="telemetry-cell" style="grid-column:span 2;">
-            <span class="micro-label">实时中继吞吐 (Mbps)</span>
+            <span class="micro-label">${isDirect ? "实时直连吞吐 (Mbps)" : "实时中继吞吐 (Mbps)"}</span>
             <div class="telemetry-val" style="color:${meta.col};">${link.bitrate.toFixed(2)}<span class="kpi-unit">Mbps</span></div>
             ${renderSparkline(link.spark, meta.col, 310, 26)}
           </div>
         </div>
 
         <div class="inspector-sec">
-          <div class="micro-label" style="margin-bottom:6px;">会话真实中继字节统计</div>
+          <div class="micro-label" style="margin-bottom:6px;">会话真实字节统计</div>
           <div class="kv-list">
+            <div class="kv-row"><span class="text-2">P2P / LAN 直连累计</span><strong class="mono" style="color:var(--sig-p2p);">${fmtBytes(link.direct_bytes)}</strong></div>
             <div class="kv-row"><span class="text-2">本会话累计中继</span><strong class="mono">${fmtBytes(link.total_bytes)}</strong></div>
             <div class="kv-row"><span class="text-2">视频流 / FEC</span><span class="mono">${fmtBytes(link.video_bytes)}</span></div>
             <div class="kv-row"><span class="text-2">QuickDrop 文件流</span><span class="mono">${fmtBytes(link.file_bytes)}</span></div>
@@ -2360,11 +2401,10 @@
       }));
       const mbVals = series.map(d => ({
         ...d,
-        mediaMB: ((d.video_bytes || 0) + (d.audio_bytes || 0)) / (1024 * 1024),
-        otherMB: ((d.file_bytes || 0) + (d.ctrl_bytes || 0)) / (1024 * 1024),
-        totalMB: (d.total_bytes || 0) / (1024 * 1024)
+        directMB: (d.direct_bytes || 0) / (1024 * 1024),
+        relayMB: (d.total_bytes || 0) / (1024 * 1024)
       }));
-      const maxV = Math.max(1, ...mbVals.map(d => d.totalMB)) * 1.15;
+      const maxV = Math.max(1, ...mbVals.map(d => Math.max(d.directMB, d.relayMB))) * 1.15;
 
       let grid = "";
       for (let i = 0; i <= 4; i++) {
@@ -2374,15 +2414,15 @@
         grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1"/>
                  <text x="${padL - 7}" y="${y + 3}" text-anchor="end" fill="var(--muted)" font-family="var(--font-mono)" font-size="10">${lbl}</text>`;
       }
-      const gw = plotW / 24, bw = Math.max(8, gw * 0.56);
+      const gw = plotW / 24, bw = Math.max(6, gw * 0.34);
       const bars = mbVals.map((d, i) => {
-        const gx = padL + i * gw + (gw - bw) / 2;
-        const hMedia = (d.mediaMB / maxV) * plotH;
-        const hOther = (d.otherMB / maxV) * plotH;
+        const gx = padL + i * gw + gw * 0.14;
+        const hDir = (d.directMB / maxV) * plotH;
+        const hRel = (d.relayMB / maxV) * plotH;
         return `<g class="hbar" data-i="${i}" style="cursor:crosshair;">
           <rect x="${padL + i * gw}" y="${padT}" width="${gw}" height="${plotH}" fill="transparent"/>
-          <rect x="${gx}" y="${padT + plotH - hMedia}" width="${bw}" height="${hMedia}" rx="1.5" fill="var(--sig-relay)"/>
-          <rect x="${gx}" y="${padT + plotH - hMedia - hOther}" width="${bw}" height="${hOther}" rx="1.5" fill="var(--sig-lan)"/>
+          <rect x="${gx}" y="${padT + plotH - hDir}" width="${bw}" height="${hDir}" rx="1.5" fill="var(--sig-p2p)"/>
+          <rect x="${gx + bw + 2}" y="${padT + plotH - hRel}" width="${bw}" height="${hRel}" rx="1.5" fill="var(--sig-relay)"/>
           ${i % 2 === 0 ? `<text x="${padL + i * gw + gw / 2}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-family="var(--font-mono)" font-size="10">${d.label.slice(0, 2)}</text>` : ""}
         </g>`;
       }).join("");
@@ -2393,14 +2433,16 @@
       wrap.querySelectorAll(".hbar").forEach(g => {
         g.addEventListener("mousemove", e => {
           const d = mbVals[Number(g.dataset.i)];
+          const sum = (d.direct_bytes || 0) + (d.total_bytes || 0);
+          const pct = sum > 0 ? (((d.direct_bytes || 0) * 100) / sum).toFixed(1) : "0.0";
           tip.style.display = "block";
           tip.style.left = `${Math.min(window.innerWidth - 210, e.clientX + 12)}px`;
           tip.style.top = `${Math.max(12, e.clientY - 82)}px`;
           tip.innerHTML = `<div style="font-weight:700;margin-bottom:4px;border-bottom:1px solid var(--border);padding-bottom:3px;">${d.label} 时段</div>
-            <div style="display:flex;justify-content:space-between;color:var(--sig-relay);"><span>音视频中继:</span><span>${fmtBytes((d.video_bytes || 0) + (d.audio_bytes || 0))}</span></div>
-            <div style="display:flex;justify-content:space-between;color:var(--sig-lan);"><span>文件/信令:</span><span>${fmtBytes((d.file_bytes || 0) + (d.ctrl_bytes || 0))}</span></div>
-            <div style="display:flex;justify-content:space-between;color:var(--text-2);margin-top:3px;"><span>峰值带宽:</span><span>${Number(d.peak_mbps || 0).toFixed(1)} Mbps</span></div>
-            <div style="display:flex;justify-content:space-between;color:var(--text-2);"><span>最大并发会话:</span><span>${d.max_sessions || 0}</span></div>`;
+            <div style="display:flex;justify-content:space-between;color:var(--sig-p2p);"><span>P2P/LAN 直连:</span><span>${fmtBytes(d.direct_bytes || 0)}</span></div>
+            <div style="display:flex;justify-content:space-between;color:var(--sig-relay);"><span>QUIC 中继:</span><span>${fmtBytes(d.total_bytes || 0)}</span></div>
+            <div style="display:flex;justify-content:space-between;color:var(--text-2);margin-top:3px;"><span>直连旁路率:</span><span>${pct}%</span></div>
+            <div style="display:flex;justify-content:space-between;color:var(--text-2);"><span>中继峰值:</span><span>${Number(d.peak_mbps || 0).toFixed(1)} Mbps</span></div>`;
         });
         g.addEventListener("mouseleave", () => { tip.style.display = "none"; });
       });

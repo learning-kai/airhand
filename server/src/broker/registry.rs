@@ -239,6 +239,25 @@ impl Broker {
                     let _ = host.tx.send(ServerMsg::Rekeyed { secret });
                     info!(%peer, conn_id, code = c, "host disconnected all its controllers: gave it a new secret, earlier reconnect tokens no longer work");
                 }
+                (
+                    ClientMsg::SessionTelemetry {
+                        session_id,
+                        path_kind,
+                        direct_rtt_ms,
+                        direct_loss_pct_x100,
+                        direct_bytes,
+                    },
+                    Some(_),
+                ) => {
+                    self.record_direct_telemetry(
+                        conn_id,
+                        session_id,
+                        path_kind,
+                        direct_rtt_ms,
+                        direct_loss_pct_x100,
+                        direct_bytes,
+                    );
+                }
                 (other, _) => warn!(%peer, "invalid message from host: {other:?}"),
             }
         }

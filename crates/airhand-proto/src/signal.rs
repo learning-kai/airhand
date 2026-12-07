@@ -168,6 +168,21 @@ pub enum ClientMsg {
         #[cbor(n(0), with = "minicbor::bytes")]
         secret: [u8; 16],
     },
+    /// 会话直连（P2P / LAN / Tailscale）实时状态上报，供服务器聚合真实直连遥测。
+    /// `path_kind`: 0=Relay, 1=P2p, 2=Lan, 3=Tailscale
+    #[n(5)]
+    SessionTelemetry {
+        #[n(0)]
+        session_id: u64,
+        #[n(1)]
+        path_kind: u8,
+        #[n(2)]
+        direct_rtt_ms: u32,
+        #[n(3)]
+        direct_loss_pct_x100: u16,
+        #[n(4)]
+        direct_bytes: u64,
+    },
 }
 
 /// 重连凭证（见模块说明）。对客户端来说是不透明的，原样带回即可

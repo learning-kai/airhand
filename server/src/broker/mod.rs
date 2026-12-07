@@ -174,6 +174,8 @@ pub struct Broker {
     audio_bytes: Arc<AtomicU64>,
     /// 启动以来控制/输入/大块通道一共转发了多少字节
     ctrl_bytes: Arc<AtomicU64>,
+    /// 启动以来客户端上报的直连（P2P/LAN/Tailscale）累计字节数
+    direct_bytes: Arc<AtomicU64>,
     sessions_started: AtomicU64,
     sessions_ended: AtomicU64,
 }
@@ -193,6 +195,7 @@ pub struct TelemetrySnapshot {
     pub total_file_bytes: u64,
     pub total_audio_bytes: u64,
     pub total_ctrl_bytes: u64,
+    pub total_direct_bytes: u64,
     pub sessions_started_total: u64,
     pub sessions_ended_total: u64,
     pub hosts: Vec<TelemetryHost>,
@@ -232,6 +235,10 @@ pub struct TelemetrySession {
     pub ctrl_bytes: u64,
     pub frame_streams: u16,
     pub file_streams: u16,
+    pub direct_path: String,
+    pub direct_rtt_ms: u32,
+    pub direct_loss_pct: f64,
+    pub direct_bytes: u64,
 }
 
 /// 服务器现在的状况（[`Broker::stats`]）
@@ -278,6 +285,7 @@ impl Broker {
             file_bytes: Arc::default(),
             audio_bytes: Arc::default(),
             ctrl_bytes: Arc::default(),
+            direct_bytes: Arc::default(),
             sessions_started: AtomicU64::new(0),
             sessions_ended: AtomicU64::new(0),
         }))
@@ -402,6 +410,16 @@ impl Broker {
                     ctrl_bytes: s.ctrl_bytes.load(Ordering::Relaxed),
                     frame_streams: s.frames[0].saturating_add(s.frames[1]),
                     file_streams: s.files[0].saturating_add(s.files[1]),
+                    direct_path: match s.direct_path.load(Ordering::Relaxed) {
+                        1 => "p2p",
+                        2 => "lan",
+                        3 => "tailscale",
+                        _ => "none",
+                    }
+                    .to_string(),
+                    direct_rtt_ms: s.direct_rtt_ms.load(Ordering::Relaxed),
+                    direct_loss_pct: (s.direct_loss_x100.load(Ordering::Relaxed) as f64) / 100.0,
+                    direct_bytes: s.direct_bytes.load(Ordering::Relaxed),
                 });
             }
             (list, starting)
@@ -423,6 +441,7 @@ impl Broker {
             total_file_bytes: self.file_bytes.load(Ordering::Relaxed),
             total_audio_bytes: self.audio_bytes.load(Ordering::Relaxed),
             total_ctrl_bytes: self.ctrl_bytes.load(Ordering::Relaxed),
+            total_direct_bytes: self.direct_bytes.load(Ordering::Relaxed),
             sessions_started_total: self.sessions_started.load(Ordering::Relaxed),
             sessions_ended_total: self.sessions_ended.load(Ordering::Relaxed),
             hosts,

@@ -120,6 +120,8 @@ pub struct Incoming {
     pub file_limit: Option<u64>,
     /// 本机当前用于信令/传输的网卡名称（用于 Stats HUD 展示）
     pub nic: Option<String>,
+    /// 经信令流向服务器上报会话直连（P2P/LAN/Tailscale）实时遥测的通道（零中转直连时为 `None`）
+    pub telemetry_tx: Option<mpsc::Sender<ClientMsg>>,
 }
 
 /// 被控端服务：一直连着服务器，直到 future 被丢掉（丢掉时依次释放会话、QUIC 连接）。
@@ -242,6 +244,7 @@ where
         .ok();
 
     let mut sessions: JoinSet<u64> = JoinSet::new();
+    let (tel_tx, mut tel_rx) = mpsc::channel::<ClientMsg>(32);
     // 每次发送都会让所有会话向控制端发送 Bye（带上这个原因）并结束
     let (kick_tx, _) = watch::channel(ByeReason::Kicked);
     // 换钥过程中再次踢人：先保存当前回答，再轮换一次，覆盖两次操作之间发出的凭证。
@@ -267,6 +270,7 @@ where
                         direct_cert_binding: None,
                         file_limit: sig.file_limit,
                         nic: sig.nic.clone(),
+                        telemetry_tx: Some(tel_tx.clone()),
                     });
                     sessions.spawn(async move {
                         run.await;
@@ -290,6 +294,9 @@ where
                     None => bail!("the server closed the control stream"),
                 },
             },
+            Some(tel) = tel_rx.recv() => {
+                write_msg(&mut sig.send, &tel).await?;
+            }
             Some(done) = sessions.join_next() => {
                 if let Ok(id) = done {
                     events.ended(id);

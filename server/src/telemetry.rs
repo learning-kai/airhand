@@ -103,8 +103,8 @@ pub fn encode_snapshot_json(snap: &TelemetrySnapshot) -> String {
         out,
         ",\"uptime_sec\":{},\"hosts_online\":{},\"sessions_active\":{},\"sessions_starting\":{},\
          \"fixed_codes\":{},\"retired_codes\":{},\"total_video_bytes\":{},\"total_file_bytes\":{},\
-         \"total_audio_bytes\":{},\"total_ctrl_bytes\":{},\"sessions_started_total\":{},\
-         \"sessions_ended_total\":{},\"hosts\":[",
+         \"total_audio_bytes\":{},\"total_ctrl_bytes\":{},\"total_direct_bytes\":{},\
+         \"sessions_started_total\":{},\"sessions_ended_total\":{},\"hosts\":[",
         snap.uptime_sec,
         snap.hosts_online,
         snap.sessions_active,
@@ -115,6 +115,7 @@ pub fn encode_snapshot_json(snap: &TelemetrySnapshot) -> String {
         snap.total_file_bytes,
         snap.total_audio_bytes,
         snap.total_ctrl_bytes,
+        snap.total_direct_bytes,
         snap.sessions_started_total,
         snap.sessions_ended_total,
     );
@@ -162,7 +163,7 @@ pub fn encode_snapshot_json(snap: &TelemetrySnapshot) -> String {
             out,
             ",\"started\":{},\"duration_sec\":{},\"host_rtt_ms\":{},\"ctrl_rtt_ms\":{},\
              \"loss_pct\":{:.2},\"video_bytes\":{},\"file_bytes\":{},\"audio_bytes\":{},\
-             \"ctrl_bytes\":{},\"frame_streams\":{},\"file_streams\":{}}}",
+             \"ctrl_bytes\":{},\"frame_streams\":{},\"file_streams\":{},\"direct_path\":",
             if s.started { "true" } else { "false" },
             s.duration_sec,
             s.host_rtt_ms,
@@ -174,6 +175,14 @@ pub fn encode_snapshot_json(snap: &TelemetrySnapshot) -> String {
             s.ctrl_bytes,
             s.frame_streams,
             s.file_streams,
+        );
+        push_json_str(&mut out, &s.direct_path);
+        let _ = write!(
+            out,
+            ",\"direct_rtt_ms\":{},\"direct_loss_pct\":{:.2},\"direct_bytes\":{}}}",
+            s.direct_rtt_ms,
+            s.direct_loss_pct,
+            s.direct_bytes,
         );
     }
     out.push_str("]}");
@@ -334,6 +343,7 @@ mod tests {
             total_file_bytes: 200,
             total_audio_bytes: 300,
             total_ctrl_bytes: 50,
+            total_direct_bytes: 5000,
             sessions_started_total: 3,
             sessions_ended_total: 2,
             hosts: vec![TelemetryHost {
@@ -366,6 +376,10 @@ mod tests {
                 ctrl_bytes: 50,
                 frame_streams: 2,
                 file_streams: 0,
+                direct_path: "p2p".to_string(),
+                direct_rtt_ms: 18,
+                direct_loss_pct: 0.05,
+                direct_bytes: 5000,
             }],
         };
         let s = encode_snapshot_json(&snap);

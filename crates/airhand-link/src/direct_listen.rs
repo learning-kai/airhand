@@ -249,6 +249,7 @@ where
         direct_cert_binding: Some((host_cert_fp, peer_cert_fp)),
         file_limit: None,
         nic: None,
+        telemetry_tx: None,
     })
     .await;
     Ok(())

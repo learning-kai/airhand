@@ -98,8 +98,10 @@ _TELEMETRY_STATE: dict = {
     "prev_totals": None,
     "prev_report_ms": 0,
     "current_relay_mbps": 0.0,
+    "current_direct_mbps": 0.0,
     "prev_sessions": {},
     "session_mbps": {},
+    "session_direct_mbps": {},
     "session_sparks": {},
     "active_meta": {},
     "relay_online": False,
@@ -355,6 +357,7 @@ def init_db() -> sqlite3.Connection:
                     file_bytes INTEGER NOT NULL DEFAULT 0,
                     audio_bytes INTEGER NOT NULL DEFAULT 0,
                     ctrl_bytes INTEGER NOT NULL DEFAULT 0,
+                    direct_bytes INTEGER NOT NULL DEFAULT 0,
                     peak_relay_bps INTEGER NOT NULL DEFAULT 0,
                     max_sessions INTEGER NOT NULL DEFAULT 0,
                     samples INTEGER NOT NULL DEFAULT 0
@@ -370,6 +373,12 @@ def init_db() -> sqlite3.Connection:
                 CREATE INDEX IF NOT EXISTS idx_telemetry_events_ts ON telemetry_events(ts DESC);
                 """
             )
+            try:
+                _DB.execute(
+                    "ALTER TABLE telemetry_hourly ADD COLUMN direct_bytes INTEGER NOT NULL DEFAULT 0"
+                )
+            except sqlite3.OperationalError:
+                pass
             t_now = now_ms()
             for em in ALLOWED_EMAILS:
                 _DB.execute(
@@ -1975,6 +1984,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         tot_f = _nonneg_int(body.get("total_file_bytes", 0))
         tot_a = _nonneg_int(body.get("total_audio_bytes", 0))
         tot_c = _nonneg_int(body.get("total_ctrl_bytes", 0))
+        tot_d = _nonneg_int(body.get("total_direct_bytes", 0))
 
         prev = st["prev_totals"]
         prev_ms = int(st["prev_report_ms"] or 0)
@@ -1985,20 +1995,23 @@ class AuthHandler(BaseHTTPRequestHandler):
             df = tot_f - prev["f"] if tot_f >= prev["f"] else tot_f
             da = tot_a - prev["a"] if tot_a >= prev["a"] else tot_a
             dc = tot_c - prev["c"] if tot_c >= prev["c"] else tot_c
+            dd = tot_d - prev.get("d", 0) if tot_d >= prev.get("d", 0) else tot_d
         else:
-            dv = df = da = dc = 0
+            dv = df = da = dc = dd = 0
 
         delta_total = dv + df + da + dc
         relay_bps = int((delta_total * 8.0) / dt_sec) if delta_total > 0 else 0
         relay_mbps = round(relay_bps / 1_000_000.0, 2)
+        direct_mbps_total = round((dd * 8.0) / (dt_sec * 1_000_000.0), 2) if dd > 0 else 0.0
 
         raw_hosts = body.get("hosts") if isinstance(body.get("hosts"), list) else []
         raw_sessions = body.get("sessions") if isinstance(body.get("sessions"), list) else []
 
-        # Per-session delta bitrate & sparkline
+        # Per-session delta bitrate (relay + direct) & sparkline
         prev_sess_map: dict = st["prev_sessions"]
         new_sess_map: dict = {}
         new_mbps_map: dict = {}
+        new_dmbps_map: dict = {}
         sparks: dict = st["session_sparks"]
         active_meta: dict = st["active_meta"]
         seen_ids: set[int] = set()
@@ -2014,27 +2027,44 @@ class AuthHandler(BaseHTTPRequestHandler):
             sf = _nonneg_int(sess.get("file_bytes", 0))
             sa = _nonneg_int(sess.get("audio_bytes", 0))
             sc = _nonneg_int(sess.get("ctrl_bytes", 0))
+            sd = _nonneg_int(sess.get("direct_bytes", 0))
+            dpath = str(sess.get("direct_path") or "none").strip().lower()
+            drtt = _nonneg_int(sess.get("direct_rtt_ms", 0))
             stotal = sv + sf + sa + sc
             if sid in prev_sess_map:
-                p_ts, p_tot = prev_sess_map[sid]
+                p_ts, p_tot, p_dir = prev_sess_map[sid]
                 sdt = max(0.2, (t_now - p_ts) / 1000.0)
                 sdelta = stotal - p_tot if stotal >= p_tot else 0
+                ddelta = sd - p_dir if sd >= p_dir else 0
                 smbps = round((sdelta * 8.0) / (sdt * 1_000_000.0), 2)
+                dmbps = round((ddelta * 8.0) / (sdt * 1_000_000.0), 2)
+                old_path = active_meta.get(sid, {}).get("direct_path", "none")
+                if dpath != old_path:
+                    pair = f"{sess.get('ctrl_name', 'Controller')} -> {sess.get('host_name', 'Host')} #{sess.get('host_code', '')}"
+                    if dpath == "lan":
+                        self._record_telemetry_event(db, t_now, "info", "session.lan_direct", f"会话 #{sid} 切换 LAN 局域网直连", f"{pair}，实测直连 RTT {drtt}ms")
+                    elif dpath in ("p2p", "tailscale"):
+                        lbl = "Tailscale" if dpath == "tailscale" else "P2P UDP"
+                        self._record_telemetry_event(db, t_now, "info", "session.p2p_ok", f"会话 #{sid} 打通 {lbl} 直连", f"{pair}，实测直连 RTT {drtt}ms，旁路中心中继")
+                    elif old_path in ("p2p", "lan", "tailscale") and dpath == "none":
+                        self._record_telemetry_event(db, t_now, "warn", "session.relay_fallback", f"会话 #{sid} 直连中断回退中继", f"{pair}（原路径 {old_path.upper()}）")
             else:
                 smbps = 0.0
+                dmbps = 0.0
                 self._record_telemetry_event(
                     db,
                     t_now,
                     "info",
                     "session.started",
-                    f"建立中继会话 #{sid}",
+                    f"建立会话 #{sid}",
                     f"{sess.get('ctrl_name', 'Controller')} ({sess.get('ctrl_ip', '')}) -> "
                     f"{sess.get('host_name', 'Host')} #{sess.get('host_code', '')} ({sess.get('host_ip', '')})",
                 )
-            new_sess_map[sid] = (t_now, stotal)
+            new_sess_map[sid] = (t_now, stotal, sd)
             new_mbps_map[sid] = smbps
+            new_dmbps_map[sid] = dmbps
             hist = list(sparks.get(sid, []))
-            hist.append(smbps)
+            hist.append(dmbps if dpath in ("p2p", "lan", "tailscale") else smbps)
             sparks[sid] = hist[-16:]
             active_meta[sid] = {
                 "host_name": str(sess.get("host_name") or ""),
@@ -2042,6 +2072,8 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "ctrl_name": str(sess.get("ctrl_name") or ""),
                 "duration_sec": _nonneg_int(sess.get("duration_sec", 0)),
                 "total_bytes": stotal,
+                "direct_bytes": sd,
+                "direct_path": dpath,
             }
 
         # Detect ended sessions
@@ -2075,19 +2107,20 @@ class AuthHandler(BaseHTTPRequestHandler):
         db.execute(
             """
             INSERT INTO telemetry_hourly (
-                hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes,
+                hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes, direct_bytes,
                 peak_relay_bps, max_sessions, samples
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
             ON CONFLICT(hour_bucket) DO UPDATE SET
                 video_bytes = video_bytes + excluded.video_bytes,
                 file_bytes = file_bytes + excluded.file_bytes,
                 audio_bytes = audio_bytes + excluded.audio_bytes,
                 ctrl_bytes = ctrl_bytes + excluded.ctrl_bytes,
+                direct_bytes = direct_bytes + excluded.direct_bytes,
                 peak_relay_bps = MAX(peak_relay_bps, excluded.peak_relay_bps),
                 max_sessions = MAX(max_sessions, excluded.max_sessions),
                 samples = samples + 1
             """,
-            (hour_bucket, dv, df, da, dc, relay_bps, len(raw_sessions)),
+            (hour_bucket, dv, df, da, dc, dd, relay_bps, len(raw_sessions)),
         )
         # Keep 30 days of hourly buckets and latest 500 events
         db.execute("DELETE FROM telemetry_hourly WHERE hour_bucket < ?", (hour_bucket - 30 * 86400,))
@@ -2099,10 +2132,12 @@ class AuthHandler(BaseHTTPRequestHandler):
 
         st["last_report_ms"] = t_now
         st["prev_report_ms"] = t_now
-        st["prev_totals"] = {"v": tot_v, "f": tot_f, "a": tot_a, "c": tot_c}
+        st["prev_totals"] = {"v": tot_v, "f": tot_f, "a": tot_a, "c": tot_c, "d": tot_d}
         st["current_relay_mbps"] = relay_mbps
+        st["current_direct_mbps"] = direct_mbps_total
         st["prev_sessions"] = new_sess_map
         st["session_mbps"] = new_mbps_map
+        st["session_direct_mbps"] = new_dmbps_map
         st["relay_online"] = True
         st["snapshot"] = {
             "relay_addr": relay_addr,
@@ -2117,6 +2152,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             "total_file_bytes": tot_f,
             "total_audio_bytes": tot_a,
             "total_ctrl_bytes": tot_c,
+            "total_direct_bytes": tot_d,
             "total_relay_bytes": tot_v + tot_f + tot_a + tot_c,
             "sessions_started_total": _nonneg_int(body.get("sessions_started_total", 0)),
             "sessions_ended_total": _nonneg_int(body.get("sessions_ended_total", 0)),
@@ -2166,9 +2202,20 @@ class AuthHandler(BaseHTTPRequestHandler):
                 fstreams = int(sess.get("frame_streams", 0) or 0)
                 filstreams = int(sess.get("file_streams", 0) or 0)
                 mbps = float(st["session_mbps"].get(sid, 0.0))
-                # If video/audio/file bytes or media streams are passing through relay -> "relay";
-                # otherwise control-only / direct-bypassed signaling session -> "signaling"
+                dmbps = float(st["session_direct_mbps"].get(sid, 0.0))
+                dpath = str(sess.get("direct_path") or "none").strip().lower()
+                drtt = int(sess.get("direct_rtt_ms", 0) or 0)
+                dloss = round(float(sess.get("direct_loss_pct", 0.0) or 0.0), 2)
+                dbytes = int(sess.get("direct_bytes", 0) or 0)
                 is_relaying_media = (sv + sf + sa) > 0 or fstreams > 0 or filstreams > 0 or mbps >= 0.05
+                if dpath == "lan":
+                    mode = "lan"
+                elif dpath in ("p2p", "tailscale"):
+                    mode = "p2p"
+                elif is_relaying_media:
+                    mode = "relay"
+                else:
+                    mode = "signaling"
                 sessions_out.append({
                     "session_id": sid,
                     "host_code": int(sess.get("host_code", 0) or 0),
@@ -2179,13 +2226,19 @@ class AuthHandler(BaseHTTPRequestHandler):
                     "ctrl_os": str(sess.get("ctrl_os") or "unknown"),
                     "ctrl_ip": str(sess.get("ctrl_ip") or ""),
                     "started": bool(sess.get("started", False)),
-                    "mode": "relay" if is_relaying_media else "signaling",
+                    "mode": mode,
+                    "direct_path": dpath,
+                    "direct_rtt_ms": drtt,
+                    "direct_loss_pct": dloss,
+                    "direct_bytes": dbytes,
+                    "direct_mbps": dmbps,
                     "duration_sec": int(sess.get("duration_sec", 0) or 0),
                     "host_rtt_ms": hrtt,
                     "ctrl_rtt_ms": crtt,
-                    "rtt_ms": hrtt + crtt,
-                    "loss_pct": round(float(sess.get("loss_pct", 0.0) or 0.0), 2),
-                    "mbps": mbps,
+                    "rtt_ms": drtt if mode in ("p2p", "lan") and drtt > 0 else (hrtt + crtt),
+                    "loss_pct": dloss if mode in ("p2p", "lan") else round(float(sess.get("loss_pct", 0.0) or 0.0), 2),
+                    "mbps": dmbps if mode in ("p2p", "lan") else mbps,
+                    "relay_mbps": mbps,
                     "video_bytes": sv,
                     "file_bytes": sf,
                     "audio_bytes": sa,
@@ -2193,21 +2246,21 @@ class AuthHandler(BaseHTTPRequestHandler):
                     "total_bytes": stotal,
                     "frame_streams": fstreams,
                     "file_streams": filstreams,
-                    "spark": list(st["session_sparks"].get(sid, [mbps])),
+                    "spark": list(st["session_sparks"].get(sid, [dmbps if mode in ("p2p", "lan") else mbps])),
                 })
 
         # Build last 24h hourly buckets from SQLite
         cur_hour = (t_now // 1000 // 3600) * 3600
         start_hour = cur_hour - 23 * 3600
         rows = db.execute(
-            "SELECT hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes, "
+            "SELECT hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes, direct_bytes, "
             "peak_relay_bps, max_sessions FROM telemetry_hourly "
             "WHERE hour_bucket >= ? ORDER BY hour_bucket ASC",
             (start_hour,),
         ).fetchall()
         by_hour = {int(r["hour_bucket"]): r for r in rows}
         hourly_24h = []
-        ch_v = ch_f = ch_a = ch_c = 0
+        ch_v = ch_f = ch_a = ch_c = ch_d = 0
         for i in range(24):
             hb = start_hour + i * 3600
             r = by_hour.get(hb)
@@ -2215,12 +2268,14 @@ class AuthHandler(BaseHTTPRequestHandler):
             f = int(r["file_bytes"]) if r else 0
             a = int(r["audio_bytes"]) if r else 0
             c = int(r["ctrl_bytes"]) if r else 0
+            d = int(r["direct_bytes"]) if r else 0
             pbps = int(r["peak_relay_bps"]) if r else 0
             msess = int(r["max_sessions"]) if r else 0
             ch_v += v
             ch_f += f
             ch_a += a
             ch_c += c
+            ch_d += d
             lt = time.localtime(hb)
             hourly_24h.append({
                 "hour_bucket": hb,
@@ -2229,6 +2284,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "file_bytes": f,
                 "audio_bytes": a,
                 "ctrl_bytes": c,
+                "direct_bytes": d,
                 "total_bytes": v + f + a + c,
                 "peak_mbps": round(pbps / 1_000_000.0, 2),
                 "max_sessions": msess,
@@ -2262,10 +2318,12 @@ class AuthHandler(BaseHTTPRequestHandler):
             "sessions_started_total": int(snap.get("sessions_started_total", 0) or 0) if ever_connected else 0,
             "sessions_ended_total": int(snap.get("sessions_ended_total", 0) or 0) if ever_connected else 0,
             "current_relay_mbps": float(st["current_relay_mbps"]) if connected else 0.0,
+            "current_direct_mbps": float(st["current_direct_mbps"]) if connected else 0.0,
             "total_video_bytes": int(snap.get("total_video_bytes", 0) or 0) if ever_connected else 0,
             "total_file_bytes": int(snap.get("total_file_bytes", 0) or 0) if ever_connected else 0,
             "total_audio_bytes": int(snap.get("total_audio_bytes", 0) or 0) if ever_connected else 0,
             "total_ctrl_bytes": int(snap.get("total_ctrl_bytes", 0) or 0) if ever_connected else 0,
+            "total_direct_bytes": int(snap.get("total_direct_bytes", 0) or 0) if ever_connected else 0,
             "total_relay_bytes": int(snap.get("total_relay_bytes", 0) or 0) if ever_connected else 0,
         }
 
@@ -2287,6 +2345,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                     "file_bytes": ch_f,
                     "audio_bytes": ch_a,
                     "ctrl_bytes": ch_c,
+                    "direct_bytes": ch_d,
                     "total_bytes": ch_v + ch_f + ch_a + ch_c,
                 },
                 "events": events_out,

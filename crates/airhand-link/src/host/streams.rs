@@ -71,6 +71,8 @@ pub struct HostStreams {
     reader: OwnedTask<Result<()>>,
     /// 直连任务（有直连时才有，见 [`crate::direct::host`]）：会话开始之后（[`HostStreams::started`]）才开始
     direct: Option<OwnedTask<()>>,
+    /// 定时向中继服务器上报本会话真实直连（P2P/LAN/Tailscale）状态的任务
+    _telemetry: Option<OwnedTask<()>>,
     /// 剪贴板文件处理端和收文件流的任务（见 [`crate::files`]）。
     pub files: Option<Files>,
     _files_task: Option<OwnedTask<()>>,
@@ -615,7 +617,7 @@ impl HostStreams {
                 OwnedTask(tokio::spawn(direct::host::run(direct::host::Session {
                     link: link.clone(),
                     session_id,
-                    paths,
+                    paths: paths.clone(),
                     datagrams,
                     echoes,
                     feed: inbox.feed.clone(),
@@ -625,6 +627,41 @@ impl HostStreams {
                     keyframe: control_tx.downgrade(),
                     started: started.clone(),
                 })))
+            })
+        };
+        let telemetry_task = if inc.direct_only {
+            None
+        } else {
+            inc.telemetry_tx.as_ref().map(|tx| {
+                let tx = tx.clone();
+                let tel_paths = paths;
+                OwnedTask(tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(2));
+                    let mut last_bytes: u64 = 0;
+                    loop {
+                        tick.tick().await;
+                        let (kind, rtt_ms, loss_x100, bytes) = tel_paths.direct_telemetry();
+                        let path_kind: u8 = match kind {
+                            crate::direct::PathKind::Relay => 0,
+                            crate::direct::PathKind::P2p => 1,
+                            crate::direct::PathKind::Lan => 2,
+                            crate::direct::PathKind::Tailscale => 3,
+                        };
+                        if bytes >= last_bytes {
+                            last_bytes = bytes;
+                        }
+                        let msg = airhand_proto::signal::ClientMsg::SessionTelemetry {
+                            session_id,
+                            path_kind,
+                            direct_rtt_ms: rtt_ms,
+                            direct_loss_pct_x100: loss_x100,
+                            direct_bytes: if path_kind == 0 { last_bytes } else { bytes },
+                        };
+                        if tx.try_send(msg).is_err() && tx.is_closed() {
+                            break;
+                        }
+                    }
+                }))
             })
         };
         let reader = OwnedTask(tokio::spawn(read_all(Readers {
@@ -651,6 +688,7 @@ impl HostStreams {
                 writer: Writer(writer),
                 reader,
                 direct,
+                _telemetry: telemetry_task,
                 files: Some(files),
                 _files_task: Some(files_task),
                 started,
@@ -677,6 +715,7 @@ impl HostStreams {
             mut writer,
             mut reader,
             direct,
+            _telemetry,
             files,
             _files_task,
             started: _,
