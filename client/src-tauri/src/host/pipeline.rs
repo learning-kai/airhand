@@ -457,6 +457,12 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         pacer.done(if fresh { frame.captured } else { started });
 
         let mut force = ctrl.force_key.swap(false, Ordering::AcqRel);
+        // 刚从 wait_change / wait_window 醒来时再次检测键鼠/滚轮输入，确保滚屏第 1 帧就以满血码率编码
+        let cur_input_seq = ctrl.activity.seq();
+        if cur_input_seq != last_input_seq {
+            last_input_seq = cur_input_seq;
+            rate_ctrl.on_input_activity(started);
+        }
         decision = rate_ctrl.decide(ctrl.flow.bitrate_kbps());
         if !enc
             .as_ref()

@@ -96,7 +96,8 @@ impl RateController {
             let enc = self.content.effective_kbps(net_capped).min(self.user_kbps);
             RateDecision {
                 encoder_kbps: enc,
-                pacer_kbps: enc,
+                // 发送步调保持网络可用上限，避免静态降流后突然滚屏吐出大帧时被 pacer 反向卡住
+                pacer_kbps: net_capped,
                 fps: self.user_fps,
                 adaptive: true,
             }
@@ -163,17 +164,13 @@ mod tests {
         assert_eq!(d.encoder_kbps, 30_000);
         assert_eq!(d.pacer_kbps, 30_000);
 
-        // 2. 静态桌面持续 6 秒：内容自适应平滑降流
-        for i in 0..300 {
+        // 2. 静态桌面持续 7 秒：内容自适应温和降流至 75%，且 pacer_kbps 保持网络上限防滚屏卡顿
+        for i in 0..350 {
             rc.on_encoded_frame(3_000, Some(20), false, 30_000, t0 + Duration::from_millis(i * 20));
         }
         let static_dec = rc.decide(30_000);
-        assert!(
-            static_dec.encoder_kbps <= 15_000 && static_dec.encoder_kbps >= 13_500,
-            "unexpected static rate: {}",
-            static_dec.encoder_kbps
-        );
-        assert_eq!(static_dec.pacer_kbps, static_dec.encoder_kbps);
+        assert_eq!(static_dec.encoder_kbps, 22_500);
+        assert_eq!(static_dec.pacer_kbps, 30_000);
 
         // 3. 网络拥塞降到 8 Mbps：立刻取 min(net=8000, content, cap=30000)
         let congested = rc.decide(8_000);
