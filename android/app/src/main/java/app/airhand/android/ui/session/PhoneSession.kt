@@ -169,6 +169,7 @@ import app.airhand.android.core.TransferHistory
 import app.airhand.android.core.VirtualDisplaySpec
 import app.airhand.android.data.ScaleMode
 import app.airhand.android.data.SessionMenuStyle
+import app.airhand.android.data.SavedDevice
 import app.airhand.android.data.Settings
 import app.airhand.android.data.TouchMode
 import app.airhand.android.data.UnlockMethod
@@ -176,6 +177,8 @@ import app.airhand.android.data.WheelMode
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.KeyRemapSection
 import app.airhand.android.ui.Messages
+import app.airhand.android.ui.RemoteExplorerDialog
+import app.airhand.android.ui.RemoteTerminalDialog
 import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.QrScannerActivity
 import app.airhand.android.ui.QrShareDialog
@@ -909,7 +912,7 @@ private fun PhoneSessionControls(
 
     if (hudExplorerOpen || hudTerminalOpen) {
         val hudDev = remember(session.code) {
-            app.devices.get(session.code) ?: app.airhand.android.data.SavedDevice(
+            app.devices.get(session.code) ?: SavedDevice(
                 code = session.code,
                 alias = null,
                 hostName = session.hostName.value,
@@ -920,7 +923,7 @@ private fun PhoneSessionControls(
             )
         }
         if (hudExplorerOpen) {
-            app.airhand.android.ui.RemoteExplorerDialog(
+            RemoteExplorerDialog(
                 device = hudDev,
                 onDismiss = { hudExplorerOpen = false },
                 onOpenTerminal = { cwd ->
@@ -931,7 +934,7 @@ private fun PhoneSessionControls(
             )
         }
         if (hudTerminalOpen) {
-            app.airhand.android.ui.RemoteTerminalDialog(
+            RemoteTerminalDialog(
                 device = hudDev,
                 initialCwd = hudTerminalCwd,
                 onDismiss = { hudTerminalOpen = false },
@@ -3301,7 +3304,7 @@ private fun DropCategoryPage(session: RemoteSession) {
 
             if (showExplorer || showTerminal) {
                 val sessionDev = remember(session.code) {
-                    airhandApp.devices.get(session.code) ?: app.airhand.android.data.SavedDevice(
+                    airhandApp.devices.get(session.code) ?: SavedDevice(
                         code = session.code,
                         alias = null,
                         hostName = session.hostName.value,
@@ -3312,7 +3315,7 @@ private fun DropCategoryPage(session: RemoteSession) {
                     )
                 }
                 if (showExplorer) {
-                    app.airhand.android.ui.RemoteExplorerDialog(
+                    RemoteExplorerDialog(
                         device = sessionDev,
                         onDismiss = { showExplorer = false },
                         onOpenTerminal = { cwd ->
@@ -3323,7 +3326,7 @@ private fun DropCategoryPage(session: RemoteSession) {
                     )
                 }
                 if (showTerminal) {
-                    app.airhand.android.ui.RemoteTerminalDialog(
+                    RemoteTerminalDialog(
                         device = sessionDev,
                         initialCwd = showTerminalCwd,
                         onDismiss = { showTerminal = false },

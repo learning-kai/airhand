@@ -1593,28 +1593,28 @@ fn put_lock_on_end(doc: &mut DocumentMut, on: bool) {
 }
 
 pub fn save_allow_remote_fs(on: bool) -> Result<()> {
-    edit_file(|doc| {
+    edit(|doc| {
         put_allow_remote_fs(doc, on);
+        Ok(())
     })
 }
 
 fn put_allow_remote_fs(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "allow_remote_fs", toml_edit::value(on), || {
-        "# Allow remote file explorer access (default true)
-".to_string()
+        "# Allow remote file explorer access (default true)\n".to_string()
     });
 }
 
 pub fn save_allow_remote_term(on: bool) -> Result<()> {
-    edit_file(|doc| {
+    edit(|doc| {
         put_allow_remote_term(doc, on);
+        Ok(())
     })
 }
 
 fn put_allow_remote_term(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "allow_remote_term", toml_edit::value(on), || {
-        "# Allow remote interactive terminal access (default false)
-".to_string()
+        "# Allow remote interactive terminal access (default false)\n".to_string()
     });
 }
 
