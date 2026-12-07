@@ -214,7 +214,7 @@ let state: State = {
   app: null,
   account: null,
   tray: null,
-  navPage: "remote",
+  navPage: "devices",
   settingsSection: "general",
   settingsTab: null,
   qrModal: null,

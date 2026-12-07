@@ -213,7 +213,7 @@ data class Settings(
     /** 远控切回桌面自动变小窗时强制保持横屏 16:9 比例 */
     val pipForceLandscape: Boolean = true,
     /** 界面外观主题：跟随系统（AUTO）/ 浅色（LIGHT）/ 深色（DARK） */
-    val themeMode: ThemeMode = ThemeMode.AUTO,
+    val themeMode: ThemeMode = ThemeMode.LIGHT,
     /** WebDAV 云同步配置（本地保存，密码绝不上传） */
     val webdavUrl: String = "",
     val webdavUser: String = "",

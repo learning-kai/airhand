@@ -1,0 +1,1055 @@
+// Airhand Client Studio — 桌面端「设备与工作台」主视图（1:1 对齐原型布局与视觉规范，100% 绑定真实数据与操作）
+import { useEffect, useState } from "react";
+import { api, type DiscoveredHost, type PowerAction, type SavedDevice } from "../lib/api";
+import {
+  fmtCode,
+  forgetDevice,
+  openDirectSession,
+  openHostQrModal,
+  openSession,
+  renameDevice,
+  restoreDevice,
+  sendDevicePower,
+} from "../lib/actions";
+import { bestCodec } from "../lib/codec";
+import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
+import { getLang, useT } from "../lib/i18n";
+import { errorText, problemText, sessionStateText } from "../lib/messages";
+import { matchPreset, presetName, presetSettings } from "../lib/presets";
+import { formatDeviceInvite, parseAnyInvite } from "../lib/qrInvite";
+import type { RemoteSession } from "../lib/session";
+import { serverStatus, store, useSession, useStore } from "../lib/store";
+import { formatCode6 } from "./AppMenu";
+import { formatDirectEndpoint } from "./ConnectView";
+import { DeviceArtwork, inferDeviceKind } from "./DeviceArtwork";
+import {
+  IconBolt,
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconDrop,
+  IconEye,
+  IconFolder,
+  IconLock,
+  IconMonitor,
+  IconMoon,
+  IconPencil,
+  IconPower,
+  IconQr,
+  IconRefresh,
+  IconTerminal,
+  IconWarn,
+} from "./Icons";
+import { RemoteExplorerModal } from "./RemoteExplorerModal";
+import { RemoteTerminalModal } from "./RemoteTerminalModal";
+import { targetFromDevice, type RemoteTarget } from "../lib/remoteTools";
+
+type OsFilter = "all" | "win" | "mac" | "linux" | "mobile";
+type ViewMode = "grid" | "list";
+type QuickMode = "control" | "viewOnly" | "direct";
+
+const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
+
+function osKey(os?: string): "win" | "mac" | "linux" | "android" | "ios" | "other" {
+  const s = (os ?? "").toLowerCase();
+  if (s.includes("win")) return "win";
+  if (s.includes("mac") || s.includes("darwin") || s.includes("osx")) return "mac";
+  if (s.includes("linux") || s.includes("ubuntu") || s.includes("debian") || s.includes("arch")) return "linux";
+  if (s.includes("android")) return "android";
+  if (s.includes("ios") || s.includes("iphone") || s.includes("ipad")) return "ios";
+  return "other";
+}
+
+export function StudioWorkbench() {
+  const t = useT();
+  const app = useStore((s) => s.app);
+  const tray = useStore((s) => s.tray);
+  const server = useStore((s) => s.server);
+  const status = useStore(serverStatus);
+  const draft = useStore((s) => s.draft);
+  const decoders = useStore((s) => s.decoders);
+  const sessions = useStore((s) => s.sessions);
+  const rawDevices = useStore((s) => s.devices);
+  const devicesSaved = useStore((s) => s.devicesSaved);
+
+  const selfCode = tray?.hostCode != null ? String(tray.hostCode).padStart(6, "0") : null;
+  const devices = selfCode ? rawDevices.filter((d) => d.code !== selfCode) : rawDevices;
+
+  // Host Access Card state
+  const [revealPairing, setRevealPairing] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+
+  // Quick Connect & Filter state
+  const [quickInput, setQuickInput] = useState("");
+  const [quickMode, setQuickMode] = useState<QuickMode>("control");
+  const [pairingInput, setPairingInput] = useState("");
+  const [quickNotice, setQuickNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [osFilter, setOsFilter] = useState<OsFilter>("all");
+  const [search, setSearch] = useState("");
+  const [viewMode, setViewMode] = useState<ViewMode>("grid");
+
+  // Device Fleet & Inspector state
+  const [selectedCode, setSelectedCode] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [removed, setRemoved] = useState<SavedDevice | null>(null);
+  const [confirmPower, setConfirmPower] = useState<{ device: SavedDevice; action: PowerAction } | null>(null);
+  const [powerNotice, setPowerNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [powerBusy, setPowerBusy] = useState(false);
+  const [explorerTarget, setExplorerTarget] = useState<RemoteTarget | null>(null);
+  const [terminalTarget, setTerminalTarget] = useState<{ target: RemoteTarget; cwd?: string } | null>(null);
+
+  // LAN Discovery state (real UDP broadcast scan)
+  const [scanningLan, setScanningLan] = useState(false);
+  const [lanHosts, setLanHosts] = useState<DiscoveredHost[]>([]);
+
+  useEffect(() => {
+    if (!removed) return;
+    const timer = window.setTimeout(() => setRemoved(null), 6000);
+    return () => clearTimeout(timer);
+  }, [removed]);
+
+  useEffect(() => {
+    if (!powerNotice) return;
+    const timer = window.setTimeout(() => setPowerNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [powerNotice]);
+
+  useEffect(() => {
+    if (!quickNotice) return;
+    const timer = window.setTimeout(() => setQuickNotice(null), 4500);
+    return () => clearTimeout(timer);
+  }, [quickNotice]);
+
+  const online = server.state === "connected";
+  const busy = draft?.busy ?? false;
+  const preset = draft?.preset ?? "balanced";
+  const codec = bestCodec(decoders);
+  const needsPairing = !!draft?.error && PAIRING_PROBLEMS.has(draft.error.kind);
+
+  const openDevice = (d: SavedDevice) => void openSession(d.code, d.quality ?? presetSettings(preset, codec));
+  const openDeviceViewOnly = (d: SavedDevice) =>
+    void openSession(d.code, d.quality ?? presetSettings(preset, codec), { viewOnly: true });
+
+  const shareDevice = (d: SavedDevice) => {
+    try {
+      const locked = !!app?.addressesLocked;
+      const uri = formatDeviceInvite({
+        code: d.code,
+        name: deviceTitle(d),
+        server: locked ? null : app?.activeServer || app?.server || null,
+        fp: locked ? null : app?.serverFp || null,
+      });
+      store.openQrModal({
+        title: t("qr.deviceTitle", { name: deviceTitle(d) }),
+        subtitle: t("qr.deviceSubtitle"),
+        uri,
+      });
+    } catch {
+      // ignore invalid code
+    }
+  };
+
+  const copyHostId = async () => {
+    if (tray?.hostCode == null) return;
+    const raw = String(tray.hostCode).padStart(6, "0");
+    try {
+      await navigator.clipboard.writeText(raw);
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleQuickConnect = async () => {
+    const raw = quickInput.trim();
+    if (!raw) return;
+    setQuickNotice(null);
+
+    // 1. Check if it's an airhand:// invite URI
+    const invite = parseAnyInvite(raw);
+    if (invite && invite.kind === "device") {
+      void openSession(invite.code, presetSettings(preset, codec), {
+        viewOnly: quickMode === "viewOnly",
+        pairing: invite.pairing ?? (pairingInput.trim() || undefined),
+      });
+      return;
+    }
+
+    // 2. Direct IP:port mode or input contains '.' or ':'
+    if (quickMode === "direct" || raw.includes(".") || raw.includes(":")) {
+      const ep = formatDirectEndpoint(raw);
+      if (!ep) return;
+      void openDirectSession(ep, presetSettings(preset, codec), {
+        pairing: pairingInput.trim() || undefined,
+      });
+      return;
+    }
+
+    // 3. 6-digit relay/P2P code
+    const digits = raw.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setQuickNotice({ ok: false, text: "请输入 6 位设备控制码，或切换局域网直连输入 IP:端口" });
+      return;
+    }
+    if (!online) {
+      setQuickNotice({ ok: false, text: "当前未连接信令服务器，可切换「局域网直连」模式输入 IP:端口" });
+      return;
+    }
+    void openSession(digits, presetSettings(preset, codec), {
+      viewOnly: quickMode === "viewOnly",
+      pairing: pairingInput.trim() || undefined,
+    });
+  };
+
+  const scanLan = async () => {
+    if (api.kind !== "desktop" || scanningLan) return;
+    setScanningLan(true);
+    try {
+      const list = await api.discoverLan(1500);
+      setLanHosts(list);
+      if (list.length === 0) {
+        setQuickNotice({ ok: true, text: "未在当前局域网发现其他 Airhand 主机" });
+      }
+    } catch (e) {
+      setQuickNotice({ ok: false, text: errorText(e) });
+    } finally {
+      setScanningLan(false);
+    }
+  };
+
+  const executePower = async (device: SavedDevice, action: PowerAction) => {
+    setConfirmPower(null);
+    if (powerBusy) return;
+    setPowerBusy(true);
+    const name = deviceTitle(device);
+    const label = t(`power.${action}` as const);
+    setPowerNotice({ ok: true, text: t("power.sending", { name, action: label }) });
+    try {
+      await sendDevicePower(device, action);
+      setPowerNotice({ ok: true, text: t("power.sent", { name, action: label }) });
+    } catch (e) {
+      setPowerNotice({ ok: false, text: t("power.failed", { action: label, reason: errorText(e) }) });
+    } finally {
+      setPowerBusy(false);
+    }
+  };
+
+  const requestPower = (device: SavedDevice, action: PowerAction) => {
+    if (action === "lock") void executePower(device, action);
+    else setConfirmPower({ device, action });
+  };
+
+  const openMap = new Map(sessions.map((s) => [s.code, s]));
+  const filtered = devices.filter((d) => {
+    if (!matchDevice(d, search)) return false;
+    if (osFilter === "all") return true;
+    const k = osKey(d.os);
+    if (osFilter === "mobile") return k === "android" || k === "ios";
+    return k === osFilter;
+  });
+
+  const selectedDevice = filtered.find((d) => d.code === selectedCode) ?? filtered[0] ?? null;
+
+  const hostStatusPill =
+    status === "connected"
+      ? { cls: "pill-p2p", col: "var(--studio-p2p)", label: t("server.short.connected") }
+      : status === "connecting"
+        ? { cls: "pill-relay", col: "var(--studio-relay)", label: t("server.short.connecting") }
+        : { cls: "pill-alert", col: "var(--studio-alert)", label: t(`server.short.${status}`) };
+
+  const directAddrs = tray?.directAddrs && tray.directAddrs.length > 0 ? tray.directAddrs : (app?.directAddrs ?? []);
+  const unattendedOn = tray ? (tray.preventSleep ?? tray.autostart ?? false) : false;
+
+  return (
+    <div className="desk-main">
+      {/* 1. Host Access Card (1:1 with airhand_client_studio.html) */}
+      <div className="studio-card studio-row-b" style={{ flexWrap: "wrap", gap: 14 }}>
+        <div className="studio-row" style={{ gap: 16, flexWrap: "wrap" }}>
+          <div className="studio-col" style={{ gap: 3 }}>
+            <span className="studio-cap">本机被控 ID</span>
+            <div className="studio-row">
+              <span className="mono" style={{ fontSize: 20, fontWeight: 700, letterSpacing: "0.04em" }}>
+                {tray?.hostCode != null ? formatCode6(tray.hostCode) : "— — —"}
+              </span>
+              {tray?.hostCode != null && (
+                <button type="button" className="studio-btn studio-btn-xs" onClick={() => void copyHostId()}>
+                  {copiedId ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  <span>{copiedId ? "已复制" : "复制"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="studio-btn studio-btn-xs"
+                onClick={() => void openHostQrModal()}
+                title={t("qr.hostTitle")}
+              >
+                <IconQr size={12} />
+                <span>ScanDrop</span>
+              </button>
+            </div>
+          </div>
+
+          {tray?.showsHost && (
+            <>
+              <div className="studio-vsep" />
+              <div className="studio-col" style={{ gap: 3 }}>
+                <span className="studio-cap">6 位临时密码</span>
+                <div className="studio-row">
+                  <span className="mono fw-600" style={{ fontSize: 14, minWidth: 62 }}>
+                    {tray.pairingLocked
+                      ? "已锁定"
+                      : tray.pairing
+                        ? tray.paired === 0 || revealPairing
+                          ? formatCode6(tray.pairing)
+                          : "••• •••"
+                        : "—"}
+                  </span>
+                  {tray.pairing && !tray.pairingLocked && tray.paired > 0 && (
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => setRevealPairing((v) => !v)}
+                      title={t(revealPairing ? "hostCard.hidePairing" : "hostCard.showPairing")}
+                    >
+                      <IconEye size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="studio-btn studio-btn-xs"
+                    onClick={() => void api.tray?.action("new_pairing")}
+                    title={t("tray.newPairing")}
+                  >
+                    <IconRefresh size={12} />
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tray && (tray.preventSleep !== null || tray.autostart !== null) && (
+            <>
+              <div className="studio-vsep" />
+              <div className="studio-row" style={{ gap: 8 }}>
+                <div className="studio-col" style={{ gap: 2 }}>
+                  <span className="studio-cap">无人值守</span>
+                  <span className="studio-xs studio-t2">{unattendedOn ? "防休眠已开启" : "默认策略"}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={unattendedOn}
+                  className={`studio-switch ${unattendedOn ? "on" : ""}`}
+                  onClick={() =>
+                    void api.tray?.action(tray.preventSleep !== null ? "prevent_sleep" : "autostart")
+                  }
+                  title={tray.preventSleep !== null ? t("tray.preventSleep") : t("tray.autostart")}
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="studio-row" style={{ gap: 10 }}>
+          {tray && tray.controllerCount > 0 && (
+            <span className="studio-pill pill-p2p">
+              <span className="studio-led" style={{ background: "var(--studio-p2p)" }} />
+              <span>{t("hostCard.controlledBy", { name: tray.controllerNames?.[0] || `${tray.controllerCount}` })}</span>
+            </span>
+          )}
+          <div style={{ textAlign: "right" }}>
+            <div className="studio-row" style={{ justifyContent: "flex-end", gap: 6 }}>
+              <span className={`studio-pill ${hostStatusPill.cls}`}>
+                <span className="studio-led" style={{ background: hostStatusPill.col }} />
+                <span>{hostStatusPill.label}</span>
+              </span>
+            </div>
+            <div className="mono studio-xs studio-t3" style={{ marginTop: 3 }}>
+              {directAddrs[0] || app?.hostname || t("common.thisComputer")}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2. Quick Connect & Filter Bar (1:1 with airhand_client_studio.html) */}
+      <div className="studio-card-subtle studio-row-b" style={{ flexWrap: "wrap", gap: 8 }}>
+        <div className="studio-row" style={{ flex: 1, minWidth: 260 }}>
+          <input
+            className="studio-input mono"
+            style={{ maxWidth: 220 }}
+            value={quickInput}
+            onChange={(e) => setQuickInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleQuickConnect();
+            }}
+            placeholder={quickMode === "direct" ? "输入 IP:端口 (如 192.168.1.8)" : "输入远端 6 位控制码..."}
+          />
+          <select
+            className="studio-input"
+            style={{ width: 124 }}
+            value={quickMode}
+            onChange={(e) => setQuickMode(e.target.value as QuickMode)}
+          >
+            <option value="control">远程控屏</option>
+            <option value="viewOnly">仅观察模式</option>
+            <option value="direct">局域网直连</option>
+          </select>
+          <button
+            type="button"
+            className="studio-btn studio-btn-primary studio-btn-sm"
+            disabled={busy || !quickInput.trim()}
+            onClick={() => void handleQuickConnect()}
+          >
+            <IconBolt size={13} />
+            <span>{busy ? "连接中..." : "发起连接"}</span>
+          </button>
+          {api.kind === "desktop" && (
+            <button
+              type="button"
+              className="studio-btn studio-btn-sm"
+              disabled={scanningLan}
+              onClick={() => void scanLan()}
+              title="扫描局域网 Airhand 主机"
+            >
+              <IconRefresh size={12} />
+              <span>{scanningLan ? "扫描中..." : "局域网发现"}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="studio-row" style={{ flexWrap: "wrap" }}>
+          <div className="studio-seg" role="tablist">
+            {(
+              [
+                ["all", "全部"],
+                ["win", "Win"],
+                ["mac", "macOS"],
+                ["linux", "Linux"],
+                ["mobile", "移动"],
+              ] as [OsFilter, string][]
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                role="tab"
+                aria-selected={osFilter === k}
+                className={`studio-seg-btn ${osFilter === k ? "active" : ""}`}
+                onClick={() => setOsFilter(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <input
+            className="studio-input"
+            style={{ width: 138, height: 28 }}
+            placeholder="搜索设备..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setSearch("")}
+          />
+          <div className="studio-seg" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "grid"}
+              className={`studio-seg-btn ${viewMode === "grid" ? "active" : ""}`}
+              onClick={() => setViewMode("grid")}
+            >
+              网格
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "list"}
+              className={`studio-seg-btn ${viewMode === "list" ? "active" : ""}`}
+              onClick={() => setViewMode("list")}
+            >
+              列表
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Pairing / Error / Notice Banners */}
+      {(needsPairing || draft?.error || quickNotice || powerNotice || removed) && (
+        <div className="studio-col" style={{ gap: 6 }}>
+          {needsPairing && (
+            <div className="studio-card studio-row-b" style={{ padding: "10px 14px", borderColor: "var(--studio-relay-bd)" }}>
+              <div className="studio-row" style={{ flex: 1 }}>
+                <IconWarn size={15} />
+                <span className="studio-sm">{draft?.error ? problemText(draft.error) : "需要输入 6 位配对码"}</span>
+                <input
+                  className="studio-input mono"
+                  style={{ width: 140, height: 26 }}
+                  placeholder="6 位配对码"
+                  value={pairingInput}
+                  onChange={(e) => setPairingInput(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && void handleQuickConnect()}
+                />
+              </div>
+              <button
+                type="button"
+                className="studio-btn studio-btn-primary studio-btn-xs"
+                onClick={() => void handleQuickConnect()}
+              >
+                重试连接
+              </button>
+            </div>
+          )}
+          {!needsPairing && draft?.error && (
+            <div className="studio-card studio-row-b" style={{ padding: "9px 14px", borderColor: "var(--studio-alert)" }}>
+              <span className="studio-sm" style={{ color: "var(--studio-alert)" }}>
+                {problemText(draft.error)}
+              </span>
+              <button type="button" className="studio-btn studio-btn-xs" onClick={() => store.patchDraft({ error: null })}>
+                关闭
+              </button>
+            </div>
+          )}
+          {quickNotice && (
+            <div className="studio-card studio-row-b" style={{ padding: "9px 14px" }}>
+              <span className="studio-sm" style={{ color: quickNotice.ok ? "var(--studio-p2p)" : "var(--studio-alert)" }}>
+                {quickNotice.text}
+              </span>
+              <button type="button" className="studio-btn studio-btn-xs" onClick={() => setQuickNotice(null)}>
+                关闭
+              </button>
+            </div>
+          )}
+          {powerNotice && (
+            <div className="studio-card studio-row-b" style={{ padding: "9px 14px" }}>
+              <span className="studio-sm" style={{ color: powerNotice.ok ? "var(--studio-p2p)" : "var(--studio-alert)" }}>
+                {powerNotice.text}
+              </span>
+              <button type="button" className="studio-btn studio-btn-xs" onClick={() => setPowerNotice(null)}>
+                关闭
+              </button>
+            </div>
+          )}
+          {removed && (
+            <div className="studio-card studio-row-b" style={{ padding: "9px 14px" }}>
+              <span className="studio-sm">{t("devices.removed", { name: deviceTitle(removed) })}</span>
+              <button
+                type="button"
+                className="studio-btn studio-btn-xs"
+                onClick={() => {
+                  restoreDevice(removed);
+                  setRemoved(null);
+                }}
+              >
+                {t("devices.undo")}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Discovered LAN Hosts Strip (when found) */}
+      {lanHosts.length > 0 && (
+        <div className="studio-card studio-col" style={{ gap: 8 }}>
+          <div className="studio-row-b">
+            <span className="studio-cap">局域网发现的直连主机 ({lanHosts.length})</span>
+            <button type="button" className="studio-btn studio-btn-xs" onClick={() => setLanHosts([])}>
+              收起
+            </button>
+          </div>
+          <div className="studio-row" style={{ flexWrap: "wrap", gap: 8 }}>
+            {lanHosts.map((h) => {
+              const ep = h.addrs[0] ? formatDirectEndpoint(h.addrs[0]) : "";
+              return (
+                <div key={`${h.hostName}-${ep}`} className="studio-card-subtle studio-row" style={{ padding: "7px 10px" }}>
+                  <span className="studio-pill pill-lan">LAN</span>
+                  <span className="studio-sm fw-600">{h.hostName}</span>
+                  <span className="mono studio-xs studio-t3">{ep}</span>
+                  {ep && (
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-primary studio-btn-xs"
+                      onClick={() => void openDirectSession(ep, presetSettings(preset, codec))}
+                    >
+                      直连控屏
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 3. Device Fleet + Right 330px Split Inspector (1:1 with airhand_client_studio.html) */}
+      {devices.length === 0 ? (
+        <div className="studio-card studio-col" style={{ alignItems: "center", padding: "36px 20px", textAlign: "center", gap: 10 }}>
+          <div className="studio-hw-plate" style={{ width: 220, height: 112 }}>
+            <DeviceArtwork kind="workstation" live={true} className="studio-hw-art" />
+          </div>
+          <div className="fw-600" style={{ fontSize: 14 }}>
+            暂无已保存设备
+          </div>
+          <div className="studio-xs studio-t3" style={{ maxWidth: 380 }}>
+            {t(devicesSaved ? "devices.empty" : "devices.hintWeb")}
+          </div>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="studio-card" style={{ padding: "28px 20px", textAlign: "center" }}>
+          <span className="studio-sm studio-t3">{t("devices.noMatch")}</span>
+        </div>
+      ) : (
+        <div className="desk-devices-split">
+          <div className="desk-devices-main">
+            {viewMode === "grid" ? (
+              <div className="hw-grid">
+                {filtered.map((d) => (
+                  <StudioDeviceCard
+                    key={d.code}
+                    d={d}
+                    session={openMap.get(d.code)}
+                    selected={selectedDevice?.code === d.code}
+                    disabled={busy || !online}
+                    onSelect={() => setSelectedCode(d.code)}
+                    onOpen={() => openDevice(d)}
+                    onExplorer={() => setExplorerTarget(targetFromDevice(d))}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="studio-card" style={{ padding: 0, overflow: "hidden" }}>
+                <table className="spec-table">
+                  <thead>
+                    <tr>
+                      <th>设备</th>
+                      <th>系统与控制码</th>
+                      <th>状态</th>
+                      <th style={{ textAlign: "right" }}>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((d) => {
+                      const sess = openMap.get(d.code);
+                      const live = sess?.state === "live";
+                      const title = deviceTitle(d);
+                      const off = (busy || !online) && !sess;
+                      return (
+                        <tr
+                          key={d.code}
+                          style={{ cursor: "pointer", background: selectedDevice?.code === d.code ? "var(--bg-subtle)" : undefined }}
+                          onClick={() => setSelectedCode(d.code)}
+                          onDoubleClick={() => !off && openDevice(d)}
+                        >
+                          <td>
+                            <div className="fw-600">{title}</div>
+                            <div className="mono studio-xs studio-t3">{fmtCode(d.code)}</div>
+                          </td>
+                          <td className="studio-xs studio-t2">{d.os || "—"}</td>
+                          <td>
+                            <span className={`studio-pill ${live ? "pill-p2p" : ""}`}>
+                              <span
+                                className="studio-led"
+                                style={{ background: live ? "var(--studio-p2p)" : "var(--ink-3)" }}
+                              />
+                              <span>
+                                {sess
+                                  ? live
+                                    ? "控屏中"
+                                    : sessionStateText(sess)
+                                  : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en")}
+                              </span>
+                            </span>
+                          </td>
+                          <td style={{ textAlign: "right" }}>
+                            <button
+                              type="button"
+                              className="studio-btn studio-btn-primary studio-btn-xs"
+                              disabled={off}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDevice(d);
+                              }}
+                            >
+                              {sess ? "切换" : "控屏"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {selectedDevice && (
+            <StudioInspector
+              d={selectedDevice}
+              session={openMap.get(selectedDevice.code)}
+              disabled={busy || !online}
+              editing={editing === selectedDevice.code}
+              powerBusy={powerBusy}
+              onOpen={() => openDevice(selectedDevice)}
+              onViewOnly={() => openDeviceViewOnly(selectedDevice)}
+              onExplorer={() => setExplorerTarget(targetFromDevice(selectedDevice))}
+              onTerminal={() => setTerminalTarget({ target: targetFromDevice(selectedDevice) })}
+              onPower={(action) => requestPower(selectedDevice, action)}
+              onShare={() => shareDevice(selectedDevice)}
+              onEdit={(on) => setEditing(on ? selectedDevice.code : null)}
+              onForget={() => {
+                forgetDevice(selectedDevice.code);
+                setRemoved(selectedDevice);
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {explorerTarget && (
+        <RemoteExplorerModal
+          target={explorerTarget}
+          onClose={() => setExplorerTarget(null)}
+          onOpenTerminal={(cwd) => {
+            const tgt = explorerTarget;
+            setExplorerTarget(null);
+            setTerminalTarget({ target: tgt, cwd });
+          }}
+        />
+      )}
+      {terminalTarget && (
+        <RemoteTerminalModal
+          target={terminalTarget.target}
+          initialCwd={terminalTarget.cwd}
+          onClose={() => setTerminalTarget(null)}
+        />
+      )}
+      {confirmPower && (
+        <div
+          className="modal-backdrop"
+          data-tauri-drag-region="false"
+          onPointerDown={(e) => e.target === e.currentTarget && setConfirmPower(null)}
+        >
+          <div className="modal" role="alertdialog" aria-modal="true">
+            <div className="modal-icon">
+              <IconPower size={20} />
+            </div>
+            <h3>{t("power.confirmTitle", { action: t(`power.${confirmPower.action}` as const) })}</h3>
+            <p>
+              {t("power.confirmBody", {
+                name: deviceTitle(confirmPower.device),
+                action: t(`power.${confirmPower.action}` as const),
+              })}
+            </p>
+            <div className="modal-actions">
+              <button type="button" className="ghost-btn" onClick={() => setConfirmPower(null)}>
+                {t("confirm.cancel")}
+              </button>
+              <button
+                type="button"
+                className="danger-btn"
+                autoFocus
+                onClick={() => void executePower(confirmPower.device, confirmPower.action)}
+              >
+                {t("power.confirmOk", { action: t(`power.${confirmPower.action}` as const) })}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StudioDeviceCard({
+  d,
+  session,
+  selected,
+  disabled,
+  onSelect,
+  onOpen,
+  onExplorer,
+}: {
+  d: SavedDevice;
+  session: RemoteSession | undefined;
+  selected: boolean;
+  disabled: boolean;
+  onSelect: () => void;
+  onOpen: () => void;
+  onExplorer: () => void;
+}) {
+  useSession(session);
+  const title = deviceTitle(d);
+  const kind = inferDeviceKind(d.os, title);
+  const live = session?.state === "live";
+  const off = disabled && !session;
+  const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
+  const ledCol = live ? "var(--studio-p2p)" : "var(--studio-lan)";
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      className={`studio-hw-card ${selected ? "selected" : ""}`}
+      onClick={onSelect}
+      onDoubleClick={() => !off && onOpen()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !off) onOpen();
+      }}
+    >
+      <div className="studio-hw-plate" style={{ height: 106 }}>
+        <DeviceArtwork kind={kind} live={true} ledColor={ledCol} className="studio-hw-art" />
+        <span
+          className={`studio-pill ${live ? "pill-p2p" : ""}`}
+          style={{ position: "absolute", top: 6, right: 6, height: 18, fontSize: 9.5 }}
+        >
+          <span className="studio-led" style={{ background: live ? "var(--studio-p2p)" : "var(--studio-lan)" }} />
+          <span>{live ? "控屏中" : fmtCode(d.code)}</span>
+        </span>
+      </div>
+
+      <div className="studio-col" style={{ gap: 3 }}>
+        <div className="studio-row-b">
+          <span className="fw-600 studio-sm truncate">{title}</span>
+        </div>
+        <div className="mono studio-xs studio-t3 truncate">
+          {d.os || "Airhand Host"} · {relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en")}
+        </div>
+        <div className="studio-row" style={{ marginTop: 4, gap: 5 }}>
+          <button
+            type="button"
+            className="studio-btn studio-btn-primary studio-btn-xs"
+            style={{ flex: 1 }}
+            disabled={off}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen();
+            }}
+          >
+            {session ? "切换画面" : "立即控屏"}
+          </button>
+          {isDesktop ? (
+            <button
+              type="button"
+              className="studio-btn studio-btn-xs"
+              disabled={off}
+              onClick={(e) => {
+                e.stopPropagation();
+                onExplorer();
+              }}
+            >
+              文件
+            </button>
+          ) : (
+            api.scandrop && (
+              <button
+                type="button"
+                className="studio-btn studio-btn-xs"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  store.setNavPage("drop");
+                }}
+              >
+                快传
+              </button>
+            )
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StudioInspector({
+  d,
+  session,
+  disabled,
+  editing,
+  powerBusy,
+  onOpen,
+  onViewOnly,
+  onExplorer,
+  onTerminal,
+  onPower,
+  onShare,
+  onEdit,
+  onForget,
+}: {
+  d: SavedDevice;
+  session: RemoteSession | undefined;
+  disabled: boolean;
+  editing: boolean;
+  powerBusy: boolean;
+  onOpen: () => void;
+  onViewOnly: () => void;
+  onExplorer: () => void;
+  onTerminal: () => void;
+  onPower: (action: PowerAction) => void;
+  onShare: () => void;
+  onEdit: (on: boolean) => void;
+  onForget: () => void;
+}) {
+  const t = useT();
+  useSession(session);
+  const title = deviceTitle(d);
+  const kind = inferDeviceKind(d.os, title);
+  const live = session?.state === "live";
+  const off = disabled && !session;
+  const isWin = osKey(d.os) === "win";
+  const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
+  const p = d.quality ? matchPreset(d.quality) : null;
+  const status = session
+    ? live
+      ? "实时会话中"
+      : sessionStateText(session)
+    : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
+
+  const finish = (value: string | null) => {
+    if (value !== null) renameDevice(d.code, value);
+    onEdit(false);
+  };
+
+  return (
+    <aside className="studio-card studio-col studio-inspector" style={{ gap: 11 }} aria-label="设备详情检查器">
+      <div className="studio-row-b">
+        <span className="studio-cap">设备详情检查器</span>
+        <span className={`studio-pill ${live ? "pill-p2p" : "pill-lan"}`}>
+          <span className="studio-led" style={{ background: live ? "var(--studio-p2p)" : "var(--studio-lan)" }} />
+          <span>{live ? "控屏中" : "已保存"}</span>
+        </span>
+      </div>
+
+      <div className="studio-hw-plate" style={{ height: 136 }}>
+        <DeviceArtwork
+          kind={kind}
+          live={true}
+          ledColor={live ? "var(--studio-p2p)" : "var(--studio-lan)"}
+          className="studio-hw-art-lg"
+        />
+      </div>
+
+      <div className="studio-row-b">
+        {editing ? (
+          <input
+            className="studio-input"
+            autoFocus
+            defaultValue={title}
+            maxLength={60}
+            onFocus={(e) => e.target.select()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") finish(e.currentTarget.value);
+              else if (e.key === "Escape") finish(null);
+            }}
+            onBlur={(e) => finish(e.currentTarget.value)}
+          />
+        ) : (
+          <>
+            <div style={{ minWidth: 0 }}>
+              <div className="truncate" style={{ fontSize: 14.5, fontWeight: 700 }}>
+                {title}
+              </div>
+              <div className="studio-xs studio-t2 truncate">{d.os || "Airhand Host"}</div>
+            </div>
+            <button type="button" className="studio-btn studio-btn-xs" onClick={() => onEdit(true)}>
+              <IconPencil size={11} />
+              <span>重命名</span>
+            </button>
+          </>
+        )}
+      </div>
+
+      <div className="studio-card-subtle studio-col" style={{ gap: 5 }}>
+        <div className="studio-row-b studio-xs">
+          <span className="studio-t3">设备控制码</span>
+          <span className="mono fw-600">{fmtCode(d.code)}</span>
+        </div>
+        <div className="studio-row-b studio-xs">
+          <span className="studio-t3">最近状态</span>
+          <span className="mono">{status}</span>
+        </div>
+        <div className="studio-row-b studio-xs">
+          <span className="studio-t3">画质策略</span>
+          <span className="mono">{d.quality ? (p ? presetName(p) : t("connect.customQuality")) : presetName("balanced")}</span>
+        </div>
+      </div>
+
+      <div className="studio-row">
+        <button
+          type="button"
+          className="studio-btn studio-btn-primary studio-btn-sm"
+          style={{ flex: 1 }}
+          disabled={off}
+          onClick={onOpen}
+        >
+          <IconMonitor size={13} />
+          <span>{session ? "切换控屏" : "进入控屏"}</span>
+        </button>
+        <button type="button" className="studio-btn studio-btn-sm" disabled={off} onClick={onViewOnly}>
+          <IconEye size={13} />
+          <span>仅观察</span>
+        </button>
+      </div>
+
+      <div className="studio-insp-grid">
+        {isDesktop && (
+          <>
+            <button type="button" className="studio-btn studio-btn-xs" disabled={off} onClick={onExplorer}>
+              <IconFolder size={12} />
+              <span>文件管理</span>
+            </button>
+            <button type="button" className="studio-btn studio-btn-xs" disabled={off} onClick={onTerminal}>
+              <IconTerminal size={12} />
+              <span>远程终端</span>
+            </button>
+          </>
+        )}
+        <button type="button" className="studio-btn studio-btn-xs" onClick={onShare}>
+          <IconQr size={12} />
+          <span>分享二维码</span>
+        </button>
+        {api.scandrop && (
+          <button type="button" className="studio-btn studio-btn-xs" onClick={() => store.setNavPage("drop")}>
+            <IconDrop size={12} />
+            <span>快传文件</span>
+          </button>
+        )}
+      </div>
+
+      {isWin && (
+        <div className="studio-col" style={{ gap: 6, borderTop: "1px solid var(--border)", paddingTop: 9 }}>
+          <span className="studio-cap">远程电源控制</span>
+          <div className="studio-insp-grid">
+            <button type="button" className="studio-btn studio-btn-xs" disabled={off || powerBusy} onClick={() => onPower("lock")}>
+              <IconLock size={11} />
+              <span>{t("power.lock")}</span>
+            </button>
+            <button type="button" className="studio-btn studio-btn-xs" disabled={off || powerBusy} onClick={() => onPower("sleep")}>
+              <IconMoon size={11} />
+              <span>{t("power.sleep")}</span>
+            </button>
+            <button type="button" className="studio-btn studio-btn-xs" disabled={off || powerBusy} onClick={() => onPower("restart")}>
+              <IconRefresh size={11} />
+              <span>{t("power.restart")}</span>
+            </button>
+            <button
+              type="button"
+              className="studio-btn studio-btn-danger studio-btn-xs"
+              disabled={off || powerBusy}
+              onClick={() => onPower("shutdown")}
+            >
+              <IconPower size={11} />
+              <span>{t("power.shutdown")}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <button
+        type="button"
+        className="studio-btn studio-btn-ghost studio-btn-xs"
+        style={{ width: "100%", color: "var(--ink-3)" }}
+        onClick={onForget}
+      >
+        <IconClose size={11} />
+        <span>{t("devices.forget")}</span>
+      </button>
+    </aside>
+  );
+}

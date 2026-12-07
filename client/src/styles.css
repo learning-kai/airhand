@@ -34,6 +34,15 @@
   --studio-relay-bg: rgba(245, 158, 11, 0.12);
   --studio-relay-bd: rgba(245, 158, 11, 0.28);
   --studio-alert: #ef4444;
+  --studio-alert-bg: rgba(239, 68, 68, 0.12);
+  --studio-alert-bd: rgba(239, 68, 68, 0.30);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --art-alum: #252830;
+  --art-alum2: #1b1d24;
+  --art-stroke: #3a3e4a;
+  --art-shadow: rgba(0, 0, 0, 0.45);
 
   /* 兼容既有组件语义令牌 */
   --bg: var(--bg-canvas);
@@ -116,6 +125,15 @@
   --studio-relay-bg: #fffbeb;
   --studio-relay-bd: #fde68a;
   --studio-alert: #dc2626;
+  --studio-alert-bg: #fef2f2;
+  --studio-alert-bd: #fecaca;
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-md: 0 1px 2px rgba(16, 24, 40, 0.04), 0 4px 12px rgba(16, 24, 40, 0.05);
+  --shadow-lg: 0 8px 28px rgba(16, 24, 40, 0.10), 0 0 0 1px rgba(16, 24, 40, 0.06);
+  --art-alum: #f3f4f6;
+  --art-alum2: #e5e7eb;
+  --art-stroke: #d0d5dd;
+  --art-shadow: rgba(16, 24, 40, 0.08);
 
   --bg: var(--bg-canvas);
   --glass-1: #f8f9fb;
@@ -6650,4 +6668,450 @@ html[data-os="win"] .settings-modal {
   .desk-inspector {
     position: static;
   }
+}
+
+
+/* =========================================================================
+   AIRHAND CLIENT STUDIO — 1:1 PIXEL-ACCURATE LAYOUT & COMPONENT SYSTEM
+   Ceramic Daylight White (#F5F6F8 / #FAFAFB / #FFFFFF / #111827) & Carbon Dark
+   ========================================================================= */
+
+.studio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.studio-row-b {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.studio-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.studio-xs {
+  font-size: 11px;
+}
+.studio-sm {
+  font-size: 12px;
+}
+.studio-t2 {
+  color: var(--ink-2);
+}
+.studio-t3 {
+  color: var(--ink-3);
+}
+.fw-600 {
+  font-weight: 600;
+}
+.truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio-cap {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.studio-vsep {
+  width: 1px;
+  height: 36px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+/* 40px Studio Titlebar */
+.titlebar.desk-titlebar {
+  height: 40px;
+  min-height: 40px;
+  background: var(--bg-surface) !important;
+  border-bottom: 1px solid var(--border) !important;
+  padding: 0 4px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  backdrop-filter: none !important;
+}
+.studio-brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--studio-accent);
+  color: var(--studio-accent-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Desktop 224px Rail + Main Canvas */
+.desk-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.desk-side {
+  width: 224px;
+  flex-shrink: 0;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border);
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+}
+.desk-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  transition: background 140ms cubic-bezier(0.2, 0, 0, 1), color 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.desk-nav-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+}
+.desk-nav-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink);
+  border-color: var(--border);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.desk-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg-canvas);
+}
+
+/* Studio Cards */
+.studio-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+}
+.studio-card-subtle {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+/* Studio Buttons */
+.studio-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  transition: background 140ms cubic-bezier(0.2, 0, 0, 1), border-color 140ms cubic-bezier(0.2, 0, 0, 1), transform 90ms cubic-bezier(0.2, 0, 0, 1);
+}
+.studio-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--border-hover);
+}
+.studio-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.studio-btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+.studio-btn-xs {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  border-radius: 5px;
+}
+.studio-btn-primary {
+  background: var(--studio-accent);
+  color: var(--studio-accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+  box-shadow: none;
+}
+.studio-btn-primary:hover:not(:disabled) {
+  background: var(--studio-accent-hover);
+  border-color: transparent;
+}
+.studio-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-2);
+  box-shadow: none;
+}
+.studio-btn-ghost:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--ink);
+  border-color: transparent;
+}
+.studio-btn-danger {
+  background: var(--studio-alert-bg);
+  color: var(--studio-alert);
+  border-color: var(--studio-alert-bd);
+  box-shadow: none;
+}
+.studio-btn-danger:hover:not(:disabled) {
+  background: var(--studio-alert);
+  color: #ffffff;
+  border-color: var(--studio-alert);
+}
+
+/* Studio Inputs & Segmented Controls */
+.studio-input {
+  width: 100%;
+  height: 30px;
+  background: var(--bg-surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 140ms cubic-bezier(0.2, 0, 0, 1), box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.studio-input:focus {
+  border-color: var(--studio-cobalt);
+  box-shadow: 0 0 0 2px var(--studio-cobalt-soft);
+}
+.studio-seg {
+  display: inline-flex;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.studio-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms cubic-bezier(0.2, 0, 0, 1), color 140ms cubic-bezier(0.2, 0, 0, 1), box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.studio-seg-btn:hover {
+  color: var(--ink);
+}
+.studio-seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+/* Studio Pills, LEDs & Switch */
+.studio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.studio-pill.pill-lan {
+  background: var(--studio-lan-bg);
+  color: var(--studio-lan);
+  border-color: var(--studio-lan-bd);
+}
+.studio-pill.pill-p2p {
+  background: var(--studio-p2p-bg);
+  color: var(--studio-p2p);
+  border-color: var(--studio-p2p-bd);
+}
+.studio-pill.pill-relay {
+  background: var(--studio-relay-bg);
+  color: var(--studio-relay);
+  border-color: var(--studio-relay-bd);
+}
+.studio-pill.pill-alert {
+  background: var(--studio-alert-bg);
+  color: var(--studio-alert);
+  border-color: var(--studio-alert-bd);
+}
+.studio-led {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.studio-switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 99px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-hover);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms cubic-bezier(0.2, 0, 0, 1), border-color 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.studio-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: transform 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.studio-switch.on {
+  background: var(--studio-accent);
+  border-color: transparent;
+}
+.studio-switch.on::after {
+  transform: translateX(15px);
+  background: var(--studio-accent-fg);
+}
+
+/* Studio Hardware Cards & Plates (1:1 airhand_client_studio.html) */
+.studio-hw-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 140ms cubic-bezier(0.2, 0, 0, 1), box-shadow 140ms cubic-bezier(0.2, 0, 0, 1), transform 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.studio-hw-card:hover {
+  border-color: var(--border-hover);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+.studio-hw-card.selected {
+  border-color: var(--studio-cobalt);
+  box-shadow: 0 0 0 1px var(--studio-cobalt), var(--shadow-md);
+}
+.studio-hw-plate {
+  background: var(--plate-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+}
+.studio-hw-art {
+  width: 176px;
+  height: 96px;
+  display: block;
+}
+.studio-hw-art-lg {
+  width: 224px;
+  height: 122px;
+  display: block;
+}
+.studio-inspector {
+  position: sticky;
+  top: 0;
+}
+.studio-insp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+/* Studio Spec Table */
+table.spec-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+table.spec-table th {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-rail);
+  white-space: nowrap;
+}
+table.spec-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  vertical-align: middle;
+}
+table.spec-table tbody tr:hover {
+  background: var(--bg-subtle);
+}
+
+/* Harmonize legacy primary buttons across Settings/Drop/ConnectView with Studio #111827 */
+.ws-stage .btn-primary {
+  background: var(--studio-accent) !important;
+  color: var(--studio-accent-fg) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.ws-stage .btn-primary:hover:not(:disabled) {
+  background: var(--studio-accent-hover) !important;
 }

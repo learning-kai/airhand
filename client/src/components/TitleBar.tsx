@@ -10,12 +10,14 @@ import { useT } from "../lib/i18n";
 import { sessionStateText } from "../lib/messages";
 import { NATIVE_WINDOW_BUTTONS } from "../lib/platform";
 import type { RemoteSession } from "../lib/session";
-import { showGrid, store, useSession, useSessionTitle, useStore } from "../lib/store";
+import { serverStatus, showGrid, store, useSession, useSessionTitle, useStore } from "../lib/store";
+import { resolveTheme } from "../lib/theme";
 import { HostConnectedIndicator, QuickDropButton, ServerIndicator, SettingsButton } from "./AppMenu";
 import {
   IconClose,
   IconGrid,
   IconMonitor,
+  IconMoon,
   IconPlus,
   IconWarn,
   IconWinClose,
@@ -26,14 +28,17 @@ import {
 import { Logo } from "./Logo";
 
 export function TitleBar() {
+  const t = useT();
   const sessionsCount = useStore((s) => s.sessions.length);
   const view = useStore((s) => s.view);
   const app = useStore((s) => s.app);
   const account = useStore((s) => s.account);
+  const status = useStore(serverStatus);
+  const themeMode = useStore((s) => s.themeMode);
+  const resolvedTheme = resolveTheme(themeMode);
   const authLocked = api.kind === "desktop" && !!api.account && (!account || (account.enabled && !account.loggedIn));
   const inOnboarding = api.kind === "desktop" && !!app && app.configured === false && !app.addressesLocked;
-  // 没有任何活跃远控会话且停留在工作台或登录门禁时，收起冗余的浏览器式标签栏与重复顶栏按钮，保持纯净可拖拽标题栏
-  const minimalChrome = authLocked || (!inOnboarding && sessionsCount === 0 && view === "new");
+  const isWorkbench = !authLocked && !inOnboarding && sessionsCount === 0 && view === "new";
 
   useEffect(() => {
     const openServerSettings = () => {
@@ -59,27 +64,78 @@ export function TitleBar() {
     }
   };
 
+  const pillCls = status === "connected" ? "pill-p2p" : status === "connecting" ? "pill-relay" : "pill-alert";
+  const ledCol = status === "connected" ? "var(--studio-p2p)" : status === "connecting" ? "var(--studio-relay)" : "var(--studio-alert)";
+
   return (
     <header
-      className={`titlebar ${NATIVE_WINDOW_BUTTONS ? "native-buttons" : ""} ${minimalChrome ? "is-workbench" : ""}`}
+      className={`titlebar desk-titlebar ${NATIVE_WINDOW_BUTTONS ? "native-buttons" : ""} ${isWorkbench ? "is-workbench" : ""}`}
       data-tauri-drag-region
       onMouseDown={onHeaderMouseDown}
     >
-      {!NATIVE_WINDOW_BUTTONS && !minimalChrome && (
-        <div className="brand" aria-hidden data-tauri-drag-region>
-          <Logo size={18} />
+      {isWorkbench ? (
+        <div className="studio-row" style={{ gap: 8, paddingLeft: NATIVE_WINDOW_BUTTONS ? 0 : 12 }} data-tauri-drag-region>
+          <span className="studio-brand-mark" aria-hidden="true">
+            <Logo size={15} />
+          </span>
+          <span className="fw-600 studio-sm" data-tauri-drag-region>Airhand Desktop</span>
+          <button
+            type="button"
+            className="studio-pill"
+            disabled={!!app?.addressesLocked}
+            onClick={() => !app?.addressesLocked && store.openSettings("server")}
+            title={app?.server || t("server.title")}
+          >
+            {app?.addressesLocked ? "私有专享节点" : app?.server || "LAN 直连"}
+          </button>
         </div>
+      ) : (
+        <>
+          {!NATIVE_WINDOW_BUTTONS && !authLocked && (
+            <div className="brand" aria-hidden data-tauri-drag-region>
+              <Logo size={18} />
+            </div>
+          )}
+          {authLocked ? <div className="title-drag-spacer" data-tauri-drag-region /> : <TabStrip />}
+        </>
       )}
-      {minimalChrome ? <div className="title-drag-spacer" data-tauri-drag-region /> : <TabStrip />}
-      <div className="title-actions">
+
+      {isWorkbench && <div className="title-drag-spacer" data-tauri-drag-region />}
+
+      <div className="title-actions" style={{ gap: 6, paddingRight: 8 }}>
         {!authLocked && <HostConnectedIndicator />}
-        {!minimalChrome && (
+        {isWorkbench ? (
+          <>
+            <span className={`studio-pill ${pillCls}`}>
+              <span className="studio-led" style={{ background: ledCol }} />
+              <span className="mono">{t(`server.short.${status}`)}</span>
+            </span>
+            {api.scandrop && (
+              <button
+                type="button"
+                className="studio-btn studio-btn-xs"
+                onClick={() => void api.scandrop?.openWindow().catch(() => {})}
+              >
+                悬浮快传窗
+              </button>
+            )}
+            <button
+              type="button"
+              className="studio-btn studio-btn-xs"
+              onClick={() => store.setThemeMode(resolvedTheme === "light" ? "dark" : "light")}
+              title={resolvedTheme === "light" ? "切换到 Carbon Dark" : "切换到 Ceramic Daylight"}
+            >
+              <IconMoon size={12} />
+              <span>{resolvedTheme === "light" ? "深色" : "浅色"}</span>
+            </button>
+          </>
+        ) : !authLocked ? (
           <>
             <QuickDropButton />
             <ServerIndicator />
             <SettingsButton />
           </>
-        )}
+        ) : null}
       </div>
       {api.frame && !NATIVE_WINDOW_BUTTONS && <WindowButtons />}
     </header>
