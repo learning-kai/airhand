@@ -1,11 +1,11 @@
 //! 统一码率与帧率决策器（单一真相源，`RateController`）。
 //!
-//! 将网络拥塞控制（[`Flow`]）、内容复杂度感知（[`ContentRate`]）与用户画质配置（[`QualitySettings`]）
+//! 将网络拥塞控制（[`Flow`]）、内容感知上限守护（[`ContentRate`]）与用户画质配置（[`QualitySettings`]）
 //! 收敛到唯一出口 [`RateDecision`]：
-//! * **自适应开启（`adaptive = true`）**：`encoder_kbps = min(net_estimate_kbps, content_rate_kbps, user_cap_kbps)`，
-//!   `pacer_kbps = encoder_kbps`，`fps = user_fps`；
+//! * **自适应开启（`adaptive = true`）**：`encoder_kbps = min(net_estimate_kbps, user_cap_kbps)`，
+//!   `pacer_kbps = net_capped`，`fps = user_fps`；静态/大白屏画面不再人为压低编码器目标码率；
 //! * **自适应关闭（`adaptive = false`）**：`encoder_kbps = user_target_kbps`、`pacer_kbps = user_target_kbps`、
-//!   `fps = user_fps`，内容自适应与拥塞估测均不介入降速，发送平滑只做突发整形、绝不低于目标码率限流。
+//!   `fps = user_fps`，内容感知与拥塞估测均不介入降速，发送平滑只做突发整形、绝不低于目标码率限流。
 
 use std::time::Instant;
 
@@ -164,12 +164,12 @@ mod tests {
         assert_eq!(d.encoder_kbps, 30_000);
         assert_eq!(d.pacer_kbps, 30_000);
 
-        // 2. 静态桌面持续 7 秒：内容自适应温和降流至 75%，且 pacer_kbps 保持网络上限防滚屏卡顿
+        // 2. 静态桌面持续 7 秒：保持完整码率上限与 VBV 突发余量，不因低熵静止自降编码器码率
         for i in 0..350 {
             rc.on_encoded_frame(3_000, Some(20), false, 30_000, t0 + Duration::from_millis(i * 20));
         }
         let static_dec = rc.decide(30_000);
-        assert_eq!(static_dec.encoder_kbps, 22_500);
+        assert_eq!(static_dec.encoder_kbps, 30_000);
         assert_eq!(static_dec.pacer_kbps, 30_000);
 
         // 3. 网络拥塞降到 8 Mbps：立刻取 min(net=8000, content, cap=30000)

@@ -766,11 +766,11 @@ impl Drop for NvencEncoder {
 fn calc_vbv_bits(bps: u32, fps: u8) -> u32 {
     let mbps = bps as f64 / 1_000_000.0;
     let t = ((mbps - 15.0) / 15.0).clamp(0.0, 1.0);
-    let mult = 2.0 + t; // <=15Mbps: 2.0 帧平稳公网防打穿; >=30Mbps: 3.0 帧保局域网文字锐度
+    let mult = 3.0 + t; // <=15Mbps: 3.0 帧容忍静后滚屏首帧突发; >=30Mbps: 4.0 帧保满屏滚动文字锐度
     let floor_bits = if mbps < 10.0 {
-        48 * 1024 * 8
-    } else {
         64 * 1024 * 8
+    } else {
+        96 * 1024 * 8
     };
     let raw = ((bps as f64 / fps.max(1) as f64) * mult).round() as u32;
     raw.max(floor_bits)

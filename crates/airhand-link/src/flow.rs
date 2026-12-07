@@ -83,8 +83,8 @@ const DEFAULT_RTT_MS: f64 = 100.0;
 const MIN_WINDOW_BYTES: usize = 16 * 1024;
 /// 编码器用了多少码率看最近这么久（控制端的时钟，微秒）；中间空了这么久（画面静止）就从头算
 const RATE_SPAN_US: u64 = 1_000_000;
-/// 至少这么长（微秒）才算得出编码器用了多少码率
-const MIN_RATE_SPAN_US: u64 = 100_000;
+/// 至少这么长（微秒）才算得出编码器用了多少码率（短促滚屏也能很快采样恢复）
+const MIN_RATE_SPAN_US: u64 = 30_000;
 /// 丢包率超过这么多：降码率（见模块说明的"丢包"）
 pub const LOSS_HIGH: f64 = 0.10;
 /// 丢包率超过这么多：不再加码率
@@ -93,6 +93,10 @@ pub const LOSS_LOW: f64 = 0.02;
 pub const LOSS_CUT_EVERY: Duration = Duration::from_secs(1);
 /// 丢包率这么久没更新就不算数了（画面停着时控制端不报告）
 const LOSS_TTL: Duration = Duration::from_secs(3);
+/// 历史拥塞容量上限过期时间：避免短暂拥塞或抖动把恢复速度永久锁死在 8%–12%/s
+const CAPACITY_TTL: Duration = Duration::from_secs(6);
+/// 距离上次真实拥塞/丢包降码率超过此时间且无排队时，启用高恢复斜率以加速偶尔短滚屏回升
+const CLEAN_RECOVERY_AFTER: Duration = Duration::from_secs(5);
 /// 建连 / 换路冷启动缓启动起始封顶码率（kbps）：防止首帧直接以 40-150Mbps 冲爆冷启动 QUIC CWND
 const WARM_START_CAP_KBPS: u32 = 8_000;
 const WARM_START_INIT: Duration = Duration::from_millis(1200);
@@ -375,11 +379,15 @@ impl FlowState {
     fn busy_kbps(&self) -> Option<f64> {
         let n = self.samples.len();
         let recent = self.samples.range(n.saturating_sub(STANDING + 1)..);
+        // 大面积白屏/低熵桌面每帧极小（1–3 KB），单帧体积不足以撑满链路上一段持续交付测量；
+        // 过滤低于阈值的小帧间隔，防止短暂调度/Wi-Fi 抖动把极低信源码率误判成链路瓶颈带宽。
+        let min_busy_bytes = (frame_bytes(self.rate.applied, 60) / 3).clamp(1_200, 4_096) as u64;
         let (mut bytes, mut us) = (0u64, 0u64);
         for (a, b) in recent.clone().zip(recent.skip(1)) {
             let gap = b.arrived.saturating_sub(a.arrived);
-            if b.queue * 1000.0 >= gap as f64 {
-                bytes += b.before - a.before;
+            let delta = b.before.saturating_sub(a.before);
+            if delta >= min_busy_bytes && b.queue * 1000.0 >= gap as f64 {
+                bytes += delta;
                 us += gap;
             }
         }
@@ -606,6 +614,29 @@ impl FlowState {
                     <= self.window_bytes().max(floor.min(MAX_INFLIGHT_BYTES)))
     }
 
+    /// 编码前在途许可判定：
+    /// * 已完成至少一次单向时延测量、链路几乎无排队且在途仅 1 帧时，允许第 2 帧流水线起编，
+    ///   防止大白屏/低码率后突然滚屏被窄窗口硬卡 1 个 RTT 并误触发 `note_blocked()` 砍码率；
+    /// * 否则回落到带 `2 * avg_frame_bytes` 下限保护的在途窗口判定。
+    pub fn can_start_encode(&self, fps: u8) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        if self.pending.len() >= MAX_WINDOW as usize {
+            return false;
+        }
+        let f = self.frame_bytes(fps);
+        let (queue_low, _, _) = self.queue_thresholds();
+        if self.last_owd_ms.is_some()
+            && self.pending.len() == 1
+            && self.standing_queue_ms() < queue_low
+            && self.pending_bytes + f <= MAX_INFLIGHT_BYTES
+        {
+            return true;
+        }
+        self.can_send_with_floor(f, 2 * f)
+    }
+
     /// 编码后已知真实字节数时的防自锁判定：
     /// * 含 `2 * avg_frame_bytes` 下限保护，对齐编码前 `wait_window` 契约；
     /// * 单帧体积突发大于整个窗口时，只要前序在途余额已足够薄（`<= min(avg, eff_window/2)`）即直接放行。
@@ -761,12 +792,18 @@ struct Rate {
     hold: Option<Instant>,
     /// 这一轮排队（超过 [`QUEUE_HIGH_MS`] 到降回 [`QUEUE_LOW_MS`] 以下）里降了几次、上次看时排了多久
     episode: Option<(u32, f64)>,
+    /// 本轮排队开始前的 `(estimate, capacity)` 快照：若最终判定为路由/基准变化并 `Rebase`，则立即撤销误降
+    episode_start: Option<(f64, Option<f64>)>,
     /// 上次拥塞时量到的带宽（kbps）：估计值接近它时慢慢加
     capacity: Option<f64>,
+    /// 最近一次记录 `capacity` 的时刻，用于超时过期解除保守慢爬锁
+    capacity_at: Option<Instant>,
     /// 最近报告的丢包率和报告的时刻（见模块说明的"丢包"）
     loss: Option<(f64, Instant)>,
     /// 上次因为丢包降码率的时刻
     loss_cut: Option<Instant>,
+    /// 最近一次真实拥塞或丢包降码率的时刻，用于区分“震荡链路”与“长期干净链路”的恢复斜率
+    last_cut: Option<Instant>,
 }
 
 impl Rate {
@@ -778,9 +815,12 @@ impl Rate {
             raised: None,
             hold: None,
             episode: None,
+            episode_start: None,
             capacity: None,
+            capacity_at: None,
             loss: None,
             loss_cut: None,
+            last_cut: None,
         }
     }
 
@@ -791,6 +831,7 @@ impl Rate {
             return;
         }
         self.loss_cut = Some(now);
+        self.last_cut = Some(now);
         self.raised = None;
         self.estimate = (self.estimate * (1.0 - loss.min(1.0) / 2.0)).max(self.floor());
         self.apply();
@@ -823,33 +864,71 @@ impl Rate {
                     self.hold = Some(now + wait);
                     return Verdict::Keep;
                 }
-                // 降了两次还是不见少：不是我们发多了
+                // 降了两次还是不见少：不是我们发多了；仅在未测出明显低于原估测的真实瓶颈时撤销误降
                 Some((times, last)) if times >= 2 && s.standing <= last * 1.1 => {
+                    if let Some((est, cap)) = self.episode_start.take()
+                        && s.busy.is_none_or(|b| b >= est * 0.85)
+                    {
+                        self.estimate = est.min(self.target as f64);
+                        self.capacity = cap;
+                        if cap.is_none() {
+                            self.capacity_at = None;
+                        }
+                        self.apply();
+                    }
                     self.episode = None;
                     self.hold = None;
+                    self.episode_start = None;
                     return Verdict::Rebase;
                 }
                 _ => {}
             }
+            // 纯低熵信源受限期间未撑满带宽也未发生窗口阻塞：仅推进 episode 检测并在必要时触发 Rebase，不误砍码率
+            if !s.blocked
+                && s.busy.is_none()
+                && s.used.is_some_and(|u| u < self.estimate * 0.20)
+            {
+                let times = self.episode.map_or(0, |(t, _)| t);
+                self.episode = Some((times + 1, s.standing));
+                self.hold = Some(now + wait);
+                return Verdict::Keep;
+            }
+            self.episode_start
+                .get_or_insert((self.estimate, self.capacity));
             let next = match s.busy {
                 Some(busy) => (busy * 0.85).min(self.estimate * 0.9),
                 None => self.estimate * 0.8,
             };
             self.estimate = next.max(self.floor());
-            if s.busy.is_some() {
-                self.capacity = s.busy;
+            self.last_cut = Some(now);
+            if let Some(busy) = s.busy {
+                self.capacity = Some(busy);
+                self.capacity_at = Some(now);
             }
             let times = self.episode.map_or(0, |(t, _)| t);
             self.episode = Some((times + 1, s.standing));
             self.hold = Some(now + wait);
         } else if s.standing < s.queue_low {
             self.episode = None;
+            self.episode_start = None;
             if held {
                 self.raised = None;
                 return Verdict::Keep;
             }
+            let clean_stretch = self
+                .last_cut
+                .is_none_or(|t| now.saturating_duration_since(t) >= CLEAN_RECOVERY_AFTER);
+            if clean_stretch
+                && !self.lossy(now)
+                && self
+                    .capacity_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= CAPACITY_TTL)
+            {
+                self.capacity = None;
+                self.capacity_at = None;
+            }
             let dt = self.raised.map_or(0.0, |t| {
-                now.saturating_duration_since(t).as_secs_f64().min(0.2)
+                now.saturating_duration_since(t).as_secs_f64().min(0.25)
             });
             self.raised = Some(now);
             if !self.lossy(now)
@@ -857,19 +936,32 @@ impl Rate {
             {
                 let near = self.capacity.is_some_and(|c| self.estimate >= c * 0.9);
                 if u >= self.estimate * 0.5 {
-                    let per_sec = if near { 0.08 } else { 0.30 };
+                    let (per_sec, add) = if near {
+                        (0.08, 200.0)
+                    } else if clean_stretch && s.standing < s.queue_low * 0.5 {
+                        (0.85, 350.0)
+                    } else {
+                        (0.30, 200.0)
+                    };
                     self.estimate =
-                        (self.estimate * (1.0 + per_sec * dt) + 200.0 * dt).min(self.target as f64);
-                } else if u >= self.estimate * 0.20 && s.standing < s.queue_low * 0.5 {
-                    // 低熵/相似背景（纯色编辑器、文档、终端）交互时实际输出常低于 50% 估计值；
-                    // 链路完全无排队时允许温和恢复，防止码率与在途窗口被短暂抖动永久锁死在低位。
-                    let per_sec = if near { 0.06 } else { 0.18 };
+                        (self.estimate * (1.0 + per_sec * dt) + add * dt).min(self.target as f64);
+                } else if u >= self.estimate * 0.15 && s.standing < s.queue_low * 0.5 {
+                    // 低熵/相似背景（大面积纯白、编辑器、文档）偶尔滚动时实际输出常低于 50% 估计值；
+                    // 长期干净链路完全无排队时允许快速恢复，避免短促滚屏仍处于低码率。
+                    let (per_sec, add) = if near {
+                        (0.06, 150.0)
+                    } else if clean_stretch {
+                        (0.45, 250.0)
+                    } else {
+                        (0.18, 150.0)
+                    };
                     self.estimate =
-                        (self.estimate * (1.0 + per_sec * dt) + 150.0 * dt).min(self.target as f64);
+                        (self.estimate * (1.0 + per_sec * dt) + add * dt).min(self.target as f64);
                 }
                 // 超过上次拥塞时的带宽不少了：网络变好了
                 if self.capacity.is_some_and(|c| self.estimate > c * 1.2) {
                     self.capacity = None;
+                    self.capacity_at = None;
                 }
             }
         } else {
@@ -974,12 +1066,30 @@ impl Flow {
     pub fn wake(&self) {
         self.cv.notify_all();
     }
-    /// 编码之前：等到在途的少到能再发平均大小的一帧（按现在的码率和 `fps` 估计，含 2 倍帧长下限保护）
+    /// 编码之前：等到在途的少到能再发平均大小的一帧（含干净链路流水线与 2 倍帧长下限保护）
     pub fn wait_window(&self, fps: u8, stop: &AtomicBool, timeout: Duration) -> bool {
-        self.wait_until(stop, timeout, |s| {
-            let f = s.frame_bytes(fps);
-            s.can_send_with_floor(f, 2 * f)
-        })
+        let mut state = self.state.lock().unwrap();
+        state.prune_expired(Instant::now());
+        if !state.can_start_encode(fps) {
+            let (queue_low, _, _) = state.queue_thresholds();
+            let avg = state.frame_bytes(fps);
+            let eff_window = state
+                .window_bytes()
+                .max((2 * avg).min(MAX_INFLIGHT_BYTES));
+            if state.standing_queue_ms() >= queue_low || state.pending_bytes >= eff_window / 2 {
+                state.note_blocked();
+            }
+        }
+        let (mut state, _) = self
+            .cv
+            .wait_timeout_while(state, timeout, |s| {
+                !s.can_start_encode(fps) && !stop.load(Ordering::Acquire)
+            })
+            .unwrap();
+        if !state.can_start_encode(fps) {
+            state.prune_expired(Instant::now());
+        }
+        !stop.load(Ordering::Acquire) && state.can_start_encode(fps)
     }
     /// 编码后知道真实大小，再等字节预算；等待期间必须保留这一帧，否则后续增量帧失去参考。
     pub fn wait_room(&self, bytes: usize, stop: &AtomicBool, timeout: Duration) -> bool {
@@ -1794,5 +1904,110 @@ mod tests {
         f.on_sent(1, 12_000);
         // 紧接着来一帧 48KB 滚屏突发帧：链路无排队且仅 1 帧在途，应立刻放行
         assert!(f.can_send_encoded(48_000, 60));
+    }
+
+    /// 大面积纯白/低熵画面仅输出 ~2 KB 小帧时，遭遇 25ms 调度/Wi-Fi 抖动绝不能把信源码率误判为链路瓶颈砍掉码率
+    #[test]
+    fn white_screen_jitter_does_not_poison_bitrate() {
+        let mut f = FlowState::default();
+        f.set_target(30_000, true);
+        f.warm_start = None;
+        let t0 = f.epoch;
+        let skew_us = 1_000_000u64;
+        // 先建立正常 RTT/OWD 基准（min_rtt = 20ms, OWD = 10ms）
+        for i in 0..10u64 {
+            let seq = (i + 1) as u32;
+            let sent_ms = i * 20;
+            f.on_sent_at(seq, 2_000, t0 + Duration::from_millis(sent_ms));
+            f.on_ack_at(
+                seq,
+                Some(skew_us + sent_ms * 1000 + 10_000),
+                t0 + Duration::from_millis(sent_ms + 20),
+            );
+        }
+        // 紧接着出现持续 25ms 的轻度单向抖动，但每帧依然只有 2 KB（纯白/静止主导）
+        for i in 10..40u64 {
+            let seq = (i + 1) as u32;
+            let sent_ms = i * 20;
+            f.on_sent_at(seq, 2_000, t0 + Duration::from_millis(sent_ms));
+            f.on_ack_at(
+                seq,
+                Some(skew_us + sent_ms * 1000 + 35_000),
+                t0 + Duration::from_millis(sent_ms + 45),
+            );
+        }
+        assert_eq!(f.bitrate_kbps(), 30_000);
+    }
+
+    /// 历史拥塞降流后，偶尔短促滚屏（250ms 级突发 + 2s 停顿）能在干净链路上零卡顿流水线并发并快速拉回码率
+    #[test]
+    fn occasional_short_scroll_recovers_fast_without_wait_window_stall() {
+        let f = Flow::default();
+        let t0 = f.state.lock().unwrap().epoch;
+        {
+            let mut s = f.state.lock().unwrap();
+            s.set_target(30_000, true);
+            s.warm_start = None;
+            s.min_rtt.push(15.0, t0);
+            s.last_owd_ms = Some(10.0);
+            s.rate.estimate = 6_000.0;
+            s.rate.applied = 6_000;
+            s.rate.capacity = Some(6_500.0);
+            s.rate.capacity_at = Some(t0);
+            s.rate.last_cut = Some(t0);
+        }
+        let stop = AtomicBool::new(false);
+        // 已有 1 帧较大突发帧在途且链路无排队时，wait_window 允许第 2 帧流水线起编且不误记 blocked
+        let s1 = f.sent(40_000);
+        assert!(f.wait_window(60, &stop, Duration::ZERO));
+        assert!(!f.state.lock().unwrap().blocked);
+        f.ack(s1, None);
+
+        // 经过 CLEAN_RECOVERY_AFTER 与 CAPACITY_TTL 后，进行 3 次间隔 2 秒、每次仅 260ms 的短促滚屏
+        let mut s = f.state.lock().unwrap();
+        let skew_us = 2_000_000u64;
+        let mut seq = 100u32;
+        for burst in 0..3u64 {
+            let base_ms = 7_000 + burst * 2_000;
+            for step in 0..14u64 {
+                seq += 1;
+                let sent_ms = base_ms + step * 20;
+                // 每次短促滚屏输出 ~20 KB/帧（约 8 Mbps），链路干净无排队
+                s.on_sent_at(seq, 20_000, t0 + Duration::from_millis(sent_ms));
+                s.on_ack_at(
+                    seq,
+                    Some(skew_us + sent_ms * 1000 + 8_000),
+                    t0 + Duration::from_millis(sent_ms + 16),
+                );
+            }
+        }
+        assert!(
+            s.bitrate_kbps() >= 10_000,
+            "occasional short scrolls should recover quickly, got {}",
+            s.bitrate_kbps()
+        );
+    }
+
+    /// 降流两次排队仍不消退并触发 Rebase 时，应立即还原该轮误降的码率上限而非留待慢爬恢复
+    #[test]
+    fn rebase_restores_pre_episode_bitrate() {
+        let mut r = Rate::new(20_000);
+        let t0 = Instant::now();
+        let s = Signals {
+            standing: 60.0,
+            busy: Some(50_000.0),
+            used: Some(20_000.0),
+            srtt: 60.0,
+            blocked: false,
+            queue_low: QUEUE_LOW_MS,
+            queue_high: QUEUE_HIGH_MS,
+        };
+        assert_eq!(r.update(t0, s), Verdict::Keep);
+        assert_eq!(r.applied, 18_000);
+        assert_eq!(r.update(t0 + Duration::from_millis(200), s), Verdict::Keep);
+        assert_eq!(r.applied, 16_200);
+        assert_eq!(r.update(t0 + Duration::from_millis(400), s), Verdict::Rebase);
+        assert_eq!(r.estimate, 20_000.0);
+        assert_eq!(r.applied, 20_000);
     }
 }
