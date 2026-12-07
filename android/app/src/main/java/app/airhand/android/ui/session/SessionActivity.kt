@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import app.airhand.android.ui.FullScreenToolOverlayHost
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import app.airhand.android.AirhandApp
@@ -199,15 +200,17 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         setContent {
             val settings by app.settings.flow.collectAsState()
             AirhandTheme(dark = if (tv) true else resolveDarkTheme(settings.themeMode)) {
-                when {
-                    monitor -> MonitorSession(s, view, landscape.value, onRotate = ::rotate, onExit = ::exit)
-                    tv -> TvSession(s, view, onExit = ::exit)
-                    else -> PhoneSession(
-                        s, view, keyboard, keyboardOpen, landscape.value,
-                        inPip = inPip.value,
-                        displayHz = displayHz.floatValue,
-                        onRotate = ::rotate, onPinScreen = ::toggleScreenPin, onExit = ::exit,
-                    )
+                FullScreenToolOverlayHost {
+                    when {
+                        monitor -> MonitorSession(s, view, landscape.value, onRotate = ::rotate, onExit = ::exit)
+                        tv -> TvSession(s, view, onExit = ::exit)
+                        else -> PhoneSession(
+                            s, view, keyboard, keyboardOpen, landscape.value,
+                            inPip = inPip.value,
+                            displayHz = displayHz.floatValue,
+                            onRotate = ::rotate, onPinScreen = ::toggleScreenPin, onExit = ::exit,
+                        )
+                    }
                 }
             }
         }

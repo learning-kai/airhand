@@ -129,18 +129,20 @@ class MainActivity : ComponentActivity() {
             val settings by AirhandApp.instance.settings.flow.collectAsState()
             val account by AirhandApp.instance.account.state.collectAsState()
             AirhandTheme(dark = resolveDarkTheme(settings.themeMode)) {
-                if (account.enabled && !account.loggedIn) {
-                    AuthScreen(
-                        onAuthenticated = {},
-                    )
-                } else {
-                    PhoneHome(
-                        tab = tab.intValue,
-                        onTab = { tab.intValue = it },
-                        pendingAuthQrId = pendingAuthQr.value,
-                        onRequestAuthQr = { pendingAuthQr.value = it },
-                        onClearAuthQr = { pendingAuthQr.value = null },
-                    )
+                FullScreenToolOverlayHost {
+                    if (account.enabled && !account.loggedIn) {
+                        AuthScreen(
+                            onAuthenticated = {},
+                        )
+                    } else {
+                        PhoneHome(
+                            tab = tab.intValue,
+                            onTab = { tab.intValue = it },
+                            pendingAuthQrId = pendingAuthQr.value,
+                            onRequestAuthQr = { pendingAuthQr.value = it },
+                            onClearAuthQr = { pendingAuthQr.value = null },
+                        )
+                    }
                 }
             }
         }

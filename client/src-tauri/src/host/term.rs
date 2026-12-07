@@ -98,7 +98,7 @@ impl TermManager {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
-            .or_else(dirs::home_dir)
+            .or_else(super::fs::active_user_home_dir)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let cwd_str = work_dir.to_string_lossy().to_string();
         let cols = cols.clamp(20, 400);
@@ -230,6 +230,8 @@ fn spawn_piped_shell(
             vec![
                 "-NoLogo",
                 "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
                 "-NoExit",
                 "-Command",
                 "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
@@ -288,6 +290,9 @@ fn spawn_piped_shell(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Some(home) = super::fs::active_user_home_dir() {
+            cmd.env("USERPROFILE", &home).env("HOME", &home);
+        }
     }
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn {program}: {e}"))?;
@@ -365,6 +370,112 @@ fn spawn_piped_shell(
     ))
 }
 
+/// 检测 ConPTY 输出中的标准终端能力查询（如 `codex` / `claude` / `crossterm` 启动时发送的
+/// `ESC[6n` 光标查询、`ESC[c` 设备属性、`ESC[?u` Kitty 键盘协议、`ESC]11;?` 背景色查询），
+/// 立即生成规范应答写回 PTY stdin，避免交互式 TUI CLI 启动时等待终端应答超时失败。
+struct VtQueryResponder {
+    tail: Vec<u8>,
+}
+
+impl VtQueryResponder {
+    fn new() -> Self {
+        Self { tail: Vec::new() }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.tail.len() + chunk.len());
+        buf.extend_from_slice(&self.tail);
+        buf.extend_from_slice(chunk);
+
+        let mut replies = Vec::new();
+        let mut i = 0;
+        let len = buf.len();
+        let mut consumed = 0;
+
+        while i < len {
+            if buf[i] != 0x1b {
+                i += 1;
+                consumed = i;
+                continue;
+            }
+            if i + 1 >= len {
+                break; // 不完整，留到下一个分片
+            }
+            match buf[i + 1] {
+                b'[' => {
+                    // CSI: ESC [ params final_byte (0x40..=0x7E)
+                    let mut j = i + 2;
+                    while j < len && !(0x40..=0x7E).contains(&buf[j]) {
+                        j += 1;
+                    }
+                    if j >= len {
+                        // 超长未闭合则丢弃防止无限堆积
+                        if len - i > 32 {
+                            i += 2;
+                            consumed = i;
+                            continue;
+                        }
+                        break;
+                    }
+                    let seq = &buf[i + 2..=j];
+                    match seq {
+                        b"6n" => replies.extend_from_slice(b"\x1b[1;1R"),
+                        b"5n" => replies.extend_from_slice(b"\x1b[0n"),
+                        b"c" | b"0c" => replies.extend_from_slice(b"\x1b[?62;c"),
+                        b">c" | b">0c" => replies.extend_from_slice(b"\x1b[>0;10;1c"),
+                        b"?u" => replies.extend_from_slice(b"\x1b[?0u"),
+                        _ => {}
+                    }
+                    i = j + 1;
+                    consumed = i;
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL 或 ESC \)
+                    let mut j = i + 2;
+                    let mut end = None;
+                    while j < len {
+                        if buf[j] == 0x07 {
+                            end = Some(j + 1);
+                            break;
+                        }
+                        if buf[j] == 0x1b && j + 1 < len && buf[j + 1] == b'\\' {
+                            end = Some(j + 2);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let Some(next_i) = end else {
+                        if len - i > 64 {
+                            i += 2;
+                            consumed = i;
+                            continue;
+                        }
+                        break;
+                    };
+                    let body = &buf[i + 2..j];
+                    if body == b"11;?" {
+                        replies.extend_from_slice(b"\x1b]11;rgb:0d0d/1111/1717\x07");
+                    } else if body == b"10;?" {
+                        replies.extend_from_slice(b"\x1b]10;rgb:e6e6/eded/f3f3\x07");
+                    }
+                    i = next_i;
+                    consumed = i;
+                }
+                _ => {
+                    i += 2;
+                    consumed = i;
+                }
+            }
+        }
+
+        self.tail.clear();
+        if consumed < len {
+            self.tail.extend_from_slice(&buf[consumed..]);
+        }
+        replies
+    }
+}
+
 // ───────────────────────────── Windows 原生 ConPTY ─────────────────────────────
 
 #[cfg(windows)]
@@ -428,7 +539,7 @@ mod win_conpty {
         hpcon: HPCON,
         resize_fn: ResizePseudoConsoleFn,
         close_fn: ClosePseudoConsoleFn,
-        in_write: Option<std::fs::File>,
+        in_write: Arc<Mutex<Option<std::fs::File>>>,
         process: HANDLE,
         closed: bool,
     }
@@ -438,7 +549,8 @@ mod win_conpty {
 
     impl TermInstance for ConPtyTerm {
         fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
-            let Some(writer) = self.in_write.as_mut() else {
+            let mut guard = self.in_write.lock().unwrap();
+            let Some(writer) = guard.as_mut() else {
                 return Err("terminal closed".into());
             };
             writer
@@ -465,7 +577,7 @@ mod win_conpty {
                 return;
             }
             self.closed = true;
-            self.in_write.take();
+            self.in_write.lock().unwrap().take();
             unsafe {
                 if self.hpcon != 0 {
                     (self.close_fn)(self.hpcon);
@@ -580,11 +692,14 @@ mod win_conpty {
 
         let (cmdline, label): (String, String) = match shell.map(str::to_lowercase).as_deref() {
             Some("cmd") => ("cmd.exe /K chcp 65001 >nul".into(), "cmd.exe".into()),
-            _ => ("powershell.exe -NoLogo".into(), "PowerShell".into()),
+            _ => ("powershell.exe -NoLogo -ExecutionPolicy Bypass".into(), "PowerShell".into()),
         };
         let mut cmd_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
         let cwd_w = to_wide(cwd.as_os_str());
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        let user_env = crate::host::fs::active_user_env_block();
+        let env_ptr = user_env.as_ref().map(|b| b.as_ptr());
 
         let created = unsafe {
             CreateProcessW(
@@ -594,12 +709,13 @@ mod win_conpty {
                 None,
                 false,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                None,
+                env_ptr,
                 PCWSTR(cwd_w.as_ptr()),
                 &si.StartupInfo,
                 &mut pi,
             )
         };
+        drop(user_env);
         unsafe {
             DeleteProcThreadAttributeList(attr_list);
         }
@@ -616,19 +732,33 @@ mod win_conpty {
         }
 
         let out_read_file = unsafe { std::fs::File::from_raw_handle(pty_out_read.0) };
-        let in_write_file = unsafe { std::fs::File::from_raw_handle(pty_in_write.0) };
+        let in_write_file = Arc::new(Mutex::new(Some(unsafe {
+            std::fs::File::from_raw_handle(pty_in_write.0)
+        })));
+        let in_write_reader = in_write_file.clone();
         let proc_raw = pi.hProcess.0 as usize;
 
         let _ = std::thread::Builder::new()
             .name(format!("airhand-conpty-read-{term_id}"))
             .spawn(move || {
                 let mut reader = out_read_file;
+                let mut responder = VtQueryResponder::new();
                 let mut buf = [0u8; 8192];
                 while let Ok(n) = reader.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    send_output(&out, term_id, buf[..n].to_vec());
+                    let slice = &buf[..n];
+                    let replies = responder.feed(slice);
+                    if !replies.is_empty() {
+                        if let Ok(mut guard) = in_write_reader.lock() {
+                            if let Some(writer) = guard.as_mut() {
+                                let _ = writer.write_all(&replies);
+                                let _ = writer.flush();
+                            }
+                        }
+                    }
+                    send_output(&out, term_id, slice.to_vec());
                 }
                 drop(reader);
                 // 管道关闭后读取进程退出码并通知控制端
@@ -651,11 +781,27 @@ mod win_conpty {
                 hpcon,
                 resize_fn: api.resize,
                 close_fn: api.close,
-                in_write: Some(in_write_file),
+                in_write: in_write_file,
                 process: pi.hProcess,
                 closed: false,
             }),
             label,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VtQueryResponder;
+
+    #[test]
+    fn responds_to_tui_queries_even_across_split_chunks() {
+        let mut r = VtQueryResponder::new();
+        assert_eq!(r.feed(b"hello \x1b["), b"");
+        assert_eq!(r.feed(b"6n world\x1b]11;?"), b"\x1b[1;1R");
+        assert_eq!(
+            r.feed(b"\x07\x1b[?u\x1b[c"),
+            b"\x1b]11;rgb:0d0d/1111/1717\x07\x1b[?0u\x1b[?62;c"
+        );
     }
 }

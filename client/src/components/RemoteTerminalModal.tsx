@@ -11,92 +11,8 @@ import {
   type RemoteDirEntry,
   type TermSuggestion,
 } from "../lib/terminalCompletion";
+import { VtScreen } from "../lib/vtScreen";
 import { IconClose, IconRefresh, IconTerminal } from "./Icons";
-
-const MAX_BUFFER_CHARS = 160_000;
-
-interface AnsiSpan {
-  text: string;
-  color?: string;
-  bold?: boolean;
-}
-
-const ANSI_COLORS: Record<number, string> = {
-  30: "#4b5563",
-  31: "#f87171",
-  32: "#4ade80",
-  33: "#facc15",
-  34: "#60a5fa",
-  35: "#c084fc",
-  36: "#22d3ee",
-  37: "#e5e7eb",
-  90: "#9ca3af",
-  91: "#fca5a5",
-  92: "#86efac",
-  93: "#fde047",
-  94: "#93c5fd",
-  95: "#d8b4fe",
-  96: "#67e8f9",
-  97: "#ffffff",
-};
-
-/** 清理 ConPTY / VT100 控制序列（OSC 标题、私有模式等），保留 SGR 颜色并解析为轻量彩色片段 */
-function normalizeChunk(raw: string): { text: string; cleared: boolean } {
-  let cleared = false;
-  let s = raw
-    // 去掉 OSC 序列 (\x1b]...BEL 或 \x1b]...\x1b\\)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    // 检测清屏序列
-    .replace(/\x1b\[2J/g, () => {
-      cleared = true;
-      return "";
-    })
-    // 去掉非 SGR 的 CSI 控制序列（光标移动、私有模式 ?25h/?25l 等）
-    .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z@`]/g, (m) => {
-      // 将 CSI C (光标右移) 当空格近似处理
-      if (m.endsWith("C")) return " ";
-      return "";
-    })
-    // 去掉其它单字符 ESC 序列
-    .replace(/\x1b[=>()M78]/g, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n");
-  return { text: s, cleared };
-}
-
-function parseAnsi(input: string): AnsiSpan[] {
-  const out: AnsiSpan[] = [];
-  const re = /\x1b\[([0-9;]*)m/g;
-  let last = 0;
-  let color: string | undefined;
-  let bold = false;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(input)) !== null) {
-    if (m.index > last) {
-      out.push({ text: input.slice(last, m.index), color, bold });
-    }
-    const codes = (m[1] || "0").split(";").map((x) => Number(x || "0"));
-    for (const c of codes) {
-      if (c === 0) {
-        color = undefined;
-        bold = false;
-      } else if (c === 1) {
-        bold = true;
-      } else if (c === 22) {
-        bold = false;
-      } else if (c === 39) {
-        color = undefined;
-      } else if (ANSI_COLORS[c]) {
-        color = ANSI_COLORS[c];
-      }
-    }
-    last = re.lastIndex;
-  }
-  if (last < input.length) {
-    out.push({ text: input.slice(last), color, bold });
-  }
-  return out;
-}
 
 export function RemoteTerminalModal({
   target,
@@ -114,7 +30,8 @@ export function RemoteTerminalModal({
   const [cwdLabel, setCwdLabel] = useState(initialCwd ?? "");
   const [status, setStatus] = useState<"connecting" | "open" | "exited" | "error">("connecting");
   const [errMsg, setErrMsg] = useState<string | null>(null);
-  const [output, setOutput] = useState("");
+  const vtRef = useRef<VtScreen>(new VtScreen(110, 32));
+  const [vtRev, setVtRev] = useState(0);
   const [cmdInput, setCmdInput] = useState("");
   const [fontSize, setFontSize] = useState(13);
   const [history, setHistory] = useState<string[]>([]);
@@ -145,9 +62,10 @@ export function RemoteTerminalModal({
     const tid = termIdRef.current;
     decoderRef.current = new TextDecoder("utf-8", { fatal: false });
     dirCacheRef.current.clear();
+    vtRef.current = new VtScreen(110, 32);
+    setVtRev((v) => v + 1);
     setStatus("connecting");
     setErrMsg(null);
-    setOutput("");
 
     const unsubTerm = link.onTerm((ev) => {
       if (!alive || ev.termId !== tid) return;
@@ -158,14 +76,12 @@ export function RemoteTerminalModal({
       } else if (ev.kind === "output") {
         setStatus((prev) => (prev === "connecting" ? "open" : prev));
         const raw = decoderRef.current.decode(b64ToBytes(ev.data), { stream: true });
-        const { text, cleared } = normalizeChunk(raw);
-        setOutput((prev) => {
-          const next = cleared ? text : prev + text;
-          return next.length > MAX_BUFFER_CHARS ? next.slice(next.length - MAX_BUFFER_CHARS) : next;
-        });
+        vtRef.current.feed(raw);
+        setVtRev((v) => v + 1);
       } else if (ev.kind === "exited") {
         setStatus("exited");
-        setOutput((prev) => `${prev}\n[process exited${ev.code != null ? ` (code ${ev.code})` : ""}]\n`);
+        vtRef.current.feed(`\r\n\x1b[90m[process exited${ev.code != null ? ` (code ${ev.code})` : ""}]\x1b[0m\r\n`);
+        setVtRev((v) => v + 1);
       } else if (ev.kind === "error") {
         setStatus("error");
         setErrMsg(ev.message);
@@ -182,12 +98,42 @@ export function RemoteTerminalModal({
       try {
         await link.connect(target);
         if (!alive) return;
+        let targetCwd = initialCwd || null;
+        if (!targetCwd && isWin) {
+          try {
+            const roots = await link.fsCall({ op: "roots" }, 2_500);
+            if (roots.kind === "roots") {
+              const home = roots.home || "";
+              const low = home.toLowerCase();
+              const isSys =
+                !home ||
+                low.includes("\\systemprofile") ||
+                low.includes("\\localservice") ||
+                low.includes("\\networkservice");
+              if (!isSys) {
+                targetCwd = home;
+              } else {
+                const listing = await link.fsCall({ op: "list", path: "C:\\Users" }, 2_500);
+                if (listing.kind === "listing") {
+                  const skip = new Set(["public", "default", "default user", "all users", "defaultapppool"]);
+                  const candidates = listing.entries
+                    .filter((e) => e.isDir && !skip.has(e.name.toLowerCase()))
+                    .sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0));
+                  if (candidates[0]?.path) targetCwd = candidates[0].path;
+                }
+              }
+            }
+          } catch {
+            // 忽略目录探测失败，交给远端默认目录
+          }
+        }
+        if (!alive) return;
         await link.termSend({
           op: "open",
           termId: tid,
           cols: 110,
           rows: 32,
-          cwd: initialCwd || null,
+          cwd: targetCwd,
           shell: shellPref || null,
         });
       } catch (e) {
@@ -210,7 +156,7 @@ export function RemoteTerminalModal({
   useEffect(() => {
     const el = screenRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [output]);
+  }, [vtRev]);
 
   const pathQuery = useMemo(
     () => extractRemotePathQuery(cmdInput, cwdLabel, isWin),
@@ -274,7 +220,8 @@ export function RemoteTerminalModal({
     });
   }, []);
 
-  const spans = useMemo(() => parseAnsi(output), [output]);
+  const spans = useMemo(() => vtRef.current.renderSpans(), [vtRev]);
+  const inAltScreen = vtRef.current.inAltScreen;
 
   const handleScreenKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (status !== "open") return;
@@ -294,7 +241,8 @@ export function RemoteTerminalModal({
       }
       if (k === "l") {
         e.preventDefault();
-        setOutput("");
+        vtRef.current.clear();
+        setVtRev((v) => v + 1);
         sendRaw("\x0c");
         return;
       }
@@ -516,7 +464,8 @@ export function RemoteTerminalModal({
               className="btn btn-sm"
               style={{ background: "#21262d", color: "#e6edf3", borderColor: "#30363d" }}
               onClick={() => {
-                setOutput("");
+                vtRef.current.clear();
+                setVtRev((v) => v + 1);
                 if (status === "open") sendRaw("\x0c");
               }}
             >
@@ -549,17 +498,20 @@ export function RemoteTerminalModal({
             flex: 1,
             minHeight: 0,
             overflowY: "auto",
+            overflowX: inAltScreen ? "auto" : "hidden",
             padding: "12px 14px",
             fontFamily: "ui-monospace, SFMono-Regular, Consolas, 'Cascadia Mono', monospace",
             fontSize,
             lineHeight: 1.55,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
+            whiteSpace: inAltScreen ? "pre" : "pre-wrap",
+            wordBreak: inAltScreen ? "normal" : "break-word",
             outline: "none",
             userSelect: "text",
           }}
         >
-          {status === "connecting" && !output && <span style={{ color: "#8b949e" }}>{t("terminal.connecting")}</span>}
+          {status === "connecting" && spans.length === 0 && (
+            <span style={{ color: "#8b949e" }}>{t("terminal.connecting")}</span>
+          )}
           {status === "error" && errMsg && <span style={{ color: "#f87171" }}>{errMsg}</span>}
           {spans.map((sp, i) => (
             <span
@@ -567,6 +519,7 @@ export function RemoteTerminalModal({
               style={{
                 color: sp.color,
                 fontWeight: sp.bold ? 600 : undefined,
+                opacity: sp.dim ? 0.65 : undefined,
               }}
             >
               {sp.text}
