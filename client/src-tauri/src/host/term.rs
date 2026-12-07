@@ -241,19 +241,34 @@ fn spawn_piped_shell(
     #[cfg(not(windows))]
     let (program, args, label): (String, Vec<&str>, String) = {
         const ALLOWED_SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ash", "ksh"];
-        let requested = shell
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|s| {
-                let fname = std::path::Path::new(s)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                ALLOWED_SHELLS.contains(&fname)
-            })
-            .map(ToOwned::to_owned);
+        const TRUSTED_BIN_DIRS: &[&str] = &["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+        let resolve_allowed_shell = |name: &str| -> Option<String> {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains('\0')
+                || !ALLOWED_SHELLS.contains(&trimmed)
+            {
+                return None;
+            }
+            for dir in TRUSTED_BIN_DIRS {
+                let candidate = std::path::Path::new(dir).join(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+            None
+        };
+        let requested = shell.and_then(resolve_allowed_shell);
+        let env_shell = std::env::var("SHELL").ok().and_then(|env_path| {
+            let fname = std::path::Path::new(&env_path)
+                .file_name()
+                .and_then(|n| n.to_str())?;
+            resolve_allowed_shell(fname)
+        });
         let sh = requested
-            .or_else(|| std::env::var("SHELL").ok())
+            .or(env_shell)
             .unwrap_or_else(|| "/bin/sh".to_string());
         let name = std::path::Path::new(&sh)
             .file_name()

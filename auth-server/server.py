@@ -60,6 +60,22 @@ OTP_MAX_ATTEMPTS = int(os.environ.get("OTP_MAX_ATTEMPTS", "5"))
 OTP_IP_HOURLY_LIMIT = int(os.environ.get("OTP_IP_HOURLY_LIMIT", "15"))
 QR_TTL_SECS = int(os.environ.get("QR_TTL_SECS", "180"))
 MAX_REPO_BYTES = int(os.environ.get("MAX_REPO_BYTES", str(4 * 1024 * 1024)))
+MAX_REPO_FILES = int(os.environ.get("MAX_REPO_FILES", "32"))
+MAX_REPO_TOTAL_BYTES = int(os.environ.get("MAX_REPO_TOTAL_BYTES", str(16 * 1024 * 1024)))
+
+TRUSTED_PROXIES = {
+    p.strip()
+    for p in os.environ.get("TRUSTED_PROXIES", "").split(",")
+    if p.strip()
+}
+_LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+
+LOGIN_WINDOW_SECS = int(os.environ.get("LOGIN_WINDOW_SECS", "600"))
+LOGIN_IP_MAX_FAILS = int(os.environ.get("LOGIN_IP_MAX_FAILS", "15"))
+LOGIN_ACCOUNT_MAX_FAILS = int(os.environ.get("LOGIN_ACCOUNT_MAX_FAILS", "5"))
+
+HTTP_SOCKET_TIMEOUT = float(os.environ.get("HTTP_SOCKET_TIMEOUT", "15"))
+HTTP_MAX_CONCURRENT = int(os.environ.get("HTTP_MAX_CONCURRENT", "64"))
 
 ALLOW_REGISTRATION = os.environ.get("ALLOW_REGISTRATION", "true").strip().lower() in (
     "1",
@@ -73,6 +89,7 @@ ALLOWED_EMAILS = {
     if e.strip()
 }
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+ADMIN_BOOTSTRAP_TOKEN = os.environ.get("ADMIN_BOOTSTRAP_TOKEN", "").strip()
 TELEMETRY_TOKEN = os.environ.get("TELEMETRY_TOKEN", "").strip()
 TELEMETRY_STALE_MS = 12_000
 SERVER_START_MS = int(time.time() * 1000)
@@ -92,6 +109,63 @@ SAFE_REPO_FILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _DB_LOCK = threading.RLock()
 _IP_SEND_LOG: dict[str, list[float]] = {}
 _IP_LOCK = threading.Lock()
+_LOGIN_FAIL_LOG: dict[str, list[float]] = {}
+_LOGIN_RL_LOCK = threading.Lock()
+
+
+def _prune_login_bucket(bucket: list[float], now: float) -> list[float]:
+    cutoff = now - LOGIN_WINDOW_SECS
+    return [t for t in bucket if t > cutoff]
+
+
+def check_login_rate_limit(scope: str, account: str, ip: str) -> int | None:
+    """Return retry_after_sec if either IP or account exceeded failed login quota."""
+    now = time.time()
+    ip_key = f"ip:{ip}"
+    acct_key = f"acct:{scope}:{account}" if account else ""
+    with _LOGIN_RL_LOCK:
+        if len(_LOGIN_FAIL_LOG) > 4096:
+            stale = [k for k, v in _LOGIN_FAIL_LOG.items() if not _prune_login_bucket(v, now)]
+            for k in stale:
+                _LOGIN_FAIL_LOG.pop(k, None)
+        ip_hits = _prune_login_bucket(_LOGIN_FAIL_LOG.get(ip_key, []), now)
+        if ip_hits:
+            _LOGIN_FAIL_LOG[ip_key] = ip_hits
+        else:
+            _LOGIN_FAIL_LOG.pop(ip_key, None)
+        if len(ip_hits) >= LOGIN_IP_MAX_FAILS:
+            return max(1, int(LOGIN_WINDOW_SECS - (now - ip_hits[0])))
+
+        if acct_key:
+            acct_hits = _prune_login_bucket(_LOGIN_FAIL_LOG.get(acct_key, []), now)
+            if acct_hits:
+                _LOGIN_FAIL_LOG[acct_key] = acct_hits
+            else:
+                _LOGIN_FAIL_LOG.pop(acct_key, None)
+            if len(acct_hits) >= LOGIN_ACCOUNT_MAX_FAILS:
+                return max(1, int(LOGIN_WINDOW_SECS - (now - acct_hits[0])))
+    return None
+
+
+def record_login_failure(scope: str, account: str, ip: str) -> None:
+    now = time.time()
+    with _LOGIN_RL_LOCK:
+        ip_key = f"ip:{ip}"
+        ip_hits = _prune_login_bucket(_LOGIN_FAIL_LOG.get(ip_key, []), now)
+        ip_hits.append(now)
+        _LOGIN_FAIL_LOG[ip_key] = ip_hits
+        if account:
+            acct_key = f"acct:{scope}:{account}"
+            acct_hits = _prune_login_bucket(_LOGIN_FAIL_LOG.get(acct_key, []), now)
+            acct_hits.append(now)
+            _LOGIN_FAIL_LOG[acct_key] = acct_hits
+
+
+def clear_login_failure(scope: str, account: str) -> None:
+    if not account:
+        return
+    with _LOGIN_RL_LOCK:
+        _LOGIN_FAIL_LOG.pop(f"acct:{scope}:{account}", None)
 _TELEMETRY_STATE: dict = {
     "last_report_ms": 0,
     "snapshot": None,
@@ -600,12 +674,42 @@ def format_session_list(db: sqlite3.Connection, user_id: str, current_sess_id: s
 class AuthHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        super().setup()
+        if self.connection is not None and HTTP_SOCKET_TIMEOUT > 0:
+            self.connection.settimeout(HTTP_SOCKET_TIMEOUT)
+
     def log_message(self, fmt: str, *args: Any) -> None:
         log.info("%s - %s", self.client_ip(), fmt % args)
 
+    def peer_ip(self) -> str:
+        return self.client_address[0] if self.client_address else ""
+
     def client_ip(self) -> str:
-        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        return fwd or (self.client_address[0] if self.client_address else "")
+        peer = self.peer_ip()
+        if peer in TRUSTED_PROXIES:
+            raw_xff = self.headers.get("X-Forwarded-For", "")
+            if raw_xff:
+                hops = [h.strip() for h in raw_xff.split(",") if h.strip()]
+                for hop in reversed(hops):
+                    if hop not in TRUSTED_PROXIES:
+                        return hop
+                if hops:
+                    return hops[0]
+        return peer
+
+    def _send_security_headers(self, is_html: bool = False) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if is_html:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            )
 
     def send_json(self, status: int, obj: dict[str, Any]) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -613,6 +717,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers(is_html=False)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -620,6 +725,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers(is_html=content_type.lower().startswith("text/html"))
         self.end_headers()
         if data:
             self.wfile.write(data)
@@ -727,6 +833,17 @@ class AuthHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"ok": False, "error": "invalid_json"})
             return
 
+        # Handle CPU-heavy scrypt endpoints outside global _DB_LOCK to prevent lock starvation DoS
+        if path == "/v1/auth/password/login":
+            self.handle_password_login_unlocked(body)
+            return
+        if path == "/v1/admin/login":
+            self.handle_admin_login_unlocked(body)
+            return
+        if path == "/v1/admin/setup":
+            self.handle_admin_setup_unlocked(body)
+            return
+
         with _DB_LOCK:
             db = init_db()
             if path in ("/v1/auth/email/send", "/v1/auth/sms/send"):
@@ -734,9 +851,6 @@ class AuthHandler(BaseHTTPRequestHandler):
                 return
             if path in ("/v1/auth/email/verify", "/v1/auth/sms/verify"):
                 self.handle_email_verify(db, body)
-                return
-            if path == "/v1/auth/password/login":
-                self.handle_password_login(db, body)
                 return
             if path == "/v1/auth/password/reset":
                 self.handle_password_reset(db, body)
@@ -777,12 +891,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             if path == "/v1/admin/allowlist/remove":
                 self.handle_admin_allowlist_remove(db, body)
                 return
-            if path == "/v1/admin/setup":
-                self.handle_admin_setup(db, body)
-                return
-            if path == "/v1/admin/login":
-                self.handle_admin_login(db, body)
-                return
+
             if path == "/v1/admin/logout":
                 self.handle_admin_logout(db)
                 return
@@ -999,23 +1108,44 @@ class AuthHandler(BaseHTTPRequestHandler):
         assert user is not None
         self.send_json(200, create_session(db, user, device_name, platform, self.client_ip()))
 
-    def handle_password_login(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+    def handle_password_login_unlocked(self, body: dict[str, Any]) -> None:
         email = normalize_email(str(body.get("email") or body.get("phone") or ""))
         password = str(body.get("password") or "")
         device_name = str(body.get("device_name") or "Device").strip()
         platform = str(body.get("platform") or "unknown").strip()
+        ip = self.client_ip()
 
         if not is_valid_email(email):
             self.send_json(400, {"ok": False, "error": "invalid_email"})
             return
-        user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        if user is None or not verify_password(password, user["password_hash"]):
+        retry_after = check_login_rate_limit("user", email, ip)
+        if retry_after is not None:
+            self.send_json(429, {"ok": False, "error": "rate_limited", "retry_after_sec": retry_after})
+            return
+
+        with _DB_LOCK:
+            db = init_db()
+            row = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+            user_data = dict(row) if row is not None else None
+
+        # Verify scrypt password hash outside _DB_LOCK
+        pw_ok = user_data is not None and verify_password(password, user_data["password_hash"])
+        if not pw_ok:
+            record_login_failure("user", email, ip)
             self.send_json(401, {"ok": False, "error": "invalid_credentials"})
             return
-        if user["disabled"]:
+        if user_data["disabled"]:
             self.send_json(403, {"ok": False, "error": "user_disabled"})
             return
-        self.send_json(200, create_session(db, user, device_name, platform, self.client_ip()))
+
+        clear_login_failure("user", email)
+        with _DB_LOCK:
+            db = init_db()
+            fresh = db.execute("SELECT * FROM users WHERE id = ?", (user_data["id"],)).fetchone()
+            if fresh is None or fresh["disabled"]:
+                self.send_json(403, {"ok": False, "error": "user_disabled"})
+                return
+            self.send_json(200, create_session(db, fresh, device_name, platform, ip))
 
     def handle_password_reset(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
         email = normalize_email(str(body.get("email") or body.get("phone") or ""))
@@ -1312,10 +1442,25 @@ class AuthHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def handle_admin_setup(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
-        cnt = db.execute("SELECT COUNT(*) AS c FROM admins").fetchone()["c"]
-        if cnt > 0:
-            self.send_json(409, {"ok": False, "error": "already_initialized"})
+    def _is_bootstrap_authorized(self, body: dict[str, Any]) -> bool:
+        if ADMIN_BOOTSTRAP_TOKEN:
+            tok = (
+                self.headers.get("X-Bootstrap-Token")
+                or str(body.get("bootstrap_token") or "")
+            ).strip()
+            return bool(tok) and hmac.compare_digest(tok, ADMIN_BOOTSTRAP_TOKEN)
+        return self.peer_ip() in _LOOPBACK_IPS
+
+    def handle_admin_setup_unlocked(self, body: dict[str, Any]) -> None:
+        if not self._is_bootstrap_authorized(body):
+            self.send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "setup_forbidden",
+                    "message": "Admin setup requires loopback access or valid ADMIN_BOOTSTRAP_TOKEN",
+                },
+            )
             return
         email = normalize_email(str(body.get("email") or ""))
         name = str(body.get("name") or "管理员").strip()[:48] or "管理员"
@@ -1326,35 +1471,70 @@ class AuthHandler(BaseHTTPRequestHandler):
         if not validate_password(pw):
             self.send_json(400, {"ok": False, "error": "password_complexity"})
             return
-        aid = "adm_" + secrets.token_hex(8)
-        t = now_ms()
-        db.execute(
-            "INSERT INTO admins (id, email, name, password_hash, role, created_at, last_login_at) VALUES (?, ?, ?, ?, 'super_admin', ?, ?)",
-            (aid, email, name, hash_password(pw), t, t),
-        )
-        db.commit()
-        tok = self._create_admin_session(db, aid)
-        record_audit(db, email, "admin.setup", email, self.client_ip(), f"初始化超级管理员 {name}", "info")
-        self.send_json(200, {"ok": True, "admin_token": tok, "admin": {"id": aid, "email": email, "name": name, "role": "super_admin"}})
 
-    def handle_admin_login(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        # Hash password outside _DB_LOCK
+        pw_hash = hash_password(pw)
+        ip = self.client_ip()
+        with _DB_LOCK:
+            db = init_db()
+            cnt = db.execute("SELECT COUNT(*) AS c FROM admins").fetchone()["c"]
+            if cnt > 0:
+                self.send_json(409, {"ok": False, "error": "already_initialized"})
+                return
+            aid = "adm_" + secrets.token_hex(8)
+            t = now_ms()
+            db.execute(
+                "INSERT INTO admins (id, email, name, password_hash, role, created_at, last_login_at) VALUES (?, ?, ?, ?, 'super_admin', ?, ?)",
+                (aid, email, name, pw_hash, t, t),
+            )
+            db.commit()
+            tok = self._create_admin_session(db, aid)
+            record_audit(db, email, "admin.setup", email, ip, f"初始化超级管理员 {name}", "info")
+            self.send_json(200, {"ok": True, "admin_token": tok, "admin": {"id": aid, "email": email, "name": name, "role": "super_admin"}})
+
+    def handle_admin_login_unlocked(self, body: dict[str, Any]) -> None:
         email = normalize_email(str(body.get("email") or ""))
         pw = str(body.get("password") or "")
-        row = db.execute("SELECT * FROM admins WHERE email = ?", (email,)).fetchone()
-        if row is None or not verify_password(pw, row["password_hash"]):
-            record_audit(db, email or "unknown", "admin.login_failed", email, self.client_ip(), "管理员密码错误", "warn")
+        ip = self.client_ip()
+
+        retry_after = check_login_rate_limit("admin", email, ip)
+        if retry_after is not None:
+            self.send_json(429, {"ok": False, "error": "rate_limited", "retry_after_sec": retry_after})
+            return
+
+        with _DB_LOCK:
+            db = init_db()
+            row = db.execute("SELECT * FROM admins WHERE email = ?", (email,)).fetchone()
+            admin_data = dict(row) if row is not None else None
+
+        # Verify scrypt password hash outside _DB_LOCK
+        pw_ok = admin_data is not None and verify_password(pw, admin_data["password_hash"])
+        if not pw_ok:
+            record_login_failure("admin", email, ip)
+            with _DB_LOCK:
+                db = init_db()
+                record_audit(db, email or "unknown", "admin.login_failed", email, ip, "管理员密码错误", "warn")
             self.send_json(401, {"ok": False, "error": "invalid_credentials"})
             return
-        tok = self._create_admin_session(db, row["id"])
-        record_audit(db, row["email"], "admin.login", row["email"], self.client_ip(), "登录管理后台", "info")
-        self.send_json(
-            200,
-            {
-                "ok": True,
-                "admin_token": tok,
-                "admin": {"id": row["id"], "email": row["email"], "name": row["name"], "role": row["role"]},
-            },
-        )
+
+        clear_login_failure("admin", email)
+        with _DB_LOCK:
+            db = init_db()
+            tok = self._create_admin_session(db, admin_data["id"])
+            record_audit(db, admin_data["email"], "admin.login", admin_data["email"], ip, "登录管理后台", "info")
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "admin_token": tok,
+                    "admin": {
+                        "id": admin_data["id"],
+                        "email": admin_data["email"],
+                        "name": admin_data["name"],
+                        "role": admin_data["role"],
+                    },
+                },
+            )
 
     def handle_admin_logout(self, db: sqlite3.Connection) -> None:
         adm = self._auth_admin(db)
@@ -1918,6 +2098,15 @@ class AuthHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_REPO_BYTES:
             self.send_json(413, {"ok": False, "error": "payload_too_large"})
             return
+        user_dir = target.parent
+        existing_files = [p for p in user_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
+        if not target.is_file() and len(existing_files) >= MAX_REPO_FILES:
+            self.send_json(413, {"ok": False, "error": "repo_file_limit_exceeded"})
+            return
+        existing_total = sum(p.stat().st_size for p in existing_files if p != target)
+        if existing_total + length > MAX_REPO_TOTAL_BYTES:
+            self.send_json(413, {"ok": False, "error": "repo_quota_exceeded"})
+            return
         data = self.rfile.read(length) if length > 0 else b""
         tmp = target.with_suffix(".tmp")
         tmp.write_bytes(data)
@@ -1955,8 +2144,8 @@ class AuthHandler(BaseHTTPRequestHandler):
             return bool(tok) and hmac.compare_digest(tok, TELEMETRY_TOKEN)
         if ADMIN_TOKEN and tok and hmac.compare_digest(tok, ADMIN_TOKEN):
             return True
-        ip = self.client_ip()
-        return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
+        # Loopback fallback strictly checks direct socket peer IP, never X-Forwarded-For
+        return self.peer_ip() in _LOOPBACK_IPS
 
     def handle_telemetry_report(self, db: sqlite3.Connection, body: dict) -> None:
         if not self._is_telemetry_authorized():
@@ -2353,16 +2542,50 @@ class AuthHandler(BaseHTTPRequestHandler):
         )
 
 
+class HardenedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]) -> None:
+        self._conn_sem = threading.BoundedSemaphore(max(1, HTTP_MAX_CONCURRENT))
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            log.warning("connection limit (%d) reached; rejecting %s", HTTP_MAX_CONCURRENT, client_address[0])
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 def main() -> None:
     init_db()
-    srv = ThreadingHTTPServer((HOST, PORT), AuthHandler)
+    if not TELEMETRY_TOKEN:
+        log.warning("SECURITY: TELEMETRY_TOKEN is unset; /v1/telemetry/report only accepts direct loopback peers")
+    if not ADMIN_BOOTSTRAP_TOKEN:
+        log.warning("SECURITY: ADMIN_BOOTSTRAP_TOKEN is unset; /v1/admin/setup is restricted to loopback peers")
+    if HOST == "0.0.0.0":
+        log.warning("SECURITY: AUTH_HOST=0.0.0.0 exposes plaintext HTTP; bind 127.0.0.1 behind a TLS reverse proxy in production")
+    srv = HardenedThreadingHTTPServer((HOST, PORT), AuthHandler)
     log.info(
-        "AirHand Email Auth Server listening on http://%s:%d (data=%s, registration=%s, whitelist=%d)",
+        "AirHand Email Auth Server listening on http://%s:%d (data=%s, registration=%s, whitelist=%d, trusted_proxies=%d, max_concurrent=%d)",
         HOST,
         PORT,
         DATA_DIR,
         ALLOW_REGISTRATION,
         len(ALLOWED_EMAILS),
+        len(TRUSTED_PROXIES),
+        HTTP_MAX_CONCURRENT,
     )
     try:
         srv.serve_forever()
