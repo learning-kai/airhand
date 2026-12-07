@@ -72,6 +72,8 @@ ALLOWED_EMAILS = {
     for e in os.environ.get("ALLOWED_EMAILS", "").split(",")
     if e.strip()
 }
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+SERVER_START_MS = int(time.time() * 1000)
 
 # Mail transport: SMTP or Resend API (or console log when unset)
 MAIL_FROM = os.environ.get("MAIL_FROM", "AirHand <noreply@localhost>")
@@ -293,16 +295,177 @@ def init_db() -> sqlite3.Connection:
                     created_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS allowlist (
+                    email TEXT PRIMARY KEY,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS admins (
+                    id TEXT PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    name TEXT NOT NULL DEFAULT 'Admin',
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'super_admin',
+                    created_at INTEGER NOT NULL,
+                    last_login_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    id TEXT PRIMARY KEY,
+                    admin_id TEXT NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    ip TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL DEFAULT '',
+                    ip TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL DEFAULT 'info'
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
                 """
             )
+            t_now = now_ms()
+            for em in ALLOWED_EMAILS:
+                _DB.execute(
+                    "INSERT OR IGNORE INTO allowlist (email, note, created_at) VALUES (?, 'env', ?)",
+                    (em, t_now),
+                )
             _DB.commit()
         return _DB
 
 
-def is_email_allowed(email: str) -> bool:
-    if ALLOWED_EMAILS:
-        return email in ALLOWED_EMAILS
-    return True
+def get_allow_registration(db: sqlite3.Connection) -> bool:
+    row = db.execute("SELECT value FROM settings WHERE key = 'allow_registration'").fetchone()
+    if row is not None:
+        return row["value"].strip().lower() in ("1", "true", "yes", "on")
+    return ALLOW_REGISTRATION
+
+
+def is_email_in_allowlist(db: sqlite3.Connection, email: str) -> bool:
+    row = db.execute("SELECT 1 FROM allowlist WHERE email = ?", (email,)).fetchone()
+    return row is not None
+
+
+def can_register_email(db: sqlite3.Connection, email: str) -> bool:
+    if get_allow_registration(db):
+        return True
+    return is_email_in_allowlist(db, email)
+
+
+def get_setting(db: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row is not None else default
+
+
+def set_setting(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def get_mail_config(db: sqlite3.Connection) -> dict[str, Any]:
+    return {
+        "mail_from": get_setting(db, "mail_from", MAIL_FROM),
+        "resend_api_key": get_setting(db, "resend_api_key", RESEND_API_KEY),
+        "smtp_host": get_setting(db, "smtp_host", SMTP_HOST),
+        "smtp_port": int(get_setting(db, "smtp_port", str(SMTP_PORT)) or SMTP_PORT),
+        "smtp_user": get_setting(db, "smtp_user", SMTP_USER),
+        "smtp_pass": get_setting(db, "smtp_pass", SMTP_PASS),
+        "smtp_ssl": get_setting(db, "smtp_ssl", "true" if SMTP_SSL else "false").lower() in ("1", "true", "yes", "on"),
+    }
+
+
+def mail_provider_name(db: sqlite3.Connection | None = None) -> str:
+    cfg = get_mail_config(db) if db is not None else {
+        "resend_api_key": RESEND_API_KEY, "smtp_host": SMTP_HOST, "smtp_user": SMTP_USER, "smtp_pass": SMTP_PASS
+    }
+    if cfg["resend_api_key"]:
+        return "resend"
+    if cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_pass"]:
+        return "smtp"
+    return "console"
+
+
+def record_audit(
+    db: sqlite3.Connection,
+    actor: str,
+    action: str,
+    target: str = "",
+    ip: str = "",
+    detail: str = "",
+    level: str = "info",
+) -> None:
+    try:
+        db.execute(
+            "INSERT INTO audit_logs (ts, actor, action, target, ip, detail, level) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (now_ms(), actor[:120], action[:64], target[:160], ip[:64], detail[:300], level[:16]),
+        )
+        db.commit()
+    except Exception:
+        pass
+
+
+def send_custom_email(db: sqlite3.Connection, to_email: str, subject: str, text_body: str) -> tuple[bool, str]:
+    cfg = get_mail_config(db)
+    if cfg["resend_api_key"]:
+        payload = json.dumps(
+            {"from": cfg["mail_from"], "to": [to_email], "subject": subject, "text": text_body}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {cfg['resend_api_key']}",
+                "Content-Type": "application/json",
+                "User-Agent": "AirHand-Auth-Server/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "Sent via Resend API"
+                return False, f"Resend HTTP {resp.status}"
+        except Exception as exc:
+            return False, f"Resend error: {exc}"
+    if cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_pass"]:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = cfg["mail_from"]
+        msg["To"] = to_email
+        msg.set_content(text_body)
+        try:
+            if cfg["smtp_ssl"]:
+                ctx = ssl.create_default_context()
+                with smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], timeout=15, context=ctx) as s:
+                    s.login(cfg["smtp_user"], cfg["smtp_pass"])
+                    s.send_message(msg)
+            else:
+                with smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=15) as s:
+                    s.ehlo()
+                    s.starttls(context=ssl.create_default_context())
+                    s.login(cfg["smtp_user"], cfg["smtp_pass"])
+                    s.send_message(msg)
+            return True, "Sent via SMTP"
+        except Exception as exc:
+            return False, f"SMTP error: {exc}"
+    log.warning("[DEV EMAIL] to=%s subject=%s body=%s", to_email, subject, text_body.replace("\n", " "))
+    return True, "Logged to server console (no SMTP/Resend configured)"
 
 
 def create_session(
@@ -436,6 +599,19 @@ class AuthHandler(BaseHTTPRequestHandler):
         if path == "/healthz":
             self.send_json(200, {"ok": True})
             return
+        if path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/admin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path in ("/admin", "/admin/"):
+            html_path = Path(__file__).with_name("admin.html")
+            if html_path.is_file():
+                self.send_bytes(200, html_path.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self.send_bytes(404, b"admin.html not found", "text/plain; charset=utf-8")
+            return
         if path.startswith("/v1/repo/"):
             self.handle_repo_get(path)
             return
@@ -458,6 +634,21 @@ class AuthHandler(BaseHTTPRequestHandler):
                         "expires_at": sess["expires_at"],
                     },
                 )
+                return
+            if path == "/v1/admin/bootstrap":
+                self.handle_admin_bootstrap(db)
+                return
+            if path == "/v1/admin/overview":
+                self.handle_admin_overview(db)
+                return
+            if path == "/v1/admin/user":
+                self.handle_admin_user_detail(db, qs)
+                return
+            if path == "/v1/admin/sessions":
+                self.handle_admin_sessions_list(db)
+                return
+            if path == "/v1/admin/audit":
+                self.handle_admin_audit_list(db, qs)
                 return
             if path == "/v1/auth/sessions":
                 user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"))
@@ -522,6 +713,57 @@ class AuthHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/auth/logout":
                 self.handle_logout(db)
+                return
+            if path == "/v1/admin/settings":
+                self.handle_admin_settings(db, body)
+                return
+            if path == "/v1/admin/users/toggle":
+                self.handle_admin_user_toggle(db, body)
+                return
+            if path == "/v1/admin/users/kick":
+                self.handle_admin_user_kick(db, body)
+                return
+            if path == "/v1/admin/users/delete":
+                self.handle_admin_user_delete(db, body)
+                return
+            if path == "/v1/admin/allowlist/add":
+                self.handle_admin_allowlist_add(db, body)
+                return
+            if path == "/v1/admin/allowlist/remove":
+                self.handle_admin_allowlist_remove(db, body)
+                return
+            if path == "/v1/admin/setup":
+                self.handle_admin_setup(db, body)
+                return
+            if path == "/v1/admin/login":
+                self.handle_admin_login(db, body)
+                return
+            if path == "/v1/admin/logout":
+                self.handle_admin_logout(db)
+                return
+            if path == "/v1/admin/users/create":
+                self.handle_admin_user_create(db, body)
+                return
+            if path == "/v1/admin/users/reset_password":
+                self.handle_admin_user_reset_pw(db, body)
+                return
+            if path == "/v1/admin/users/clear_sync":
+                self.handle_admin_user_clear_sync(db, body)
+                return
+            if path == "/v1/admin/sessions/revoke":
+                self.handle_admin_sessions_revoke(db, body)
+                return
+            if path == "/v1/admin/mail/test":
+                self.handle_admin_mail_test(db, body)
+                return
+            if path == "/v1/admin/account/update":
+                self.handle_admin_account_update(db, body)
+                return
+            if path == "/v1/admin/admins/create":
+                self.handle_admin_admins_create(db, body)
+                return
+            if path == "/v1/admin/admins/delete":
+                self.handle_admin_admins_delete(db, body)
                 return
         self.send_json(404, {"ok": False, "error": "not_found"})
 
@@ -594,15 +836,11 @@ class AuthHandler(BaseHTTPRequestHandler):
         if not is_valid_email(email):
             self.send_json(400, {"ok": False, "error": "invalid_email"})
             return
-        if not is_email_allowed(email):
-            self.send_json(403, {"ok": False, "error": "not_allowed"})
-            return
-
         existing = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if existing is not None and existing["disabled"]:
             self.send_json(403, {"ok": False, "error": "user_disabled"})
             return
-        if existing is None and not ALLOW_REGISTRATION:
+        if existing is None and not can_register_email(db, email):
             self.send_json(403, {"ok": False, "error": "not_allowed"})
             return
 
@@ -678,9 +916,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         if not is_valid_email(email):
             self.send_json(400, {"ok": False, "error": "invalid_email"})
             return
-        if not is_email_allowed(email):
-            self.send_json(403, {"ok": False, "error": "not_allowed"})
-            return
+
         if password and not validate_password(password):
             self.send_json(400, {"ok": False, "error": "password_complexity"})
             return
@@ -692,7 +928,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 
         user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if user is None:
-            if not ALLOW_REGISTRATION:
+            if not can_register_email(db, email):
                 self.send_json(403, {"ok": False, "error": "not_allowed"})
                 return
             uid = "u_" + secrets.token_hex(10)
@@ -754,7 +990,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 
         user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if user is None:
-            if not ALLOW_REGISTRATION or not is_email_allowed(email):
+            if not can_register_email(db, email):
                 self.send_json(403, {"ok": False, "error": "not_allowed"})
                 return
             uid = "u_" + secrets.token_hex(10)
@@ -966,6 +1202,636 @@ class AuthHandler(BaseHTTPRequestHandler):
         if not err and sess is not None:
             db.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (sess["id"],))
             db.commit()
+        self.send_json(200, {"ok": True})
+
+    # --- Admin Console API ---
+    def _auth_admin(self, db: sqlite3.Connection) -> dict[str, Any] | None:
+        token = (self.headers.get("X-Admin-Token") or "").strip()
+        if not token:
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Bearer "):
+                token = auth[7:].strip()
+        if not token:
+            self.send_json(401, {"ok": False, "error": "unauthorized"})
+            return None
+        if ADMIN_TOKEN and hmac.compare_digest(token, ADMIN_TOKEN):
+            return {"id": "env_token", "email": "root@env", "name": "System Token", "role": "super_admin", "via_token": True}
+        row = db.execute(
+            """
+            SELECT a.id, a.email, a.name, a.role, s.id AS sess_id, s.expires_at, s.revoked
+            FROM admin_sessions s
+            JOIN admins a ON a.id = s.admin_id
+            WHERE s.token_hash = ?
+            """,
+            (sha256_hex(token),),
+        ).fetchone()
+        if row is None or row["revoked"] or row["expires_at"] < now_ms():
+            self.send_json(401, {"ok": False, "error": "unauthorized"})
+            return None
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "name": row["name"],
+            "role": row["role"],
+            "sess_id": row["sess_id"],
+            "via_token": False,
+        }
+
+    def _create_admin_session(self, db: sqlite3.Connection, admin_id: str) -> str:
+        raw = "adm_" + secrets.token_urlsafe(36)
+        sid = "as_" + secrets.token_hex(12)
+        t = now_ms()
+        exp = t + 7 * 86_400 * 1000
+        ua = (self.headers.get("User-Agent") or "")[:160]
+        db.execute(
+            "INSERT INTO admin_sessions (id, admin_id, token_hash, ip, user_agent, created_at, expires_at, revoked) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (sid, admin_id, sha256_hex(raw), self.client_ip()[:64], ua, t, exp),
+        )
+        db.execute("UPDATE admins SET last_login_at = ? WHERE id = ?", (t, admin_id))
+        db.commit()
+        return raw
+
+    def handle_admin_bootstrap(self, db: sqlite3.Connection) -> None:
+        cnt = db.execute("SELECT COUNT(*) AS c FROM admins").fetchone()["c"]
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "initialized": cnt > 0,
+                "token_enabled": bool(ADMIN_TOKEN),
+                "version": "v0.8.10",
+            },
+        )
+
+    def handle_admin_setup(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        cnt = db.execute("SELECT COUNT(*) AS c FROM admins").fetchone()["c"]
+        if cnt > 0:
+            self.send_json(409, {"ok": False, "error": "already_initialized"})
+            return
+        email = normalize_email(str(body.get("email") or ""))
+        name = str(body.get("name") or "管理员").strip()[:48] or "管理员"
+        pw = str(body.get("password") or "")
+        if not is_valid_email(email):
+            self.send_json(400, {"ok": False, "error": "invalid_email"})
+            return
+        if not validate_password(pw):
+            self.send_json(400, {"ok": False, "error": "password_complexity"})
+            return
+        aid = "adm_" + secrets.token_hex(8)
+        t = now_ms()
+        db.execute(
+            "INSERT INTO admins (id, email, name, password_hash, role, created_at, last_login_at) VALUES (?, ?, ?, ?, 'super_admin', ?, ?)",
+            (aid, email, name, hash_password(pw), t, t),
+        )
+        db.commit()
+        tok = self._create_admin_session(db, aid)
+        record_audit(db, email, "admin.setup", email, self.client_ip(), f"初始化超级管理员 {name}", "info")
+        self.send_json(200, {"ok": True, "admin_token": tok, "admin": {"id": aid, "email": email, "name": name, "role": "super_admin"}})
+
+    def handle_admin_login(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        email = normalize_email(str(body.get("email") or ""))
+        pw = str(body.get("password") or "")
+        row = db.execute("SELECT * FROM admins WHERE email = ?", (email,)).fetchone()
+        if row is None or not verify_password(pw, row["password_hash"]):
+            record_audit(db, email or "unknown", "admin.login_failed", email, self.client_ip(), "管理员密码错误", "warn")
+            self.send_json(401, {"ok": False, "error": "invalid_credentials"})
+            return
+        tok = self._create_admin_session(db, row["id"])
+        record_audit(db, row["email"], "admin.login", row["email"], self.client_ip(), "登录管理后台", "info")
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "admin_token": tok,
+                "admin": {"id": row["id"], "email": row["email"], "name": row["name"], "role": row["role"]},
+            },
+        )
+
+    def handle_admin_logout(self, db: sqlite3.Connection) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        if adm.get("sess_id"):
+            db.execute("UPDATE admin_sessions SET revoked = 1 WHERE id = ?", (adm["sess_id"],))
+            db.commit()
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_overview(self, db: sqlite3.Connection) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        t = now_ms()
+        user_rows = db.execute(
+            """
+            SELECT u.id, u.email, u.password_hash, u.disabled, u.created_at,
+                   COUNT(CASE WHEN s.revoked = 0 AND s.expires_at > ? THEN 1 END) AS active_sessions,
+                   MAX(CASE WHEN s.revoked = 0 THEN s.last_seen_at ELSE 0 END) AS last_seen_at
+            FROM users u
+            LEFT JOIN sessions s ON s.user_id = u.id
+            GROUP BY u.id
+            ORDER BY u.created_at DESC
+            """,
+            (t,),
+        ).fetchall()
+        users = []
+        total_active_sessions = 0
+        total_sync_bytes = 0
+        synced_users = 0
+        new_users_7d = 0
+        cutoff_7d = t - 7 * 86_400 * 1000
+        for r in user_rows:
+            active_cnt = int(r["active_sessions"] or 0)
+            total_active_sessions += active_cnt
+            if r["created_at"] >= cutoff_7d:
+                new_users_7d += 1
+            sync_file = REPO_DIR / r["id"] / "airhand-sync.json"
+            sync_bytes = sync_file.stat().st_size if sync_file.is_file() else 0
+            if sync_bytes > 0:
+                synced_users += 1
+                total_sync_bytes += sync_bytes
+            users.append(
+                {
+                    "id": r["id"],
+                    "email": r["email"],
+                    "password_set": bool(r["password_hash"]),
+                    "disabled": bool(r["disabled"]),
+                    "active_sessions": active_cnt,
+                    "created_at": r["created_at"],
+                    "last_seen_at": r["last_seen_at"] or 0,
+                    "sync_bytes": sync_bytes,
+                }
+            )
+        # Platform breakdown across active sessions
+        plat_rows = db.execute(
+            "SELECT LOWER(platform) AS p, COUNT(*) AS c FROM sessions WHERE revoked = 0 AND expires_at > ? GROUP BY LOWER(platform)",
+            (t,),
+        ).fetchall()
+        platforms = {r["p"] or "other": int(r["c"]) for r in plat_rows}
+
+        # 7-day trend (registrations & sessions created per day)
+        day_ms = 86_400 * 1000
+        trend = []
+        for offset in range(6, -1, -1):
+            day_end = t - offset * day_ms
+            day_start = day_end - day_ms
+            reg_c = db.execute("SELECT COUNT(*) AS c FROM users WHERE created_at >= ? AND created_at < ?", (day_start, day_end)).fetchone()["c"]
+            log_c = db.execute("SELECT COUNT(*) AS c FROM sessions WHERE created_at >= ? AND created_at < ?", (day_start, day_end)).fetchone()["c"]
+            label = time.strftime("%m-%d", time.localtime(day_end / 1000))
+            trend.append({"day": label, "registrations": int(reg_c), "logins": int(log_c)})
+
+        allow_rows = db.execute("SELECT email, note, created_at FROM allowlist ORDER BY created_at DESC").fetchall()
+        allowlist = [{"email": r["email"], "note": r["note"], "created_at": r["created_at"]} for r in allow_rows]
+
+        audit_rows = db.execute("SELECT id, ts, actor, action, target, ip, detail, level FROM audit_logs ORDER BY ts DESC LIMIT 30").fetchall()
+        recent_audit = [dict(r) for r in audit_rows]
+
+        admin_rows = db.execute("SELECT id, email, name, role, created_at, last_login_at FROM admins ORDER BY created_at ASC").fetchall()
+        admins_list = [dict(r) for r in admin_rows]
+
+        mail_cfg = get_mail_config(db)
+        db_bytes = DB_PATH.stat().st_size if DB_PATH.is_file() else 0
+        events_24h = db.execute("SELECT COUNT(*) AS c FROM audit_logs WHERE ts >= ?", (t - day_ms,)).fetchone()["c"]
+        warns_24h = db.execute("SELECT COUNT(*) AS c FROM audit_logs WHERE ts >= ? AND level IN ('warn', 'danger')", (t - day_ms,)).fetchone()["c"]
+
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "admin": adm,
+                "stats": {
+                    "total_users": len(users),
+                    "new_users_7d": new_users_7d,
+                    "active_sessions": total_active_sessions,
+                    "allowlist_count": len(allowlist),
+                    "synced_users": synced_users,
+                    "total_sync_bytes": total_sync_bytes,
+                    "events_24h": int(events_24h),
+                    "warns_24h": int(warns_24h),
+                    "allow_registration": get_allow_registration(db),
+                    "mail_provider": mail_provider_name(db),
+                    "uptime_sec": max(0, (t - SERVER_START_MS) // 1000),
+                    "db_bytes": db_bytes,
+                },
+                "platforms": platforms,
+                "trend": trend,
+                "users": users,
+                "allowlist": allowlist,
+                "recent_audit": recent_audit,
+                "admins": admins_list,
+                "settings": {
+                    "allow_registration": get_allow_registration(db),
+                    "session_ttl_days": int(get_setting(db, "session_ttl_days", str(SESSION_TTL_DAYS)) or SESSION_TTL_DAYS),
+                    "otp_ttl_secs": int(get_setting(db, "otp_ttl_secs", str(OTP_TTL_SECS)) or OTP_TTL_SECS),
+                    "otp_cooldown_secs": int(get_setting(db, "otp_cooldown_secs", str(OTP_COOLDOWN_SECS)) or OTP_COOLDOWN_SECS),
+                    "mail_from": mail_cfg["mail_from"],
+                    "resend_configured": bool(mail_cfg["resend_api_key"]),
+                    "smtp_host": mail_cfg["smtp_host"],
+                    "smtp_port": mail_cfg["smtp_port"],
+                    "smtp_user": mail_cfg["smtp_user"],
+                    "smtp_pass_set": bool(mail_cfg["smtp_pass"]),
+                    "smtp_ssl": mail_cfg["smtp_ssl"],
+                },
+            },
+        )
+
+    def handle_admin_user_detail(self, db: sqlite3.Connection, qs: dict[str, list[str]]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = (qs.get("id") or [""])[0].strip()
+        u = db.execute("SELECT id, email, password_hash, disabled, created_at FROM users WHERE id = ?", (uid,)).fetchone()
+        if u is None:
+            self.send_json(404, {"ok": False, "error": "not_found"})
+            return
+        t = now_ms()
+        sess_rows = db.execute(
+            "SELECT id, device_name, platform, ip, created_at, last_seen_at, expires_at, revoked FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC LIMIT 30",
+            (uid,),
+        ).fetchall()
+        sessions = [
+            {
+                "id": r["id"],
+                "device_name": r["device_name"] or r["platform"] or "Device",
+                "platform": r["platform"] or "unknown",
+                "ip": r["ip"] or "",
+                "created_at": r["created_at"],
+                "last_seen_at": r["last_seen_at"],
+                "expires_at": r["expires_at"],
+                "active": (not r["revoked"]) and r["expires_at"] > t,
+            }
+            for r in sess_rows
+        ]
+        sync_file = REPO_DIR / uid / "airhand-sync.json"
+        sync_info: dict[str, Any] = {"exists": False, "bytes": 0, "updated_at": 0, "device_count": 0}
+        if sync_file.is_file():
+            st = sync_file.stat()
+            sync_info["exists"] = True
+            sync_info["bytes"] = st.st_size
+            sync_info["updated_at"] = int(st.st_mtime * 1000)
+            try:
+                parsed = json.loads(sync_file.read_text(encoding="utf-8"))
+                devs = parsed.get("devices") if isinstance(parsed, dict) else None
+                if isinstance(devs, list):
+                    sync_info["device_count"] = len(devs)
+            except Exception:
+                pass
+        logs = [
+            dict(r)
+            for r in db.execute(
+                "SELECT id, ts, actor, action, target, ip, detail, level FROM audit_logs WHERE actor = ? OR target = ? ORDER BY ts DESC LIMIT 20",
+                (u["email"], u["email"]),
+            ).fetchall()
+        ]
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "user": {
+                    "id": u["id"],
+                    "email": u["email"],
+                    "password_set": bool(u["password_hash"]),
+                    "disabled": bool(u["disabled"]),
+                    "created_at": u["created_at"],
+                },
+                "sessions": sessions,
+                "sync": sync_info,
+                "audit": logs,
+            },
+        )
+
+    def handle_admin_sessions_list(self, db: sqlite3.Connection) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        t = now_ms()
+        rows = db.execute(
+            """
+            SELECT s.id, s.user_id, u.email, s.device_name, s.platform, s.ip, s.created_at, s.last_seen_at, s.expires_at
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.revoked = 0 AND s.expires_at > ?
+            ORDER BY s.last_seen_at DESC
+            LIMIT 200
+            """,
+            (t,),
+        ).fetchall()
+        self.send_json(200, {"ok": True, "sessions": [dict(r) for r in rows]})
+
+    def handle_admin_audit_list(self, db: sqlite3.Connection, qs: dict[str, list[str]]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        level = (qs.get("level") or [""])[0].strip().lower()
+        q = (qs.get("q") or [""])[0].strip().lower()
+        limit = min(500, max(10, int((qs.get("limit") or ["100"])[0] or 100)))
+        sql = "SELECT id, ts, actor, action, target, ip, detail, level FROM audit_logs WHERE 1=1"
+        params: list[Any] = []
+        if level in ("info", "warn", "danger"):
+            sql += " AND level = ?"
+            params.append(level)
+        if q:
+            like = f"%{q}%"
+            sql += " AND (LOWER(actor) LIKE ? OR LOWER(action) LIKE ? OR LOWER(target) LIKE ? OR LOWER(detail) LIKE ? OR LOWER(ip) LIKE ?)"
+            params.extend([like, like, like, like, like])
+        sql += " ORDER BY ts DESC LIMIT ?"
+        params.append(limit)
+        rows = db.execute(sql, params).fetchall()
+        self.send_json(200, {"ok": True, "logs": [dict(r) for r in rows]})
+
+    def handle_admin_user_create(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        email = normalize_email(str(body.get("email") or ""))
+        pw = str(body.get("password") or "")
+        if not is_valid_email(email):
+            self.send_json(400, {"ok": False, "error": "invalid_email"})
+            return
+        if pw and not validate_password(pw):
+            self.send_json(400, {"ok": False, "error": "password_complexity"})
+            return
+        if db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            self.send_json(409, {"ok": False, "error": "email_exists"})
+            return
+        uid = "u_" + secrets.token_hex(10)
+        db.execute(
+            "INSERT INTO users (id, email, password_hash, disabled, created_at) VALUES (?, ?, ?, 0, ?)",
+            (uid, email, hash_password(pw) if pw else "", now_ms()),
+        )
+        db.commit()
+        record_audit(db, adm["email"], "admin.user_create", email, self.client_ip(), "手动创建用户", "info")
+        self.send_json(200, {"ok": True, "user_id": uid})
+
+    def handle_admin_user_reset_pw(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = str(body.get("user_id") or "").strip()
+        pw = str(body.get("password") or "")
+        if not uid or not validate_password(pw):
+            self.send_json(400, {"ok": False, "error": "password_complexity"})
+            return
+        u = db.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        if u is None:
+            self.send_json(404, {"ok": False, "error": "not_found"})
+            return
+        db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(pw), uid))
+        db.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (uid,))
+        db.commit()
+        record_audit(db, adm["email"], "admin.user_reset_pw", u["email"], self.client_ip(), "管理员重置密码并踢下线", "warn")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_user_clear_sync(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = str(body.get("user_id") or "").strip()
+        u = db.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        if u is None:
+            self.send_json(404, {"ok": False, "error": "not_found"})
+            return
+        sync_file = REPO_DIR / uid / "airhand-sync.json"
+        if sync_file.is_file():
+            sync_file.unlink()
+        record_audit(db, adm["email"], "admin.clear_sync", u["email"], self.client_ip(), "清空云同步配置", "warn")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_sessions_revoke(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        if body.get("all"):
+            db.execute("UPDATE sessions SET revoked = 1")
+            db.commit()
+            record_audit(db, adm["email"], "admin.revoke_all_sessions", "*", self.client_ip(), "强制下线全部设备", "danger")
+        else:
+            sid = str(body.get("session_id") or "").strip()
+            if sid:
+                db.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (sid,))
+                db.commit()
+                record_audit(db, adm["email"], "admin.revoke_session", sid, self.client_ip(), "踢出单个设备会话", "warn")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_settings(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        if "allow_registration" in body:
+            set_setting(db, "allow_registration", "true" if bool(body["allow_registration"]) else "false")
+        for num_key in ("session_ttl_days", "otp_ttl_secs", "otp_cooldown_secs"):
+            if num_key in body and body[num_key] is not None:
+                set_setting(db, num_key, str(max(1, int(body[num_key]))))
+        for str_key in ("mail_from", "smtp_host", "smtp_user"):
+            if str_key in body and body[str_key] is not None:
+                set_setting(db, str_key, str(body[str_key]).strip())
+        if "smtp_port" in body and body["smtp_port"] is not None:
+            set_setting(db, "smtp_port", str(int(body["smtp_port"])))
+        if "smtp_ssl" in body:
+            set_setting(db, "smtp_ssl", "true" if bool(body["smtp_ssl"]) else "false")
+        if body.get("resend_api_key"):
+            set_setting(db, "resend_api_key", str(body["resend_api_key"]).strip())
+        if body.get("clear_resend"):
+            set_setting(db, "resend_api_key", "")
+        if body.get("smtp_pass"):
+            set_setting(db, "smtp_pass", str(body["smtp_pass"]).strip())
+        if body.get("clear_smtp_pass"):
+            set_setting(db, "smtp_pass", "")
+        db.commit()
+        record_audit(db, adm["email"], "admin.settings_update", "system", self.client_ip(), "更新系统/发信配置", "info")
+        self.send_json(200, {"ok": True, "allow_registration": get_allow_registration(db)})
+
+    def handle_admin_mail_test(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        to_email = normalize_email(str(body.get("to") or adm["email"]))
+        if not is_valid_email(to_email):
+            self.send_json(400, {"ok": False, "error": "invalid_email"})
+            return
+        ok, msg = send_custom_email(
+            db,
+            to_email,
+            "[Airhand] 邮件发信测试成功",
+            f"这是一封来自 Airhand 自建认证后台的测试邮件。\n发送时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n当前通道：{mail_provider_name(db)}",
+        )
+        record_audit(db, adm["email"], "admin.mail_test", to_email, self.client_ip(), msg, "info" if ok else "warn")
+        self.send_json(200 if ok else 502, {"ok": ok, "message": msg, "provider": mail_provider_name(db)})
+
+    def handle_admin_account_update(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        if adm.get("via_token"):
+            self.send_json(400, {"ok": False, "error": "token_mode_readonly"})
+            return
+        row = db.execute("SELECT * FROM admins WHERE id = ?", (adm["id"],)).fetchone()
+        if row is None:
+            self.send_json(404, {"ok": False, "error": "not_found"})
+            return
+        name = str(body.get("name") or row["name"]).strip()[:48] or row["name"]
+        email = normalize_email(str(body.get("email") or row["email"]))
+        if not is_valid_email(email):
+            self.send_json(400, {"ok": False, "error": "invalid_email"})
+            return
+        new_pw = str(body.get("new_password") or "")
+        cur_pw = str(body.get("current_password") or "")
+        pw_hash = row["password_hash"]
+        if new_pw:
+            if not verify_password(cur_pw, row["password_hash"]):
+                self.send_json(401, {"ok": False, "error": "invalid_current_password"})
+                return
+            if not validate_password(new_pw):
+                self.send_json(400, {"ok": False, "error": "password_complexity"})
+                return
+            pw_hash = hash_password(new_pw)
+        try:
+            db.execute("UPDATE admins SET name = ?, email = ?, password_hash = ? WHERE id = ?", (name, email, pw_hash, row["id"]))
+            db.commit()
+        except sqlite3.IntegrityError:
+            self.send_json(409, {"ok": False, "error": "email_exists"})
+            return
+        record_audit(db, email, "admin.account_update", email, self.client_ip(), "更新管理员资料/密码", "info")
+        self.send_json(200, {"ok": True, "admin": {"id": row["id"], "email": email, "name": name, "role": row["role"]}})
+
+    def handle_admin_admins_create(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        email = normalize_email(str(body.get("email") or ""))
+        name = str(body.get("name") or "协管员").strip()[:48] or "协管员"
+        pw = str(body.get("password") or "")
+        if not is_valid_email(email):
+            self.send_json(400, {"ok": False, "error": "invalid_email"})
+            return
+        if not validate_password(pw):
+            self.send_json(400, {"ok": False, "error": "password_complexity"})
+            return
+        aid = "adm_" + secrets.token_hex(8)
+        try:
+            db.execute(
+                "INSERT INTO admins (id, email, name, password_hash, role, created_at, last_login_at) VALUES (?, ?, ?, ?, 'admin', ?, 0)",
+                (aid, email, name, hash_password(pw), now_ms()),
+            )
+            db.commit()
+        except sqlite3.IntegrityError:
+            self.send_json(409, {"ok": False, "error": "email_exists"})
+            return
+        record_audit(db, adm["email"], "admin.create_admin", email, self.client_ip(), f"新增管理员 {name}", "info")
+        self.send_json(200, {"ok": True, "id": aid})
+
+    def handle_admin_admins_delete(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        target_id = str(body.get("admin_id") or "").strip()
+        if not target_id or target_id == adm["id"]:
+            self.send_json(400, {"ok": False, "error": "cannot_delete_self"})
+            return
+        cnt = db.execute("SELECT COUNT(*) AS c FROM admins").fetchone()["c"]
+        if cnt <= 1:
+            self.send_json(400, {"ok": False, "error": "last_admin"})
+            return
+        row = db.execute("SELECT email FROM admins WHERE id = ?", (target_id,)).fetchone()
+        db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (target_id,))
+        db.execute("DELETE FROM admins WHERE id = ?", (target_id,))
+        db.commit()
+        record_audit(db, adm["email"], "admin.delete_admin", row["email"] if row else target_id, self.client_ip(), "移除管理员", "danger")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_user_toggle(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = str(body.get("user_id") or "").strip()
+        disabled = 1 if bool(body.get("disabled")) else 0
+        if not uid:
+            self.send_json(400, {"ok": False, "error": "invalid_request"})
+            return
+        u = db.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        db.execute("UPDATE users SET disabled = ? WHERE id = ?", (disabled, uid))
+        if disabled:
+            db.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (uid,))
+        db.commit()
+        record_audit(db, adm["email"], "admin.user_disable" if disabled else "admin.user_enable", u["email"] if u else uid, self.client_ip(), "禁用并踢下线" if disabled else "启用账号", "warn" if disabled else "info")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_user_kick(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = str(body.get("user_id") or "").strip()
+        if not uid:
+            self.send_json(400, {"ok": False, "error": "invalid_request"})
+            return
+        u = db.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        db.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (uid,))
+        db.commit()
+        record_audit(db, adm["email"], "admin.user_kick", u["email"] if u else uid, self.client_ip(), "踢出该账号全部设备", "warn")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_user_delete(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = str(body.get("user_id") or "").strip()
+        if not uid:
+            self.send_json(400, {"ok": False, "error": "invalid_request"})
+            return
+        u = db.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        db.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+        db.execute("DELETE FROM users WHERE id = ?", (uid,))
+        db.commit()
+        user_dir = REPO_DIR / uid
+        if user_dir.is_dir():
+            for fp in user_dir.iterdir():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+            try:
+                user_dir.rmdir()
+            except OSError:
+                pass
+        record_audit(db, adm["email"], "admin.user_delete", u["email"] if u else uid, self.client_ip(), "永久删除账号与云同步", "danger")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_allowlist_add(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        raw = str(body.get("emails") or body.get("email") or "")
+        note = str(body.get("note") or "").strip()[:120]
+        parts = [normalize_email(x) for x in re.split(r"[\s,;]+", raw) if x.strip()]
+        added = []
+        invalid = []
+        t = now_ms()
+        for em in parts:
+            if not is_valid_email(em):
+                invalid.append(em)
+                continue
+            db.execute(
+                "INSERT INTO allowlist (email, note, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(email) DO UPDATE SET note = CASE WHEN excluded.note != '' THEN excluded.note ELSE allowlist.note END",
+                (em, note, t),
+            )
+            added.append(em)
+        db.commit()
+        if added:
+            record_audit(db, adm["email"], "admin.allowlist_add", ", ".join(added[:5]), self.client_ip(), f"新增 {len(added)} 个白名单邮箱", "info")
+        self.send_json(200, {"ok": True, "added": added, "invalid": invalid})
+
+    def handle_admin_allowlist_remove(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        em = normalize_email(str(body.get("email") or ""))
+        if not em:
+            self.send_json(400, {"ok": False, "error": "invalid_email"})
+            return
+        db.execute("DELETE FROM allowlist WHERE email = ?", (em,))
+        db.commit()
+        record_audit(db, adm["email"], "admin.allowlist_remove", em, self.client_ip(), "移除白名单邮箱", "info")
         self.send_json(200, {"ok": True})
 
     # --- Per-User Single-File Cloud Sync (/v1/repo/<filename>) ---

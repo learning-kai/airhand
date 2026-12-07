@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY server.py /app/server.py
+COPY server.py admin.html /app/
 
 ENV AUTH_HOST=0.0.0.0 \
     AUTH_PORT=8787 \

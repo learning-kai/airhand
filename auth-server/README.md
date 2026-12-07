@@ -26,3 +26,7 @@ docker run -d --name airhand-auth \
 ```
 
 建议前面挂 Caddy / Nginx 反代成 HTTPS（例如 `https://auth.yourdomain.com`），然后在构建客户端时注入环境变量 `AIRHAND_AUTH_URL=https://auth.yourdomain.com`（不注入时客户端默认完全跳过登录）。
+
+## 网页管理后台（`/admin`）
+
+在 `.env` 中设置 `ADMIN_TOKEN=你的管理密钥` 并重启服务，浏览器打开 `http://你的服务器:8787/admin` 即可在线查看注册用户、一键禁用/踢下线/删除账号、切换「开放注册 / 仅白名单」以及批量增删白名单邮箱（零前端构建、离线可用）。

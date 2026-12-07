@@ -307,6 +307,7 @@ private fun PhoneSessionControls(
 
     var mode by remember(os) { mutableStateOf(initialMode(settings.touchMode, os)) }
     var menu by remember { mutableStateOf(false) }
+    var drawerOpen by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(Page.MAIN) }
     var confirmExit by remember { mutableStateOf(false) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
@@ -406,8 +407,8 @@ private fun PhoneSessionControls(
     }
 
     // 保持远程画面持有焦点，防止菜单关闭或浮层重组抢走焦点导致外接键盘事件绕行本机输入法 Binder IPC
-    LaunchedEffect(live, menu, keyboardOpen.value, editor) {
-        if (live && !menu && editor == null && !view.hasFocus()) {
+    LaunchedEffect(live, menu, drawerOpen, keyboardOpen.value, editor) {
+        if (live && !menu && !drawerOpen && editor == null && !view.hasFocus()) {
             view.requestFocus()
         }
     }
@@ -415,6 +416,7 @@ private fun PhoneSessionControls(
     LaunchedEffect(inPip) {
         if (inPip) {
             menu = false
+            drawerOpen = false
             confirmExit = false
             unlockDialog = false
             editor = null
@@ -422,7 +424,8 @@ private fun PhoneSessionControls(
         }
     }
 
-    BackHandler(enabled = !inPip && !menu && editor == null) { confirmExit = true }
+    BackHandler(enabled = !inPip && drawerOpen && !menu && editor == null) { drawerOpen = false }
+    BackHandler(enabled = !inPip && !menu && !drawerOpen && editor == null) { confirmExit = true }
 
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val keysBar = if (imeVisible) (if (landscape) 36.dp else 44.dp) else 0.dp
@@ -450,7 +453,7 @@ private fun PhoneSessionControls(
                 Modifier
                     .align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(top = 6.dp, start = 12.dp, end = 12.dp),
+                    .padding(top = 52.dp, start = 12.dp, end = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -532,27 +535,35 @@ private fun PhoneSessionControls(
         }
 
         if (!inPip && !covered && editor == null) {
-            val audioOn by session.audioOn.collectAsState()
-            MenuHandle(
-                bottomInset = imeBottom + keysBar + navBar,
-                autoHide = settings.floatingHandleAutoHide,
-                opacityPct = settings.floatingHandleOpacity,
-                menuOpen = menu,
-                audioOn = audioOn,
-                showTransferQuick = settings.transferFloatMenu,
+            TabletSessionHud(
+                session = session,
+                hostName = name,
+                os = os,
+                settings = settings,
+                landscape = landscape,
+                displayHz = displayHz,
+                hideTopBarForIme = imeVisible && landscape,
+                drawerOpen = drawerOpen,
+                onDrawerOpenChange = { drawerOpen = it },
+                onToggleStats = { app.updateSettings { it.copy(showStats = !it.showStats) } },
                 onKeyboard = {
                     keyboardAutoOpened = false
                     keyboardOpen.value = !keyboardOpen.value
                 },
-                onToggleAudio = { session.setAudio(!audioOn) },
-                onTransfer = {
-                    page = Page.DROP
+                onRotate = onRotate,
+                onUpdateSettings = { update -> app.updateSettings(update) },
+                onOpenSubMenu = { target ->
+                    page = when (target) {
+                        "DISPLAY_AUDIO" -> Page.DISPLAY_AUDIO
+                        "MOUSE_TOUCH" -> Page.MOUSE_TOUCH
+                        "KEYBOARD" -> Page.KEYBOARD
+                        "DROP" -> Page.DROP
+                        "ON_SCREEN_KEYS" -> Page.ON_SCREEN_KEYS
+                        else -> Page.MAIN
+                    }
                     menu = true
                 },
-                onOpenMenu = {
-                    page = Page.MAIN
-                    menu = true
-                },
+                onDisconnect = { confirmExit = true },
             )
         }
 

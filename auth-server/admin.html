@@ -1,0 +1,1491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Airhand Console · 账号与云同步管理后台</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --bg-elev: #111827;
+    --card: #151e2e;
+    --card-2: #1c273b;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(148, 163, 184, 0.28);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
+    --primary: #3b82f6;
+    --primary-soft: rgba(59, 130, 246, 0.14);
+    --primary-h: #2563eb;
+    --accent: #8b5cf6;
+    --good: #22c55e;
+    --good-soft: rgba(34, 197, 94, 0.14);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --danger: #ef4444;
+    --danger-soft: rgba(239, 68, 68, 0.14);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    --radius: 12px;
+    --radius-sm: 8px;
+  }
+  [data-theme="light"] {
+    --bg: #f3f6fb;
+    --bg-elev: #ffffff;
+    --card: #ffffff;
+    --card-2: #f8fafc;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.18);
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-soft: rgba(37, 99, 235, 0.1);
+    --primary-h: #1d4ed8;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  .hidden { display: none !important; }
+  a { color: var(--primary); text-decoration: none; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--card-2); padding: 2px 6px; border-radius: 5px; }
+
+  /* Auth / Setup Shell */
+  .auth-wrap {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background:
+      radial-gradient(circle at 20% 15%, rgba(59, 130, 246, 0.16), transparent 45%),
+      radial-gradient(circle at 80% 85%, rgba(139, 92, 246, 0.14), transparent 45%),
+      var(--bg);
+  }
+  .auth-card {
+    width: 100%;
+    max-width: 440px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 32px 28px;
+    box-shadow: var(--shadow);
+  }
+  .brand-mark {
+    display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -0.01em;
+  }
+  .brand-icon {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    display: inline-flex; align-items: center; justify-content: center; color: #fff; font-weight: 800; font-size: 16px;
+    box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
+  }
+  .auth-title { font-size: 22px; font-weight: 700; margin: 18px 0 6px; }
+  .auth-sub { color: var(--muted); font-size: 13px; margin: 0 0 22px; }
+
+  /* Forms & Controls */
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+  input[type="text"], input[type="email"], input[type="password"], input[type="number"], textarea, select {
+    width: 100%;
+    background: var(--card-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:focus, textarea:focus, select:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-soft);
+  }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--card-2);
+    color: var(--text);
+    border-radius: var(--radius-sm);
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--card); border-color: var(--primary); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .btn-primary:hover { background: var(--primary-h); border-color: var(--primary-h); }
+  .btn-danger { background: var(--danger-soft); border-color: rgba(239, 68, 68, 0.35); color: var(--danger); }
+  .btn-danger:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn-ghost:hover { background: var(--card-2); color: var(--text); border-color: transparent; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .btn-block { width: 100%; padding: 10px 14px; }
+
+  .pw-rules { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
+  .pw-rules span.ok { color: var(--good); }
+
+  /* Main App Layout */
+  .shell { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 244px;
+    flex-shrink: 0;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+  }
+  .side-head {
+    padding: 18px 18px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .ver-pill { font-size: 11px; color: var(--muted); background: var(--card-2); padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); }
+  .nav { padding: 12px 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
+  .nav-group { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; padding: 10px 10px 4px; }
+  .nav-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px; border-radius: 9px; color: var(--text-2); font-weight: 500; font-size: 13.5px;
+    cursor: pointer; border: 1px solid transparent; background: transparent; width: 100%; text-align: left;
+  }
+  .nav-item:hover { background: var(--card-2); color: var(--text); }
+  .nav-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; border-color: rgba(59, 130, 246, 0.22); }
+  .nav-left { display: flex; align-items: center; gap: 10px; }
+  .nav-badge { font-size: 11px; background: var(--card-2); color: var(--muted); padding: 1px 7px; border-radius: 999px; }
+  .nav-item.active .nav-badge { background: rgba(59, 130, 246, 0.22); color: var(--primary); }
+  .side-foot {
+    padding: 12px 14px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .avatar {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: linear-gradient(135deg, #3b82f6, #6366f1);
+    color: #fff; font-weight: 700; font-size: 13px;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .adm-meta { min-width: 0; flex: 1; }
+  .adm-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .adm-email { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .topbar {
+    height: 60px; padding: 0 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    position: sticky; top: 0; z-index: 20;
+  }
+  .topbar-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
+    color: var(--good); background: var(--good-soft); padding: 3px 10px; border-radius: 999px;
+  }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); box-shadow: 0 0 8px var(--good); }
+  .content { padding: 24px; max-width: 1280px; width: 100%; margin: 0 auto; }
+
+  /* Cards & Grids */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .kpi-head { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12.5px; font-weight: 600; }
+  .kpi-val { font-size: 28px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
+  .kpi-foot { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+  .pill-ok { background: var(--good-soft); color: var(--good); }
+  .pill-warn { background: var(--warn-soft); color: var(--warn); }
+  .pill-danger { background: var(--danger-soft); color: var(--danger); }
+  .pill-info { background: var(--primary-soft); color: var(--primary); }
+  .pill-muted { background: var(--card-2); color: var(--muted); border: 1px solid var(--border); }
+
+  .grid-2 { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 20px; }
+  .grid-equal { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
+  .panel {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 20px; margin-bottom: 18px;
+  }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+  .panel-title { font-size: 15px; font-weight: 700; margin: 0; }
+  .panel-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+
+  /* Tables */
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+  .filter-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .filter-pill {
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+    background: var(--card-2); color: var(--muted); border: 1px solid var(--border);
+  }
+  .filter-pill.active { background: var(--primary-soft); color: var(--primary); border-color: rgba(59, 130, 246, 0.35); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+  tbody tr:hover { background: rgba(148, 163, 184, 0.04); }
+  .user-cell { display: flex; align-items: center; gap: 10px; }
+  .user-av {
+    width: 30px; height: 30px; border-radius: 8px; background: var(--primary-soft); color: var(--primary);
+    font-weight: 700; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+
+  /* Mode selector cards */
+  .mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 18px; }
+  .mode-card {
+    background: var(--card-2); border: 2px solid var(--border); border-radius: var(--radius);
+    padding: 16px; cursor: pointer; transition: all 0.15s;
+  }
+  .mode-card.active { border-color: var(--primary); background: var(--primary-soft); }
+  .mode-card h3 { margin: 0 0 4px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
+  .mode-card p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+  /* Tabs inside Settings */
+  .subtabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 18px; }
+  .subtab {
+    padding: 9px 16px; font-size: 13.5px; font-weight: 600; color: var(--muted); cursor: pointer;
+    border: none; background: transparent; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  }
+  .subtab.active { color: var(--primary); border-bottom-color: var(--primary); }
+
+  /* Drawer & Modal */
+  .backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 50;
+    display: flex; justify-content: flex-end; backdrop-filter: blur(2px);
+  }
+  .backdrop.center { justify-content: center; align-items: center; padding: 20px; }
+  .drawer {
+    width: 100%; max-width: 520px; height: 100%; background: var(--bg-elev);
+    border-left: 1px solid var(--border); display: flex; flex-direction: column;
+    box-shadow: var(--shadow);
+  }
+  .drawer-head { padding: 18px 22px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+  .drawer-body { padding: 20px 22px; overflow-y: auto; flex: 1; }
+  .modal {
+    width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; padding: 22px; box-shadow: var(--shadow);
+  }
+
+  /* Alerts & Toast */
+  .alert { padding: 10px 13px; border-radius: var(--radius-sm); font-size: 13px; margin-bottom: 14px; }
+  .alert-err { background: var(--danger-soft); color: var(--danger); border: 1px solid rgba(239, 68, 68, 0.3); }
+  .alert-ok { background: var(--good-soft); color: var(--good); border: 1px solid rgba(34, 197, 94, 0.3); }
+  .toast-wrap { position: fixed; right: 20px; bottom: 20px; z-index: 90; display: flex; flex-direction: column; gap: 8px; }
+  .toast {
+    background: var(--card); color: var(--text); border: 1px solid var(--border-strong);
+    padding: 11px 16px; border-radius: 10px; box-shadow: var(--shadow); font-size: 13px; font-weight: 500;
+    display: flex; align-items: center; gap: 8px; min-width: 240px;
+  }
+  .toast.ok { border-left: 3px solid var(--good); }
+  .toast.err { border-left: 3px solid var(--danger); }
+
+  /* Charts */
+  .chart-box { width: 100%; height: 210px; }
+  .donut-wrap { display: flex; align-items: center; gap: 20px; justify-content: center; flex-wrap: wrap; padding: 8px 0; }
+  .legend { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; min-width: 130px; }
+  .legend-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .legend-dot { width: 9px; height: 9px; border-radius: 3px; display: inline-block; margin-right: 6px; }
+  .kv-list { display: flex; flex-direction: column; gap: 10px; }
+  .kv-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .kv-row:last-child { border-bottom: none; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+
+  @media (max-width: 1024px) {
+    .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    .grid-2, .grid-equal, .mode-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 760px) {
+    .sidebar { display: none; }
+    .content { padding: 14px; }
+    .topbar { padding: 0 14px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- First-Run Admin Setup Wizard -->
+<div id="setupView" class="auth-wrap hidden">
+  <div class="auth-card">
+    <div class="brand-mark"><span class="brand-icon">A</span>Airhand Console</div>
+    <h1 class="auth-title">初始化超级管理员</h1>
+    <p class="auth-sub">检测到这是首次部署。请创建一个超级管理员账号，用于管理用户、设备会话、发信配置与云同步。</p>
+    <div id="setupErr" class="alert alert-err hidden"></div>
+    <form id="setupForm">
+      <div class="field">
+        <label>管理员昵称</label>
+        <input id="setupName" type="text" placeholder="例如：Kai" value="超级管理员" required />
+      </div>
+      <div class="field">
+        <label>管理员邮箱</label>
+        <input id="setupEmail" type="email" placeholder="admin@example.com" required />
+      </div>
+      <div class="field">
+        <label>登录密码</label>
+        <input id="setupPw" type="password" placeholder="设置强密码（8-20位）" required />
+        <div class="pw-rules" id="setupPwRules">
+          <span data-r="len">● 8-20 位长度</span>
+          <span data-r="up">● 包含大写字母</span>
+          <span data-r="lo">● 包含小写字母</span>
+          <span data-r="ds">● 含数字和特殊字符</span>
+        </div>
+      </div>
+      <div class="field">
+        <label>确认密码</label>
+        <input id="setupPw2" type="password" placeholder="再次输入密码" required />
+      </div>
+      <button type="submit" class="btn btn-primary btn-block" id="setupSubmitBtn">创建超级管理员并进入后台</button>
+    </form>
+  </div>
+</div>
+
+<!-- Admin Login View -->
+<div id="loginView" class="auth-wrap hidden">
+  <div class="auth-card">
+    <div class="brand-mark"><span class="brand-icon">A</span>Airhand Console</div>
+    <h1 class="auth-title">管理员登录</h1>
+    <p class="auth-sub">登录自建账号与云同步管理后台</p>
+    <div id="loginErr" class="alert alert-err hidden"></div>
+    <form id="loginForm">
+      <div id="loginAccountFields">
+        <div class="field">
+          <label>管理员邮箱</label>
+          <input id="loginEmail" type="email" placeholder="admin@example.com" autocomplete="username" />
+        </div>
+        <div class="field">
+          <label>密码</label>
+          <input id="loginPw" type="password" placeholder="请输入管理员密码" autocomplete="current-password" />
+        </div>
+      </div>
+      <div id="loginTokenFields" class="hidden">
+        <div class="field">
+          <label>系统管理密钥（ADMIN_TOKEN）</label>
+          <input id="loginTokenInput" type="password" placeholder="输入 .env 中的 ADMIN_TOKEN" />
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">登录后台</button>
+      <div style="margin-top:14px; text-align:center;" id="tokenModeSwitchWrap" class="hidden">
+        <button type="button" class="btn btn-ghost btn-sm" id="toggleTokenLoginBtn">切换为系统令牌（ADMIN_TOKEN）登录</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Main Commercial Dashboard Shell -->
+<div id="appShell" class="shell hidden">
+  <aside class="sidebar">
+    <div class="side-head">
+      <div class="brand-mark" style="font-size:16px;"><span class="brand-icon" style="width:28px;height:28px;font-size:14px;">A</span>Airhand</div>
+      <span class="ver-pill" id="verPill">v0.8.10</span>
+    </div>
+    <nav class="nav">
+      <div class="nav-group">监控与总览</div>
+      <button class="nav-item active" data-tab="overview">
+        <span class="nav-left"><span>◈</span><span>概览仪表盘</span></span>
+      </button>
+      <div class="nav-group">账号与资产</div>
+      <button class="nav-item" data-tab="users">
+        <span class="nav-left"><span>◎</span><span>用户管理</span></span>
+        <span class="nav-badge" id="navUsersCnt">0</span>
+      </button>
+      <button class="nav-item" data-tab="sessions">
+        <span class="nav-left"><span>▣</span><span>在线会话</span></span>
+        <span class="nav-badge" id="navSessCnt">0</span>
+      </button>
+      <button class="nav-item" data-tab="allowlist">
+        <span class="nav-left"><span>✦</span><span>白名单与策略</span></span>
+        <span class="nav-badge" id="navAllowCnt">0</span>
+      </button>
+      <div class="nav-group">安全与配置</div>
+      <button class="nav-item" data-tab="audit">
+        <span class="nav-left"><span>▤</span><span>审计日志</span></span>
+      </button>
+      <button class="nav-item" data-tab="settings">
+        <span class="nav-left"><span>⚙</span><span>系统与管理员</span></span>
+      </button>
+    </nav>
+    <div class="side-foot">
+      <div class="avatar" id="admAvatar">A</div>
+      <div class="adm-meta">
+        <div class="adm-name" id="admName">管理员</div>
+        <div class="adm-email" id="admEmail">admin@local</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="logoutBtn" title="退出登录">退出</button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-title">
+        <span id="pageTitle">概览仪表盘</span>
+        <span class="status-pill"><span class="status-dot"></span><span id="uptimeBadge">运行中</span></span>
+      </div>
+      <div class="row">
+        <button class="btn btn-sm" id="themeBtn">浅色/深色</button>
+        <button class="btn btn-sm" id="refreshBtn">↻ 刷新</button>
+        <button class="btn btn-primary btn-sm" id="openCreateUserBtn">+ 新建用户</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview">
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-head"><span>总注册用户</span><span class="pill pill-info" id="kpiNew7d">+0 近7日</span></div>
+            <div class="kpi-val" id="kpiUsers">0</div>
+            <div class="kpi-foot" id="kpiUsersFoot">全部已注册邮箱账号</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-head"><span>当前在线会话</span><span class="pill pill-ok">实时</span></div>
+            <div class="kpi-val" id="kpiSessions">0</div>
+            <div class="kpi-foot" id="kpiSessFoot">跨端活跃登录终端</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-head"><span>云同步总存储</span><span class="pill pill-muted" id="kpiSyncUsers">0 人已同步</span></div>
+            <div class="kpi-val" id="kpiSyncBytes">0 KB</div>
+            <div class="kpi-foot">个人单文件 WebDAV 空间</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-head"><span>24h 认证与审计事件</span><span class="pill pill-warn" id="kpiWarns">0 告警</span></div>
+            <div class="kpi-val" id="kpiEvents">0</div>
+            <div class="kpi-foot">含登录、发码与管理操作</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel" style="margin-bottom:0;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">近 7 天登录与新增趋势</h2>
+                <div class="panel-sub">蓝线：每日会话登录数 · 紫线：每日新注册账号数</div>
+              </div>
+            </div>
+            <div class="chart-box" id="trendChart"></div>
+          </div>
+          <div class="panel" style="margin-bottom:0;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">在线客户端平台分布</h2>
+                <div class="panel-sub">按当前有效会话统计</div>
+              </div>
+            </div>
+            <div class="donut-wrap" id="platformChart"></div>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top:20px;">
+          <div class="panel" style="margin-bottom:0;">
+            <div class="panel-head">
+              <h2 class="panel-title">最近安全与系统动态</h2>
+              <button class="btn btn-ghost btn-sm" onclick="switchTab('audit')">查看全部 →</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>操作人</th><th>事件</th><th>详情</th></tr></thead>
+                <tbody id="recentAuditBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel" style="margin-bottom:0;">
+            <div class="panel-head"><h2 class="panel-title">服务运行状态</h2></div>
+            <div class="kv-list" id="healthKv"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: USERS -->
+      <section id="tab-users" class="hidden">
+        <div class="panel">
+          <div class="toolbar">
+            <div class="filter-pills" id="userFilters">
+              <button class="filter-pill active" data-f="all">全部</button>
+              <button class="filter-pill" data-f="active">正常</button>
+              <button class="filter-pill" data-f="disabled">已禁用</button>
+              <button class="filter-pill" data-f="synced">有云同步</button>
+            </div>
+            <div class="row">
+              <input id="userSearch" type="text" placeholder="搜索邮箱…" style="width:230px;" />
+              <button class="btn btn-primary btn-sm" onclick="openCreateUserModal()">+ 新建用户</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>用户邮箱</th>
+                  <th>状态</th>
+                  <th>认证方式</th>
+                  <th>在线设备</th>
+                  <th>云同步</th>
+                  <th>最近活跃</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="usersTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SESSIONS -->
+      <section id="tab-sessions" class="hidden">
+        <div class="panel">
+          <div class="toolbar">
+            <div>
+              <h2 class="panel-title">全局在线设备会话</h2>
+              <div class="panel-sub">实时查看所有账号的在线终端并支持单端踢出或全局强制下线</div>
+            </div>
+            <div class="row">
+              <input id="sessSearch" type="text" placeholder="按邮箱 / 设备名 / IP 筛选…" style="width:240px;" />
+              <button class="btn btn-danger btn-sm" id="kickAllGlobalBtn">强制全部下线</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>归属邮箱</th><th>设备名称</th><th>平台</th><th>IP 地址</th><th>最近活跃</th><th>过期时间</th><th>操作</th></tr>
+              </thead>
+              <tbody id="sessionsTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: ALLOWLIST & POLICY -->
+      <section id="tab-allowlist" class="hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">注册访问策略</h2>
+              <div class="panel-sub">修改后立即生效，无需重启服务</div>
+            </div>
+          </div>
+          <div class="mode-grid">
+            <div class="mode-card" id="modeOpenCard">
+              <h3><span>开放注册模式</span><span class="pill pill-ok hidden" id="modeOpenBadge">当前生效</span></h3>
+              <p>任意有效邮箱均可通过 6 位验证码自动完成注册并登录，适合公开团队或自用便捷部署。</p>
+            </div>
+            <div class="mode-card" id="modeWhitelistCard">
+              <h3><span>受邀白名单模式</span><span class="pill pill-info hidden" id="modeWhiteBadge">当前生效</span></h3>
+              <p>仅下方白名单列表内的邮箱可以新注册账号（已注册老用户仍可正常登录）。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">受邀白名单邮箱</h2>
+              <div class="panel-sub">支持批量粘贴多个邮箱（用逗号、分号或换行分隔）</div>
+            </div>
+            <button class="btn btn-sm" id="exportAllowBtn">导出 CSV</button>
+          </div>
+          <div class="row" style="align-items:flex-start; margin-bottom:16px;">
+            <textarea id="allowBulkInput" rows="2" placeholder="alice@example.com, bob@example.com" style="flex:1; min-width:240px;"></textarea>
+            <input id="allowNoteInput" type="text" placeholder="备注（如：家人 / 办公）" style="width:180px;" />
+            <button class="btn btn-primary" id="addAllowBtn">批量添加</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>邮箱地址</th><th>备注</th><th>添加时间</th><th>操作</th></tr></thead>
+              <tbody id="allowTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: AUDIT LOGS -->
+      <section id="tab-audit" class="hidden">
+        <div class="panel">
+          <div class="toolbar">
+            <div class="filter-pills" id="auditFilters">
+              <button class="filter-pill active" data-lvl="">全部级别</button>
+              <button class="filter-pill" data-lvl="info">正常</button>
+              <button class="filter-pill" data-lvl="warn">警告</button>
+              <button class="filter-pill" data-lvl="danger">高危</button>
+            </div>
+            <div class="row">
+              <input id="auditSearch" type="text" placeholder="搜索邮箱 / IP / 事件…" style="width:230px;" />
+              <button class="btn btn-sm" id="exportAuditBtn">导出 JSON</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>时间</th><th>级别</th><th>操作人</th><th>事件</th><th>目标</th><th>IP</th><th>详情</th></tr></thead>
+              <tbody id="auditTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: SETTINGS & ADMINS -->
+      <section id="tab-settings" class="hidden">
+        <div class="subtabs" id="settingsSubtabs">
+          <button class="subtab active" data-st="admins">管理员账号与安全</button>
+          <button class="subtab" data-st="mail">邮件发信服务（热更新）</button>
+          <button class="subtab" data-st="policy">会话与验证码策略</button>
+        </div>
+
+        <!-- Subtab A: Admins -->
+        <div id="st-admins">
+          <div class="grid-equal">
+            <div class="panel" style="margin-bottom:0;">
+              <div class="panel-head"><h2 class="panel-title">我的管理员资料与密码</h2></div>
+              <form id="myAccountForm">
+                <div class="field"><label>显示名称</label><input id="myName" type="text" required /></div>
+                <div class="field"><label>管理员邮箱</label><input id="myEmail" type="email" required /></div>
+                <div class="field"><label>当前密码（仅修改密码时填写）</label><input id="myCurPw" type="password" placeholder="不改密码请留空" /></div>
+                <div class="field"><label>新密码（8-20位含大小写+数字+符号）</label><input id="myNewPw" type="password" placeholder="不改密码请留空" /></div>
+                <button type="submit" class="btn btn-primary">保存我的账号设置</button>
+              </form>
+            </div>
+            <div class="panel" style="margin-bottom:0;">
+              <div class="panel-head">
+                <h2 class="panel-title">管理员列表</h2>
+                <button class="btn btn-primary btn-sm" id="openCreateAdminBtn">+ 添加协管员</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>管理员</th><th>角色</th><th>最近登录</th><th>操作</th></tr></thead>
+                  <tbody id="adminsTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtab B: Mail -->
+        <div id="st-mail" class="hidden">
+          <div class="grid-equal">
+            <div class="panel" style="margin-bottom:0;">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">邮件投递配置</h2>
+                  <div class="panel-sub">支持 Resend API 或标准 SMTP（QQ/163/Gmail），保存后立即生效</div>
+                </div>
+              </div>
+              <form id="mailSettingsForm">
+                <div class="field"><label>发件人（MAIL_FROM）</label><input id="cfgMailFrom" type="text" placeholder="Airhand <noreply@yourdomain.com>" /></div>
+                <div class="field"><label>Resend API Key（配置后优先使用）</label><input id="cfgResendKey" type="password" placeholder="留空保持不变；输入 re_xxx 更新" /></div>
+                <div class="grid-equal" style="margin-bottom:0; gap:10px;">
+                  <div class="field"><label>SMTP 主机</label><input id="cfgSmtpHost" type="text" placeholder="smtp.qq.com" /></div>
+                  <div class="field"><label>SMTP 端口</label><input id="cfgSmtpPort" type="number" value="465" /></div>
+                </div>
+                <div class="grid-equal" style="margin-bottom:0; gap:10px;">
+                  <div class="field"><label>SMTP 用户名</label><input id="cfgSmtpUser" type="text" placeholder="you@qq.com" /></div>
+                  <div class="field"><label>SMTP 密码 / 授权码</label><input id="cfgSmtpPass" type="password" placeholder="留空保持不变" /></div>
+                </div>
+                <div class="field">
+                  <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                    <input id="cfgSmtpSsl" type="checkbox" style="width:auto;" checked /> 使用 SSL/TLS 加密连接（端口 465）
+                  </label>
+                </div>
+                <div class="row">
+                  <button type="submit" class="btn btn-primary">保存发信配置</button>
+                  <button type="button" class="btn btn-sm" id="clearResendBtn">清空 Resend Key</button>
+                </div>
+              </form>
+            </div>
+            <div class="panel" style="margin-bottom:0;">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">发送测试邮件</h2>
+                  <div class="panel-sub">实时验证当前发信通道是否配置成功</div>
+                </div>
+              </div>
+              <div class="field">
+                <label>收件测试邮箱</label>
+                <input id="testMailTo" type="email" placeholder="输入你的邮箱地址" />
+              </div>
+              <button class="btn btn-primary" id="sendTestMailBtn">立即发送测试邮件</button>
+              <div id="testMailResult" class="alert hidden" style="margin-top:14px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtab C: Policy -->
+        <div id="st-policy" class="hidden">
+          <div class="panel" style="max-width:560px;">
+            <div class="panel-head"><h2 class="panel-title">会话与验证码安全参数</h2></div>
+            <form id="policySettingsForm">
+              <div class="field"><label>设备登录会话有效期（天）</label><input id="cfgSessionDays" type="number" min="1" max="365" value="30" /></div>
+              <div class="field"><label>邮箱 6 位验证码有效期（秒）</label><input id="cfgOtpTtl" type="number" min="60" max="1800" value="300" /></div>
+              <div class="field"><label>验证码发送冷却间隔（秒）</label><input id="cfgOtpCooldown" type="number" min="10" max="300" value="60" /></div>
+              <button type="submit" class="btn btn-primary">保存安全策略</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- User Detail Slide-Over Drawer -->
+<div id="userDrawerBackdrop" class="backdrop hidden">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div class="user-cell">
+        <div class="user-av" id="drAv">U</div>
+        <div>
+          <div style="font-weight:700;" id="drEmail">user@example.com</div>
+          <div class="muted small" id="drMeta">ID</div>
+        </div>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="closeDrawerBtn">✕ 关闭</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </div>
+</div>
+
+<!-- Generic Modal (Create User / Create Admin) -->
+<div id="modalBackdrop" class="backdrop center hidden">
+  <div class="modal" id="modalContent"></div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let adminToken = sessionStorage.getItem("airhand_admin_token") || "";
+let currentTab = "overview";
+let overviewData = null;
+let userFilter = "all";
+let auditLevel = "";
+let useTokenLogin = false;
+
+const TAB_TITLES = {
+  overview: "概览仪表盘",
+  users: "用户管理",
+  sessions: "在线会话监控",
+  allowlist: "白名单与注册策略",
+  audit: "安全与审计日志",
+  settings: "系统与管理员设置",
+};
+
+// Theme init
+const savedTheme = localStorage.getItem("airhand_admin_theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+document.documentElement.setAttribute("data-theme", savedTheme);
+$("themeBtn").onclick = () => {
+  const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", next);
+  localStorage.setItem("airhand_admin_theme", next);
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function fmtTime(ms) {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function fmtAgo(ms) {
+  if (!ms) return "从未活跃";
+  const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+  if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+  return Math.floor(diff / 86400) + " 天前";
+}
+function fmtBytes(b) {
+  if (!b) return "0 B";
+  if (b < 1024) return b + " B";
+  if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+  return (b / 1048576).toFixed(2) + " MB";
+}
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `已运行 ${d}天 ${h}小时`;
+  if (h > 0) return `已运行 ${h}小时 ${m}分`;
+  return `已运行 ${Math.max(1, m)} 分钟`;
+}
+function toast(msg, type = "ok") {
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  $("toastWrap").appendChild(el);
+  setTimeout(() => el.remove(), 3400);
+}
+async function api(method, path, body) {
+  const headers = { "Content-Type": "application/json" };
+  if (adminToken) headers["X-Admin-Token"] = adminToken;
+  const res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+// Live password strength indicator on setup form
+$("setupPw").addEventListener("input", () => {
+  const v = $("setupPw").value;
+  const checks = {
+    len: v.length >= 8 && v.length <= 20,
+    up: /[A-Z]/.test(v),
+    lo: /[a-z]/.test(v),
+    ds: /\d/.test(v) && /[^A-Za-z0-9]/.test(v),
+  };
+  for (const [k, ok] of Object.entries(checks)) {
+    const sp = $("setupPwRules").querySelector(`[data-r="${k}"]`);
+    if (sp) sp.classList.toggle("ok", ok);
+  }
+});
+
+// Bootstrap check
+async function initApp() {
+  try {
+    const boot = await api("GET", "/v1/admin/bootstrap");
+    if (boot.version) $("verPill").textContent = boot.version;
+    if (boot.token_enabled) $("tokenModeSwitchWrap").classList.remove("hidden");
+    if (adminToken) {
+      try {
+        await loadAll();
+        showShell();
+        return;
+      } catch {
+        sessionStorage.removeItem("airhand_admin_token");
+        adminToken = "";
+      }
+    }
+    if (!boot.initialized) {
+      $("setupView").classList.remove("hidden");
+      $("loginView").classList.add("hidden");
+      $("appShell").classList.add("hidden");
+    } else {
+      $("setupView").classList.add("hidden");
+      $("loginView").classList.remove("hidden");
+      $("appShell").classList.add("hidden");
+    }
+  } catch (e) {
+    toast("无法连接认证服务端：" + e.message, "err");
+  }
+}
+
+function showShell() {
+  $("setupView").classList.add("hidden");
+  $("loginView").classList.add("hidden");
+  $("appShell").classList.remove("hidden");
+}
+
+$("setupForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const err = $("setupErr");
+  err.classList.add("hidden");
+  const pw = $("setupPw").value, pw2 = $("setupPw2").value;
+  if (pw !== pw2) { err.textContent = "两次输入的密码不一致"; err.classList.remove("hidden"); return; }
+  try {
+    const res = await api("POST", "/v1/admin/setup", {
+      name: $("setupName").value.trim(),
+      email: $("setupEmail").value.trim(),
+      password: pw,
+    });
+    adminToken = res.admin_token;
+    sessionStorage.setItem("airhand_admin_token", adminToken);
+    await loadAll();
+    showShell();
+    toast("超级管理员初始化成功！");
+  } catch (ex) {
+    err.textContent = ex.message === "password_complexity" ? "密码须 8-20 位且含大小写字母、数字和特殊字符" : ex.message;
+    err.classList.remove("hidden");
+  }
+};
+
+$("toggleTokenLoginBtn").onclick = () => {
+  useTokenLogin = !useTokenLogin;
+  $("loginAccountFields").classList.toggle("hidden", useTokenLogin);
+  $("loginTokenFields").classList.toggle("hidden", !useTokenLogin);
+  $("toggleTokenLoginBtn").textContent = useTokenLogin ? "切换为管理员邮箱 + 密码登录" : "切换为系统令牌（ADMIN_TOKEN）登录";
+};
+
+$("loginForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const err = $("loginErr");
+  err.classList.add("hidden");
+  try {
+    if (useTokenLogin) {
+      adminToken = $("loginTokenInput").value.trim();
+      await loadAll();
+      sessionStorage.setItem("airhand_admin_token", adminToken);
+    } else {
+      const res = await api("POST", "/v1/admin/login", {
+        email: $("loginEmail").value.trim(),
+        password: $("loginPw").value,
+      });
+      adminToken = res.admin_token;
+      sessionStorage.setItem("airhand_admin_token", adminToken);
+      await loadAll();
+    }
+    showShell();
+    toast("欢迎回到 Airhand Console");
+  } catch {
+    adminToken = "";
+    err.textContent = useTokenLogin ? "系统管理令牌无效" : "邮箱或密码错误";
+    err.classList.remove("hidden");
+  }
+};
+
+$("logoutBtn").onclick = async () => {
+  try { await api("POST", "/v1/admin/logout"); } catch {}
+  adminToken = "";
+  sessionStorage.removeItem("airhand_admin_token");
+  $("appShell").classList.add("hidden");
+  $("loginView").classList.remove("hidden");
+};
+
+// Navigation
+function switchTab(tab) {
+  currentTab = tab;
+  $("pageTitle").textContent = TAB_TITLES[tab] || tab;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  Object.keys(TAB_TITLES).forEach((t) => $(`tab-${t}`).classList.toggle("hidden", t !== tab));
+  if (tab === "sessions") loadSessions();
+  if (tab === "audit") loadAudit();
+}
+document.querySelectorAll(".nav-item").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
+
+document.querySelectorAll("#settingsSubtabs .subtab").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("#settingsSubtabs .subtab").forEach((x) => x.classList.toggle("active", x === b));
+    ["admins", "mail", "policy"].forEach((k) => $(`st-${k}`).classList.toggle("hidden", k !== b.dataset.st));
+  };
+});
+
+async function loadAll() {
+  overviewData = await api("GET", "/v1/admin/overview");
+  renderOverview();
+  renderUsers();
+  renderAllowlist();
+  renderSettings();
+  if (currentTab === "sessions") await loadSessions();
+  if (currentTab === "audit") await loadAudit();
+}
+$("refreshBtn").onclick = () => loadAll().then(() => toast("数据已刷新"));
+
+function renderOverview() {
+  const d = overviewData;
+  const st = d.stats;
+  $("admName").textContent = d.admin.name || "管理员";
+  $("admEmail").textContent = d.admin.email || "";
+  $("admAvatar").textContent = (d.admin.name || d.admin.email || "A").slice(0, 1).toUpperCase();
+  $("uptimeBadge").textContent = fmtUptime(st.uptime_sec || 0);
+
+  $("navUsersCnt").textContent = st.total_users;
+  $("navSessCnt").textContent = st.active_sessions;
+  $("navAllowCnt").textContent = st.allowlist_count;
+
+  $("kpiUsers").textContent = st.total_users;
+  $("kpiNew7d").textContent = `+${st.new_users_7d || 0} 近7日`;
+  $("kpiSessions").textContent = st.active_sessions;
+  $("kpiSyncBytes").textContent = fmtBytes(st.total_sync_bytes || 0);
+  $("kpiSyncUsers").textContent = `${st.synced_users || 0} 人已同步`;
+  $("kpiEvents").textContent = st.events_24h || 0;
+  $("kpiWarns").textContent = `${st.warns_24h || 0} 告警`;
+
+  renderTrendSvg(d.trend || []);
+  renderPlatformDonut(d.platforms || {});
+
+  const tbody = $("recentAuditBody");
+  const list = (d.recent_audit || []).slice(0, 8);
+  tbody.innerHTML = list.length
+    ? list.map((l) => `<tr>
+        <td class="muted small">${fmtTime(l.ts)}</td>
+        <td><strong>${esc(l.actor)}</strong></td>
+        <td><span class="pill ${l.level === "danger" ? "pill-danger" : l.level === "warn" ? "pill-warn" : "pill-muted"}">${esc(l.action)}</span></td>
+        <td class="muted">${esc(l.detail || l.target)}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" class="muted">暂无操作记录</td></tr>`;
+
+  const mailMap = { resend: "Resend HTTP API", smtp: "标准 SMTP 邮局", console: "控制台日志（本地测试）" };
+  $("healthKv").innerHTML = `
+    <div class="kv-row"><span class="muted">运行状态</span><span class="pill pill-ok">健康在线</span></div>
+    <div class="kv-row"><span class="muted">注册策略</span><span class="pill ${st.allow_registration ? "pill-ok" : "pill-info"}">${st.allow_registration ? "开放注册" : "仅受邀白名单"}</span></div>
+    <div class="kv-row"><span class="muted">邮件通道</span><span>${esc(mailMap[st.mail_provider] || st.mail_provider)}</span></div>
+    <div class="kv-row"><span class="muted">SQLite 数据库</span><span>${fmtBytes(st.db_bytes || 0)}</span></div>
+    <div class="kv-row"><span class="muted">会话有效期</span><span>${d.settings.session_ttl_days} 天</span></div>
+  `;
+}
+
+function renderTrendSvg(trend) {
+  const el = $("trendChart");
+  if (!trend.length) { el.innerHTML = '<div class="muted">暂无趋势数据</div>'; return; }
+  const W = 560, H = 195, padL = 32, padR = 16, padT = 16, padB = 28;
+  const maxV = Math.max(4, ...trend.map((t) => Math.max(t.logins, t.registrations)));
+  const xStep = (W - padL - padR) / Math.max(1, trend.length - 1);
+  const yOf = (v) => padT + (H - padT - padB) * (1 - v / maxV);
+  const ptsLogin = trend.map((t, i) => [padL + i * xStep, yOf(t.logins)]);
+  const ptsReg = trend.map((t, i) => [padL + i * xStep, yOf(t.registrations)]);
+  const line = (pts) => pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  const area = (pts) => `${line(pts)} L${pts[pts.length - 1][0].toFixed(1)},${H - padB} L${pts[0][0].toFixed(1)},${H - padB} Z`;
+  const grid = [0, 0.5, 1].map((r) => {
+    const y = padT + (H - padT - padB) * r;
+    const val = Math.round(maxV * (1 - r));
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="currentColor" stroke-opacity="0.09" />
+            <text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="currentColor" fill-opacity="0.45" font-size="10">${val}</text>`;
+  }).join("");
+  const labels = trend.map((t, i) => `<text x="${(padL + i * xStep).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="currentColor" fill-opacity="0.55" font-size="10.5">${esc(t.day)}</text>`).join("");
+  const dots = (pts, col) => pts.map((p) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3.5" fill="${col}" />`).join("");
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%">
+    <defs>
+      <linearGradient id="gBlue" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.28"/><stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/></linearGradient>
+    </defs>
+    ${grid}${labels}
+    <path d="${area(ptsLogin)}" fill="url(#gBlue)"/>
+    <path d="${line(ptsLogin)}" fill="none" stroke="#3b82f6" stroke-width="2.4" stroke-linejoin="round"/>
+    <path d="${line(ptsReg)}" fill="none" stroke="#8b5cf6" stroke-width="2.2" stroke-dasharray="4 3"/>
+    ${dots(ptsLogin, "#3b82f6")}${dots(ptsReg, "#8b5cf6")}
+  </svg>`;
+}
+
+function renderPlatformDonut(plats) {
+  const el = $("platformChart");
+  const entries = Object.entries(plats).filter(([, v]) => v > 0);
+  const total = entries.reduce((a, [, v]) => a + v, 0);
+  if (!total) {
+    el.innerHTML = '<div class="muted small" style="padding:40px 0;">暂无在线设备会话</div>';
+    return;
+  }
+  const palette = { windows: "#3b82f6", android: "#22c55e", "android-tv": "#14b8a6", macos: "#8b5cf6", linux: "#f59e0b" };
+  const R = 56, C = 2 * Math.PI * R;
+  let offset = 0;
+  const segs = entries.map(([k, v]) => {
+    const len = (v / total) * C;
+    const col = palette[k] || "#64748b";
+    const s = `<circle cx="72" cy="72" r="${R}" fill="none" stroke="${col}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 72 72)"/>`;
+    offset += len;
+    return { s, k, v, col };
+  });
+  el.innerHTML = `
+    <svg width="144" height="144" viewBox="0 0 144 144">
+      ${segs.map((x) => x.s).join("")}
+      <text x="72" y="69" text-anchor="middle" fill="currentColor" font-size="22" font-weight="800">${total}</text>
+      <text x="72" y="86" text-anchor="middle" fill="currentColor" fill-opacity="0.55" font-size="11">在线终端</text>
+    </svg>
+    <div class="legend">
+      ${segs.map((x) => `<div class="legend-row"><span><span class="legend-dot" style="background:${x.col}"></span>${esc(x.k)}</span><strong>${x.v} 台 (${Math.round((x.v / total) * 100)}%)</strong></div>`).join("")}
+    </div>`;
+}
+
+// Users tab
+document.querySelectorAll("#userFilters .filter-pill").forEach((b) => {
+  b.onclick = () => {
+    userFilter = b.dataset.f;
+    document.querySelectorAll("#userFilters .filter-pill").forEach((x) => x.classList.toggle("active", x === b));
+    renderUsers();
+  };
+});
+$("userSearch").oninput = renderUsers;
+
+function renderUsers() {
+  if (!overviewData) return;
+  const q = $("userSearch").value.trim().toLowerCase();
+  const list = overviewData.users.filter((u) => {
+    if (q && !u.email.toLowerCase().includes(q)) return false;
+    if (userFilter === "active" && u.disabled) return false;
+    if (userFilter === "disabled" && !u.disabled) return false;
+    if (userFilter === "synced" && !u.sync_bytes) return false;
+    return true;
+  });
+  const tbody = $("usersTbody");
+  if (!list.length) { tbody.innerHTML = '<tr><td colspan="7" class="muted">没有符合条件的用户</td></tr>'; return; }
+  tbody.innerHTML = list.map((u) => `
+    <tr>
+      <td>
+        <div class="user-cell" style="cursor:pointer;" onclick="openUserDrawer('${esc(u.id)}')">
+          <div class="user-av">${esc(u.email.slice(0, 1).toUpperCase())}</div>
+          <div>
+            <div style="font-weight:600;">${esc(u.email)}</div>
+            <div class="muted small">注册于 ${fmtTime(u.created_at)}</div>
+          </div>
+        </div>
+      </td>
+      <td><span class="pill ${u.disabled ? "pill-danger" : "pill-ok"}">${u.disabled ? "已禁用" : "正常"}</span></td>
+      <td><span class="pill ${u.password_set ? "pill-info" : "pill-muted"}">${u.password_set ? "账密 + 邮箱" : "仅验证码"}</span></td>
+      <td>${u.active_sessions} 台</td>
+      <td>${u.sync_bytes ? fmtBytes(u.sync_bytes) : '<span class="muted">未同步</span>'}</td>
+      <td class="muted">${fmtAgo(u.last_seen_at)}</td>
+      <td>
+        <div class="row">
+          <button class="btn btn-sm" onclick="openUserDrawer('${esc(u.id)}')">详情</button>
+          <button class="btn btn-sm" onclick="toggleUser('${esc(u.id)}', ${!u.disabled})">${u.disabled ? "启用" : "禁用"}</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteUser('${esc(u.id)}', '${esc(u.email)}')">删除</button>
+        </div>
+      </td>
+    </tr>`).join("");
+}
+
+async function toggleUser(uid, disabled) {
+  await api("POST", "/v1/admin/users/toggle", { user_id: uid, disabled });
+  toast(disabled ? "已禁用账号并踢下线" : "已重新启用账号");
+  await loadAll();
+}
+async function deleteUser(uid, email) {
+  if (!confirm(`确定永久删除账号 ${email} 及其所有会话和云同步配置吗？`)) return;
+  await api("POST", "/v1/admin/users/delete", { user_id: uid });
+  closeDrawer();
+  toast("账号已永久删除");
+  await loadAll();
+}
+
+// User Detail Drawer
+async function openUserDrawer(uid) {
+  const d = await api("GET", `/v1/admin/user?id=${encodeURIComponent(uid)}`);
+  const u = d.user;
+  $("drAv").textContent = u.email.slice(0, 1).toUpperCase();
+  $("drEmail").textContent = u.email;
+  $("drMeta").textContent = `ID: ${u.id} · 注册于 ${fmtTime(u.created_at)}`;
+  $("drawerBody").innerHTML = `
+    <div class="row" style="margin-bottom:16px;">
+      <span class="pill ${u.disabled ? "pill-danger" : "pill-ok"}">${u.disabled ? "已禁用" : "状态正常"}</span>
+      <span class="pill ${u.password_set ? "pill-info" : "pill-muted"}">${u.password_set ? "已设密码" : "未设密码"}</span>
+      <button class="btn btn-sm" onclick="toggleUser('${esc(u.id)}', ${!u.disabled}).then(()=>openUserDrawer('${esc(u.id)}'))">${u.disabled ? "启用账号" : "禁用账号"}</button>
+      <button class="btn btn-danger btn-sm" onclick="deleteUser('${esc(u.id)}', '${esc(u.email)}')">删除账号</button>
+    </div>
+
+    <div class="panel" style="padding:14px;">
+      <div class="panel-head" style="margin-bottom:10px;"><h2 class="panel-title">云同步空间</h2>${d.sync.exists ? `<button class="btn btn-danger btn-sm" onclick="clearUserSync('${esc(u.id)}')">清空云配置</button>` : ""}</div>
+      ${d.sync.exists ? `<div class="kv-list">
+        <div class="kv-row"><span class="muted">配置文件大小</span><strong>${fmtBytes(d.sync.bytes)}</strong></div>
+        <div class="kv-row"><span class="muted">已同步远控设备</span><strong>${d.sync.device_count} 台</strong></div>
+        <div class="kv-row"><span class="muted">最近上传时间</span><span>${fmtTime(d.sync.updated_at)}</span></div>
+      </div>` : '<div class="muted small">该用户尚未上传云同步配置</div>'}
+    </div>
+
+    <div class="panel" style="padding:14px;">
+      <div class="panel-head" style="margin-bottom:10px;"><h2 class="panel-title">管理员重置密码</h2></div>
+      <div class="row">
+        <input id="drNewPw" type="password" placeholder="输入新密码（8-20位含大小写+数字+符号）" style="flex:1;" />
+        <button class="btn btn-primary btn-sm" onclick="resetUserPw('${esc(u.id)}')">重置并踢下线</button>
+      </div>
+    </div>
+
+    <div class="panel" style="padding:14px;">
+      <div class="panel-head" style="margin-bottom:10px;"><h2 class="panel-title">设备会话 (${d.sessions.length})</h2></div>
+      ${d.sessions.length ? d.sessions.map((s) => `
+        <div class="kv-row">
+          <div>
+            <div style="font-weight:600;">${esc(s.device_name)} <span class="pill ${s.active ? "pill-ok" : "pill-muted"}">${s.active ? "在线" : "已失效"}</span></div>
+            <div class="muted small">${esc(s.platform)} · IP ${esc(s.ip || "-")} · 最近活跃 ${fmtAgo(s.last_seen_at)}</div>
+          </div>
+          ${s.active ? `<button class="btn btn-danger btn-sm" onclick="revokeSingleSession('${esc(s.id)}', '${esc(u.id)}')">踢下线</button>` : ""}
+        </div>`).join("") : '<div class="muted small">暂无登录会话</div>'}
+    </div>
+  `;
+  $("userDrawerBackdrop").classList.remove("hidden");
+}
+function closeDrawer() { $("userDrawerBackdrop").classList.add("hidden"); }
+$("closeDrawerBtn").onclick = closeDrawer;
+$("userDrawerBackdrop").onclick = (e) => { if (e.target === $("userDrawerBackdrop")) closeDrawer(); };
+
+async function resetUserPw(uid) {
+  const pw = $("drNewPw").value;
+  try {
+    await api("POST", "/v1/admin/users/reset_password", { user_id: uid, password: pw });
+    toast("密码已重置，旧设备已全部下线");
+    await openUserDrawer(uid);
+    await loadAll();
+  } catch (e) {
+    toast(e.message === "password_complexity" ? "密码不符合复杂度要求（8-20位大小写+数字+符号）" : e.message, "err");
+  }
+}
+async function clearUserSync(uid) {
+  if (!confirm("确定清空该用户的云端同步文件吗？")) return;
+  await api("POST", "/v1/admin/users/clear_sync", { user_id: uid });
+  toast("云同步配置已清空");
+  await openUserDrawer(uid);
+  await loadAll();
+}
+async function revokeSingleSession(sid, uid) {
+  await api("POST", "/v1/admin/sessions/revoke", { session_id: sid });
+  toast("已将该设备踢下线");
+  if (uid) await openUserDrawer(uid);
+  await loadAll();
+}
+
+// Create User Modal
+function openCreateUserModal() {
+  $("modalContent").innerHTML = `
+    <div class="panel-head"><h2 class="panel-title">手动创建用户账号</h2><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <form id="createUserForm">
+      <div class="field"><label>用户邮箱</label><input id="cuEmail" type="email" placeholder="user@example.com" required /></div>
+      <div class="field"><label>初始密码（可选，留空则用户用验证码登录）</label><input id="cuPw" type="password" placeholder="8-20位含大小写+数字+符号" /></div>
+      <div class="row" style="justify-content:flex-end; margin-top:16px;">
+        <button type="button" class="btn" onclick="closeModal()">取消</button>
+        <button type="submit" class="btn btn-primary">创建用户</button>
+      </div>
+    </form>`;
+  $("modalBackdrop").classList.remove("hidden");
+  $("createUserForm").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("POST", "/v1/admin/users/create", { email: $("cuEmail").value.trim(), password: $("cuPw").value });
+      closeModal();
+      toast("用户创建成功");
+      await loadAll();
+    } catch (ex) {
+      toast(ex.message === "email_exists" ? "该邮箱已存在" : ex.message === "password_complexity" ? "密码不符合复杂度要求" : ex.message, "err");
+    }
+  };
+}
+$("openCreateUserBtn").onclick = openCreateUserModal;
+function closeModal() { $("modalBackdrop").classList.add("hidden"); }
+$("modalBackdrop").onclick = (e) => { if (e.target === $("modalBackdrop")) closeModal(); };
+
+// Global Sessions
+let cachedSessions = [];
+async function loadSessions() {
+  const res = await api("GET", "/v1/admin/sessions");
+  cachedSessions = res.sessions || [];
+  renderSessions();
+}
+$("sessSearch").oninput = renderSessions;
+function renderSessions() {
+  const q = $("sessSearch").value.trim().toLowerCase();
+  const list = cachedSessions.filter((s) => !q || `${s.email} ${s.device_name} ${s.ip} ${s.platform}`.toLowerCase().includes(q));
+  $("sessionsTbody").innerHTML = list.length
+    ? list.map((s) => `<tr>
+        <td><strong>${esc(s.email)}</strong></td>
+        <td>${esc(s.device_name || "Device")}</td>
+        <td><span class="pill pill-info">${esc(s.platform)}</span></td>
+        <td class="muted">${esc(s.ip || "—")}</td>
+        <td class="muted">${fmtAgo(s.last_seen_at)}</td>
+        <td class="muted small">${fmtTime(s.expires_at)}</td>
+        <td><button class="btn btn-danger btn-sm" onclick="revokeSingleSession('${esc(s.id)}')">踢下线</button></td>
+      </tr>`).join("")
+    : '<tr><td colspan="7" class="muted">暂无在线设备会话</td></tr>';
+}
+$("kickAllGlobalBtn").onclick = async () => {
+  if (!confirm("确定强制下线所有用户的全部设备吗？")) return;
+  await api("POST", "/v1/admin/sessions/revoke", { all: true });
+  toast("已强制下线全部设备");
+  await loadAll();
+};
+
+// Allowlist
+function renderAllowlist() {
+  if (!overviewData) return;
+  const open = overviewData.stats.allow_registration;
+  $("modeOpenCard").classList.toggle("active", open);
+  $("modeOpenBadge").classList.toggle("hidden", !open);
+  $("modeWhitelistCard").classList.toggle("active", !open);
+  $("modeWhiteBadge").classList.toggle("hidden", open);
+
+  const list = overviewData.allowlist || [];
+  $("allowTbody").innerHTML = list.length
+    ? list.map((a) => `<tr>
+        <td><strong>${esc(a.email)}</strong></td>
+        <td class="muted">${esc(a.note || "—")}</td>
+        <td class="muted small">${fmtTime(a.created_at)}</td>
+        <td><button class="btn btn-danger btn-sm" onclick="removeAllow('${esc(a.email)}')">移除</button></td>
+      </tr>`).join("")
+    : '<tr><td colspan="4" class="muted">暂无白名单邮箱</td></tr>';
+}
+$("modeOpenCard").onclick = async () => {
+  if (overviewData?.stats.allow_registration) return;
+  await api("POST", "/v1/admin/settings", { allow_registration: true });
+  toast("已切换为开放注册模式");
+  await loadAll();
+};
+$("modeWhitelistCard").onclick = async () => {
+  if (!overviewData?.stats.allow_registration) return;
+  await api("POST", "/v1/admin/settings", { allow_registration: false });
+  toast("已切换为受邀白名单模式");
+  await loadAll();
+};
+$("addAllowBtn").onclick = async () => {
+  const raw = $("allowBulkInput").value.trim();
+  if (!raw) return;
+  const res = await api("POST", "/v1/admin/allowlist/add", { emails: raw, note: $("allowNoteInput").value.trim() });
+  $("allowBulkInput").value = "";
+  $("allowNoteInput").value = "";
+  toast(`已添加 ${res.added.length} 个白名单邮箱` + (res.invalid.length ? `（跳过无效：${res.invalid.length} 个）` : ""));
+  await loadAll();
+};
+async function removeAllow(email) {
+  await api("POST", "/v1/admin/allowlist/remove", { email });
+  toast("已移出白名单");
+  await loadAll();
+}
+$("exportAllowBtn").onclick = () => {
+  const rows = [["email", "note", "created_at"], ...(overviewData?.allowlist || []).map((a) => [a.email, a.note, fmtTime(a.created_at)])];
+  const blob = new Blob([rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(",")).join("\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "airhand-allowlist.csv"; a.click();
+};
+
+// Audit Logs
+let cachedAudit = [];
+async function loadAudit() {
+  const q = encodeURIComponent($("auditSearch").value.trim());
+  const res = await api("GET", `/v1/admin/audit?level=${auditLevel}&q=${q}&limit=150`);
+  cachedAudit = res.logs || [];
+  $("auditTbody").innerHTML = cachedAudit.length
+    ? cachedAudit.map((l) => `<tr>
+        <td class="muted small">${fmtTime(l.ts)}</td>
+        <td><span class="pill ${l.level === "danger" ? "pill-danger" : l.level === "warn" ? "pill-warn" : "pill-ok"}">${l.level === "danger" ? "高危" : l.level === "warn" ? "警告" : "正常"}</span></td>
+        <td><strong>${esc(l.actor)}</strong></td>
+        <td><code>${esc(l.action)}</code></td>
+        <td class="muted">${esc(l.target || "—")}</td>
+        <td class="muted small">${esc(l.ip || "—")}</td>
+        <td>${esc(l.detail || "")}</td>
+      </tr>`).join("")
+    : '<tr><td colspan="7" class="muted">暂无匹配的审计记录</td></tr>';
+}
+document.querySelectorAll("#auditFilters .filter-pill").forEach((b) => {
+  b.onclick = () => {
+    auditLevel = b.dataset.lvl;
+    document.querySelectorAll("#auditFilters .filter-pill").forEach((x) => x.classList.toggle("active", x === b));
+    loadAudit();
+  };
+});
+$("auditSearch").oninput = () => loadAudit();
+$("exportAuditBtn").onclick = () => {
+  const blob = new Blob([JSON.stringify(cachedAudit, null, 2)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "airhand-audit-logs.json"; a.click();
+};
+
+// Settings & Admins
+function renderSettings() {
+  if (!overviewData) return;
+  const s = overviewData.settings;
+  $("myName").value = overviewData.admin.name || "";
+  $("myEmail").value = overviewData.admin.email || "";
+  $("testMailTo").value = overviewData.admin.email && overviewData.admin.email.includes("@") ? overviewData.admin.email : "";
+
+  $("cfgMailFrom").value = s.mail_from || "";
+  $("cfgResendKey").placeholder = s.resend_configured ? "已配置（留空保持不变）" : "未配置；输入 re_xxx 启用 Resend";
+  $("cfgSmtpHost").value = s.smtp_host || "";
+  $("cfgSmtpPort").value = s.smtp_port || 465;
+  $("cfgSmtpUser").value = s.smtp_user || "";
+  $("cfgSmtpPass").placeholder = s.smtp_pass_set ? "已配置（留空保持不变）" : "输入 SMTP 授权码";
+  $("cfgSmtpSsl").checked = !!s.smtp_ssl;
+
+  $("cfgSessionDays").value = s.session_ttl_days || 30;
+  $("cfgOtpTtl").value = s.otp_ttl_secs || 300;
+  $("cfgOtpCooldown").value = s.otp_cooldown_secs || 60;
+
+  const admins = overviewData.admins || [];
+  $("adminsTbody").innerHTML = admins.length
+    ? admins.map((a) => `<tr>
+        <td><div style="font-weight:600;">${esc(a.name)}</div><div class="muted small">${esc(a.email)}</div></td>
+        <td><span class="pill ${a.role === "super_admin" ? "pill-info" : "pill-muted"}">${a.role === "super_admin" ? "超级管理员" : "协管员"}</span></td>
+        <td class="muted small">${fmtAgo(a.last_login_at)}</td>
+        <td>${a.id !== overviewData.admin.id ? `<button class="btn btn-danger btn-sm" onclick="deleteAdmin('${esc(a.id)}', '${esc(a.email)}')">移除</button>` : '<span class="muted small">当前</span>'}</td>
+      </tr>`).join("")
+    : '<tr><td colspan="4" class="muted">系统令牌模式</td></tr>';
+}
+
+$("myAccountForm").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api("POST", "/v1/admin/account/update", {
+      name: $("myName").value.trim(),
+      email: $("myEmail").value.trim(),
+      current_password: $("myCurPw").value,
+      new_password: $("myNewPw").value,
+    });
+    $("myCurPw").value = "";
+    $("myNewPw").value = "";
+    toast("管理员账号设置已保存");
+    await loadAll();
+  } catch (ex) {
+    toast(ex.message === "invalid_current_password" ? "当前密码不正确" : ex.message === "password_complexity" ? "新密码不符合复杂度要求" : ex.message, "err");
+  }
+};
+
+$("openCreateAdminBtn").onclick = () => {
+  $("modalContent").innerHTML = `
+    <div class="panel-head"><h2 class="panel-title">添加协管员账号</h2><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <form id="createAdminForm">
+      <div class="field"><label>名称</label><input id="caName" type="text" placeholder="协管员姓名" required /></div>
+      <div class="field"><label>邮箱</label><input id="caEmail" type="email" placeholder="ops@example.com" required /></div>
+      <div class="field"><label>初始密码（8-20位含大小写+数字+符号）</label><input id="caPw" type="password" required /></div>
+      <div class="row" style="justify-content:flex-end; margin-top:16px;">
+        <button type="button" class="btn" onclick="closeModal()">取消</button>
+        <button type="submit" class="btn btn-primary">创建协管员</button>
+      </div>
+    </form>`;
+  $("modalBackdrop").classList.remove("hidden");
+  $("createAdminForm").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("POST", "/v1/admin/admins/create", { name: $("caName").value.trim(), email: $("caEmail").value.trim(), password: $("caPw").value });
+      closeModal();
+      toast("协管员创建成功");
+      await loadAll();
+    } catch (ex) {
+      toast(ex.message === "email_exists" ? "该管理员邮箱已存在" : ex.message === "password_complexity" ? "密码不符合复杂度要求" : ex.message, "err");
+    }
+  };
+};
+
+async function deleteAdmin(id, email) {
+  if (!confirm(`确定移除管理员 ${email} 吗？`)) return;
+  await api("POST", "/v1/admin/admins/delete", { admin_id: id });
+  toast("已移除管理员");
+  await loadAll();
+}
+
+$("mailSettingsForm").onsubmit = async (e) => {
+  e.preventDefault();
+  await api("POST", "/v1/admin/settings", {
+    mail_from: $("cfgMailFrom").value.trim(),
+    resend_api_key: $("cfgResendKey").value.trim(),
+    smtp_host: $("cfgSmtpHost").value.trim(),
+    smtp_port: Number($("cfgSmtpPort").value) || 465,
+    smtp_user: $("cfgSmtpUser").value.trim(),
+    smtp_pass: $("cfgSmtpPass").value.trim(),
+    smtp_ssl: $("cfgSmtpSsl").checked,
+  });
+  $("cfgResendKey").value = "";
+  $("cfgSmtpPass").value = "";
+  toast("邮件发信配置已热更新生效");
+  await loadAll();
+};
+$("clearResendBtn").onclick = async () => {
+  await api("POST", "/v1/admin/settings", { clear_resend: true });
+  toast("已清空 Resend API Key");
+  await loadAll();
+};
+$("sendTestMailBtn").onclick = async () => {
+  const el = $("testMailResult");
+  el.classList.add("hidden");
+  try {
+    const res = await api("POST", "/v1/admin/mail/test", { to: $("testMailTo").value.trim() });
+    el.className = "alert alert-ok";
+    el.textContent = `测试邮件发送成功（通道：${res.provider}）— ${res.message}`;
+  } catch (ex) {
+    el.className = "alert alert-err";
+    el.textContent = `发送失败：${ex.message}`;
+  }
+  el.classList.remove("hidden");
+};
+$("policySettingsForm").onsubmit = async (e) => {
+  e.preventDefault();
+  await api("POST", "/v1/admin/settings", {
+    session_ttl_days: Number($("cfgSessionDays").value) || 30,
+    otp_ttl_secs: Number($("cfgOtpTtl").value) || 300,
+    otp_cooldown_secs: Number($("cfgOtpCooldown").value) || 60,
+  });
+  toast("安全策略已更新");
+  await loadAll();
+};
+
+initApp();
+</script>
+</body>
+</html>
