@@ -1098,12 +1098,12 @@ fun RemoteTerminalDialog(
     var shellLabel by remember { mutableStateOf("") }
     var cwd by remember { mutableStateOf(initialCwd.orEmpty()) }
     var status by remember { mutableStateOf("connecting") }
+    var restartTick by remember { mutableIntStateOf(0) }
     val vt = remember(device.code, shellPref, restartTick) { VtScreen(cols = 84, rows = 28) }
     var vtRev by remember { mutableIntStateOf(0) }
     var inputVal by remember { mutableStateOf(TextFieldValue("")) }
     var inputFocused by remember { mutableStateOf(false) }
     var fontSizeSp by remember { mutableIntStateOf(13) }
-    var restartTick by remember { mutableIntStateOf(0) }
     var quickRoots by remember { mutableStateOf<List<RemoteFsRoot>>(emptyList()) }
     var dirPickerOpen by remember { mutableStateOf(false) }
     var dirPickerInput by remember { mutableStateOf("") }
