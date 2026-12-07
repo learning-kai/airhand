@@ -37,16 +37,21 @@ export function TitleBar() {
   const themeMode = useStore((s) => s.themeMode);
   const resolvedTheme = resolveTheme(themeMode);
   const authLocked = api.kind === "desktop" && !!api.account && (!account || (account.enabled && !account.loggedIn));
-  const inOnboarding = api.kind === "desktop" && !!app && app.configured === false && !app.addressesLocked;
+  const serverLocked = !!(app?.addressesLocked || (account?.enabled && account.loggedIn));
+  const inOnboarding = api.kind === "desktop" && !!app && app.configured === false && !serverLocked;
   const isWorkbench = !authLocked && !inOnboarding && sessionsCount === 0 && view === "new";
 
   useEffect(() => {
+    const isLocked = () => {
+      const st = store.get();
+      return !!(st.app?.addressesLocked || (st.account?.enabled && st.account.loggedIn));
+    };
     const openServerSettings = () => {
       void api.takeOpenServerPanel?.();
-      if (!store.get().app?.addressesLocked) store.openSettings("server");
+      if (!isLocked()) store.openSettings("server");
     };
     void api.takeOpenServerPanel?.().then((yes) => {
-      if (yes && !store.get().app?.addressesLocked) store.openSettings("server");
+      if (yes && !isLocked()) store.openSettings("server");
     });
     return api.onOpenServerPanel?.(openServerSettings);
   }, []);
@@ -82,11 +87,11 @@ export function TitleBar() {
           <button
             type="button"
             className="studio-pill"
-            disabled={!!app?.addressesLocked}
-            onClick={() => !app?.addressesLocked && store.openSettings("server")}
-            title={app?.server || t("server.title")}
+            disabled={serverLocked}
+            onClick={() => !serverLocked && store.openSettings("server")}
+            title={serverLocked ? "私有专享节点" : app?.server || t("server.title")}
           >
-            {app?.addressesLocked ? "私有专享节点" : app?.server || "LAN 直连"}
+            {serverLocked ? "私有专享节点" : app?.server || "LAN 直连"}
           </button>
         </div>
       ) : (

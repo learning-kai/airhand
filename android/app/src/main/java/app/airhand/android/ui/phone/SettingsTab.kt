@@ -204,6 +204,7 @@ fun SettingsTab(
     val s by app.settings.flow.collectAsState()
     val account by app.account.state.collectAsState()
     val accountMode = BuildConfig.AUTH_URL.isNotBlank()
+    val serverManaged = BuildConfig.LOCK_SERVERS || (account.enabled && account.loggedIn)
     val server by app.controller.server.collectAsState()
     val devices by app.devices.flow.collectAsState()
     val transferHistory by TransferHistory.items.collectAsState()
@@ -298,7 +299,7 @@ fun SettingsTab(
             PageHeader(title = stringResource(R.string.tab_settings))
             val onText = stringResource(R.string.on)
             val offText = stringResource(R.string.off)
-            val addressesLocked = BuildConfig.LOCK_SERVERS
+            val addressesLocked = serverManaged
             CategoryRow(
                 Icons.Outlined.Dns,
                 stringResource(R.string.cat_connection),
@@ -532,7 +533,7 @@ fun SettingsTab(
                         }
                     }
 
-                    if (!BuildConfig.LOCK_SERVERS) {
+                    if (!serverManaged) {
                         SectionTitle("ScanDrop")
                         SettingsGroupCard {
                             Item(
@@ -1196,7 +1197,7 @@ fun SettingsTab(
                     }
                 }
                 SettingsCategory.CONNECTION -> {
-                    if (!BuildConfig.LOCK_SERVERS) {
+                    if (!serverManaged) {
                         SectionTitle(stringResource(R.string.settings_server))
                         SettingsGroupCard {
                             Item(

@@ -92,6 +92,17 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
 ADMIN_BOOTSTRAP_TOKEN = os.environ.get("ADMIN_BOOTSTRAP_TOKEN", "").strip()
 TELEMETRY_TOKEN = os.environ.get("TELEMETRY_TOKEN", "").strip()
 TELEMETRY_STALE_MS = 12_000
+AIRHAND_SERVER = (os.environ.get("AIRHAND_SERVER") or os.environ.get("RELAY_SERVER") or "").strip()
+AIRHAND_SERVER_FP = (os.environ.get("AIRHAND_SERVER_FP") or os.environ.get("RELAY_SERVER_FP") or "").strip()
+AIRHAND_SCANDROP_URL = (os.environ.get("AIRHAND_SCANDROP_URL") or os.environ.get("SCANDROP_URL") or "").strip()
+
+
+def client_server_config() -> dict[str, str]:
+    return {
+        "server": AIRHAND_SERVER,
+        "server_fp": AIRHAND_SERVER_FP,
+        "scandrop_url": AIRHAND_SCANDROP_URL,
+    }
 SERVER_START_MS = int(time.time() * 1000)
 
 # Mail transport: SMTP or Resend API (or console log when unset)
@@ -612,6 +623,7 @@ def create_session(
         "password_set": bool(user_row["password_hash"]),
         "expires_at": exp,
         "session_id": sess_id,
+        "server_config": client_server_config(),
     }
 
 
@@ -780,6 +792,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                         "phone": user["email"],
                         "password_set": bool(user["password_hash"]),
                         "expires_at": sess["expires_at"],
+                        "server_config": client_server_config(),
                     },
                 )
                 return
@@ -1338,6 +1351,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             db.commit()
             sess["status"] = "approved"
             sess["expires_in"] = remaining
+            sess["server_config"] = client_server_config()
             self.send_json(200, sess)
             return
         resp: dict[str, Any] = {"ok": True, "status": status, "expires_in": remaining}

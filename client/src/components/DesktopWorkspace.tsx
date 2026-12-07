@@ -52,8 +52,9 @@ export function DesktopWorkspace() {
   const web = api.kind === "web";
 
   const hasDrop = !web && !!api.scandrop;
-  const hasServer = !!app && !app.addressesLocked;
   const accountMode = !!(app?.authRequired || account?.enabled);
+  const serverManaged = !!(app?.addressesLocked || (account?.enabled && account.loggedIn));
+  const hasServer = !!app && !serverManaged;
   const hasHost = !web && !!tray && (tray.showsHost || tray.serviceMode);
   const hasSync = !web && !!(api.webdav || accountMode || (!app?.addressesLocked && api.shareConfig));
   const hasUpdateBadge = !!(update?.enabled && update.state === "available");
@@ -307,7 +308,8 @@ function SettingsPage() {
   const accountMode = !!(app?.authRequired || account?.enabled);
 
   const hasHost = !web && !!tray && (tray.showsHost || tray.serviceMode);
-  const hasServer = !!app && !app.addressesLocked;
+  const serverManaged = !!(app?.addressesLocked || (account?.enabled && account.loggedIn));
+  const hasServer = !!app && !serverManaged;
   const hasSync = !web && !!(api.webdav || accountMode || (!app?.addressesLocked && api.shareConfig));
   const hasUpdateBadge = !!(update?.enabled && update.state === "available");
 

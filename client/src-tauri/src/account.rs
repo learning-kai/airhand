@@ -396,6 +396,52 @@ pub fn map_api_error(status: u16, val: &Value) -> String {
     }
 }
 
+fn apply_server_config_from_response(val: &Value) {
+    if crate::config::addresses_locked() {
+        return;
+    }
+    let Some(cfg) = val.get("server_config").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let server = cfg
+        .get("server")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let server_fp = cfg
+        .get("server_fp")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !server.is_empty() {
+        let (cur_server, cur_fp) = crate::config::server_config();
+        if cur_server != server || (!server_fp.is_empty() && cur_fp != server_fp) {
+            let fp_to_save = if server_fp.is_empty() {
+                cur_fp.as_str()
+            } else {
+                server_fp
+            };
+            let _ = crate::config::save_server(server, fp_to_save);
+        }
+    }
+    let scandrop_url = cfg
+        .get("scandrop_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !scandrop_url.is_empty() {
+        let cur_drop = crate::config::drop_settings();
+        if cur_drop.scandrop_url != scandrop_url {
+            let _ = crate::config::save_drop_settings(
+                scandrop_url,
+                &cur_drop.scandrop_hotkey,
+                cur_drop.scandrop_float_enabled,
+                cur_drop.drop_temp_days,
+            );
+        }
+    }
+}
+
 fn parse_and_store_session(val: &Value) -> Result<AccountState> {
     let token = val
         .get("access_token")
@@ -435,6 +481,7 @@ fn parse_and_store_session(val: &Value) -> Result<AccountState> {
         expires_at: now + expires_in.saturating_mul(1000),
     };
     save_session(&session)?;
+    apply_server_config_from_response(val);
     Ok(AccountState::from_session(&session, false))
 }
 
@@ -719,6 +766,7 @@ pub fn verify_session() -> AccountState {
             }
             session.verified_at = now_ms();
             let _ = save_session(&session);
+            apply_server_config_from_response(&val);
             AccountState::from_session(&session, false)
         }
         Ok((status @ (401 | 403), val)) => {

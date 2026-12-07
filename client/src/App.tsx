@@ -211,7 +211,7 @@ function Console() {
           </div>
         ) : authLocked ? (
           <AuthGate onAuthenticated={() => hydrateAuthorized()} />
-        ) : api.kind === "desktop" && app && app.configured === false && !app.addressesLocked && !skipRelay ? (
+        ) : api.kind === "desktop" && app && app.configured === false && !app.addressesLocked && !(account?.enabled && account.loggedIn) && !skipRelay ? (
           <ServerOnboarding />
         ) : view === "grid" && sessions.length > 0 ? (
           <GridView />

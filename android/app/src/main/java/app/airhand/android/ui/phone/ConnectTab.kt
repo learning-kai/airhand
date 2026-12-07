@@ -229,6 +229,8 @@ fun ConnectTab(
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val server by app.controller.server.collectAsState()
+    val account by app.account.state.collectAsState()
+    val serverManaged = BuildConfig.LOCK_SERVERS || (account.enabled && account.loggedIn)
     val settings by app.settings.flow.collectAsState()
     val activePreset = remember(settings.preset) { Preset.of(settings.preset) }
     val rawDevices by app.devices.flow.collectAsState()
@@ -430,7 +432,7 @@ fun ConnectTab(
                         Icon(Icons.Outlined.QrCodeScanner, stringResource(R.string.qr_scan))
                     }
                     Spacer(Modifier.width(4.dp))
-                    ServerPill(server, onClick = if (BuildConfig.LOCK_SERVERS) null else ({ serverDetails = true }))
+                    ServerPill(server, onClick = if (serverManaged) null else ({ serverDetails = true }))
                 },
             )
         }
@@ -729,7 +731,7 @@ fun ConnectTab(
             item {
                 ServerProblemCard(
                     text = (server as ServerState.Disconnected).let { Messages.problem(ctx, it.reason) },
-                    onOpenSettings = if (BuildConfig.LOCK_SERVERS) null else onOpenSettings,
+                    onOpenSettings = if (serverManaged) null else onOpenSettings,
                 )
             }
         }
@@ -1043,7 +1045,7 @@ fun ConnectTab(
 
     sharingDevice?.let { d ->
         val cfg = app.settings.value
-        val locked = BuildConfig.LOCK_SERVERS
+        val locked = serverManaged
         val uri = remember(d.code, d.alias, d.hostName, cfg.server, cfg.fingerprint, locked) {
             QrInvite.formatDevice(
                 code = d.code,

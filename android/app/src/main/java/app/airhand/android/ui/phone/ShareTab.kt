@@ -407,7 +407,8 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     }
     if (showQrDialog && st.code != null) {
         val cfg = app.settings.value
-        val locked = BuildConfig.LOCK_SERVERS
+        val acc = app.account.state.value
+        val locked = BuildConfig.LOCK_SERVERS || (acc.enabled && acc.loggedIn)
         val pairedCount = pairing?.paired?.size ?: 0
         val sdCreds = remember(showQrDialog, cfg.scandropUrl, locked) {
             if (cfg.scandropUrl.isNotBlank() || BuildConfig.DEFAULT_SCANDROP_URL.isNotBlank()) {

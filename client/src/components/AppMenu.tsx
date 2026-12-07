@@ -269,6 +269,7 @@ export function SettingsModal() {
   const t = useT();
   const tab = useStore((s) => s.settingsTab);
   const app = useStore((s) => s.app);
+  const account = useStore((s) => s.account);
   const tray = useStore((s) => s.tray);
   const update = useStore((s) => s.update);
   const web = api.kind === "web";
@@ -293,8 +294,9 @@ export function SettingsModal() {
 
   if (!tab) return null;
 
+  const serverManaged = !!(app?.addressesLocked || (account?.enabled && account.loggedIn));
   const hasHostTab = !web && !!tray;
-  const hasServerTab = !!app && !app.addressesLocked;
+  const hasServerTab = !!app && !serverManaged;
   const hasDropTab = !web && !!api.scandrop;
   const hasSyncTab = !web && !!(api.webdav || (!app?.addressesLocked && api.shareConfig));
   const hasUpdateTab = !web && !!update?.enabled && !!api.updates;
@@ -850,7 +852,8 @@ export function DropSettingsTab({ compactHeader = false }: { compactHeader?: boo
   };
 
   const app = useStore((s) => s.app);
-  const urlLocked = !!(app?.addressesLocked || form.scandropUrlLocked);
+  const account = useStore((s) => s.account);
+  const urlLocked = !!(app?.addressesLocked || form.scandropUrlLocked || (account?.enabled && account.loggedIn));
 
   const onShareServerQr = () => {
     try {

@@ -32,6 +32,7 @@ class AccountManager(
     context: Context,
     private val onAuthRevoked: () -> Unit = {},
     private val deviceNameProvider: () -> String = { "Android" },
+    private val onServerConfig: (server: String, serverFp: String, scandropUrl: String) -> Unit = { _, _, _ -> },
 ) {
     data class AccountState(
         val enabled: Boolean = BuildConfig.AUTH_URL.isNotBlank(),
@@ -305,6 +306,16 @@ class AccountManager(
         return code to json
     }
 
+    private fun applyServerConfig(res: JSONObject) {
+        val cfg = res.optJSONObject("server_config") ?: return
+        val server = cfg.optString("server", "").trim()
+        val serverFp = cfg.optString("server_fp", "").trim()
+        val scandropUrl = cfg.optString("scandrop_url", "").trim()
+        if (server.isNotEmpty() || scandropUrl.isNotEmpty()) {
+            runCatching { onServerConfig(server, serverFp, scandropUrl) }
+        }
+    }
+
     private fun parseAndStoreSession(res: JSONObject): AccountState {
         val token = res.optString("access_token", "").trim()
         if (token.isEmpty()) error("AUTH:invalid_response")
@@ -320,6 +331,7 @@ class AccountManager(
             expiresAt = now + expiresInSec * 1000L,
         )
         saveSession(s)
+        applyServerConfig(res)
         return _state.value
     }
 
@@ -635,6 +647,7 @@ class AccountManager(
                         verifiedAt = System.currentTimeMillis(),
                     )
                     saveSession(updated)
+                    applyServerConfig(res)
                     _state.value
                 }
                 401, 403 -> {

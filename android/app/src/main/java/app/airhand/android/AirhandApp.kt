@@ -93,6 +93,23 @@ class AirhandApp : Application() {
             this,
             onAuthRevoked = { onAccountLoggedOut() },
             deviceNameProvider = { settings.deviceName() },
+            onServerConfig = { srv, fp, sdUrl ->
+                if (!BuildConfig.LOCK_SERVERS) {
+                    val cur = settings.value
+                    val nextSrv = srv.ifBlank { cur.server }
+                    val nextFp = if (srv.isNotBlank() && fp.isNotBlank()) fp else cur.fingerprint
+                    val nextSd = sdUrl.ifBlank { cur.scandropUrl }
+                    if (nextSrv != cur.server || nextFp != cur.fingerprint || nextSd != cur.scandropUrl) {
+                        updateSettings(skipAutoSync = true) {
+                            it.copy(
+                                server = nextSrv,
+                                fingerprint = nextFp,
+                                scandropUrl = nextSd,
+                            )
+                        }
+                    }
+                }
+            },
         )
         unlockVault = UnlockVault(this)
         devices = DeviceStore(
