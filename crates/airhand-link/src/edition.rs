@@ -5,5 +5,5 @@ pub const EDITION_SERVER_FP: &str = "";
 pub const EDITION_SCANDROP_URL: &str = "";
 pub const EDITION_AUTH_URL: &str = "";
 pub const EDITION_LOCK_SERVERS: bool = false;
-pub const EDITION_UPDATE_REPO: &str = "ULing19/airhand";
+pub const EDITION_UPDATE_REPO: &str = "learning-kai/airhand";
 pub const EDITION_UPDATE_TOKEN: &str = "";
