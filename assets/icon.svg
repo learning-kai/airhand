@@ -1,35 +1,65 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- Airhand 图标：渐变圆角方块 + 远程光标 + "空中"信号波 -->
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7B5CFF"/>
-      <stop offset="0.52" stop-color="#4C7DFF"/>
-      <stop offset="1" stop-color="#12D3EE"/>
+    <linearGradient id="ah-bg" x1="0.12" y1="0.06" x2="0.88" y2="0.94">
+      <stop offset="0%" stop-color="#1E2738"/>
+      <stop offset="48%" stop-color="#111724"/>
+      <stop offset="100%" stop-color="#090D16"/>
     </linearGradient>
-    <radialGradient id="glow" cx="0.22" cy="0.12" r="0.9">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="0.6" stop-color="#FFFFFF" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="cursor" x1="0" y1="0" x2="0.6" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#E4EEFF"/>
+    <linearGradient id="ah-rim" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#5B6B86" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#2A3549" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#4A5872" stop-opacity="0.6"/>
     </linearGradient>
-    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#160F5C" flood-opacity="0.38"/>
+    <linearGradient id="ah-left-outer" x1="0.5" y1="0" x2="0.1" y2="1">
+      <stop offset="0%" stop-color="#FFAE34"/>
+      <stop offset="55%" stop-color="#FF7832"/>
+      <stop offset="100%" stop-color="#F24B29"/>
+    </linearGradient>
+    <linearGradient id="ah-left-inner" x1="0.8" y1="0.1" x2="0.1" y2="0.95">
+      <stop offset="0%" stop-color="#D93D22"/>
+      <stop offset="100%" stop-color="#FF6B2B"/>
+    </linearGradient>
+    <linearGradient id="ah-right-outer" x1="0.2" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FF6332"/>
+      <stop offset="55%" stop-color="#FF9C30"/>
+      <stop offset="100%" stop-color="#FFD040"/>
+    </linearGradient>
+    <linearGradient id="ah-right-inner" x1="0.1" y1="0.1" x2="0.9" y2="0.95">
+      <stop offset="0%" stop-color="#C93B1F"/>
+      <stop offset="100%" stop-color="#FF8C2E"/>
+    </linearGradient>
+    <linearGradient id="ah-ring" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0%" stop-color="#FF6D4A"/>
+      <stop offset="50%" stop-color="#FFA952"/>
+      <stop offset="100%" stop-color="#FFE074"/>
+    </linearGradient>
+    <filter id="ah-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="16" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
     </filter>
   </defs>
 
-  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#bg)"/>
-  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#glow)"/>
-  <rect x="34" y="34" width="956" height="956" rx="222" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="4"/>
+  <!-- Obsidian Glass Squircle -->
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#ah-bg)" stroke="url(#ah-rim)" stroke-width="10"/>
 
-  <!-- 信号波：以光标尖端为圆心 -->
-  <g fill="none" stroke="#FFFFFF" stroke-linecap="round" filter="url(#shadow)">
-    <path d="M 330 409 A 154 154 0 0 1 484 255" stroke-width="54" stroke-opacity="0.95"/>
-    <path d="M 226 409 A 258 258 0 0 1 484 151" stroke-width="54" stroke-opacity="0.6"/>
+  <!-- Subtle Back Arc of Portal Ring -->
+  <path d="M 190 676 A 322 108 0 0 1 834 676" fill="none" stroke="url(#ah-ring)" stroke-width="14" stroke-opacity="0.34" stroke-linecap="round"/>
+
+  <!-- Faceted Origami Kinetic 'A' Wing -->
+  <g filter="url(#ah-glow)">
+    <!-- Left Wing: Outer Bright Facet & Inner Shadow Facet -->
+    <polygon points="512,188 214,796 512,392" fill="url(#ah-left-outer)"/>
+    <polygon points="512,392 214,796 492,624 434,584" fill="url(#ah-left-inner)"/>
+    <!-- Right Wing: Outer Bright Facet & Inner Shadow Facet -->
+    <polygon points="512,188 810,796 512,392" fill="url(#ah-right-outer)"/>
+    <polygon points="512,392 810,796 532,624 590,584" fill="url(#ah-right-inner)"/>
+    <!-- Center Spine Specular Highlight -->
+    <line x1="512" y1="194" x2="512" y2="392" stroke="#FFE7A0" stroke-width="5" stroke-opacity="0.7" stroke-linecap="round"/>
   </g>
 
-  <!-- 光标 -->
-  <path filter="url(#shadow)" fill="url(#cursor)" stroke="url(#cursor)" stroke-width="44" stroke-linejoin="round"
-        d="M 484 409 L 484 783 L 583 700 L 645 846 L 708 820 L 645 674 L 770 674 Z"/>
+  <!-- Luminous Front Arc of Portal Ring -->
+  <path d="M 190 676 A 322 108 0 0 0 834 676" fill="none" stroke="url(#ah-ring)" stroke-width="16" stroke-linecap="round" filter="url(#ah-glow)"/>
 </svg>
