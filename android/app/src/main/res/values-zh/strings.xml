@@ -77,6 +77,11 @@
     <string name="share_forget_paired_title">忘掉已配对的设备？</string>
     <string name="share_forget_paired_text">它们下次连接时要重新输入配对码。正连着的设备不会被断开。</string>
     <string name="forget">忘掉</string>
+    <string name="share_paired_manage_title">管理已配对设备</string>
+    <string name="share_paired_manage_hint">可单独移除某台设备，不影响其他已配对设备，也无需更换配对码。</string>
+    <string name="share_paired_remove_one">移除</string>
+    <string name="share_paired_forget_all">清空全部</string>
+    <string name="share_paired_unnamed">未命名控制端</string>
     <string name="connections_channel">连接提醒</string>
     <string name="connected_title">%1$s 连上了本机</string>
     <string name="connected_paired_title">%1$s 刚刚配对并连上了本机</string>
@@ -86,7 +91,7 @@
     <string name="settings_paired">配对过的设备</string>
     <string name="settings_paired_none">还没有（第一次连接本机的设备要输入配对码）</string>
     <plurals name="settings_paired_count">
-        <item quantity="other">%1$d 台设备只用控制码就能连本机 · 点一下忘掉它们</item>
+        <item quantity="other">%1$d 台设备只用控制码就能连本机 · 点一下管理或移除</item>
     </plurals>
     <string name="share_viewers">正在查看本机</string>
     <string name="share_no_viewers">还没有人连接</string>

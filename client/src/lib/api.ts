@@ -765,6 +765,14 @@ export interface WebDavApi {
   sync(selection: SyncSelection, frontend: FrontendPrefs): Promise<SyncActionResult>;
 }
 
+/** 本机被控端已配对的单个控制端记录（与 Rust `airhand_link::host::Paired` 一致） */
+export interface PairedDevice {
+  key: string;
+  name: string;
+  since: number;
+  source?: string;
+}
+
 /** 与系统托盘同源于 Rust StatusHub 的本机状态快照（仅桌面版） */
 export interface TraySnapshot {
   mode: "host" | "controller";
@@ -774,6 +782,7 @@ export interface TraySnapshot {
   pairing: string | null;
   pairingLocked: boolean;
   paired: number;
+  pairedDevices?: PairedDevice[];
   controllerCount: number;
   controllerNames?: string[];
   lockOnEnd: boolean | null;
@@ -797,6 +806,7 @@ export interface TrayApi {
   state(): Promise<TraySnapshot>;
   onChanged(cb: (s: TraySnapshot) => void): () => void;
   action(id: string): Promise<void>;
+  forgetPairedOne?(key: string): Promise<void>;
 }
 
 export interface ShareImportResult {

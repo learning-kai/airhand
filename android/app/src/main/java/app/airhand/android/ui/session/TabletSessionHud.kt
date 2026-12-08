@@ -190,7 +190,7 @@ internal fun TabletSessionHud(
     val safety by session.safety.collectAsState()
     val hello by session.hello.collectAsState()
 
-    var topBarHidden by rememberSaveable { mutableStateOf(false) }
+    val topBarHidden = settings.tabletTopBarHidden
     var proExpanded by rememberSaveable { mutableStateOf(false) }
     val rttHistory = remember { mutableStateListOf<Float>() }
 
@@ -784,7 +784,7 @@ internal fun TabletSessionHud(
                                 icon = Icons.Outlined.Monitor,
                                 label = "顶部悬浮栏隐藏",
                                 checked = topBarHidden,
-                                onCheckedChange = { topBarHidden = it },
+                                onCheckedChange = { v -> onUpdateSettings { it.copy(tabletTopBarHidden = v) } },
                             )
                         }
 

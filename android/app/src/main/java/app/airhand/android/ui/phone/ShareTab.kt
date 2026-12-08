@@ -390,16 +390,18 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
         )
     }
     if (confirmForget) {
-        ConfirmDialog(
-            title = stringResource(R.string.share_forget_paired_title),
-            text = stringResource(R.string.share_forget_paired_text),
-            confirm = stringResource(R.string.forget),
-            destructive = true,
-            onDismiss = { confirmForget = false },
-            onConfirm = {
+        val currentPaired = pairing?.paired.orEmpty()
+        PairedDevicesDialog(
+            devices = currentPaired,
+            onRemoveOne = { key ->
+                app.forgetPairedOne(key)
+                if (currentPaired.size <= 1) confirmForget = false
+            },
+            onForgetAll = {
                 confirmForget = false
                 app.forgetPaired()
             },
+            onDismiss = { confirmForget = false },
         )
     }
     if (showA11yGuide) {

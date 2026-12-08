@@ -87,6 +87,10 @@ pub enum ToAgent {
     NewPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
+    /// 忘掉指定的单个已配对控制端
+    ForgetPairedOne {
+        key: String,
+    },
     /// 控制台的身份（那个用户的 DPAPI 加密过，见 [`crate::config::controller_identity`]）写进 config.toml
     SaveControllerKey {
         key: String,
@@ -300,6 +304,10 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
         ToAgent::ForgetPaired => {
             let gate = agent.gate.clone();
             let _ = tokio::task::spawn_blocking(move || gate.forget_paired()).await;
+        }
+        ToAgent::ForgetPairedOne { key } => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || gate.forget_paired_one(&key)).await;
         }
         ToAgent::SaveControllerKey { key } => {
             let r =

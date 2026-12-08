@@ -449,6 +449,11 @@ class AirhandApp : Application() {
         if (!HostService.forgetPaired()) pairing.forget()
     }
 
+    /** 忘掉指定的单个已配对控制端：不影响其他已配对设备，也不更换配对码 */
+    fun forgetPairedOne(key: String) {
+        if (!HostService.forgetPairedOne(key)) pairing.forgetOne(key)
+    }
+
     /** 改设置。服务器、证书指纹、本机名称变了要重新连接（清掉第一次连接时记下的指纹也算） */
     fun updateSettings(f: (Settings) -> Settings) = updateSettings(skipAutoSync = false, f = f)
 

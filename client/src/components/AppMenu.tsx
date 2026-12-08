@@ -742,6 +742,49 @@ export function HostSettingsTab() {
         </div>
       </section>
 
+      {tray.showsHost && (tray.pairedDevices?.length ?? 0) > 0 && (
+        <section className="st-section">
+          <div className="st-section-title">
+            {t("settings.section.pairedDevices", { count: tray.pairedDevices?.length ?? tray.paired })}
+          </div>
+          <div className="st-card">
+            <div className="st-row">
+              <span className="st-row-hint">{t("settings.pairedDevicesHint")}</span>
+            </div>
+            {(tray.pairedDevices ?? []).map((dev) => {
+              const displayName = dev.name.trim() || t("tray.pairedUnnamed");
+              const shortKey = dev.key.slice(0, 8);
+              const pairedAt = dev.since > 0 ? new Date(dev.since).toLocaleString() : "";
+              return (
+                <div key={dev.key} className="st-row">
+                  <div className="st-row-main">
+                    <span className="st-row-title">
+                      {displayName}
+                      {dev.source === "account" && (
+                        <span className="badge" style={{ marginLeft: 6 }}>
+                          {t("tray.pairedSourceAccount")}
+                        </span>
+                      )}
+                    </span>
+                    <span className="st-row-hint mono">
+                      {t("tray.pairedKeyPrefix", { key: shortKey })}
+                      {pairedAt ? ` · ${pairedAt}` : ""}
+                    </span>
+                  </div>
+                  <ConfirmActionButton
+                    label={t("tray.forgetOne")}
+                    danger
+                    onConfirm={() => {
+                      void api.tray?.forgetPairedOne?.(dev.key)?.catch(() => {});
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="st-section">
         <div className="st-section-title">{t("settings.section.hostBehavior")}</div>
         <div className="st-card">

@@ -37,6 +37,7 @@ object ShareConfig {
         val autoShowKeyboard: Boolean? = null,
         val floatingHandleAutoHide: Boolean? = null,
         val tabletAutoPip: Boolean? = null,
+        val tabletTopBarHidden: Boolean? = null,
         val threeFingerDrag: Boolean? = null,
         val twoFingerSwipeNav: Boolean? = null,
         val trackpadSensitivity: Int? = null,
@@ -47,7 +48,7 @@ object ShareConfig {
         fun isEmpty(): Boolean =
             preset == null && touchMode == null && audio == null && muteHostAudio == null &&
                 avSync == null && autoRotate == null && autoShowKeyboard == null &&
-                floatingHandleAutoHide == null && tabletAutoPip == null &&
+                floatingHandleAutoHide == null && tabletAutoPip == null && tabletTopBarHidden == null &&
                 threeFingerDrag == null && twoFingerSwipeNav == null &&
                 trackpadSensitivity == null && touchScrollSpeed == null &&
                 dropOriginalQuality == null && dropAutoPaste == null
@@ -91,6 +92,7 @@ object ShareConfig {
             .put("autoShowKeyboard", s.autoShowKeyboard)
             .put("floatingHandleAutoHide", s.floatingHandleAutoHide)
             .put("tabletAutoPip", s.tabletAutoPip)
+            .put("tabletTopBarHidden", s.tabletTopBarHidden)
             .put("threeFingerDrag", s.threeFingerDrag)
             .put("twoFingerSwipeNav", s.twoFingerSwipeNav)
             .put("trackpadSensitivity", s.trackpadSensitivity.coerceIn(50, 200))
@@ -162,6 +164,7 @@ object ShareConfig {
                 autoShowKeyboard = optBool("autoShowKeyboard"),
                 floatingHandleAutoHide = optBool("floatingHandleAutoHide"),
                 tabletAutoPip = optBool("tabletAutoPip"),
+                tabletTopBarHidden = optBool("tabletTopBarHidden"),
                 threeFingerDrag = optBool("threeFingerDrag"),
                 twoFingerSwipeNav = optBool("twoFingerSwipeNav"),
                 trackpadSensitivity = optInt("trackpadSensitivity", 50, 200),
@@ -208,6 +211,7 @@ object ShareConfig {
                 autoShowKeyboard = p.autoShowKeyboard ?: next.autoShowKeyboard,
                 floatingHandleAutoHide = p.floatingHandleAutoHide ?: next.floatingHandleAutoHide,
                 tabletAutoPip = p.tabletAutoPip ?: next.tabletAutoPip,
+                tabletTopBarHidden = p.tabletTopBarHidden ?: next.tabletTopBarHidden,
                 threeFingerDrag = p.threeFingerDrag ?: next.threeFingerDrag,
                 twoFingerSwipeNav = p.twoFingerSwipeNav ?: next.twoFingerSwipeNav,
                 trackpadSensitivity = p.trackpadSensitivity ?: next.trackpadSensitivity,

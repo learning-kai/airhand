@@ -251,7 +251,13 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [menu, setMenu] = useState<Menu>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [proOpen, setProOpen] = useState(false);
-  const [autoHideHud, setAutoHideHud] = useState(false);
+  const [autoHideHud, setAutoHideHud] = useState(() => {
+    try {
+      return globalThis.localStorage?.getItem("airhand.autoHideHud.v1") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [confirmPower, setConfirmPower] = useState<PowerAction | null>(null);
   const [powerBusy, setPowerBusy] = useState(false);
@@ -1382,7 +1388,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
                   type="checkbox"
                   className="switch"
                   checked={autoHideHud}
-                  onChange={(e) => setAutoHideHud(e.target.checked)}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAutoHideHud(next);
+                    try {
+                      globalThis.localStorage?.setItem("airhand.autoHideHud.v1", next ? "1" : "0");
+                    } catch {
+                      // ignore
+                    }
+                  }}
                 />
               </label>
 

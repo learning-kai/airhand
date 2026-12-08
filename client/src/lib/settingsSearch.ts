@@ -114,7 +114,7 @@ export const SETTINGS_CATALOG: SettingsSearchEntry[] = [
     section: "host",
     titleKey: "tray.pairingCode",
     descKey: "settings.hint.pairing",
-    keywords: "配对码 临时密码 设备码 控制码 二维码 更换 重置 pairing password code qr",
+    keywords: "配对码 临时密码 已配对 删除 移除 单独 解绑 设备码 控制码 二维码 更换 重置 pairing paired unpair remove password code qr",
     action: "jump",
     requires: ["desktop", "host"],
   },

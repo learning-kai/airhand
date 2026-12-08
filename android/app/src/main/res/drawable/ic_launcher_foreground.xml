@@ -1,30 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 自适应图标的前景：信号波 + 光标（取自 assets/icon.svg，1024 画布放大到 1340 的视口里居中，落在 66dp 安全区内） -->
+<!-- 自适应图标前景：熔岩橙金立体折纸飞翼 A + 光环（居中落在 66dp 安全区内） -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="1340"
-    android:viewportHeight="1340">
+    android:viewportWidth="1480"
+    android:viewportHeight="1480">
     <group
-        android:translateX="175"
-        android:translateY="174">
+        android:translateX="228"
+        android:translateY="228">
+        <!-- Portal Ring Back Arc -->
         <path
-            android:pathData="M 330 409 A 154 154 0 0 1 484 255"
-            android:strokeWidth="54"
-            android:strokeColor="#FFFFFF"
-            android:strokeAlpha="0.95"
+            android:pathData="M 190 676 A 322 108 0 0 1 834 676"
+            android:strokeWidth="18"
+            android:strokeColor="#FFFFA952"
+            android:strokeAlpha="0.38"
             android:strokeLineCap="round" />
+        <!-- Left Wing Outer -->
+        <path android:pathData="M512,188 L214,796 L512,392 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="512"
+                    android:startY="188"
+                    android:endX="214"
+                    android:endY="796">
+                    <item android:offset="0" android:color="#FFFFAE34" />
+                    <item android:offset="0.55" android:color="#FFFF7832" />
+                    <item android:offset="1" android:color="#FFF24B29" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Left Wing Inner -->
         <path
-            android:pathData="M 226 409 A 258 258 0 0 1 484 151"
-            android:strokeWidth="54"
-            android:strokeColor="#FFFFFF"
-            android:strokeAlpha="0.6"
+            android:pathData="M512,392 L214,796 L492,624 L434,584 Z"
+            android:fillColor="#FFE54D28" />
+        <!-- Right Wing Outer -->
+        <path android:pathData="M512,188 L810,796 L512,392 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="512"
+                    android:startY="188"
+                    android:endX="810"
+                    android:endY="796">
+                    <item android:offset="0" android:color="#FFFF6332" />
+                    <item android:offset="0.55" android:color="#FFFF9C30" />
+                    <item android:offset="1" android:color="#FFFFD040" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Right Wing Inner -->
+        <path
+            android:pathData="M512,392 L810,796 L532,624 L590,584 Z"
+            android:fillColor="#FFD85224" />
+        <!-- Portal Ring Front Arc -->
+        <path
+            android:pathData="M 190 676 A 322 108 0 0 0 834 676"
+            android:strokeWidth="22"
+            android:strokeColor="#FFFFBD59"
             android:strokeLineCap="round" />
-        <path
-            android:pathData="M 484 409 L 484 783 L 583 700 L 645 846 L 708 820 L 645 674 L 770 674 Z"
-            android:fillColor="#FFFFFF"
-            android:strokeColor="#FFFFFF"
-            android:strokeWidth="44"
-            android:strokeLineJoin="round" />
     </group>
 </vector>

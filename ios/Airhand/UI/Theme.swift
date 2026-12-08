@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// 配色和图标的渐变一致（#7B5CFF → #4C7DFF → #12D3EE），深色界面，和 Android 版一样
+/// 配色和图标的渐变一致（#FF5E3A → #FF9C30 → #FFD040），深色界面，和 Android 版一样
 enum Theme {
-    static let c1 = Color(hex: 0x7B5CFF)
-    static let c2 = Color(hex: 0x4C7DFF)
-    static let c3 = Color(hex: 0x12D3EE)
+    static let c1 = Color(hex: 0xFF5E3A)
+    static let c2 = Color(hex: 0xFF9C30)
+    static let c3 = Color(hex: 0xFFD040)
     static let accent = Color(hex: 0x5B7CFF)
     static let good = Color(hex: 0x35D49A)
     static let warn = Color(hex: 0xF5B84A)

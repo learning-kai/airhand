@@ -109,12 +109,14 @@ enum Hosting {
 }
 
 /// 托盘菜单里对配对的操作
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum PairingCmd {
     /// 换一个配对码（暂停了的配对随之恢复）
     NewCode,
     /// 忘掉所有配对过的控制端
     Forget,
+    /// 忘掉指定的单个已配对控制端
+    ForgetOne(String),
 }
 
 impl Hosting {
@@ -186,12 +188,16 @@ impl Hosting {
                 std::thread::spawn(move || match cmd {
                     PairingCmd::NewCode => gate.new_pairing_code(),
                     PairingCmd::Forget => gate.forget_paired(),
+                    PairingCmd::ForgetOne(key) => {
+                        gate.forget_paired_one(&key);
+                    }
                 });
             }
             #[cfg(windows)]
             Hosting::Service(link) => link.send(match cmd {
                 PairingCmd::NewCode => winsvc::ipc::ToAgent::NewPairingCode,
                 PairingCmd::Forget => winsvc::ipc::ToAgent::ForgetPaired,
+                PairingCmd::ForgetOne(key) => winsvc::ipc::ToAgent::ForgetPairedOne { key },
             }),
         }
     }
@@ -852,6 +858,7 @@ struct TraySnapshot {
     pairing: Option<String>,
     pairing_locked: bool,
     paired: usize,
+    paired_devices: Vec<airhand_link::host::Paired>,
     controller_count: usize,
     controller_names: Vec<String>,
     lock_on_end: Option<bool>,
@@ -908,6 +915,7 @@ fn build_tray_snapshot(st: &status::AppStatus) -> TraySnapshot {
         pairing: st.host.pairing.clone(),
         pairing_locked: st.host.pairing_locked,
         paired: st.host.paired,
+        paired_devices: st.host.paired_devices.clone(),
         controller_count: st.host.controllers.len(),
         controller_names,
         lock_on_end: st.host.lock_on_end,
@@ -971,6 +979,24 @@ async fn tray_action(app: AppHandle, action: String) -> Result<(), Problem> {
     tauri::async_runtime::spawn_blocking(move || on_menu(&a, &act))
         .await
         .map_err(Problem::failed)?;
+    Ok(())
+}
+
+/// 选择性删除单个已配对控制端（按公钥匹配，不影响其他已配对设备与当前配对码）
+#[tauri::command]
+async fn tray_forget_paired_one(app: AppHandle, key: String) -> Result<(), Problem> {
+    let clean = key.trim().to_ascii_lowercase();
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Problem::failed("invalid paired device key"));
+    }
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(h) = &a.state::<AppState>().services.lock().unwrap().host {
+            h.pairing(PairingCmd::ForgetOne(clean));
+        }
+    })
+    .await
+    .map_err(Problem::failed)?;
     Ok(())
 }
 
@@ -2314,6 +2340,7 @@ pub fn run() {
             webdav_sync,
             tray_state,
             tray_action,
+            tray_forget_paired_one,
             export_share_config,
             import_share_config,
         ])

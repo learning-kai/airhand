@@ -79,6 +79,11 @@
     <string name="share_forget_paired_title">Forget paired devices?</string>
     <string name="share_forget_paired_text">They\'ll need the pairing code again the next time they connect. Devices connected right now stay connected.</string>
     <string name="forget">Forget</string>
+    <string name="share_paired_manage_title">Manage paired devices</string>
+    <string name="share_paired_manage_hint">Remove an individual device without forgetting others or changing your pairing code.</string>
+    <string name="share_paired_remove_one">Remove</string>
+    <string name="share_paired_forget_all">Forget all</string>
+    <string name="share_paired_unnamed">Unnamed controller</string>
     <string name="connections_channel">Connections</string>
     <string name="connected_title">%1$s connected to this phone</string>
     <string name="connected_paired_title">%1$s paired and connected to this phone</string>
@@ -88,8 +93,8 @@
     <string name="settings_paired">Paired devices</string>
     <string name="settings_paired_none">None yet (a device enters the pairing code the first time it connects)</string>
     <plurals name="settings_paired_count">
-        <item quantity="one">%1$d device connects with the control code alone · tap to forget</item>
-        <item quantity="other">%1$d devices connect with the control code alone · tap to forget</item>
+        <item quantity="one">%1$d device connects with the control code alone · tap to manage</item>
+        <item quantity="other">%1$d devices connect with the control code alone · tap to manage</item>
     </plurals>
     <string name="share_viewers">Watching this phone</string>
     <string name="share_no_viewers">Nobody is connected yet</string>

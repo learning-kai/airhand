@@ -108,6 +108,8 @@ pub enum Op {
     NewPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
+    /// 忘掉指定的单个已配对控制端
+    ForgetPairedOne { key: String },
 }
 
 /// 会话开始时告诉控制端的信息，以及之后的变化
@@ -421,6 +423,9 @@ impl Host {
             }
             Op::NewPairingCode => sh.pairing.new_code(),
             Op::ForgetPaired => sh.pairing.forget(),
+            Op::ForgetPairedOne { key } => {
+                sh.pairing.forget_one(&key);
+            }
         }
         Ok(())
     }

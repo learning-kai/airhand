@@ -434,6 +434,14 @@ class HostService : Service() {
             return true
         }
 
+        /** 忘掉指定的单个已配对控制端。没在共享时返回 false：调用方直接改保存的（[AirhandApp.forgetPairedOne]） */
+        fun forgetPairedOne(key: String): Boolean {
+            val h = instance?.handle ?: return false
+            if (h == 0L) return false
+            Native.hostCall(h, JSONObject().put("op", "forgetPairedOne").put("key", key).toString())
+            return true
+        }
+
         fun newCode() {
             val h = instance?.handle ?: return
             if (h != 0L) Native.hostCall(h, JSONObject().put("op", "newCode").toString())

@@ -36,12 +36,16 @@ impl PairingStore for ConfigStore {
 fn publish(hub: &StatusHub, state: &PairingState) {
     let pairing = Some(state.code.clone());
     let (locked, paired) = (state.locked, state.paired.len());
+    let paired_devices = state.paired.clone();
     hub.send_if_modified(|s| {
-        let changed =
-            s.host.pairing != pairing || s.host.pairing_locked != locked || s.host.paired != paired;
+        let changed = s.host.pairing != pairing
+            || s.host.pairing_locked != locked
+            || s.host.paired != paired
+            || s.host.paired_devices != paired_devices;
         s.host.pairing = pairing;
         s.host.pairing_locked = locked;
         s.host.paired = paired;
+        s.host.paired_devices = paired_devices;
         changed
     });
 }
@@ -82,6 +86,11 @@ impl DesktopGate {
     /// 忘掉所有配对过的控制端（托盘菜单）：它们下次要重新输入配对码
     pub fn forget_paired(&self) {
         self.pairing.forget();
+    }
+
+    /// 忘掉指定的单个已配对控制端：不影响其他已配对设备，也不更换配对码
+    pub fn forget_paired_one(&self, key: &str) -> bool {
+        self.pairing.forget_one(key)
     }
 
     /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉

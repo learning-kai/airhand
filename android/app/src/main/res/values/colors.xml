@@ -3,7 +3,7 @@
     <!-- 与桌面控制台（client/src/styles.css）一致 -->
     <color name="bg">#FF0B0D14</color>
     <color name="accent">#FF5B7CFF</color>
-    <color name="brand1">#FF7B5CFF</color>
-    <color name="brand2">#FF4C7DFF</color>
-    <color name="brand3">#FF12D3EE</color>
+    <color name="brand1">#FFFF5E3A</color>
+    <color name="brand2">#FFFF9C30</color>
+    <color name="brand3">#FFFFD040</color>
 </resources>

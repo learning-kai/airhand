@@ -151,6 +151,7 @@ import app.airhand.android.core.UpdateChannel
 import app.airhand.android.core.UpdateProblem
 import app.airhand.android.core.UpdateState
 import app.airhand.android.data.AccountManager
+import app.airhand.android.data.PairedDevice
 import app.airhand.android.data.SessionMenuStyle
 import app.airhand.android.data.Settings
 import app.airhand.android.data.ShareConfig
@@ -209,7 +210,8 @@ fun SettingsTab(
     val devices by app.devices.flow.collectAsState()
     val transferHistory by TransferHistory.items.collectAsState()
     val host by HostState.flow.collectAsState()
-    val paired = app.pairing.flow.collectAsState().value?.paired?.size ?: 0
+    val pairedList = app.pairing.flow.collectAsState().value?.paired.orEmpty()
+    val paired = pairedList.size
     val crashes by CrashLog.summary.collectAsState()
     val update by app.updater.state.collectAsState()
     var category by remember { mutableStateOf<SettingsCategory?>(null) }
@@ -1624,16 +1626,17 @@ fun SettingsTab(
                 }
             },
         )
-        "forgetPaired" -> ConfirmDialog(
-            title = stringResource(R.string.share_forget_paired_title),
-            text = stringResource(R.string.share_forget_paired_text),
-            confirm = stringResource(R.string.forget),
-            destructive = true,
-            onDismiss = { dialog = null },
-            onConfirm = {
+        "forgetPaired" -> PairedDevicesDialog(
+            devices = pairedList,
+            onRemoveOne = { key ->
+                app.forgetPairedOne(key)
+                if (pairedList.size <= 1) dialog = null
+            },
+            onForgetAll = {
                 dialog = null
                 app.forgetPaired()
             },
+            onDismiss = { dialog = null },
         )
         "floatOpacity" -> PercentSliderDialog(
             title = stringResource(R.string.floating_handle_opacity),
@@ -2284,5 +2287,79 @@ private fun PercentSliderDialog(
         },
         confirmButton = { TextButton(onClick = { onSave(value) }) { Text(stringResource(R.string.save)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+
+@Composable
+internal fun PairedDevicesDialog(
+    devices: List<PairedDevice>,
+    onRemoveOne: (String) -> Unit,
+    onForgetAll: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.share_paired_manage_title)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 340.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.share_paired_manage_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                devices.forEachIndexed { idx, dev ->
+                    if (idx > 0) HorizontalDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = dev.name.ifBlank { stringResource(R.string.share_paired_unnamed) },
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = dev.key.take(8),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { onRemoveOne(dev.key) }) {
+                            Text(
+                                text = stringResource(R.string.share_paired_remove_one),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (devices.size > 1) {
+                TextButton(onClick = onForgetAll) {
+                    Text(
+                        text = stringResource(R.string.share_paired_forget_all),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(android.R.string.ok))
+            }
+        },
     )
 }
