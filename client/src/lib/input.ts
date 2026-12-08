@@ -91,6 +91,11 @@ export function isLockShortcut(e: KeyboardEvent): boolean {
   return e.code === "KeyM" && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey;
 }
 
+/** 进入 / 退出全屏的本机快捷键：Ctrl+Alt+Shift+F（与 Ctrl+Alt+Shift+M 同级，绕过远端键盘捕获） */
+export function isFullscreenShortcut(e: KeyboardEvent): boolean {
+  return e.code === "KeyF" && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey;
+}
+
 type Lockable = HTMLElement & { requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void };
 
 /** 指针（屏幕坐标）在第几路画面上、在它上面的归一化坐标（0..1） */
@@ -355,14 +360,27 @@ export class RemoteInput {
     this.onModeChange?.();
   }
 
-  /** 锁定时按下了 Esc：开始计时，按住够久就解除 */
+  /** 处于沉浸全屏（主窗口或弹出窗口） */
+  private isImmersive(): boolean {
+    if (!this.doc) return false;
+    return (
+      this.doc.fullscreenElement !== null ||
+      this.doc.querySelector(".app.immersive, .popout.immersive") !== null
+    );
+  }
+
+  /** 锁定或全屏时按下了 Esc：开始计时，按住够久先解除锁定；未锁定时退出全屏 */
   private holdEsc() {
     this.cancelEscHold();
     this.escHeld = true;
     this.escTimer = setTimeout(() => {
       this.escTimer = undefined;
       // 这期间可能已经解除了（例如游戏打开菜单，光标出现了）
-      if (this.relative) this.release();
+      if (this.relative) {
+        this.release();
+      } else if (this.isImmersive()) {
+        this.doc?.defaultView?.dispatchEvent(new CustomEvent("airhand:exit-fullscreen"));
+      }
     }, ESC_HOLD_MS);
   }
   private cancelEscHold() {
@@ -563,8 +581,13 @@ export class RemoteInput {
         this.swallowed.add(code);
         return;
       }
-      // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
-      if (code === "Escape" && (this.escHeld || this.locked)) {
+      if (isFullscreenShortcut(e)) {
+        if (!e.repeat) this.doc?.defaultView?.dispatchEvent(new CustomEvent("airhand:toggle-fullscreen"));
+        this.swallowed.add(code);
+        return;
+      }
+      // 锁定或全屏时的 Esc（全屏时浏览器与键盘锁定会截留 Esc）：短按照常发给对方，长按够久解除锁定或退出全屏
+      if (code === "Escape" && (this.escHeld || this.locked || this.isImmersive())) {
         if (e.repeat) return;
         this.holdEsc();
       }

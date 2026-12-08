@@ -467,7 +467,7 @@ export function StudioWorkbench() {
             <>
               <div className="studio-vsep" />
               <div className="studio-col" style={{ gap: 3 }}>
-                <span className="studio-cap">6 位一次性密码（用后自动换新）</span>
+                <span className="studio-cap">6 位一次性密码（仅本次有效，用后自动换新）</span>
                 <div className="studio-row">
                   <span className="mono fw-600" style={{ fontSize: 14, minWidth: 62 }}>
                     {tray.pairingLocked

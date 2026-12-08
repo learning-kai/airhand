@@ -3070,7 +3070,7 @@ select.sp-input option {
   top: 0;
   left: 0;
   right: 0;
-  height: 6px;
+  height: 12px;
   z-index: 6;
 }
 .session-view.immersive .toolbar.revealed,

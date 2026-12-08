@@ -3,7 +3,10 @@ package app.airhand.android.ui.session
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -17,6 +20,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.WindowManager
+import app.airhand.android.core.PrivacyState
 import app.airhand.android.core.VirtualDisplaySpec
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -103,6 +107,25 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private var currentSurface: Surface? = null
     private var exitingExplicitly = false
     private var suspendingToBackground = false
+    /** 平板合盖/锁屏熄屏时已主动释放远端防窥黑屏，回到本会话时自动恢复 */
+    private var privacyReleasedOnScreenOff = false
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                releasePrivacyForScreenOff()
+            }
+        }
+    }
+
+    private fun releasePrivacyForScreenOff() {
+        val s = session ?: return
+        val ps = s.privacyState.value
+        if (ps == PrivacyState.ON || ps == PrivacyState.STARTING) {
+            privacyReleasedOnScreenOff = true
+            s.setPrivacy(false)
+        }
+    }
 
     override val isLive: Boolean
         get() = session?.let { it.phase.value == RemoteSession.Phase.Live && it.frameReady.value } == true
@@ -122,6 +145,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             return
         }
         session = s
+        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOffReceiver, screenOffFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(screenOffReceiver, screenOffFilter)
+        }
+        screenOffReceiverRegistered = true
         applyDisplayRefreshRate(s.quality.value.fps)
         reportDisplayPref()
         val monitor = s.monitorMode
@@ -494,6 +525,13 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             return
         }
         session?.setBackground(false)
+        if (privacyReleasedOnScreenOff) {
+            privacyReleasedOnScreenOff = false
+            val s = session
+            if (s != null && s.privacyState.value == PrivacyState.OFF) {
+                s.setPrivacy(true)
+            }
+        }
         if (!inPip.value) {
             applyDisplayRefreshRate(session?.quality?.value?.fps ?: 60)
         }
@@ -511,6 +549,9 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         super.onStop()
         val pipActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         val screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive != false
+        if (!screenInteractive) {
+            releasePrivacyForScreenOff()
+        }
         if (!pipActive || !screenInteractive) {
             if (!pipActive) inPip.value = false
             restoreDefaultRefreshRate()
@@ -525,6 +566,10 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
      * 转屏等配置变化重建界面时不算
      */
     override fun onDestroy() {
+        if (screenOffReceiverRegistered) {
+            runCatching { unregisterReceiver(screenOffReceiver) }
+            screenOffReceiverRegistered = false
+        }
         val s = session
         if (s != null && isFinishing && !isChangingConfigurations && !suspendingToBackground && app.session.value === s) {
             android.util.Log.i("airhand", "the session screen went away (task removed), disconnecting")

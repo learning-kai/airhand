@@ -553,7 +553,9 @@ mod tests {
         assert_eq!(s.code.len(), airhand_proto::PAIRING_DIGITS);
         let key = *Identity::generate().public();
         assert!(pairing.begin().unwrap().complete(key, "PC"));
-        assert_eq!(next(&events).paired[0].name, "PC");
+        let after = next(&events);
+        assert!(after.paired.is_empty());
+        assert_ne!(after.code, s.code);
         assert!(events.pop(Duration::ZERO).is_none());
     }
 }

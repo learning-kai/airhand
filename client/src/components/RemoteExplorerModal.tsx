@@ -43,10 +43,14 @@ export function RemoteExplorerModal({
   target,
   onClose,
   onOpenTerminal,
+  dropDir,
+  onSelectDropDir,
 }: {
   target: RemoteTarget;
   onClose: () => void;
   onOpenTerminal?: (cwd: string) => void;
+  dropDir?: string;
+  onSelectDropDir?: (dir: string) => void;
 }) {
   const t = useT();
   const linkRef = useRef<RemoteToolLink | null>(null);
@@ -404,6 +408,22 @@ export function RemoteExplorerModal({
             <IconPlus size={13} />
             <span>{t("explorer.mkdir")}</span>
           </button>
+          {onSelectDropDir && (
+            <button
+              type="button"
+              className={`btn btn-sm ${dropDir && cwd && dropDir.trim().toLowerCase() === cwd.trim().toLowerCase() ? "btn-primary" : ""}`}
+              disabled={connecting || !cwd}
+              onClick={() => onSelectDropDir(cwd)}
+              title={cwd}
+            >
+              <IconFolder size={13} />
+              <span>
+                {dropDir && cwd && dropDir.trim().toLowerCase() === cwd.trim().toLowerCase()
+                  ? t("explorer.currentDropDir")
+                  : t("explorer.setDropDir")}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm btn-primary"

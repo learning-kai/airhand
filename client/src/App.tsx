@@ -12,6 +12,7 @@ import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
 import {
   allowClose,
   applyFullscreen,
+  toggleFullscreen,
   closeTab,
   loadDevices,
   openHostQrModal,
@@ -19,6 +20,7 @@ import {
   runWebDavAutoSync,
 } from "./lib/actions";
 import { api } from "./lib/api";
+import { isFullscreenShortcut } from "./lib/input";
 import { supportedDecoders } from "./lib/codec";
 import { setLang, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
@@ -138,6 +140,17 @@ function Console() {
     // 关闭窗口（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯）：有会话时先确认
     const unClose = api.frame?.onCloseRequested(allowClose);
     const onKey = (e: KeyboardEvent) => {
+      if (isFullscreenShortcut(e)) {
+        e.preventDefault();
+        if (!e.repeat) void toggleFullscreen();
+        return;
+      }
+      // 全屏下当焦点不在远程画布（例如菜单/提示层）时，单按 Esc 即可退出全屏
+      if (e.key === "Escape" && !e.repeat && store.get().immersive) {
+        e.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
       // 屏蔽 WebView 自带的刷新/查找/打印等快捷键，避免误触
       if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && ["r", "p", "f", "g", "j", "u"].includes(e.key.toLowerCase()))) {
         e.preventDefault();
@@ -172,7 +185,15 @@ function Console() {
     const onFullscreenChange = () => {
       if (!document.fullscreenElement) exitImmersive();
     };
+    const onToggleFsEvent = () => {
+      void toggleFullscreen();
+    };
+    const onExitFsEvent = () => {
+      if (store.get().immersive) void toggleFullscreen();
+    };
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    window.addEventListener("airhand:toggle-fullscreen", onToggleFsEvent);
+    window.addEventListener("airhand:exit-fullscreen", onExitFsEvent);
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
       unStatus();
@@ -190,6 +211,8 @@ function Console() {
       window.removeEventListener("drop", preventStrayFileDrop);
       window.removeEventListener("beforeunload", confirmLeave);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      window.removeEventListener("airhand:toggle-fullscreen", onToggleFsEvent);
+      window.removeEventListener("airhand:exit-fullscreen", onExitFsEvent);
     };
   }, [hydrateAuthorized]);
 

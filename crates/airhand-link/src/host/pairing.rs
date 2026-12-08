@@ -88,12 +88,6 @@ fn new_code_excluding(prev: &str) -> String {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 /// 保存过的配对状态，去掉不对的：配对码不对就没有（[`Pairing::new`] 换一个新的），公钥不对的控制端去掉
 fn sanitize(saved: Option<PairingState>) -> (Option<String>, bool, Vec<Paired>) {
     let Some(s) = saved else {
@@ -259,25 +253,15 @@ impl PairingAttempt for Attempt<'_> {
         }
         st.pending -= 1;
         self.completed = true;
-        let k = hex(&key);
-        let paired = &mut st.saved.paired;
-        paired.retain(|p| p.key != k);
-        paired.push(Paired {
-            key: k,
-            name: name.chars().take(MAX_NAME).collect(),
-            since: now_ms(),
-            source: None,
-        });
-        let extra = paired.len().saturating_sub(MAX_PAIRED);
-        paired.drain(..extra);
+        // 6 位一次性控制码仅限本次会话有效：不写入永久已配对列表，
+        // 握手通过后立即轮换新码并递增代际，断开后同一设备再次连接仍需输入新码。
+        let _ = (key, name);
         st.failures = 0;
-        // 临时配对码仅限单次使用：配对成功后立即轮换新码并递增代际，
-        // 防止同一临时密码被第二次使用或被并发握手复用。
         st.saved.code = new_code_excluding(&st.saved.code);
         st.pending = 0;
         st.generation += 1;
         self.pairing.store.changed(&st.saved);
-        info!("pairing succeeded; rotated one-time pairing code");
+        info!("one-time pairing succeeded; rotated code without persisting controller");
         true
     }
 }
@@ -399,20 +383,22 @@ mod tests {
         assert!(!p.state().locked);
         assert!(!store.last().locked);
 
-        // 换配对码、忘掉配对过的、更换控制码之后，之前开始的尝试不能再记住控制端
+        // 换配对码、忘掉配对过的、更换控制码之后，之前开始的尝试全部作废
         let stale = p.begin().unwrap();
         p.new_code();
         let k = key();
         assert!(!stale.complete(k, "stale"));
         assert!(!p.is_known(&k));
+        let before = p.state().code;
         assert!(p.begin().unwrap().complete(k, "PC"));
-        assert!(p.is_known(&k));
-        assert_eq!(store.last().paired[0].name, "PC");
+        // 一次性控制码不写入永久已配对列表，但立刻轮换新码
+        assert!(!p.is_known(&k));
+        assert!(store.last().paired.is_empty());
+        assert_ne!(p.state().code, before);
         let stale = p.begin().unwrap();
         p.forget();
         assert!(!stale.complete(k, "stale"));
         assert!(!p.is_known(&k));
-        assert!(p.begin().unwrap().complete(k, "PC"));
         let code = p.state().code;
         let stale = p.begin().unwrap();
         p.reset();
@@ -423,23 +409,37 @@ mod tests {
         assert!(store.last().paired.is_empty());
     }
 
-    /// 再配对一次不会重复记；记太多了忘掉最早的
+    /// 已保存的配对列表在加载时自动限制数量上限（丢弃最早条目）
     #[test]
-    fn paired_controllers_are_deduplicated_and_bounded() {
-        let p = Pairing::new(None, Saved::default());
+    fn paired_controllers_loaded_from_state_are_bounded() {
         let first = key();
-        assert!(p.begin().unwrap().complete(first, "a"));
-        assert!(p.begin().unwrap().complete(first, "b"));
-        assert_eq!(p.state().paired.len(), 1);
-        assert_eq!(p.state().paired[0].name, "b");
-        for _ in 0..MAX_PAIRED {
-            assert!(p.begin().unwrap().complete(key(), "x"));
+        let mut entries = vec![Paired {
+            key: hex(&first),
+            name: "first".into(),
+            since: 1,
+            source: None,
+        }];
+        for i in 0..MAX_PAIRED {
+            entries.push(Paired {
+                key: hex(&key()),
+                name: format!("d{i}"),
+                since: (i + 2) as i64,
+                source: None,
+            });
         }
+        let p = Pairing::new(
+            Some(PairingState {
+                code: "123456".into(),
+                locked: false,
+                paired: entries,
+            }),
+            Saved::default(),
+        );
         assert_eq!(p.state().paired.len(), MAX_PAIRED);
         assert!(!p.is_known(&first));
     }
 
-    /// 临时配对码严格单次有效：首次配对成功后立即换新码，并发用旧码的第二次握手也会被拒绝
+    /// 一次性控制码严格单次有效：握手成功后立即换新码且不记住该设备，并发旧码和断开后重连均被拒绝
     #[test]
     fn pairing_code_is_single_use_and_rotates_on_success() {
         let store = Saved::default();
@@ -454,7 +454,9 @@ mod tests {
         let k1 = key();
         let k2 = key();
         assert!(a1.complete(k1, "FirstPC"));
-        assert!(p.is_known(&k1));
+        // 关键：一次性控制码不加入已配对列表，断开后再次连接必须重新输入新码
+        assert!(!p.is_known(&k1));
+        assert!(p.state().paired.is_empty());
 
         // 成功后配对码已立即轮换并保存
         let rotated_code = p.state().code;
@@ -466,11 +468,11 @@ mod tests {
         assert!(!a2.complete(k2, "SecondPC"));
         assert!(!p.is_known(&k2));
 
-        // 新设备必须使用轮换后的新码，配对后再次轮换
+        // 同一设备或新设备必须使用轮换后的新码，成功后再次轮换且仍不持久化
         let a3 = p.begin().unwrap();
         assert_eq!(a3.code(), rotated_code);
         assert!(a3.complete(k2, "SecondPC"));
-        assert!(p.is_known(&k2));
+        assert!(!p.is_known(&k2));
         assert_ne!(p.state().code, rotated_code);
     }
 
@@ -478,11 +480,19 @@ mod tests {
     #[test]
     fn forget_one_removes_only_target_and_keeps_pairing_code() {
         let store = Saved::default();
-        let p = Pairing::new(None, store.clone());
         let (k1, k2, k3) = (key(), key(), key());
-        assert!(p.begin().unwrap().complete(k1, "WorkPC"));
-        assert!(p.begin().unwrap().complete(k2, "Phone"));
-        assert!(p.begin().unwrap().complete(k3, "Laptop"));
+        let p = Pairing::new(
+            Some(PairingState {
+                code: "654321".into(),
+                locked: false,
+                paired: vec![
+                    Paired { key: hex(&k1), name: "WorkPC".into(), since: 1, source: None },
+                    Paired { key: hex(&k2), name: "Phone".into(), since: 2, source: None },
+                    Paired { key: hex(&k3), name: "Laptop".into(), since: 3, source: None },
+                ],
+            }),
+            store.clone(),
+        );
         assert_eq!(p.state().paired.len(), 3);
 
         let code_before = p.state().code;
@@ -499,7 +509,7 @@ mod tests {
         assert_eq!(p.state().paired.len(), 2);
         // 配对码保持不变
         assert_eq!(p.state().code, code_before);
-        // 删除前开始的在途握手不能再把设备写回
+        // 删除前开始的在途握手全部作废
         assert!(!stale.complete(k2, "Phone"));
         assert!(!p.is_known(&k2));
 

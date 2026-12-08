@@ -108,15 +108,19 @@ type Menu = null | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio
 
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
 
-const HOT_EDGE = 6;
+const HOT_EDGE = 12;
 const LEAVE_TOP = 48;
-const KEEP_NEAR = 32;
+const KEEP_NEAR = 36;
+const REVEAL_GRACE_MS = 650;
+const MIN_SAFE_TOP_BAND = 92;
 
 export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement | null>, win: Window = window) {
   const [revealed, setRevealed] = useState(active);
   const shown = useRef(active);
+  const revealedAt = useRef(0);
   useEffect(() => {
     const set = (v: boolean) => {
+      if (v && !shown.current) revealedAt.current = performance.now();
       shown.current = v;
       setRevealed(v);
     };
@@ -124,17 +128,31 @@ export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement
       set(false);
       return;
     }
+    // 刚进入全屏/自动隐藏模式时短暂展示顶部栏，让用户明确看到退出全屏入口
+    set(true);
     const near = (x: number, y: number) => {
       const r = toolbar.current?.getBoundingClientRect();
-      return !!r && x >= r.left - KEEP_NEAR && x <= r.right + KEEP_NEAR && y <= r.bottom + KEEP_NEAR;
+      // 悬浮栏从 translateY(-100%) 滑落期间 r.bottom 仍为负值，使用保底高度防止动画尚未完成就被立刻收回
+      const safeBottom = Math.max(MIN_SAFE_TOP_BAND, (r?.bottom ?? 0) + KEEP_NEAR);
+      if (!r) return y <= safeBottom;
+      return x >= r.left - KEEP_NEAR && x <= r.right + KEEP_NEAR && y <= safeBottom;
     };
     const onPointer = (e: PointerEvent) => {
-      if (e.clientY <= HOT_EDGE && (e.buttons === 0 || e.type === "pointerdown")) set(true);
-      else if (shown.current && !near(e.clientX, e.clientY)) set(false);
+      if (e.clientY <= HOT_EDGE && (e.buttons === 0 || e.type === "pointerdown")) {
+        revealedAt.current = performance.now();
+        set(true);
+      } else if (shown.current && performance.now() - revealedAt.current >= REVEAL_GRACE_MS && !near(e.clientX, e.clientY)) {
+        set(false);
+      }
     };
     const onLeave = (e: MouseEvent) => {
       if (e.relatedTarget) return;
-      set(e.clientY <= LEAVE_TOP && e.buttons === 0);
+      if (e.clientY <= LEAVE_TOP && e.buttons === 0) {
+        revealedAt.current = performance.now();
+        set(true);
+      } else if (performance.now() - revealedAt.current >= REVEAL_GRACE_MS) {
+        set(false);
+      }
     };
     const doc = win.document;
     win.addEventListener("pointermove", onPointer);
@@ -264,7 +282,49 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState<{ open: boolean; cwd?: string }>({ open: false });
   const [dropping, setDropping] = useState(false);
-  const [dropProgress, setDropProgress] = useState<{ name: string; pct: number; idx: number; total: number; speedLabel?: string } | null>(null);
+  const dropDirKey = (s.hostKey || s.code || "").trim().toLowerCase();
+  const [dropDir, setDropDir] = useState<string>(() => {
+    if (!dropDirKey) return "";
+    try {
+      const raw = globalThis.localStorage?.getItem("airhand.dropDir.v1");
+      if (!raw) return "";
+      const map = JSON.parse(raw) as Record<string, string>;
+      return typeof map[dropDirKey] === "string" ? map[dropDirKey] : "";
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => {
+    if (!dropDirKey) {
+      setDropDir("");
+      return;
+    }
+    try {
+      const raw = globalThis.localStorage?.getItem("airhand.dropDir.v1");
+      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+      setDropDir(typeof map[dropDirKey] === "string" ? map[dropDirKey] : "");
+    } catch {
+      setDropDir("");
+    }
+  }, [dropDirKey]);
+  const saveDropDir = useCallback(
+    (next: string) => {
+      const trimmed = next.trim();
+      setDropDir(next);
+      if (!dropDirKey) return;
+      try {
+        const raw = globalThis.localStorage?.getItem("airhand.dropDir.v1");
+        const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+        if (trimmed) map[dropDirKey] = trimmed;
+        else delete map[dropDirKey];
+        globalThis.localStorage?.setItem("airhand.dropDir.v1", JSON.stringify(map));
+      } catch {
+        // ignore
+      }
+    },
+    [dropDirKey],
+  );
+  const [dropProgress, setDropProgress] = useState<{ name: string; pct: number; idx: number; total: number; speedLabel?: string; dest?: string } | null>(null);
   const dropCancelRef = useRef<{ cancelled: boolean; dispose?: () => void }>({ cancelled: false });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diagDismissed, setDiagDismissed] = useState(false);
@@ -329,8 +389,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
   }, [pointerLocked]);
 
   const fullscreen = async () => {
+    const entering = !immersive;
     setMenu(null);
     await toggleFullscreen();
+    if (entering) setToast(t("session.fullscreenHint"));
     s.focus();
   };
 
@@ -472,16 +534,25 @@ export function SessionView({ s }: { s: RemoteSession }) {
         : `${Math.max(1, Math.round(bps / 1024))} KB/s`;
     try {
       await link.connect(target);
-      const resp = await link.fsCall({ op: "roots" });
-      if (resp.kind !== "roots") throw new Error(resp.kind === "err" ? resp.message : "roots failed");
-      const desktopRoot = resp.roots.find((r) => /desktop|桌面/i.test(r.label)) ?? resp.roots[0];
-      const basePath = desktopRoot?.path || resp.home || "";
-      const sep = resp.sep || (basePath.includes("\\") ? "\\" : "/");
+      const customDir = dropDir.trim();
+      let basePath = customDir;
+      let sep = customDir.includes("\\") ? "\\" : "/";
+      if (!basePath) {
+        const resp = await link.fsCall({ op: "roots" });
+        if (resp.kind !== "roots") throw new Error(resp.kind === "err" ? resp.message : "roots failed");
+        const desktopRoot = resp.roots.find((r) => /desktop|桌面/i.test(r.label)) ?? resp.roots[0];
+        basePath = desktopRoot?.path || resp.home || "";
+        sep = resp.sep || (basePath.includes("\\") ? "\\" : "/");
+      } else {
+        // 若用户输入了尚不存在的目标子目录，先尝试创建（已存在则静默忽略）
+        await link.fsCall({ op: "mkdir", path: basePath }).catch(() => {});
+      }
+      const destLabel = customDir || undefined;
       for (let i = 0; i < list.length; i++) {
         if (dropCancelRef.current.cancelled) break;
         const f = list[i];
         const startedAt = performance.now();
-        setDropProgress({ name: f.name, pct: 0, idx: i + 1, total: list.length });
+        setDropProgress({ name: f.name, pct: 0, idx: i + 1, total: list.length, dest: destLabel });
         const buf = new Uint8Array(await f.arrayBuffer());
         if (dropCancelRef.current.cancelled) break;
         const remotePath = basePath
@@ -497,13 +568,18 @@ export function SessionView({ s }: { s: RemoteSession }) {
             idx: i + 1,
             total: list.length,
             speedLabel: fmtSpeed(done / elapsedSec),
+            dest: destLabel,
           });
         });
       }
       if (dropCancelRef.current.cancelled) {
         setToast(t("drop.cancelled"));
       } else {
-        setToast(t("drop.uploaded", { count: list.length }));
+        setToast(
+          destLabel
+            ? t("drop.uploadedTo", { count: list.length, dir: destLabel })
+            : t("drop.uploaded", { count: list.length }),
+        );
       }
     } catch (e) {
       if (dropCancelRef.current.cancelled) {
@@ -1210,7 +1286,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
         {dropProgress && (
           <div className="drop-progress-capsule" role="status">
             <div className="drop-progress-top">
-              <span>{t("drop.uploading", { name: dropProgress.name, pct: dropProgress.pct })}</span>
+              <span>
+                {dropProgress.dest
+                  ? t("drop.uploadingTo", { dir: dropProgress.dest, name: dropProgress.name, pct: dropProgress.pct })
+                  : t("drop.uploading", { name: dropProgress.name, pct: dropProgress.pct })}
+              </span>
               <span>
                 {dropProgress.speedLabel ? `${dropProgress.speedLabel} · ` : ""}
                 {dropProgress.idx}/{dropProgress.total}
@@ -1422,6 +1502,51 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 />
               </label>
             </div>
+
+            {/* 拖入文件保存位置（按被控电脑分别记住，留空默认远端桌面） */}
+            {isDesktopHost && api.kind !== "web" && (
+              <div className="hud-security-card" style={{ gap: 8 }}>
+                <div className="hud-security-head">
+                  <IconFolder size={15} />
+                  <span>{t("drop.destTitle")}</span>
+                </div>
+                <input
+                  type="text"
+                  className="input"
+                  style={{ width: "100%", fontSize: 12, padding: "6px 8px" }}
+                  value={dropDir}
+                  placeholder={t("drop.destDefault")}
+                  onChange={(e) => saveDropDir(e.target.value)}
+                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    style={{ flex: 1, fontSize: 12, padding: "5px 8px" }}
+                    disabled={!live}
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      setExplorerOpen(true);
+                    }}
+                  >
+                    {t("drop.destPick")}
+                  </button>
+                  {dropDir.trim() !== "" && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      style={{ fontSize: 12, padding: "5px 8px" }}
+                      onClick={() => {
+                        saveDropDir("");
+                        setToast(t("drop.destResetDone"));
+                      }}
+                    >
+                      {t("drop.destReset")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* 设备码与端到端安全指纹卡片 */}
             <div className="hud-security-card">
@@ -1749,6 +1874,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
         {explorerOpen && live && (
           <RemoteExplorerModal
             target={targetFromSession(s)}
+            dropDir={dropDir}
+            onSelectDropDir={(dir) => {
+              saveDropDir(dir);
+              setToast(t("drop.destSaved", { dir }));
+            }}
             onClose={() => {
               setExplorerOpen(false);
               s.focus();

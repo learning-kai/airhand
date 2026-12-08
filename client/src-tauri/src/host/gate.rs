@@ -211,9 +211,11 @@ mod tests {
         let hub = crate::status::new_hub();
         let gate = DesktopGate::load(hub.clone());
         let key = *Identity::generate().public();
+        let before = hub.borrow().host.pairing.clone();
         assert!(gate.begin_pairing().unwrap().complete(key, "PC"));
-        assert!(gate.is_known(&key));
-        assert_eq!(hub.borrow().host.paired, 1);
+        assert!(!gate.is_known(&key));
+        assert_eq!(hub.borrow().host.paired, 0);
+        assert_ne!(hub.borrow().host.pairing, before);
         gate.reset();
         assert!(!gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 0);
