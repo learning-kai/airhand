@@ -397,7 +397,7 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
 
   const QUALITY_CHOICES: PresetId[] = ["smooth", "balanced", "hd", "saver"];
   const restoreRecommendedDefaults = () => {
-    store.setThemeMode("system");
+    store.setThemeMode("auto");
     store.setAutoClipboardSync(true);
     store.patchDraft({ preset: DEFAULT_PRESET });
     if (tray && api.tray && tray.lockOnEnd === true) {

@@ -72,7 +72,6 @@ export function StudioWorkbench() {
   const decoders = useStore((s) => s.decoders);
   const sessions = useStore((s) => s.sessions);
   const rawDevices = useStore((s) => s.devices);
-  const devicesSaved = useStore((s) => s.devicesSaved);
 
   const selfCode = tray?.hostCode != null ? String(tray.hostCode).padStart(6, "0") : null;
   const devices = selfCode ? rawDevices.filter((d) => d.code !== selfCode) : rawDevices;
