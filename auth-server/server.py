@@ -63,12 +63,32 @@ MAX_REPO_BYTES = int(os.environ.get("MAX_REPO_BYTES", str(4 * 1024 * 1024)))
 MAX_REPO_FILES = int(os.environ.get("MAX_REPO_FILES", "32"))
 MAX_REPO_TOTAL_BYTES = int(os.environ.get("MAX_REPO_TOTAL_BYTES", str(16 * 1024 * 1024)))
 
-TRUSTED_PROXIES = {
-    p.strip()
-    for p in os.environ.get("TRUSTED_PROXIES", "").split(",")
-    if p.strip()
-}
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+_raw_trusted_proxies = os.environ.get("TRUSTED_PROXIES", "").strip()
+if _raw_trusted_proxies.lower() in ("none", "off", "false", "0"):
+    TRUSTED_PROXIES: set[str] = set()
+elif _raw_trusted_proxies:
+    TRUSTED_PROXIES = {p.strip() for p in _raw_trusted_proxies.split(",") if p.strip()}
+else:
+    # Default-trust local loopback reverse proxies (Nginx / Caddy / 1Panel / Baota)
+    # so client_ip() resolves real public IPs instead of 127.0.0.1 out of the box.
+    TRUSTED_PROXIES = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+def _normalize_ip(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("["):
+        end = s.find("]")
+        if end > 1:
+            s = s[1:end]
+    elif s.count(":") == 1 and "." in s:
+        # IPv4 with port, e.g. 1.2.3.4:54321
+        s = s.split(":", 1)[0]
+    if s.lower().startswith("::ffff:") and "." in s:
+        s = s[7:]
+    return s.strip()
 
 LOGIN_WINDOW_SECS = int(os.environ.get("LOGIN_WINDOW_SECS", "600"))
 LOGIN_IP_MAX_FAILS = int(os.environ.get("LOGIN_IP_MAX_FAILS", "15"))
@@ -97,12 +117,27 @@ AIRHAND_SERVER_FP = (os.environ.get("AIRHAND_SERVER_FP") or os.environ.get("RELA
 AIRHAND_SCANDROP_URL = (os.environ.get("AIRHAND_SCANDROP_URL") or os.environ.get("SCANDROP_URL") or "http://121.43.180.198:8899").strip()
 
 
-def client_server_config() -> dict[str, str]:
+def client_server_config(db: sqlite3.Connection | None = None) -> dict[str, str]:
+    if db is not None:
+        srv = get_setting(db, "client_server_addr", AIRHAND_SERVER).strip() or AIRHAND_SERVER
+        fp = get_setting(db, "client_server_fp", AIRHAND_SERVER_FP).strip() or AIRHAND_SERVER_FP
+        sd = get_setting(db, "client_scandrop_url", AIRHAND_SCANDROP_URL).strip()
+        return {"server": srv, "server_fp": fp, "scandrop_url": sd}
     return {
         "server": AIRHAND_SERVER,
         "server_fp": AIRHAND_SERVER_FP,
         "scandrop_url": AIRHAND_SCANDROP_URL,
     }
+
+
+def get_maintenance_mode(db: sqlite3.Connection) -> bool:
+    return get_setting(db, "maintenance_mode", "false").lower() in ("1", "true", "yes", "on")
+
+
+def is_ip_blocked(db: sqlite3.Connection, ip: str) -> bool:
+    if not ip:
+        return False
+    return db.execute("SELECT 1 FROM ip_blacklist WHERE ip = ?", (ip,)).fetchone() is not None
 SERVER_START_MS = int(time.time() * 1000)
 
 # Mail transport: SMTP or Resend API (or console log when unset)
@@ -401,6 +436,11 @@ def init_db() -> sqlite3.Connection:
                     note TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ip_blacklist (
+                    ip TEXT PRIMARY KEY,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -623,13 +663,14 @@ def create_session(
         "password_set": bool(user_row["password_hash"]),
         "expires_at": exp,
         "session_id": sess_id,
-        "server_config": client_server_config(),
+        "server_config": client_server_config(db),
     }
 
 
 def authenticate_bearer(
     db: sqlite3.Connection,
     auth_header: str | None,
+    client_ip: str | None = None,
 ) -> tuple[sqlite3.Row | None, sqlite3.Row | None, tuple[int, str] | None]:
     if not auth_header or not auth_header.startswith("Bearer "):
         return None, None, (401, "unauthorized")
@@ -648,7 +689,13 @@ def authenticate_bearer(
         return None, None, (401, "unauthorized")
     if user["disabled"]:
         return None, None, (403, "user_disabled")
-    db.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now_ms(), row["id"]))
+    norm_ip = _normalize_ip(client_ip or "")
+    if norm_ip and norm_ip not in _LOOPBACK_IPS:
+        db.execute("UPDATE sessions SET last_seen_at = ?, ip = ? WHERE id = ?", (now_ms(), norm_ip[:64], row["id"]))
+    elif norm_ip and not (row["ip"] or "").strip():
+        db.execute("UPDATE sessions SET last_seen_at = ?, ip = ? WHERE id = ?", (now_ms(), norm_ip[:64], row["id"]))
+    else:
+        db.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now_ms(), row["id"]))
     db.commit()
     return user, row, None
 
@@ -698,17 +745,29 @@ class AuthHandler(BaseHTTPRequestHandler):
         return self.client_address[0] if self.client_address else ""
 
     def client_ip(self) -> str:
-        peer = self.peer_ip()
-        if peer in TRUSTED_PROXIES:
+        raw_peer = self.peer_ip()
+        peer = _normalize_ip(raw_peer)
+        if raw_peer in TRUSTED_PROXIES or peer in TRUSTED_PROXIES:
+            # 1) CDN / Edge direct client IP headers
+            for hdr in ("CF-Connecting-IP", "True-Client-IP"):
+                cand = _normalize_ip(self.headers.get(hdr, ""))
+                if cand and cand not in TRUSTED_PROXIES and cand not in _LOOPBACK_IPS:
+                    return cand
+            # 2) Standard X-Forwarded-For (right-to-left first untrusted non-loopback hop)
             raw_xff = self.headers.get("X-Forwarded-For", "")
-            if raw_xff:
-                hops = [h.strip() for h in raw_xff.split(",") if h.strip()]
-                for hop in reversed(hops):
-                    if hop not in TRUSTED_PROXIES:
-                        return hop
-                if hops:
-                    return hops[0]
-        return peer
+            hops = [_normalize_ip(h) for h in raw_xff.split(",") if _normalize_ip(h)]
+            for hop in reversed(hops):
+                if hop not in TRUSTED_PROXIES and hop not in _LOOPBACK_IPS:
+                    return hop
+            # 3) Nginx / Caddy / 1Panel X-Real-IP
+            real_ip = _normalize_ip(self.headers.get("X-Real-IP", ""))
+            if real_ip and real_ip not in TRUSTED_PROXIES and real_ip not in _LOOPBACK_IPS:
+                return real_ip
+            if hops:
+                return hops[0]
+            if real_ip:
+                return real_ip
+        return peer or raw_peer
 
     def _send_security_headers(self, is_html: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -778,7 +837,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         with _DB_LOCK:
             db = init_db()
             if path == "/v1/me":
-                user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"))
+                user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
                 if err:
                     self.send_json(err[0], {"ok": False, "error": err[1]})
                     return
@@ -792,7 +851,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                         "phone": user["email"],
                         "password_set": bool(user["password_hash"]),
                         "expires_at": sess["expires_at"],
-                        "server_config": client_server_config(),
+                        "server_config": client_server_config(db),
                     },
                 )
                 return
@@ -814,8 +873,11 @@ class AuthHandler(BaseHTTPRequestHandler):
             if path == "/v1/admin/telemetry":
                 self.handle_admin_telemetry(db)
                 return
+            if path == "/v1/admin/backup":
+                self.handle_admin_backup(db)
+                return
             if path == "/v1/auth/sessions":
-                user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"))
+                user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
                 if err:
                     self.send_json(err[0], {"ok": False, "error": err[1]})
                     return
@@ -850,6 +912,14 @@ class AuthHandler(BaseHTTPRequestHandler):
         if path == "/v1/auth/password/login":
             self.handle_password_login_unlocked(body)
             return
+        if path.startswith("/v1/auth/"):
+            with _DB_LOCK:
+                if is_ip_blocked(db, self.client_ip()):
+                    self.send_json(403, {"ok": False, "error": "ip_blocked"})
+                    return
+                if path in ("/v1/auth/send_code", "/v1/auth/verify", "/v1/auth/login_password", "/v1/auth/qr/create") and get_maintenance_mode(db):
+                    self.send_json(503, {"ok": False, "error": "maintenance_mode", "message": "系统正在维护中，暂不接受新登录"})
+                    return
         if path == "/v1/admin/login":
             self.handle_admin_login_unlocked(body)
             return
@@ -932,6 +1002,18 @@ class AuthHandler(BaseHTTPRequestHandler):
             if path == "/v1/admin/admins/delete":
                 self.handle_admin_admins_delete(db, body)
                 return
+            if path == "/v1/admin/ip_blacklist/add":
+                self.handle_admin_ip_blacklist_add(db, body)
+                return
+            if path == "/v1/admin/ip_blacklist/remove":
+                self.handle_admin_ip_blacklist_remove(db, body)
+                return
+            if path == "/v1/admin/users/sync/remove_device":
+                self.handle_admin_user_sync_remove_device(db, body)
+                return
+            if path == "/v1/admin/maintenance/prune":
+                self.handle_admin_maintenance_prune(db, body)
+                return
             if path == "/v1/telemetry/report":
                 self.handle_telemetry_report(db, body)
                 return
@@ -956,7 +1038,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         if path.startswith("/v1/repo"):
             with _DB_LOCK:
                 db = init_db()
-                _, _, err = authenticate_bearer(db, self.headers.get("Authorization"))
+                _, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
             if err:
                 self.send_json(err[0], {"ok": False, "error": err[1]})
                 return
@@ -969,7 +1051,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         if path.startswith("/v1/repo"):
             with _DB_LOCK:
                 db = init_db()
-                user, _, err = authenticate_bearer(db, self.headers.get("Authorization"))
+                user, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
             if err:
                 self.send_json(err[0], {"ok": False, "error": err[1]})
                 return
@@ -1205,7 +1287,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         self.send_json(200, create_session(db, user, device_name, platform, self.client_ip()))
 
     def handle_password_set(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
-        user, _, err = authenticate_bearer(db, self.headers.get("Authorization"))
+        user, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
@@ -1267,7 +1349,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         )
 
     def handle_qr_scan(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
-        user, _, err = authenticate_bearer(db, self.headers.get("Authorization"))
+        user, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
@@ -1299,7 +1381,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         )
 
     def handle_qr_confirm(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
-        user, _, err = authenticate_bearer(db, self.headers.get("Authorization"))
+        user, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
@@ -1351,7 +1433,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             db.commit()
             sess["status"] = "approved"
             sess["expires_in"] = remaining
-            sess["server_config"] = client_server_config()
+            sess["server_config"] = client_server_config(db)
             self.send_json(200, sess)
             return
         resp: dict[str, Any] = {"ok": True, "status": status, "expires_in": remaining}
@@ -1362,7 +1444,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 
     # --- Sessions & Logout ---
     def handle_sessions_revoke(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
-        user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"))
+        user, sess, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
@@ -1390,7 +1472,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         )
 
     def handle_logout(self, db: sqlite3.Connection) -> None:
-        _, sess, err = authenticate_bearer(db, self.headers.get("Authorization"))
+        _, sess, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
         if not err and sess is not None:
             db.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (sess["id"],))
             db.commit()
@@ -1659,10 +1741,20 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "trend": trend,
                 "users": users,
                 "allowlist": allowlist,
+                "ip_blacklist": [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT ip, reason, created_at FROM ip_blacklist ORDER BY created_at DESC LIMIT 500"
+                    ).fetchall()
+                ],
                 "recent_audit": recent_audit,
                 "admins": admins_list,
                 "settings": {
                     "allow_registration": get_allow_registration(db),
+                    "maintenance_mode": get_maintenance_mode(db),
+                    "client_server_addr": client_server_config(db)["server"],
+                    "client_server_fp": client_server_config(db)["server_fp"],
+                    "client_scandrop_url": client_server_config(db)["scandrop_url"],
                     "session_ttl_days": int(get_setting(db, "session_ttl_days", str(SESSION_TTL_DAYS)) or SESSION_TTL_DAYS),
                     "otp_ttl_secs": int(get_setting(db, "otp_ttl_secs", str(OTP_TTL_SECS)) or OTP_TTL_SECS),
                     "otp_cooldown_secs": int(get_setting(db, "otp_cooldown_secs", str(OTP_COOLDOWN_SECS)) or OTP_COOLDOWN_SECS),
@@ -1716,6 +1808,16 @@ class AuthHandler(BaseHTTPRequestHandler):
                 devs = parsed.get("devices") if isinstance(parsed, dict) else None
                 if isinstance(devs, list):
                     sync_info["device_count"] = len(devs)
+                    sync_info["devices"] = [
+                        {
+                            "code": str(d.get("code") or ""),
+                            "name": str(d.get("name") or d.get("hostname") or d.get("alias") or ""),
+                            "os": str(d.get("host_os") or d.get("hostOs") or d.get("os") or ""),
+                            "direct_addr": str(d.get("direct_addr") or d.get("directAddr") or ""),
+                        }
+                        for d in devs
+                        if isinstance(d, dict)
+                    ]
             except Exception:
                 pass
         logs = [
@@ -1839,6 +1941,112 @@ class AuthHandler(BaseHTTPRequestHandler):
         record_audit(db, adm["email"], "admin.clear_sync", u["email"], self.client_ip(), "清空云同步配置", "warn")
         self.send_json(200, {"ok": True})
 
+    def handle_admin_user_sync_remove_device(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        uid = str(body.get("user_id") or "").strip()
+        code = str(body.get("code") or "").strip()
+        sync_file = REPO_DIR / uid / "airhand-sync.json"
+        if not uid or not code or not sync_file.is_file():
+            self.send_json(404, {"ok": False, "error": "not_found"})
+            return
+        try:
+            parsed = json.loads(sync_file.read_text(encoding="utf-8"))
+            devs = parsed.get("devices") if isinstance(parsed, dict) else None
+            if not isinstance(devs, list):
+                self.send_json(400, {"ok": False, "error": "invalid_sync_file"})
+                return
+            before = len(devs)
+            parsed["devices"] = [d for d in devs if not (isinstance(d, dict) and str(d.get("code") or "").strip() == code)]
+            sync_file.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+            record_audit(db, adm["email"], "admin.sync_remove_device", f"{uid}#{code}", self.client_ip(), f"从云同步移除设备 #{code}", "warn")
+            self.send_json(200, {"ok": True, "removed": before - len(parsed["devices"])})
+        except Exception as exc:
+            self.send_json(500, {"ok": False, "error": str(exc)})
+
+    def handle_admin_ip_blacklist_add(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        raw = str(body.get("ips") or body.get("ip") or "")
+        reason = str(body.get("reason") or "").strip()[:120]
+        tokens = [x.strip() for x in re.split(r"[,;\s]+", raw) if x.strip()]
+        added: list[str] = []
+        t = now_ms()
+        for ip in tokens:
+            if len(ip) > 64:
+                continue
+            db.execute(
+                "INSERT INTO ip_blacklist (ip, reason, created_at) VALUES (?, ?, ?) ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason",
+                (ip, reason, t),
+            )
+            added.append(ip)
+        db.commit()
+        if added:
+            record_audit(db, adm["email"], "admin.ip_ban", ",".join(added[:5]), self.client_ip(), f"封禁 {len(added)} 个 IP ({reason or '无备注'})", "warn")
+        self.send_json(200, {"ok": True, "added": added})
+
+    def handle_admin_ip_blacklist_remove(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        ip = str(body.get("ip") or "").strip()
+        if ip:
+            db.execute("DELETE FROM ip_blacklist WHERE ip = ?", (ip,))
+            db.commit()
+            record_audit(db, adm["email"], "admin.ip_unban", ip, self.client_ip(), "解除 IP 封禁", "info")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_backup(self, db: sqlite3.Connection) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        users = [dict(r) for r in db.execute("SELECT id, email, disabled, created_at FROM users ORDER BY created_at DESC").fetchall()]
+        allowlist = [dict(r) for r in db.execute("SELECT email, note, created_at FROM allowlist ORDER BY created_at DESC").fetchall()]
+        ip_blacklist = [dict(r) for r in db.execute("SELECT ip, reason, created_at FROM ip_blacklist ORDER BY created_at DESC").fetchall()]
+        admins = [dict(r) for r in db.execute("SELECT id, email, name, role, created_at, last_login_at FROM admins ORDER BY created_at ASC").fetchall()]
+        secret_keys = {"resend_api_key", "smtp_pass"}
+        settings = {
+            r["key"]: r["value"]
+            for r in db.execute("SELECT key, value FROM settings").fetchall()
+            if r["key"] not in secret_keys
+        }
+        recent_audit = [dict(r) for r in db.execute("SELECT id, ts, actor, action, target, ip, detail, level FROM audit_logs ORDER BY ts DESC LIMIT 500").fetchall()]
+        record_audit(db, adm["email"], "admin.backup_export", "system", self.client_ip(), f"导出后台数据备份（{len(users)} 用户）", "info")
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "exported_at_ms": now_ms(),
+                "users": users,
+                "allowlist": allowlist,
+                "ip_blacklist": ip_blacklist,
+                "admins": admins,
+                "settings": settings,
+                "recent_audit": recent_audit,
+            },
+        )
+
+    def handle_admin_maintenance_prune(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        t = now_ms()
+        keep_days = max(1, min(365, int(body.get("audit_keep_days") or 30)))
+        cutoff_audit = t - keep_days * 86_400_000
+        c1 = db.execute("DELETE FROM sessions WHERE revoked = 1 OR expires_at < ?", (t,)).rowcount
+        c2 = db.execute("DELETE FROM email_otps WHERE expires_at < ? OR used = 1", (t,)).rowcount
+        c3 = db.execute("DELETE FROM qr_logins WHERE expires_at < ?", (t,)).rowcount
+        c4 = db.execute("DELETE FROM audit_logs WHERE ts < ?", (cutoff_audit,)).rowcount
+        db.commit()
+        try:
+            db.execute("VACUUM")
+        except Exception:
+            pass
+        record_audit(db, adm["email"], "admin.maintenance_prune", "db", self.client_ip(), f"清理会话 {c1}、验证码 {c2}、二维码 {c3}、旧日志 {c4}", "info")
+        self.send_json(200, {"ok": True, "pruned": {"sessions": c1, "otps": c2, "qr_logins": c3, "audit_logs": c4}})
+
     def handle_admin_sessions_revoke(self, db: sqlite3.Connection, body: dict[str, Any]) -> None:
         adm = self._auth_admin(db)
         if adm is None:
@@ -1861,6 +2069,11 @@ class AuthHandler(BaseHTTPRequestHandler):
             return
         if "allow_registration" in body:
             set_setting(db, "allow_registration", "true" if bool(body["allow_registration"]) else "false")
+        if "maintenance_mode" in body:
+            set_setting(db, "maintenance_mode", "true" if bool(body["maintenance_mode"]) else "false")
+        for cfg_key in ("client_server_addr", "client_server_fp", "client_scandrop_url"):
+            if cfg_key in body and body[cfg_key] is not None:
+                set_setting(db, cfg_key, str(body[cfg_key]).strip())
         for num_key in ("session_ttl_days", "otp_ttl_secs", "otp_cooldown_secs"):
             if num_key in body and body[num_key] is not None:
                 set_setting(db, num_key, str(max(1, int(body[num_key]))))
@@ -2080,7 +2293,7 @@ class AuthHandler(BaseHTTPRequestHandler):
     def _repo_path(self, path: str) -> tuple[Path | None, tuple[int, str] | None]:
         with _DB_LOCK:
             db = init_db()
-            user, _, err = authenticate_bearer(db, self.headers.get("Authorization"))
+            user, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
         if err:
             return None, err
         assert user is not None

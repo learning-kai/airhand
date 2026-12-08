@@ -707,6 +707,61 @@
     .copyable { cursor: pointer; border-bottom: 1px dashed transparent; transition: border-color 0.12s ease, color 0.12s ease; }
     .copyable:hover { border-bottom-color: currentColor; color: var(--text); }
     .kbd-hint { font-family: var(--font-mono); font-size: 9.5px; padding: 1px 4px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); }
+    /* Global Command Palette (Cmd+K / Ctrl+K) */
+    .cmdk-backdrop {
+      position: fixed; inset: 0; z-index: 2000;
+      background: rgba(9, 10, 14, 0.56); backdrop-filter: blur(4px);
+      display: flex; align-items: flex-start; justify-content: center;
+      padding-top: min(14vh, 110px);
+    }
+    .cmdk-backdrop.hidden { display: none; }
+    .cmdk-box {
+      width: min(580px, 92vw);
+      background: var(--surface); border: 1px solid var(--border-strong);
+      border-radius: 8px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+      overflow: hidden; display: flex; flex-direction: column;
+    }
+    .cmdk-head {
+      display: flex; align-items: center; gap: 10px;
+      padding: 12px 14px; border-bottom: 1px solid var(--border);
+    }
+    .cmdk-input {
+      flex: 1; background: transparent; border: none; outline: none;
+      color: var(--text); font-size: 13.5px; font-family: var(--font-sans);
+    }
+    .cmdk-input::placeholder { color: var(--muted); }
+    .cmdk-list { max-height: 360px; overflow-y: auto; padding: 6px; }
+    .cmdk-group {
+      font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+      color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em;
+      padding: 8px 10px 4px;
+    }
+    .cmdk-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 10px; border-radius: 5px; cursor: pointer; font-size: 12.5px; color: var(--text-2);
+    }
+    .cmdk-item:hover, .cmdk-item.active { background: var(--surface-2); color: var(--text); }
+    .cmdk-item-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+    .cmdk-foot {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 7px 14px; border-top: 1px solid var(--border);
+      background: var(--bg); font-size: 10.5px; color: var(--muted); font-family: var(--font-mono);
+    }
+    .cmdk-trigger {
+      display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 9px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+      color: var(--text-2); font-size: 11.5px; cursor: pointer;
+    }
+    .cmdk-trigger:hover { border-color: var(--border-strong); color: var(--text); }
+    .batch-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 12px; margin-bottom: 10px;
+      background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 6px;
+      font-size: 12px;
+    }
+    .batch-bar.hidden { display: none; }
+    th.sortable { cursor: pointer; user-select: none; }
+    th.sortable:hover { color: var(--text); }
 
     .inspector-pane {
       background: var(--surface);
@@ -1057,6 +1112,7 @@
             <span class="pulse-dot" id="topbarStatusDot"></span>
             <span id="uptimeBadge">已运行 17 分钟</span>
           </span>
+          <span class="badge badge-danger hidden" id="maintBanner" style="cursor:pointer;" onclick="openSettingsSubtab('client')" title="系统维护模式已开启，新用户登录已拦截，点击前往关闭">维护模式已开启</span>
         </div>
 
         <div class="topbar-right">
@@ -1069,6 +1125,14 @@
           </div>
 
           <!-- Global Controls -->
+          <button type="button" class="cmdk-trigger" onclick="openCmdK()" title="打开全局命令面板 (Ctrl+K / ⌘K)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+            <span>快速跳转 / 命令</span>
+            <span class="kbd-hint">⌘K</span>
+          </button>
+          <button type="button" class="btn btn-icon btn-sm" onclick="openShortcutsModal()" title="快捷键速查 (?)" aria-label="快捷键">
+            <span class="mono" style="font-size:12px;font-weight:700;">?</span>
+          </button>
           <button class="btn btn-icon btn-sm" id="themeBtn" title="切换 Carbon 深色 / Ceramic 浅色主题" aria-label="切换主题">
             <svg id="icon-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <circle cx="12" cy="12" r="4" />
@@ -1446,20 +1510,30 @@
                 <button class="seg-btn" data-f="synced">有云同步</button>
               </div>
               <div class="row">
-                <input id="userSearch" type="text" class="mono-input" placeholder="搜索邮箱..." style="width:220px;" />
+                <input id="userSearch" type="text" class="mono-input" placeholder="搜索邮箱 (/ 聚焦)..." style="width:220px;" />
+                <button class="btn btn-sm" onclick="exportUsersCsv()">导出 CSV</button>
                 <button class="btn btn-primary btn-sm" onclick="openCreateUserModal()">+ 新建用户</button>
+              </div>
+            </div>
+            <div id="userBatchBar" class="batch-bar hidden">
+              <span>已选中 <strong class="mono" id="userBatchCount">0</strong> 个用户</span>
+              <div class="row">
+                <button class="btn btn-sm" onclick="batchToggleUsers(false)">批量启用</button>
+                <button class="btn btn-danger btn-sm" onclick="batchToggleUsers(true)">批量禁用并踢下线</button>
+                <button class="btn btn-ghost btn-sm" onclick="clearUserSelection()">取消选择</button>
               </div>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
+                    <th style="width:32px;"><input type="checkbox" id="userSelectAll" onchange="toggleSelectAllUsers(this.checked)" /></th>
                     <th>用户邮箱</th>
                     <th>状态</th>
                     <th>认证方式</th>
-                    <th>在线设备</th>
-                    <th>云同步</th>
-                    <th>最近活跃</th>
+                    <th class="sortable" onclick="setUserSort('sessions')">在线设备 <span id="sort-sessions" class="mono muted"></span></th>
+                    <th class="sortable" onclick="setUserSort('sync')">云同步 <span id="sort-sync" class="mono muted"></span></th>
+                    <th class="sortable" onclick="setUserSort('seen')">最近活跃 <span id="sort-seen" class="mono muted"></span></th>
                     <th style="text-align:right;">操作</th>
                   </tr>
                 </thead>
@@ -1550,6 +1624,27 @@
               </table>
             </div>
           </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">全局 IP 黑名单（实时拦截）</h2>
+                <div class="panel-sub">命中黑名单的来源 IP 将被拒绝登录、发送验证码与扫码认证（不会拦截管理员接口）</div>
+              </div>
+              <span class="badge badge-danger mono" id="ipBlackCountBadge">0 个 IP</span>
+            </div>
+            <div class="row" style="align-items:center; margin-bottom:14px;">
+              <input id="ipBlackInput" type="text" class="mono-input" placeholder="输入 IPv4 / IPv6 地址，如 1.2.3.4" style="width:240px;" />
+              <input id="ipBlackReason" type="text" placeholder="封禁原因（如：恶意爆破 / 滥用）" style="flex:1; min-width:180px;" />
+              <button class="btn btn-danger" id="addIpBlackBtn">立即封禁 IP</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>封禁 IP</th><th>封禁原因</th><th>封禁时间</th><th style="text-align:right;">操作</th></tr></thead>
+                <tbody id="ipBlackTbody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1608,6 +1703,7 @@
             <button class="subtab active" data-st="admins">管理员账号与安全</button>
             <button class="subtab" data-st="mail">邮件发信服务（热更新）</button>
             <button class="subtab" data-st="policy">会话与验证码策略</button>
+            <button class="subtab" data-st="client">客户端热下发与维护</button>
           </div>
 
           <!-- Subtab A: Admins -->
@@ -1701,6 +1797,66 @@
               </form>
             </div>
           </div>
+
+          <!-- Subtab D: Client Hot-Push Config & System Maintenance -->
+          <div id="st-client" class="hidden">
+            <div class="grid-1-1">
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2 class="panel-title">客户端连接参数热下发</h2>
+                    <div class="panel-sub">实时覆盖环境变量，客户端下次登录或刷新会话即自动同步，无需重启服务端</div>
+                  </div>
+                </div>
+                <form id="clientConfigForm">
+                  <div class="field"><label>中继 / 信令服务器地址 (host:port)</label><input id="cfgClientServer" type="text" class="mono-input" placeholder="121.43.180.198:4433" /></div>
+                  <div class="field"><label>服务器 TLS 指纹 (SHA-256)</label><input id="cfgClientFp" type="text" class="mono-input" placeholder="64位十六进制指纹" /></div>
+                  <div class="field"><label>默认 ScanDrop / 跨端快传地址</label><input id="cfgClientDrop" type="text" class="mono-input" placeholder="http://121.43.180.198:8899" /></div>
+                  <button type="submit" class="btn btn-primary">保存并立即热生效</button>
+                </form>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h2 class="panel-title">紧急维护模式与数据库运维</h2>
+                    <div class="panel-sub">高权限紧急控制开关与一键备份清理</div>
+                  </div>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:14px;">
+                  <div style="padding:12px; border:1px solid var(--border); border-radius:6px; background:var(--surface-2);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+                      <div>
+                        <div style="font-weight:600; font-size:13px;">系统维护模式（熔断新登录）</div>
+                        <div class="muted small" style="margin-top:2px;">开启后拦截所有新登录、验证码发送与扫码，返回 503；管理员后台不受影响</div>
+                      </div>
+                      <button type="button" class="btn btn-sm" id="toggleMaintBtn">加载中...</button>
+                    </div>
+                  </div>
+
+                  <div style="padding:12px; border:1px solid var(--border); border-radius:6px; background:var(--surface-2);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+                      <div>
+                        <div style="font-weight:600; font-size:13px;">全库安全备份导出 (JSON)</div>
+                        <div class="muted small" style="margin-top:2px;">一键下载用户、白名单、IP 黑名单、配置与近期审计日志（自动脱敏密码与密钥）</div>
+                      </div>
+                      <button type="button" class="btn btn-sm" id="downloadBackupBtn">下载备份</button>
+                    </div>
+                  </div>
+
+                  <div style="padding:12px; border:1px solid var(--border); border-radius:6px; background:var(--surface-2);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+                      <div>
+                        <div style="font-weight:600; font-size:13px;">清理过期数据与压缩数据库</div>
+                        <div class="muted small" style="margin-top:2px;">清理已失效会话、过期验证码/扫码记录、30 天前审计日志并执行 SQLite VACUUM</div>
+                      </div>
+                      <button type="button" class="btn btn-danger btn-sm" id="pruneDbBtn">立即清理</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -1734,6 +1890,22 @@
   <!-- =========================================================================
        UNIFIED CONSOLE & NOC ENGINE
        ========================================================================= -->
+  <!-- Global Command Palette (Cmd+K / Ctrl+K) -->
+  <div id="cmdkBackdrop" class="cmdk-backdrop hidden" onclick="if(event.target===this)closeCmdK()">
+    <div class="cmdk-box" role="dialog" aria-modal="true" aria-label="全局命令面板">
+      <div class="cmdk-head">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+        <input id="cmdkInput" class="cmdk-input" type="text" placeholder="输入页面、用户邮箱、在线主机、IP 或快捷命令..." oninput="renderCmdK()" onkeydown="handleCmdKKey(event)" />
+        <span class="kbd-hint">ESC</span>
+      </div>
+      <div id="cmdkList" class="cmdk-list"></div>
+      <div class="cmdk-foot">
+        <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+        <span>1-8 切页 · / 搜索 · ? 快捷键</span>
+      </div>
+    </div>
+  </div>
+
   <script>
     const $ = (id) => document.getElementById(id);
     const RELAY_CENTER = { x: 460, y: 280, maxMbps: 200 };
@@ -1929,7 +2101,7 @@
     function copyText(text, label) {
       if (!text) return;
       navigator.clipboard?.writeText(String(text)).then(() => {
-        showToast(`已复制${label ? " " + label : ""}: ${text}`, "ok");
+        toast(`已复制${label ? " " + label : ""}`, String(text), "ok");
       }).catch(() => {});
     }
 
@@ -1999,7 +2171,7 @@
       topoInteract.snapGrid = !topoInteract.snapGrid;
       const btn = $("topo-snap-btn");
       if (btn) btn.classList.toggle("active", topoInteract.snapGrid);
-      showToast(topoInteract.snapGrid ? "已开启 24px 网格吸附" : "已关闭网格吸附", "ok");
+      toast(topoInteract.snapGrid ? "已开启 24px 网格吸附" : "已关闭网格吸附", "", "ok");
     }
 
     function resetTopologyLayout() {
@@ -2011,7 +2183,7 @@
       resetTopoZoom();
       renderTopology();
       fitTopologyView();
-      showToast("已按防交叉智能布局重新整理拓扑", "ok");
+      toast("已按防交叉智能布局重新整理拓扑", "", "ok");
     }
 
     function showTopoTooltip(clientX, clientY, html) {
@@ -2979,6 +3151,7 @@
 
     function switchTab(tab) {
       currentTab = tab;
+      try { sessionStorage.setItem("airhand_admin_tab", tab); } catch (_) {}
       $("pageTitle").textContent = TAB_TITLES[tab] || tab;
       $("nocTopbarControls").classList.toggle("hidden", tab !== "topology");
       document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
@@ -2988,11 +3161,13 @@
     }
     document.querySelectorAll(".nav-item").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 
+    function openSettingsSubtab(st) {
+      switchTab("settings");
+      document.querySelectorAll("#settingsSubtabs .subtab").forEach(x => x.classList.toggle("active", x.dataset.st === st));
+      ["admins", "mail", "policy", "client"].forEach(k => $(`st-${k}`).classList.toggle("hidden", k !== st));
+    }
     document.querySelectorAll("#settingsSubtabs .subtab").forEach(b => {
-      b.onclick = () => {
-        document.querySelectorAll("#settingsSubtabs .subtab").forEach(x => x.classList.toggle("active", x === b));
-        ["admins", "mail", "policy"].forEach(k => $(`st-${k}`).classList.toggle("hidden", k !== b.dataset.st));
-      };
+      b.onclick = () => openSettingsSubtab(b.dataset.st);
     });
 
     // =========================================================================
@@ -3121,6 +3296,76 @@
     });
     $("userSearch").oninput = renderUsers;
 
+    const selectedUserIds = new Set();
+    let userSort = { key: "seen", dir: -1 };
+
+    function setUserSort(key) {
+      if (userSort.key === key) userSort.dir *= -1;
+      else userSort = { key, dir: -1 };
+      renderUsers();
+    }
+    function updateUserBatchBar() {
+      const bar = $("userBatchBar"), cnt = $("userBatchCount");
+      if (!bar || !cnt) return;
+      cnt.textContent = String(selectedUserIds.size);
+      bar.classList.toggle("hidden", selectedUserIds.size === 0);
+    }
+    function toggleSelectUser(uid, checked) {
+      if (checked) selectedUserIds.add(uid); else selectedUserIds.delete(uid);
+      updateUserBatchBar();
+    }
+    function toggleSelectAllUsers(checked) {
+      if (!overviewData) return;
+      document.querySelectorAll("#usersTbody input[data-uid]").forEach(cb => {
+        cb.checked = checked;
+        if (checked) selectedUserIds.add(cb.dataset.uid); else selectedUserIds.delete(cb.dataset.uid);
+      });
+      updateUserBatchBar();
+    }
+    function clearUserSelection() {
+      selectedUserIds.clear();
+      const sa = $("userSelectAll");
+      if (sa) sa.checked = false;
+      renderUsers();
+    }
+    async function batchToggleUsers(disabled) {
+      const ids = Array.from(selectedUserIds);
+      if (!ids.length) return;
+      openConfirmModal(
+        disabled ? "批量禁用用户" : "批量启用用户",
+        `确定${disabled ? "禁用并踢下线" : "重新启用"}选中的 ${ids.length} 个用户账号吗？`,
+        disabled ? "确认批量禁用" : "确认批量启用",
+        async () => {
+          let ok = 0;
+          for (const uid of ids) {
+            try { await api("POST", "/v1/admin/users/toggle", { user_id: uid, disabled }); ok++; } catch (_) {}
+          }
+          selectedUserIds.clear();
+          toast(`批量操作完成`, `已更新 ${ok}/${ids.length} 个账号`, disabled ? "warn" : "ok");
+          await loadAll();
+        }
+      );
+    }
+    function exportUsersCsv() {
+      const rows = [["id", "email", "status", "password_set", "active_sessions", "sync_bytes", "last_seen", "created_at"],
+        ...(overviewData?.users || []).map(u => [u.id, u.email, u.disabled ? "disabled" : "active", u.password_set ? "yes" : "no", u.active_sessions, u.sync_bytes || 0, fmtTime(u.last_seen_at), fmtTime(u.created_at)])];
+      const blob = new Blob([rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n")], { type: "text/csv;charset=utf-8" });
+      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "airhand-users.csv"; a.click();
+      toast("已导出用户列表 CSV", `${(overviewData?.users || []).length} 条记录`, "ok");
+    }
+    function generateStrongPassword(targetInputId) {
+      const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ", lower = "abcdefghijkmnopqrstuvwxyz", digits = "23456789", sym = "!@#$%^&*_-+=";
+      const all = upper + lower + digits + sym;
+      const pick = (str) => str[Math.floor(Math.random() * str.length)];
+      let chars = [pick(upper), pick(upper), pick(lower), pick(lower), pick(digits), pick(digits), pick(sym), pick(sym)];
+      while (chars.length < 14) chars.push(pick(all));
+      for (let i = chars.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [chars[i], chars[j]] = [chars[j], chars[i]]; }
+      const pw = chars.join("");
+      const el = $(targetInputId);
+      if (el) { el.type = "text"; el.value = pw; el.focus(); el.select(); }
+      copyText(pw, "随机强密码");
+    }
+
     function renderUsers() {
       if (!overviewData) return;
       const q = $("userSearch").value.trim().toLowerCase();
@@ -3130,12 +3375,21 @@
         if (userFilter === "disabled" && !u.disabled) return false;
         if (userFilter === "synced" && !u.sync_bytes) return false;
         return true;
+      }).sort((a, b) => {
+        const av = userSort.key === "sessions" ? (a.active_sessions || 0) : userSort.key === "sync" ? (a.sync_bytes || 0) : (a.last_seen_at || 0);
+        const bv = userSort.key === "sessions" ? (b.active_sessions || 0) : userSort.key === "sync" ? (b.sync_bytes || 0) : (b.last_seen_at || 0);
+        return (av - bv) * userSort.dir;
+      });
+      ["sessions", "sync", "seen"].forEach(k => {
+        const ind = $(`sort-${k}`);
+        if (ind) ind.textContent = userSort.key === k ? (userSort.dir > 0 ? "▲" : "▼") : "";
       });
       $("usersTbody").innerHTML = list.length ? list.map(u => `
         <tr>
+          <td><input type="checkbox" data-uid="${esc(u.id)}" ${selectedUserIds.has(u.id) ? "checked" : ""} onchange="toggleSelectUser('${esc(u.id)}', this.checked)" /></td>
           <td>
             <div style="cursor:pointer;" onclick="openUserDrawer('${esc(u.id)}')">
-              <div class="mono" style="font-weight:600;">${esc(u.email)}</div>
+              <div class="mono" style="font-weight:600;"><span class="copyable" title="点击复制邮箱" onclick="event.stopPropagation();copyText('${esc(u.email)}','邮箱')">${esc(u.email)}</span></div>
               <div class="mono muted" style="font-size:10.5px;">注册于 ${fmtTime(u.created_at)}</div>
             </div>
           </td>
@@ -3151,7 +3405,8 @@
               <button class="btn btn-danger btn-sm" onclick="deleteUser('${esc(u.id)}', '${esc(u.email)}')">删除</button>
             </div>
           </td>
-        </tr>`).join("") : '<tr><td colspan="7" class="muted">没有符合条件的用户</td></tr>';
+        </tr>`).join("") : '<tr><td colspan="8" class="muted">没有符合条件的用户</td></tr>';
+      updateUserBatchBar();
     }
 
     async function toggleUser(uid, disabled) {
@@ -3185,6 +3440,7 @@
           <span class="badge ${u.disabled ? "badge-danger" : "badge-p2p"}">${u.disabled ? "已禁用" : "状态正常"}</span>
           <span class="badge ${u.password_set ? "badge-lan" : "badge-neutral"}">${u.password_set ? "已设密码" : "未设密码"}</span>
           <button class="btn btn-sm" onclick="toggleUser('${esc(u.id)}', ${!u.disabled}).then(()=>openUserDrawer('${esc(u.id)}'))">${u.disabled ? "启用账号" : "禁用账号"}</button>
+          <button class="btn btn-sm" onclick="kickAllUserSessions('${esc(u.id)}', '${esc(u.email)}')">踢出全部设备</button>
           <button class="btn btn-danger btn-sm" onclick="deleteUser('${esc(u.id)}', '${esc(u.email)}')">删除账号</button>
         </div>
 
@@ -3197,13 +3453,23 @@
             <div class="kv-row"><span class="text-2">配置文件大小</span><strong class="mono">${fmtBytes(d.sync.bytes)}</strong></div>
             <div class="kv-row"><span class="text-2">已同步远控设备</span><strong class="mono">${d.sync.device_count} 台</strong></div>
             <div class="kv-row"><span class="text-2">最近上传时间</span><span class="mono">${fmtTime(d.sync.updated_at)}</span></div>
-          </div>` : '<div class="muted small">该用户尚未上传云同步配置</div>'}
+          </div>${(d.sync.devices && d.sync.devices.length) ? `<div style="margin-top:10px; border-top:1px solid var(--border); padding-top:8px;">
+            <div class="micro-label" style="margin-bottom:6px;">云端设备清单（可单台移除过期设备）</div>
+            ${d.sync.devices.map(dev => `<div class="kv-row">
+              <div>
+                <div style="font-weight:600;">${esc(dev.name || "未命名设备")} ${dev.code ? `<span class="mono copyable muted" style="font-size:11px; margin-left:4px;" title="点击复制设备码" onclick="copyText('${esc(dev.code)}','设备码')">#${esc(dev.code)}</span>` : ""}</div>
+                <div class="mono muted" style="font-size:10.5px;">${esc(dev.os || "unknown")}${dev.addr ? " · " + esc(dev.addr) : ""}</div>
+              </div>
+              ${dev.code ? `<button class="btn btn-danger btn-sm" onclick="removeUserSyncDevice('${esc(u.id)}', '${esc(dev.code)}', '${esc(dev.name || dev.code)}')">移除</button>` : ""}
+            </div>`).join("")}
+          </div>` : ""}` : '<div class="muted small">该用户尚未上传云同步配置</div>'}
         </div>
 
         <div class="panel" style="padding:13px;">
           <div class="micro-label" style="margin-bottom:8px;">管理员重置密码</div>
           <div class="row">
             <input id="drNewPw" type="password" placeholder="新密码（8-20位含大小写+数字+符号）" style="flex:1;" />
+            <button type="button" class="btn btn-sm" title="生成符合复杂度的随机强密码并自动复制" onclick="generateStrongPassword('drNewPw')">⚡ 生成</button>
             <button class="btn btn-primary btn-sm" onclick="resetUserPw('${esc(u.id)}')">重置并踢下线</button>
           </div>
         </div>
@@ -3248,19 +3514,34 @@
       if (uid) await openUserDrawer(uid);
       await loadAll();
     }
+    function kickAllUserSessions(uid, email) {
+      openConfirmModal("踢出该用户全部设备", `确定强制下线 ${email} 的所有在线设备会话吗？`, "确认全部踢下线", async () => {
+        const res = await api("POST", "/v1/admin/users/kick", { user_id: uid });
+        toast("已踢出该用户全部设备", `共下线 ${res.revoked ?? 0} 个会话`, "warn");
+        await openUserDrawer(uid); await loadAll();
+      });
+    }
+    function removeUserSyncDevice(uid, code, label) {
+      openConfirmModal("移除单台云同步设备", `确定从该用户的云同步配置中移除设备 ${label} (#${code}) 吗？`, "确认移除", async () => {
+        await api("POST", "/v1/admin/users/sync/remove_device", { user_id: uid, code });
+        toast("已移除云同步设备", `#${code}`, "ok");
+        await openUserDrawer(uid); await loadAll();
+      });
+    }
 
     function openCreateUserModal() {
       $("modalContent").innerHTML = `
         <div class="panel-head"><h2 class="panel-title">手动创建用户账号</h2><button class="btn btn-ghost btn-sm" onclick="closeModal()">关闭</button></div>
         <form id="createUserForm">
           <div class="field"><label>用户邮箱</label><input id="cuEmail" type="email" placeholder="user@example.com" required /></div>
-          <div class="field"><label>初始密码（可选，留空则仅用验证码登录）</label><input id="cuPw" type="password" placeholder="8-20位含大小写+数字+符号" /></div>
+          <div class="field"><label style="display:flex;justify-content:space-between;align-items:center;"><span>初始密码（可选，留空则仅用验证码登录）</span><button type="button" class="btn btn-ghost btn-sm" style="height:22px;padding:0 6px;font-size:11px;" onclick="generateStrongPassword('cuPw')">⚡ 一键生成强密码</button></label><input id="cuPw" type="password" placeholder="8-20位含大小写+数字+符号" /></div>
           <div class="row" style="justify-content:flex-end; margin-top:16px;">
             <button type="button" class="btn btn-sm" onclick="closeModal()">取消</button>
             <button type="submit" class="btn btn-primary btn-sm">创建用户</button>
           </div>
         </form>`;
       $("modalBackdrop").classList.remove("hidden");
+      setTimeout(() => $("cuEmail")?.focus(), 40);
       $("createUserForm").onsubmit = async (e) => {
         e.preventDefault();
         try {
@@ -3286,13 +3567,13 @@
       const q = $("sessSearch").value.trim().toLowerCase();
       const list = cachedSessions.filter(s => !q || `${s.email} ${s.device_name} ${s.ip} ${s.platform}`.toLowerCase().includes(q));
       $("sessionsTbody").innerHTML = list.length ? list.map(s => `<tr>
-        <td class="mono" style="font-weight:600;">${esc(s.email)}</td>
+        <td class="mono" style="font-weight:600;"><span class="copyable" title="点击查看该用户详情" onclick="if('${esc(s.user_id || "")}')openUserDrawer('${esc(s.user_id || "")}');else copyText('${esc(s.email)}','邮箱')">${esc(s.email)}</span></td>
         <td>${esc(s.device_name || "Device")}</td>
         <td><span class="badge badge-lan">${esc(s.platform)}</span></td>
-        <td class="mono text-2">${esc(s.ip || "—")}</td>
+        <td class="mono text-2"><span class="copyable" title="点击复制 IP" onclick="copyText('${esc(s.ip || "")}','IP')">${esc(s.ip || "—")}</span></td>
         <td class="muted">${fmtAgo(s.last_seen_at)}</td>
         <td class="mono muted small">${fmtTime(s.expires_at)}</td>
-        <td style="text-align:right;"><button class="btn btn-danger btn-sm" onclick="revokeSingleSession('${esc(s.id)}')">踢下线</button></td>
+        <td style="text-align:right; white-space:nowrap;">${s.ip && s.ip !== "-" ? `<button class="btn btn-sm" style="margin-right:4px;" onclick="quickBlockIp('${esc(s.ip)}', '${esc(s.email)}')">封禁 IP</button>` : ""}<button class="btn btn-danger btn-sm" onclick="revokeSingleSession('${esc(s.id)}')">踢下线</button></td>
       </tr>`).join("") : '<tr><td colspan="7" class="muted">暂无在线设备会话</td></tr>';
     }
     $("kickAllGlobalBtn").onclick = () => {
@@ -3319,6 +3600,43 @@
         <td class="mono muted small">${fmtTime(a.created_at)}</td>
         <td style="text-align:right;"><button class="btn btn-danger btn-sm" onclick="removeAllow('${esc(a.email)}')">移除</button></td>
       </tr>`).join("") : '<tr><td colspan="4" class="muted">暂无白名单邮箱</td></tr>';
+
+      const ips = overviewData.ip_blacklist || [];
+      const badge = $("ipBlackCountBadge");
+      if (badge) badge.textContent = `${ips.length} 个 IP`;
+      const tbody = $("ipBlackTbody");
+      if (tbody) {
+        tbody.innerHTML = ips.length ? ips.map(x => `<tr>
+          <td class="mono" style="font-weight:600;"><span class="copyable" title="点击复制 IP" onclick="copyText('${esc(x.ip)}','IP')">${esc(x.ip)}</span></td>
+          <td class="text-2">${esc(x.reason || "—")}</td>
+          <td class="mono muted small">${fmtTime(x.created_at)}</td>
+          <td style="text-align:right;"><button class="btn btn-sm" onclick="removeIpBlack('${esc(x.ip)}')">解封</button></td>
+        </tr>`).join("") : '<tr><td colspan="4" class="muted">暂无封禁 IP</td></tr>';
+      }
+    }
+    $("addIpBlackBtn").onclick = async () => {
+      const ip = $("ipBlackInput").value.trim();
+      if (!ip) return;
+      try {
+        await api("POST", "/v1/admin/ip_blacklist/add", { ip, reason: $("ipBlackReason").value.trim() });
+        $("ipBlackInput").value = ""; $("ipBlackReason").value = "";
+        toast("已封禁 IP", ip, "warn");
+        await loadAll();
+      } catch (e) {
+        toast("封禁失败", e.message, "err");
+      }
+    };
+    async function removeIpBlack(ip) {
+      await api("POST", "/v1/admin/ip_blacklist/remove", { ip });
+      toast("已解封 IP", ip, "ok");
+      await loadAll();
+    }
+    function quickBlockIp(ip, email) {
+      openConfirmModal("封禁来源 IP", `确定封禁 IP ${ip}（来自 ${email}）吗？封禁后该 IP 将无法发起登录或获取验证码。`, "立即封禁", async () => {
+        await api("POST", "/v1/admin/ip_blacklist/add", { ip, reason: `来自在线会话 (${email})` });
+        toast("已封禁 IP", ip, "warn");
+        await loadAll();
+      });
     }
     $("modeOpenCard").onclick = async () => {
       if (overviewData?.stats.allow_registration) return;
@@ -3416,6 +3734,18 @@
       $("cfgOtpTtl").value = s.otp_ttl_secs || 300;
       $("cfgOtpCooldown").value = s.otp_cooldown_secs || 60;
 
+      if ($("cfgClientServer")) $("cfgClientServer").value = s.client_server_addr || "";
+      if ($("cfgClientFp")) $("cfgClientFp").value = s.client_server_fp || "";
+      if ($("cfgClientDrop")) $("cfgClientDrop").value = s.client_scandrop_url || "";
+
+      const maint = !!s.maintenance_mode;
+      if ($("maintBanner")) $("maintBanner").classList.toggle("hidden", !maint);
+      const mb = $("toggleMaintBtn");
+      if (mb) {
+        mb.textContent = maint ? "关闭维护模式（恢复登录）" : "开启维护模式";
+        mb.className = maint ? "btn btn-primary btn-sm" : "btn btn-danger btn-sm";
+      }
+
       const admins = overviewData.admins || [];
       $("adminsTbody").innerHTML = admins.length ? admins.map(a => `<tr>
         <td><div style="font-weight:600;">${esc(a.name)}</div><div class="mono muted small">${esc(a.email)}</div></td>
@@ -3424,6 +3754,60 @@
         <td style="text-align:right;">${a.id !== overviewData.admin.id ? `<button class="btn btn-danger btn-sm" onclick="deleteAdmin('${esc(a.id)}', '${esc(a.email)}')">移除</button>` : '<span class="muted small">当前</span>'}</td>
       </tr>`).join("") : '<tr><td colspan="4" class="muted">系统令牌模式</td></tr>';
     }
+
+    $("clientConfigForm").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("POST", "/v1/admin/settings", {
+          client_server_addr: $("cfgClientServer").value.trim(),
+          client_server_fp: $("cfgClientFp").value.trim(),
+          client_scandrop_url: $("cfgClientDrop").value.trim(),
+        });
+        toast("客户端热下发配置已生效", "新登录或刷新会话的客户端将自动同步", "ok");
+        await loadAll();
+      } catch (ex) {
+        toast("保存失败", ex.message, "err");
+      }
+    };
+    $("toggleMaintBtn").onclick = () => {
+      const currentlyOn = !!overviewData?.settings?.maintenance_mode;
+      openConfirmModal(
+        currentlyOn ? "关闭系统维护模式" : "开启系统维护模式",
+        currentlyOn
+          ? "关闭后将恢复所有用户的登录、验证码发送与扫码认证。"
+          : "开启后将立即拦截所有新用户登录与验证码请求（返回 503），已登录管理员不受影响。",
+        currentlyOn ? "确认恢复服务" : "确认开启维护模式",
+        async () => {
+          await api("POST", "/v1/admin/settings", { maintenance_mode: !currentlyOn });
+          toast(currentlyOn ? "已恢复正常服务" : "已开启系统维护模式", "", currentlyOn ? "ok" : "warn");
+          await loadAll();
+        }
+      );
+    };
+    async function downloadFullBackup() {
+      try {
+        const res = await fetch("/v1/admin/backup", { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `airhand-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        toast("全库备份已开始下载", "已自动脱敏密码哈希与发信密钥", "ok");
+      } catch (e) {
+        toast("备份导出失败", e.message, "err");
+      }
+    }
+    $("downloadBackupBtn").onclick = downloadFullBackup;
+    function runDbPrune() {
+      openConfirmModal("清理过期数据并压缩数据库", "确定清理已失效会话、过期验证码/扫码记录与 30 天前审计日志并执行 VACUUM 吗？", "确认清理", async () => {
+        const res = await api("POST", "/v1/admin/maintenance/prune", { audit_days: 30 });
+        const d = res.deleted || {};
+        toast("数据库清理完成", `会话 ${d.sessions || 0} · 验证码 ${d.otps || 0} · 扫码 ${d.qr_logins || 0} · 日志 ${d.audit_logs || 0}`, "ok");
+        await loadAll();
+      });
+    }
+    $("pruneDbBtn").onclick = runDbPrune;
 
     $("myAccountForm").onsubmit = async (e) => {
       e.preventDefault();
@@ -3641,19 +4025,36 @@
       }, { passive: false });
 
       document.addEventListener("keydown", (e) => {
+        // Cmd+K / Ctrl+K works anywhere
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          const open = !$("cmdkBackdrop").classList.contains("hidden");
+          if (open) closeCmdK(); else openCmdK();
+          return;
+        }
+        if (e.key === "Escape") {
+          if (!$("cmdkBackdrop").classList.contains("hidden")) { closeCmdK(); return; }
+          if (!$("modalBackdrop").classList.contains("hidden")) { closeModal(); return; }
+          if (!$("userDrawerBackdrop").classList.contains("hidden")) { closeDrawer(); return; }
+          return;
+        }
         const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
         if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) return;
         if (e.key === "/") {
-          const inp = $("topo-search");
-          if (inp && currentTab === "topology") { e.preventDefault(); inp.focus(); inp.select(); }
+          const map = { topology: "topo-search", users: "userSearch", sessions: "sessSearch", audit: "auditSearch" };
+          const inp = $(map[currentTab]);
+          if (inp) { e.preventDefault(); inp.focus(); inp.select(); }
+        } else if (e.key === "?") {
+          e.preventDefault();
+          openShortcutsModal();
         } else if (e.key === "f" || e.key === "F") {
           if (currentTab === "topology") { e.preventDefault(); fitTopologyView(); }
         } else if (e.key === "r" || e.key === "R") {
           if (currentTab === "topology") { e.preventDefault(); resetTopologyLayout(); }
         } else if (e.key === " ") {
           if (currentTab === "topology") { e.preventDefault(); toggleTelemetry(); }
-        } else if (e.key >= "1" && e.key <= "6") {
-          const tabs = ["topology", "billing", "users", "audit", "settings", "security"];
+        } else if (e.key >= "1" && e.key <= "8") {
+          const tabs = ["topology", "billing", "overview", "users", "sessions", "allowlist", "audit", "settings"];
           const targetTab = tabs[Number(e.key) - 1];
           if (targetTab && document.querySelector(`.nav-item[data-tab="${targetTab}"]`)) {
             e.preventDefault();
@@ -3663,8 +4064,141 @@
       });
     }
 
+    // Global Command Palette (Cmd+K / Ctrl+K)
+    let cmdkItems = [];
+    let cmdkIdx = 0;
+
+    function openCmdK() {
+      $("cmdkBackdrop").classList.remove("hidden");
+      const inp = $("cmdkInput");
+      inp.value = "";
+      cmdkIdx = 0;
+      renderCmdK();
+      setTimeout(() => inp.focus(), 20);
+    }
+    function closeCmdK() { $("cmdkBackdrop").classList.add("hidden"); }
+
+    function buildCmdKItems(q) {
+      const out = [];
+      const match = (s) => !q || String(s || "").toLowerCase().includes(q);
+      const navs = [
+        { id: "topology", title: "01 · 网络拓扑与流量", sub: "实时拓扑 / P2P & 中继链路" },
+        { id: "billing", title: "02 · 中继流量与统计", sub: "24h 转发图表 / 节点吞吐" },
+        { id: "overview", title: "03 · 运营概览", sub: "账号增长 / 云同步趋势" },
+        { id: "users", title: "04 · 用户管理", sub: "创建 / 禁用 / 批量管理 / 导出" },
+        { id: "sessions", title: "05 · 在线会话", sub: "全局登录设备 / 强制下线" },
+        { id: "allowlist", title: "06 · 白名单与策略", sub: "开放注册 / 邀请制管理" },
+        { id: "audit", title: "07 · 审计与打洞日志", sub: "NAT 打洞 + 管理审计日志" },
+        { id: "settings", title: "08 · 系统与管理员", sub: "管理员 / 邮件热更新 / 策略" },
+      ];
+      navs.forEach(n => {
+        if (match(`${n.title} ${n.sub} ${n.id}`)) {
+          out.push({ group: "页面跳转", title: n.title, sub: n.sub, run: () => switchTab(n.id) });
+        }
+      });
+      const actions = [
+        { title: "+ 新建用户账号", sub: "打开创建用户弹窗", run: () => openCreateUserModal() },
+        { title: "适应拓扑画布 (F)", sub: "自动缩放居中所有节点", run: () => { switchTab("topology"); fitTopologyView(); } },
+        { title: "智能整理拓扑布局 (R)", sub: "防交叉重排并重置手动拖拽", run: () => { switchTab("topology"); resetTopologyLayout(); } },
+        { title: nocState.isLive ? "暂停 2.0s 实时遥测 (Space)" : "恢复 2.0s 实时遥测 (Space)", sub: "切换实时轮询", run: () => toggleTelemetry() },
+        { title: "切换深色 / 浅色主题", sub: "Carbon Dark / Ceramic Light", run: () => $("themeBtn")?.click() },
+        { title: "刷新全部后台数据", sub: "重新拉取概览、会话与遥测", run: () => { loadAll(); loadTelemetry(); toast("正在刷新全部数据", "", "ok"); } },
+        { title: "导出用户列表 CSV", sub: "下载全部注册用户表格", run: () => exportUsersCsv() },
+        { title: "客户端连接参数热下发", sub: "修改中继服务器 / TLS 指纹 / ScanDrop 地址", run: () => openSettingsSubtab("client") },
+        { title: overviewData?.settings?.maintenance_mode ? "关闭系统维护模式（恢复登录）" : "开启系统维护模式（熔断新登录）", sub: "高权限紧急开关，不影响管理员", run: () => $("toggleMaintBtn")?.click() },
+        { title: "管理全局 IP 黑名单", sub: "封禁或解封恶意来源 IP", run: () => { switchTab("allowlist"); setTimeout(() => $("ipBlackInput")?.focus(), 40); } },
+        { title: "下载全库安全备份 (JSON)", sub: "导出脱敏后的全量配置与账号数据", run: () => downloadFullBackup() },
+        { title: "清理过期数据与压缩数据库", sub: "清理过期会话/验证码/旧日志并 VACUUM", run: () => runDbPrune() },
+        { title: "查看快捷键速查 (?)", sub: "显示所有键盘快捷键", run: () => openShortcutsModal() },
+      ];
+      actions.forEach(a => {
+        if (match(`${a.title} ${a.sub}`)) out.push({ group: "快捷操作", ...a });
+      });
+      endpointsData.slice(0, 20).forEach(ep => {
+        if (match(`${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`)) {
+          out.push({
+            group: "在线拓扑节点",
+            title: `${ep.name}${ep.code ? " #" + ep.code : ""}`,
+            sub: `${ep.ip} · ${ep.os} · RTT ${ep.rtt_ms}ms`,
+            run: () => { switchTab("topology"); selectNode(ep.id); focusWorldPoint(ep.x, ep.y); }
+          });
+        }
+      });
+      (overviewData?.users || []).slice(0, 30).forEach(u => {
+        if (q && match(`${u.email} ${u.id}`)) {
+          out.push({
+            group: "注册用户",
+            title: u.email,
+            sub: `${u.disabled ? "已禁用" : "正常"} · ${u.active_sessions} 台在线`,
+            run: () => { switchTab("users"); openUserDrawer(u.id); }
+          });
+        }
+      });
+      return out.slice(0, 24);
+    }
+
+    function renderCmdK() {
+      const q = ($("cmdkInput")?.value || "").trim().toLowerCase();
+      cmdkItems = buildCmdKItems(q);
+      if (cmdkIdx >= cmdkItems.length) cmdkIdx = 0;
+      const listEl = $("cmdkList");
+      if (!cmdkItems.length) {
+        listEl.innerHTML = '<div class="muted small" style="padding:18px;text-align:center;">未找到匹配的页面、节点、用户或命令</div>';
+        return;
+      }
+      let html = "", lastGroup = "";
+      cmdkItems.forEach((it, idx) => {
+        if (it.group !== lastGroup) {
+          lastGroup = it.group;
+          html += `<div class="cmdk-group">${esc(it.group)}</div>`;
+        }
+        html += `<div class="cmdk-item ${idx === cmdkIdx ? "active" : ""}" data-cmdk="${idx}" onmouseenter="cmdkIdx=${idx};highlightCmdK()" onclick="runCmdK(${idx})">
+          <span>${esc(it.title)}</span>
+          <span class="cmdk-item-sub">${esc(it.sub || "")}</span>
+        </div>`;
+      });
+      listEl.innerHTML = html;
+    }
+    function highlightCmdK() {
+      document.querySelectorAll("#cmdkList .cmdk-item").forEach((el, i) => el.classList.toggle("active", i === cmdkIdx));
+    }
+    function runCmdK(idx) {
+      const it = cmdkItems[idx];
+      closeCmdK();
+      if (it && it.run) it.run();
+    }
+    function handleCmdKKey(e) {
+      if (e.key === "ArrowDown") { e.preventDefault(); if (cmdkItems.length) { cmdkIdx = (cmdkIdx + 1) % cmdkItems.length; highlightCmdK(); } }
+      else if (e.key === "ArrowUp") { e.preventDefault(); if (cmdkItems.length) { cmdkIdx = (cmdkIdx - 1 + cmdkItems.length) % cmdkItems.length; highlightCmdK(); } }
+      else if (e.key === "Enter") { e.preventDefault(); if (cmdkItems.length) runCmdK(cmdkIdx); }
+      else if (e.key === "Escape") { e.preventDefault(); closeCmdK(); }
+    }
+
+    function openShortcutsModal() {
+      $("modalContent").innerHTML = `
+        <div class="panel-head" style="margin-bottom:10px;">
+          <h2 class="panel-title">键盘快捷键速查</h2>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal()">关闭</button>
+        </div>
+        <div class="kv-list">
+          <div class="kv-row"><span>全局命令面板（跳转页面 / 搜索用户与节点 / 执行命令）</span><span class="kbd-hint">⌘K / Ctrl+K</span></div>
+          <div class="kv-row"><span>切换 01–08 侧边栏页面</span><span class="kbd-hint">1 – 8</span></div>
+          <div class="kv-row"><span>聚焦当前页面搜索框（拓扑 / 用户 / 会话 / 日志）</span><span class="kbd-hint">/</span></div>
+          <div class="kv-row"><span>拓扑：一键适应画布 / 智能整理布局</span><span class="kbd-hint">F / R</span></div>
+          <div class="kv-row"><span>拓扑：暂停或恢复 2.0s 实时遥测</span><span class="kbd-hint">Space</span></div>
+          <div class="kv-row"><span>拓扑：拖拽时临时吸附 24px 网格</span><span class="kbd-hint">按住 Shift</span></div>
+          <div class="kv-row"><span>关闭任意弹窗、抽屉或命令面板</span><span class="kbd-hint">Esc</span></div>
+        </div>
+      `;
+      $("modalBackdrop").classList.remove("hidden");
+    }
+
     window.addEventListener("DOMContentLoaded", () => {
       initTopologyInteractions();
+      try {
+        const savedTab = sessionStorage.getItem("airhand_admin_tab");
+        if (savedTab && TAB_TITLES[savedTab]) switchTab(savedTab);
+      } catch (_) {}
       updateNocKPIs();
       renderTopology();
       renderInspector();

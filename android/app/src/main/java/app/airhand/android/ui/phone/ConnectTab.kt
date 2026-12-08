@@ -347,7 +347,7 @@ fun ConnectTab(
         if (cur != null && cur.directAddr == null && cur.code == parsed && cur.monitorMode == monitorMode && cur.viewOnly == effViewOnly && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) {
             if (app.sessionSuspended.value) {
                 app.setSessionSuspended(false)
-                ctx.startActivity(Intent(ctx, app.airhand.android.ui.session.SessionActivity::class.java))
+                ctx.startActivity(Intent(ctx, SessionActivity::class.java))
             }
             return
         }
@@ -373,7 +373,7 @@ fun ConnectTab(
         if (cur != null && cur.directAddr == trimmed && cur.monitorMode == monitorMode && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) {
             if (app.sessionSuspended.value) {
                 app.setSessionSuspended(false)
-                ctx.startActivity(Intent(ctx, app.airhand.android.ui.session.SessionActivity::class.java))
+                ctx.startActivity(Intent(ctx, SessionActivity::class.java))
             }
             return
         }

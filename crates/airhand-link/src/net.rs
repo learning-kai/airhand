@@ -42,6 +42,8 @@ use tracing::{info, warn};
 
 use crate::direct::Punch;
 use crate::problem::Problem;
+#[cfg(windows)]
+use crate::udp::InterfaceRoute;
 use crate::udp::PhysicalRoutes;
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。

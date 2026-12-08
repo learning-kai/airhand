@@ -300,7 +300,7 @@ private const val PREVIEW_TEXT_LIMIT = 512 * 1024L
 private const val PREVIEW_MEDIA_LIMIT = 24 * 1024 * 1024L
 private const val TERM_MAX_CHARS = 100_000
 
-private data class RemoteFsRoot(val label: String, val path: String, val kind: String)
+internal data class RemoteFsRoot(val label: String, val path: String, val kind: String)
 private data class RemoteFsEntry(
     val name: String,
     val path: String,
