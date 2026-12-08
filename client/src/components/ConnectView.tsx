@@ -2,7 +2,7 @@
 // - ConnectView（远程控制页）：不显示最近连接，左右两张等高大卡片（「允许控制本机」+「控制远程设备」）完整占满当前页，紧凑无多余留白；
 // - MyDevices（设备列表页）：采用和设置中心一致的一行一行圆角分组列表（st-card + 细分割线），右侧配清晰操作按钮。
 import { useEffect, useId, useRef, useState } from "react";
-import { api, toProblem, type DiscoveredHost, type PowerAction, type SavedDevice } from "../lib/api";
+import { api, toProblem, type PowerAction, type SavedDevice } from "../lib/api";
 import { fmtCode, forgetDevice, openDirectSession, openHostQrModal, openSession, renameDevice, resetDraft, restoreDevice, sendDevicePower } from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
@@ -482,7 +482,8 @@ export function ConnectView() {
   );
   const [directAddr, setDirectAddr] = useState("");
   const [scanningLan, setScanningLan] = useState(false);
-  const [lanHosts, setLanHosts] = useState<DiscoveredHost[]>([]);
+  const lanHosts = useStore((s) => s.lanHosts);
+  const setLanHosts = store.setLanHosts;
   const [lanScanned, setLanScanned] = useState(false);
 
   const openHostQr = async () => {
@@ -504,6 +505,32 @@ export function ConnectView() {
     const digits = store.get().draft?.digits ?? [];
     const i = digits.findIndex((d) => !d);
     inputs.current[i < 0 ? 5 : i]?.focus();
+  }, []);
+
+  // 桌面端打开连接页时自动静默搜索同局域网设备（参考 Moonlight 零配置直连体验，无需手动切换或配置 Tailscale）
+  const autoScannedRef = useRef(false);
+  useEffect(() => {
+    if (api.kind !== "desktop" || autoScannedRef.current) return;
+    autoScannedRef.current = true;
+    let cancelled = false;
+    setScanningLan(true);
+    void (async () => {
+      try {
+        const hints = (await api.peerDirectHints?.().catch(() => [])) ?? [];
+        const hosts = await api.discoverLan(450, hints);
+        if (!cancelled) {
+          setLanHosts(hosts);
+          setLanScanned(true);
+        }
+      } catch {
+        // 静默忽略首次自动发现异常，用户可随时点击重新搜索
+      } finally {
+        if (!cancelled) setScanningLan(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
   useEffect(() => {
     if (!busy && error && !PAIRING_PROBLEMS.has(error.kind)) inputs.current[5]?.focus();
@@ -555,7 +582,7 @@ export function ConnectView() {
     setLanScanned(false);
     try {
       const hints = (await api.peerDirectHints?.().catch(() => [])) ?? [];
-      const hosts = await api.discoverLan(900, hints);
+      const hosts = await api.discoverLan(450, hints);
       setLanHosts(hosts);
       setLanScanned(true);
     } catch (ex) {
@@ -846,6 +873,56 @@ export function ConnectView() {
                   />
                 ))}
               </div>
+              {api.kind === "desktop" && lanHosts.length > 0 && (
+                <div className="uu-scan-list" style={{ marginTop: 10 }}>
+                  <div className="nt-label" style={{ marginBottom: 4 }}>
+                    <span className="muted small">{t("connect.lanNearbyTitle")}</span>
+                    <button
+                      type="button"
+                      className="text-btn"
+                      disabled={scanningLan || busy}
+                      onClick={() => void scanLan()}
+                    >
+                      {t(scanningLan ? "connect.scanningLan" : "connect.scanLan")}
+                    </button>
+                  </div>
+                  {lanHosts.map((h) => {
+                    const primary = h.addrs[0];
+                    const target = primary ? formatDirectEndpoint(primary, h.directPort) : "";
+                    const hostOnly = (primary || "").replace(/^\[/, "").split("]")[0].split(":")[0];
+                    const octets = hostOnly.split(".");
+                    const looksTailscale =
+                      (octets.length === 4 && Number(octets[0]) === 100 && Number(octets[1]) >= 64 && Number(octets[1]) <= 127) ||
+                      (primary || "").toLowerCase().includes("fd7a:115c:a1e0:");
+                    const effectiveKind = looksTailscale ? "tailscale" : h.pathKind;
+                    const kindLabel =
+                      effectiveKind === "tailscale"
+                        ? t("session.pathTailscale")
+                        : effectiveKind === "lan"
+                          ? t("session.pathLan")
+                          : t("session.pathP2p");
+                    return (
+                      <button
+                        key={h.hostKey}
+                        type="button"
+                        className="uu-scan-host"
+                        disabled={busy || !target}
+                        onClick={() => {
+                          if (!target) return;
+                          setDirectAddr(target);
+                          connectDirectHost(target, h.hostKey);
+                        }}
+                      >
+                        <span className="uu-scan-host-main">
+                          <span className="uu-scan-host-name">{h.hostName}</span>
+                          <code className="uu-scan-host-addr">{target}</code>
+                        </span>
+                        <span className={`uu-addr-tag ${effectiveKind}`}>{kindLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           ) : (
             <div className="nt-field">
@@ -917,8 +994,22 @@ export function ConnectView() {
                 </div>
               )}
               {lanScanned && lanHosts.length === 0 && (
-                <div className="muted small" style={{ marginTop: 6 }}>
-                  {t("connect.noLanHosts")}
+                <div className="onboarding-preview" style={{ marginTop: 8 }}>
+                  <div className="am-row-line" style={{ marginBottom: 4 }}>
+                    <span className="am-label">{t("connect.lanTipTitle")}</span>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      disabled={scanningLan || busy}
+                      onClick={() => void scanLan()}
+                    >
+                      <IconRefresh size={12} />
+                      <span>{t("connect.scanLan")}</span>
+                    </button>
+                  </div>
+                  <div className="muted small">1. {t("connect.lanTip1")}</div>
+                  <div className="muted small">2. {t("connect.lanTip2")}</div>
+                  <div className="muted small">3. {t("connect.lanTip3")}</div>
                 </div>
               )}
             </div>
@@ -964,12 +1055,24 @@ export function ConnectView() {
           {!online && serverProblem && (
             <div className="error-box soft" role="status">
               <span className={`dot ${server.state === "connecting" ? "connecting" : "closed"}`} />
-              <span>
+              <span style={{ flex: 1 }}>
                 {problemText(serverProblem)}
                 <span className="muted small block">
                   {t(server.state === "connecting" ? "server.retrying" : "server.retryLater")}
                 </span>
               </span>
+              {api.kind === "desktop" && connectMode !== "direct" && (
+                <button
+                  type="button"
+                  className="chip-btn"
+                  onClick={() => {
+                    setConnectMode("direct");
+                    if (!lanScanned && !scanningLan) void scanLan();
+                  }}
+                >
+                  {t("connect.switchToLan")}
+                </button>
+              )}
             </div>
           )}
 

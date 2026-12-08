@@ -515,9 +515,11 @@ impl FlowState {
             return (QUEUE_LOW_MS, QUEUE_HIGH_MS, QUEUE_ALLOWANCE_MS);
         };
         let jitter_pad = (0.8 * self.owd_jitter_ms).min(10.0);
-        let high = (12.0 + 0.30 * min_rtt + jitter_pad).clamp(12.0, 42.0);
-        let low = (high * 0.35).clamp(4.0, 15.0);
-        let allowance = (high + 15.0).clamp(22.0, 60.0);
+        // 干净局域网（min_rtt <= 5ms）进一步收紧排队上限与在途余量（8ms / 16ms），压低缓冲粘滞感；
+        // 高 RTT / 高抖动广域网保持 36–60ms 保护余量，防止公网抖动误降码率
+        let high = (8.0 + 0.40 * min_rtt + jitter_pad).clamp(8.0, 42.0);
+        let low = (high * 0.35).clamp(3.0, 15.0);
+        let allowance = (high + 8.0 + 0.12 * min_rtt).clamp(16.0, 60.0);
         (low, high, allowance)
     }
 
@@ -1441,11 +1443,11 @@ mod tests {
         f.set_target(4000, true);
         // 还没有 RTT 样本：按 100 ms 算，4000 kbps × 150 ms = 75 000 字节
         assert_eq!(f.window_bytes(), 75_000);
-        // min_rtt = 30 ms, jitter = 0 ms -> allowance = 36.0 ms -> 4000 * 66.0 / 8 = 33_000 字节
+        // min_rtt = 30 ms, jitter = 0 ms -> allowance = 31.6 ms -> 4000 * 61.6 / 8 = 30_800 字节
         f.min_rtt.push(30.0, Instant::now());
-        assert_eq!(f.window_bytes(), 33_000);
+        assert_eq!(f.window_bytes(), 30_800);
         assert!(f.can_send(10 * 1024 * 1024));
-        f.on_sent(1, 23_000);
+        f.on_sent(1, 20_800);
         assert!(f.can_send(10_000));
         assert!(!f.can_send(10_001));
         f.on_ack(1, None);

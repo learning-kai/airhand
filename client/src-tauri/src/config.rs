@@ -256,7 +256,7 @@ impl Default for Settings {
             language: None,
             privacy_mode: true,
             extend_display: true,
-            lock_on_end: true,
+            lock_on_end: false,
             allow_remote_fs: true,
             allow_remote_term: false,
             prevent_sleep: false,
@@ -1587,7 +1587,7 @@ pub fn save_lock_on_end(on: bool) -> Result<()> {
     })
 }
 
-/// 写入 `lock_on_end`（模板里没有：默认锁屏。加上时带一段说明）
+/// 写入 `lock_on_end`（模板里没有：默认不锁屏。加上时带一段说明）
 fn put_lock_on_end(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "lock_on_end", toml_edit::value(on), lock_on_end_note);
 }
@@ -2397,33 +2397,33 @@ mod tests {
         assert_eq!(parse(foreign).unwrap().code(), None);
     }
 
-    /// 远程控制结束后默认锁屏（模板里没有这一项）；在托盘菜单里关掉时记下，带一段说明，之后只改值；
+    /// 远程控制结束后默认不锁屏（模板里没有这一项）；在托盘菜单里打开时记下，带一段说明，之后只改值；
     /// 文件被删掉重新生成时接着用
     #[test]
     fn lock_on_end_is_saved() {
         let tpl = template();
         assert!(!tpl.contains("lock_on_end"));
-        assert!(parse(&tpl).unwrap().lock_on_end);
+        assert!(!parse(&tpl).unwrap().lock_on_end);
 
         let mut doc: DocumentMut = tpl.parse().unwrap();
-        put_lock_on_end(&mut doc, false);
+        put_lock_on_end(&mut doc, true);
         let text = doc.to_string();
         let note = lock_on_end_note();
         let note = note.lines().next().unwrap();
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
-        assert!(at(note) < at("lock_on_end = false"));
-        assert!(at("lock_on_end = false") < at("[code]"));
-        assert!(!parse(&text).unwrap().lock_on_end);
-
-        put_lock_on_end(&mut doc, true);
-        let text = doc.to_string();
-        assert_eq!(text.matches(note).count(), 1);
-        assert_eq!(text.matches("lock_on_end = ").count(), 1);
+        assert!(at(note) < at("lock_on_end = true"));
+        assert!(at("lock_on_end = true") < at("[code]"));
         assert!(parse(&text).unwrap().lock_on_end);
 
         put_lock_on_end(&mut doc, false);
+        let text = doc.to_string();
+        assert_eq!(text.matches(note).count(), 1);
+        assert_eq!(text.matches("lock_on_end = ").count(), 1);
+        assert!(!parse(&text).unwrap().lock_on_end);
+
+        put_lock_on_end(&mut doc, true);
         let again = regenerate(Some(&doc.to_string())).unwrap().to_string();
-        assert!(!parse(&again).unwrap().lock_on_end);
+        assert!(parse(&again).unwrap().lock_on_end);
     }
 
     /// 不自动睡眠默认关（模板里没有这一项）；在菜单里打开时记下，带一段说明，之后只改值；

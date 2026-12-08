@@ -22,7 +22,9 @@ import {
   refreshWebDavPeriodicSync,
   requestToHost,
 } from "../lib/actions";
-import { setLang, t, useLang, useT, type Lang } from "../lib/i18n";
+import { getLang, setLang, t, useLang, useT, type Lang } from "../lib/i18n";
+import { DEFAULT_PRESET, presetName, type PresetId } from "../lib/presets";
+import { formatHostShareText } from "../lib/quickParse";
 import { problemText, updateProblemText } from "../lib/messages";
 import { OS } from "../lib/platform";
 import { formatScanDropServerInvite, formatWebDavInvite, parseAnyInvite } from "../lib/qrInvite";
@@ -385,10 +387,25 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
   const app = useStore((s) => s.app);
   const tray = useStore((s) => s.tray);
   const autoClipboardSync = useStore((s) => s.autoClipboardSync);
+  const defaultPreset = useStore((s) => s.draft?.preset ?? DEFAULT_PRESET);
   const web = api.kind === "web";
   const autoStartId = useId();
   const floatId = useId();
   const clipSyncId = useId();
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [resetDone, setResetDone] = useState(false);
+
+  const QUALITY_CHOICES: PresetId[] = ["smooth", "balanced", "hd", "saver"];
+  const restoreRecommendedDefaults = () => {
+    store.setThemeMode("system");
+    store.setAutoClipboardSync(true);
+    store.patchDraft({ preset: DEFAULT_PRESET });
+    if (tray && api.tray && tray.lockOnEnd === true) {
+      void api.tray.action("lock_on_end");
+    }
+    setResetDone(true);
+    window.setTimeout(() => setResetDone(false), 2600);
+  };
 
   return (
     <div className="st-stack">
@@ -413,6 +430,25 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
             <LangSwitch />
           </div>
           <div className="st-row">
+            <div className="st-row-main">
+              <span className="st-row-title">{t("settings.defaultQuality")}</span>
+              <span className="st-row-hint">{t("settings.defaultQualityHint")}</span>
+            </div>
+            <div className="segmented lang-switch" role="group" aria-label={t("settings.defaultQuality")}>
+              {QUALITY_CHOICES.map((pid) => (
+                <button
+                  key={pid}
+                  type="button"
+                  className={defaultPreset === pid ? "active" : ""}
+                  aria-pressed={defaultPreset === pid}
+                  onClick={() => store.patchDraft({ preset: pid })}
+                >
+                  {presetName(pid)}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="st-row">
             <label className="st-row-main" htmlFor={clipSyncId}>
               <span className="st-row-title">{t("session.clipSync")}</span>
               <span className="st-row-hint">{t(web ? "session.clipSyncHintWeb" : "session.clipSyncHint")}</span>
@@ -425,6 +461,18 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
               onChange={(e) => store.setAutoClipboardSync(e.target.checked)}
             />
           </div>
+          <div className="st-row">
+            <div className="st-row-main">
+              <span className="st-row-title">{t("settings.resetDefaults")}</span>
+              <span className="st-row-hint">
+                {resetDone ? t("settings.resetDefaultsDone") : t("settings.resetDefaultsHint")}
+              </span>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={restoreRecommendedDefaults}>
+              {resetDone ? <IconCheck size={13} /> : <IconRefresh size={13} />}
+              <span>{t("settings.resetDefaults")}</span>
+            </button>
+          </div>
         </div>
       </section>
 
@@ -436,6 +484,7 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
               <div className="st-row">
                 <label className="st-row-main" htmlFor={autoStartId}>
                   <span className="st-row-title">{t("tray.autostart")}</span>
+                  <span className="st-row-hint">{t("settings.hint.autostart")}</span>
                 </label>
                 <input
                   id={autoStartId}
@@ -470,7 +519,18 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
 
       {!web && (
         <section className="st-section">
-          <div className="st-section-title">{t("settings.section.advanced")}</div>
+          <div className="studio-row-b" style={{ marginBottom: 6 }}>
+            <span className="st-section-title" style={{ margin: 0 }}>{t("settings.section.advanced")}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowAdvanced((v) => !v)}
+              aria-expanded={showAdvanced}
+            >
+              <span>{t(showAdvanced ? "settings.advancedHide" : "settings.advancedToggle")}</span>
+            </button>
+          </div>
+          {showAdvanced && (
           <div className="st-card">
             {app?.configPath && (
               <div className="st-row st-row-col">
@@ -501,6 +561,7 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
               </div>
             </div>
           </div>
+          )}
         </section>
       )}
 
@@ -553,11 +614,14 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
 
 export function HostSettingsTab() {
   const t = useT();
+  const app = useStore((s) => s.app);
   const tray = useStore((s) => s.tray);
+  const server = useStore((s) => s.server);
   const lockId = useId();
   const sleepId = useId();
   const awdlId = useId();
   const [qrErr, setQrErr] = useState<string | null>(null);
+  const [showDanger, setShowDanger] = useState(false);
 
   if (!tray) return null;
 
@@ -608,6 +672,17 @@ export function HostSettingsTab() {
               <div className="am-code-wrap">
                 <code className="am-code am-code-lg">{formatCode6(tray.hostCode)}</code>
                 <CopyButton text={String(tray.hostCode).padStart(6, "0")} />
+                {(() => {
+                  const addrs = tray.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []);
+                  const inviteText = formatHostShareText({
+                    hostCode: tray.hostCode,
+                    directAddr: addrs[0] ?? null,
+                    pairing: !tray.pairingLocked ? tray.pairing : null,
+                    online: server.state === "connected",
+                    lang: getLang(),
+                  });
+                  return inviteText ? <CopyButton text={inviteText} /> : null;
+                })()}
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => void onShowQr()}>
                   <IconQr size={13} />
                   <span>{t("qr.shareHostBtn")}</span>
@@ -674,6 +749,7 @@ export function HostSettingsTab() {
             <div className="st-row">
               <label className="st-row-main" htmlFor={lockId}>
                 <span className="st-row-title">{t("tray.lockOnEnd")}</span>
+                <span className="st-row-hint">{t("settings.hint.lockOnEnd")}</span>
               </label>
               <input
                 id={lockId}
@@ -718,6 +794,7 @@ export function HostSettingsTab() {
             <div className="st-row">
               <label className="st-row-main" htmlFor={sleepId}>
                 <span className="st-row-title">{t("tray.preventSleep")}</span>
+                <span className="st-row-hint">{t("settings.hint.preventSleep")}</span>
               </label>
               <input
                 id={sleepId}
@@ -732,6 +809,7 @@ export function HostSettingsTab() {
             <div className="st-row">
               <label className="st-row-main" htmlFor={awdlId}>
                 <span className="st-row-title">{t("tray.pauseAwdl")}</span>
+                <span className="st-row-hint">{t("settings.hint.pauseAwdl")}</span>
               </label>
               <input
                 id={awdlId}
@@ -759,7 +837,18 @@ export function HostSettingsTab() {
 
       {tray.showsHost && (
         <section className="st-section">
-          <div className="st-section-title">{t("settings.section.hostDanger")}</div>
+          <div className="studio-row-b" style={{ marginBottom: 6 }}>
+            <span className="st-section-title" style={{ margin: 0 }}>{t("settings.section.hostDanger")}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowDanger((v) => !v)}
+              aria-expanded={showDanger}
+            >
+              <span>{t(showDanger ? "settings.dangerHide" : "settings.dangerToggle")}</span>
+            </button>
+          </div>
+          {showDanger && (
           <div className="st-card">
             <div className="st-row st-btn-strip">
               <ConfirmActionButton label={t("tray.newPairing")} onConfirm={() => runTray("new_pairing")} />
@@ -775,6 +864,7 @@ export function HostSettingsTab() {
               )}
             </div>
           </div>
+          )}
         </section>
       )}
     </div>

@@ -19,7 +19,7 @@ export const PRESETS: Preset[] = [
   { id: "extreme", settings: { fps: 120, bitrateKbps: 150000, maxShort: 0, adaptive: false } },
 ];
 
-export const DEFAULT_PRESET: PresetId = "balanced";
+export const DEFAULT_PRESET: PresetId = "smooth";
 
 export const presetName = (id: PresetId) => t(`preset.${id}`);
 export const presetDesc = (id: PresetId) => t(`preset.${id}.desc`);

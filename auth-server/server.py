@@ -908,18 +908,28 @@ class AuthHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"ok": False, "error": "invalid_json"})
             return
 
+        if path.startswith("/v1/auth/"):
+            with _DB_LOCK:
+                db = init_db()
+                if is_ip_blocked(db, self.client_ip()):
+                    self.send_json(403, {"ok": False, "error": "ip_blocked"})
+                    return
+                if path in (
+                    "/v1/auth/password/login",
+                    "/v1/auth/email/send",
+                    "/v1/auth/sms/send",
+                    "/v1/auth/email/verify",
+                    "/v1/auth/sms/verify",
+                    "/v1/auth/password/reset",
+                    "/v1/auth/qr/create",
+                ) and get_maintenance_mode(db):
+                    self.send_json(503, {"ok": False, "error": "maintenance_mode", "message": "系统正在维护中，暂不接受新登录"})
+                    return
+
         # Handle CPU-heavy scrypt endpoints outside global _DB_LOCK to prevent lock starvation DoS
         if path == "/v1/auth/password/login":
             self.handle_password_login_unlocked(body)
             return
-        if path.startswith("/v1/auth/"):
-            with _DB_LOCK:
-                if is_ip_blocked(db, self.client_ip()):
-                    self.send_json(403, {"ok": False, "error": "ip_blocked"})
-                    return
-                if path in ("/v1/auth/send_code", "/v1/auth/verify", "/v1/auth/login_password", "/v1/auth/qr/create") and get_maintenance_mode(db):
-                    self.send_json(503, {"ok": False, "error": "maintenance_mode", "message": "系统正在维护中，暂不接受新登录"})
-                    return
         if path == "/v1/admin/login":
             self.handle_admin_login_unlocked(body)
             return

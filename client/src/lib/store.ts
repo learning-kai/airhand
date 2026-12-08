@@ -6,6 +6,7 @@ import type {
   AccountState,
   AppInfo,
   Codec,
+  DiscoveredHost,
   FrontendPrefs,
   Problem,
   QualitySettings,
@@ -117,8 +118,10 @@ interface State {
   muteHostAudio: boolean;
   /** 连接远程设备时是否自动双向同步剪贴板（所有会话通用，默认开启，可在设置与会话工具栏切换） */
   autoClipboardSync: boolean;
-  /** 用户跳过中转服务器引导，仅使用局域网 / Tailscale 零中转直连 */
+  /** 用户跳过中转服务器引导，直接使用局域网零中转直连 */
   skipRelayOnboarding: boolean;
+  /** 最近一次局域网发现缓存（供已保存设备与控制码自动优先走 1 跳局域网直连） */
+  lanHosts: DiscoveredHost[];
 }
 
 const MAX_RECENT = 8;
@@ -228,6 +231,7 @@ let state: State = {
   muteHostAudio: loadMuteHostAudio(),
   autoClipboardSync: loadAutoClipboardSync(),
   skipRelayOnboarding: loadSkipRelayOnboarding(),
+  lanHosts: [],
 };
 
 const listeners = new Set<() => void>();
@@ -355,11 +359,13 @@ export const store = {
     set({ autoClipboardSync });
     for (const s of state.sessions) s.applyAutoClipboardSync(autoClipboardSync);
   },
-  /** 跳过中转服务器配置引导，直接进入局域网 / Tailscale 直连工作台 */
+  /** 跳过中转服务器配置引导，直接进入局域网直连工作台 */
   setSkipRelayOnboarding: (skipRelayOnboarding: boolean) => {
     saveLocal(SKIP_RELAY_ONBOARDING_KEY, skipRelayOnboarding ? "1" : "0");
     if (skipRelayOnboarding !== state.skipRelayOnboarding) set({ skipRelayOnboarding });
   },
+  /** 更新局域网自动发现的在线主机缓存 */
+  setLanHosts: (lanHosts: DiscoveredHost[]) => set({ lanHosts }),
 
   // ── 标签 ──
 

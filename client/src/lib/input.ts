@@ -63,7 +63,7 @@ const AUTO_LOCK_AFTER_MS = 300;
  * 鼠标移动（不急的输入）两批之间至少隔这么久（毫秒）。前沿节流：离上一批已经超过这么久就马上发（同一个任务里的一起发），
  * 否则等到那个时候再发合并好的。指针事件的频率不超过 1000 / MOVE_INTERVAL_MS 时每一下都不用等
  */
-const MOVE_INTERVAL_MS = 8;
+const MOVE_INTERVAL_MS = 4;
 /** 锁定时按住 Esc 这么久就解除锁定（见文件开头） */
 const ESC_HOLD_MS = 1000;
 /**

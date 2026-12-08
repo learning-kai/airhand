@@ -169,7 +169,7 @@ export class VideoPlayer {
       this.unsupported(this.codec);
       return;
     }
-    if (decoder.decodeQueueSize > 16) { this.reset(); this.options.requestKeyframe(); return; }
+    if (decoder.decodeQueueSize > 6) { this.reset(); this.options.requestKeyframe(); return; }
     if (this.avc && !v.key) data = annexBToAvc(data).data;
     this.chunks++;
     const timestamp = v.hostUs > 0 ? v.hostUs : v.seq * 1000;
@@ -207,8 +207,13 @@ export class VideoPlayer {
         },
       });
       this.decoder = decoder;
-      decoder.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true,
-        hardwareAcceleration: "no-preference", ...(description ? { description } : {}) });
+      try {
+        decoder.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true,
+          hardwareAcceleration: "prefer-hardware", ...(description ? { description } : {}) });
+      } catch {
+        decoder.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true,
+          hardwareAcceleration: "no-preference", ...(description ? { description } : {}) });
+      }
       this.configKey = key;
       this.waitKey = false;
       return true;

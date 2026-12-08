@@ -1,5 +1,5 @@
 // Airhand Client Studio — 桌面端「设备与工作台」主视图（1:1 对齐原型布局与视觉规范，100% 绑定真实数据与操作）
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type DiscoveredHost, type PowerAction, type SavedDevice } from "../lib/api";
 import {
   fmtCode,
@@ -15,8 +15,9 @@ import { bestCodec } from "../lib/codec";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
-import { matchPreset, presetName, presetSettings } from "../lib/presets";
-import { formatDeviceInvite, parseAnyInvite } from "../lib/qrInvite";
+import { DEFAULT_PRESET, matchPreset, presetName, presetSettings } from "../lib/presets";
+import { formatHostShareText, parseQuickTarget } from "../lib/quickParse";
+import { formatDeviceInvite } from "../lib/qrInvite";
 import type { RemoteSession } from "../lib/session";
 import { serverStatus, store, useSession, useStore } from "../lib/store";
 import { formatCode6 } from "./AppMenu";
@@ -79,6 +80,8 @@ export function StudioWorkbench() {
   // Host Access Card state
   const [revealPairing, setRevealPairing] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const quickInputRef = useRef<HTMLInputElement>(null);
 
   // Quick Connect & Filter state
   const [quickInput, setQuickInput] = useState("");
@@ -102,9 +105,10 @@ export function StudioWorkbench() {
   const [explorerTarget, setExplorerTarget] = useState<RemoteTarget | null>(null);
   const [terminalTarget, setTerminalTarget] = useState<{ target: RemoteTarget; cwd?: string } | null>(null);
 
-  // LAN Discovery state (real UDP broadcast scan; auto-runs silently on mount)
+  // LAN Discovery state (synced with global store.lanHosts so openSession fast-paths LAN too)
   const [scanningLan, setScanningLan] = useState(false);
-  const [lanHosts, setLanHosts] = useState<DiscoveredHost[]>([]);
+  const lanHosts = useStore((s) => s.lanHosts);
+  const [lanCollapsed, setLanCollapsed] = useState(false);
   const [onlineCodes, setOnlineCodes] = useState<Set<number>>(() => new Set());
   const [lastWebCode, setLastWebCode] = useState<string | null>(() =>
     api.kind === "web" ? (loadLastWebSession()?.code ?? null) : null,
@@ -145,18 +149,18 @@ export function StudioWorkbench() {
   useEffect(() => {
     if (api.kind !== "desktop" || !api.discoverLan) return;
     let alive = true;
-    void api.discoverLan(1000)
+    void api.discoverLan(450)
       .then((found) => {
         if (!alive) return;
         const selfHost = (app?.hostname ?? "").toLowerCase();
         const list = selfHost ? found.filter((h) => h.hostName.toLowerCase() !== selfHost) : found;
-        if (list.length > 0) setLanHosts(list);
+        store.setLanHosts(list);
       })
       .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [selfCode]);
+  }, [selfCode, app?.hostname]);
 
   useEffect(() => {
     if (!removed) return;
@@ -178,19 +182,37 @@ export function StudioWorkbench() {
 
   const online = server.state === "connected";
   const busy = draft?.busy ?? false;
-  const preset = draft?.preset ?? "balanced";
+  const preset = draft?.preset ?? DEFAULT_PRESET;
   const codec = bestCodec(decoders);
   const needsPairing = !!draft?.error && PAIRING_PROBLEMS.has(draft.error.kind);
+
+  const findLanEndpointForDevice = (d: SavedDevice): string | null => {
+    const keys = [deviceTitle(d).toLowerCase(), (d.name ?? "").toLowerCase()].filter(Boolean);
+    const match = lanHosts.find((h) => keys.includes(h.hostName.toLowerCase()));
+    return match?.addrs[0] ? formatDirectEndpoint(match.addrs[0]) : null;
+  };
 
   const openDevice = (d: SavedDevice) => {
     const q = d.quality ?? presetSettings(preset, codec);
     setPairingInput("");
+    const lanEp = findLanEndpointForDevice(d);
+    if (!online && lanEp) {
+      setPendingRetry({ kind: "direct", addr: lanEp });
+      void openDirectSession(lanEp, q);
+      return;
+    }
     setPendingRetry({ kind: "relay", code: d.code, viewOnly: false, quality: q });
     void openSession(d.code, q);
   };
   const openDeviceViewOnly = (d: SavedDevice) => {
     const q = d.quality ?? presetSettings(preset, codec);
     setPairingInput("");
+    const lanEp = findLanEndpointForDevice(d);
+    if (!online && lanEp) {
+      setPendingRetry({ kind: "direct", addr: lanEp });
+      void openDirectSession(lanEp, q);
+      return;
+    }
     setPendingRetry({ kind: "relay", code: d.code, viewOnly: true, quality: q });
     void openSession(d.code, q, { viewOnly: true });
   };
@@ -226,52 +248,70 @@ export function StudioWorkbench() {
     }
   };
 
+  const copyHostInvite = async () => {
+    const addrs = tray?.directAddrs && tray.directAddrs.length > 0 ? tray.directAddrs : (app?.directAddrs ?? []);
+    const text = formatHostShareText({
+      hostCode: tray?.hostCode ?? null,
+      directAddr: addrs[0] ?? null,
+      pairing: tray && !tray.pairingLocked ? tray.pairing : null,
+      online,
+      lang: getLang(),
+    });
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedInvite(true);
+      setQuickNotice({ ok: true, text: t("wb.inviteCopied") });
+      window.setTimeout(() => setCopiedInvite(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleQuickConnect = async () => {
     const raw = quickInput.trim();
     if (!raw) return;
     setQuickNotice(null);
 
-    // 1. Check if it's an airhand:// invite URI
-    const invite = parseAnyInvite(raw);
-    if (invite && invite.kind === "device") {
-      setPendingRetry({ kind: "relay", code: invite.code, viewOnly: quickMode === "viewOnly" });
-      void openSession(invite.code, presetSettings(preset, codec), {
-        viewOnly: quickMode === "viewOnly",
-        pairing: invite.pairing ?? (pairingInput.trim() || undefined),
+    const parsed = parseQuickTarget(raw, quickMode === "direct");
+    if (parsed.kind === "invalid") {
+      setQuickNotice({ ok: false, text: t("wb.invalidQuick") });
+      return;
+    }
+
+    const effectivePairing = parsed.pairing ?? (pairingInput.trim() || undefined);
+
+    if (parsed.kind === "direct") {
+      setPendingRetry({ kind: "direct", addr: parsed.addr });
+      void openDirectSession(parsed.addr, presetSettings(preset, codec), {
+        pairing: effectivePairing,
       });
       return;
     }
 
-    // 2. Direct IP:port mode or input contains '.' or ':'
-    if (quickMode === "direct" || raw.includes(".") || raw.includes(":")) {
-      const ep = formatDirectEndpoint(raw);
-      if (!ep) return;
-      setPendingRetry({ kind: "direct", addr: ep });
-      void openDirectSession(ep, presetSettings(preset, codec), {
-        pairing: pairingInput.trim() || undefined,
-      });
-      return;
-    }
-
-    // 3. 6-digit relay/P2P code
-    const digits = raw.replace(/\D/g, "");
-    if (digits.length !== 6) {
-      setQuickNotice({ ok: false, text: "请输入 6 位设备控制码，或切换局域网直连输入 IP:端口" });
-      return;
-    }
+    // 6-digit code: if offline, try matching a saved device that is currently reachable on LAN
     if (!online) {
-      setQuickNotice({ ok: false, text: "当前未连接信令服务器，可切换「局域网直连」模式输入 IP:端口" });
+      const saved = devices.find((d) => d.code === parsed.code);
+      const lanEp = saved ? findLanEndpointForDevice(saved) : null;
+      if (lanEp) {
+        setQuickNotice({ ok: true, text: t("wb.lanFastMatch", { name: deviceTitle(saved!) }) });
+        setPendingRetry({ kind: "direct", addr: lanEp });
+        void openDirectSession(lanEp, presetSettings(preset, codec), { pairing: effectivePairing });
+        return;
+      }
+      setQuickNotice({ ok: false, text: t("wb.offlineNeedLan") });
       return;
     }
-    setPendingRetry({ kind: "relay", code: digits, viewOnly: quickMode === "viewOnly" });
-    void openSession(digits, presetSettings(preset, codec), {
+
+    setPendingRetry({ kind: "relay", code: parsed.code, viewOnly: quickMode === "viewOnly" });
+    void openSession(parsed.code, presetSettings(preset, codec), {
       viewOnly: quickMode === "viewOnly",
-      pairing: pairingInput.trim() || undefined,
+      pairing: effectivePairing,
     });
   };
 
-  const handlePairingRetry = async () => {
-    const pairing = pairingInput.trim();
+  const handlePairingRetry = async (overridePairing?: string) => {
+    const pairing = (overridePairing ?? pairingInput).trim();
     if (!pairing || busy) return;
     setQuickNotice(null);
     if (pendingRetry?.kind === "direct") {
@@ -293,9 +333,12 @@ export function StudioWorkbench() {
   const scanLan = async () => {
     if (api.kind !== "desktop" || scanningLan) return;
     setScanningLan(true);
+    setLanCollapsed(false);
     try {
-      const list = await api.discoverLan(1500);
-      setLanHosts(list);
+      const found = await api.discoverLan(800);
+      const selfHost = (app?.hostname ?? "").toLowerCase();
+      const list = selfHost ? found.filter((h) => h.hostName.toLowerCase() !== selfHost) : found;
+      store.setLanHosts(list);
       if (list.length === 0) {
         setQuickNotice({ ok: true, text: "未在当前局域网发现其他 Airhand 主机" });
       }
@@ -398,6 +441,17 @@ export function StudioWorkbench() {
                   <span>{copiedId ? "已复制" : "复制"}</span>
                 </button>
               )}
+              {(tray?.hostCode != null || directAddrs.length > 0) && (
+                <button
+                  type="button"
+                  className="studio-btn studio-btn-primary studio-btn-xs"
+                  onClick={() => void copyHostInvite()}
+                  title={t("wb.inviteCopied")}
+                >
+                  {copiedInvite ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  <span>{copiedInvite ? "已复制邀请" : t("wb.copyInvite")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="studio-btn studio-btn-xs"
@@ -496,14 +550,15 @@ export function StudioWorkbench() {
       <div className="studio-card-subtle studio-row-b" style={{ flexWrap: "wrap", gap: 8 }}>
         <div className="studio-row" style={{ flex: 1, minWidth: 260 }}>
           <input
+            ref={quickInputRef}
             className="studio-input mono"
-            style={{ maxWidth: 220 }}
+            style={{ maxWidth: 290, flex: 1 }}
             value={quickInput}
             onChange={(e) => setQuickInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleQuickConnect();
             }}
-            placeholder={quickMode === "direct" ? "输入 IP:端口 (如 192.168.1.8)" : "输入远端 6 位控制码..."}
+            placeholder={quickMode === "direct" ? "输入 IP:端口 (如 192.168.1.8)" : t("wb.quickPlaceholder")}
           />
           <select
             className="studio-input"
@@ -602,11 +657,18 @@ export function StudioWorkbench() {
                 <span className="studio-sm">{draft?.error ? problemText(draft.error) : "需要输入 6 位配对码"}</span>
                 <input
                   className="studio-input mono"
-                  style={{ width: 140, height: 26 }}
-                  placeholder="6 位配对码"
+                  style={{ width: 150, height: 26 }}
+                  placeholder={t("wb.pairingAutoHint")}
+                  inputMode="numeric"
                   autoFocus
                   value={pairingInput}
-                  onChange={(e) => setPairingInput(e.target.value)}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, "").slice(0, 6);
+                    setPairingInput(digits);
+                    if (digits.length === 6 && !busy) {
+                      void handlePairingRetry(digits);
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
@@ -674,11 +736,11 @@ export function StudioWorkbench() {
       )}
 
       {/* Discovered LAN Hosts Strip (when found) */}
-      {lanHosts.length > 0 && (
+      {lanHosts.length > 0 && !lanCollapsed && (
         <div className="studio-card studio-col" style={{ gap: 8 }}>
           <div className="studio-row-b">
             <span className="studio-cap">局域网发现的直连主机 ({lanHosts.length})</span>
-            <button type="button" className="studio-btn studio-btn-xs" onClick={() => setLanHosts([])}>
+            <button type="button" className="studio-btn studio-btn-xs" onClick={() => setLanCollapsed(true)}>
               收起
             </button>
           </div>
@@ -714,15 +776,46 @@ export function StudioWorkbench() {
 
       {/* 3. Device Fleet + Right 330px Split Inspector (1:1 with airhand_client_studio.html) */}
       {devices.length === 0 ? (
-        <div className="studio-card studio-col" style={{ alignItems: "center", padding: "36px 20px", textAlign: "center", gap: 10 }}>
-          <div className="studio-hw-plate" style={{ width: 220, height: 112 }}>
+        <div className="studio-card studio-col" style={{ alignItems: "center", padding: "30px 20px", textAlign: "center", gap: 12 }}>
+          <div className="studio-hw-plate" style={{ width: 200, height: 96 }}>
             <DeviceArtwork kind="workstation" live={true} className="studio-hw-art" />
           </div>
-          <div className="fw-600" style={{ fontSize: 14 }}>
-            暂无已保存设备
+          <div className="fw-600" style={{ fontSize: 15 }}>
+            {t("wb.emptyTitle")}
           </div>
-          <div className="studio-xs studio-t3" style={{ maxWidth: 380 }}>
-            {t(devicesSaved ? "devices.empty" : "devices.hintWeb")}
+          <div className="studio-xs studio-t3" style={{ maxWidth: 440, lineHeight: 1.55 }}>
+            {t("wb.emptySubtitle")}
+          </div>
+          <div className="studio-row" style={{ flexWrap: "wrap", justifyContent: "center", gap: 8, marginTop: 4 }}>
+            {api.kind === "desktop" && (
+              <button
+                type="button"
+                className="studio-btn studio-btn-primary studio-btn-sm"
+                disabled={scanningLan}
+                onClick={() => void scanLan()}
+              >
+                <IconRefresh size={13} />
+                <span>{scanningLan ? "扫描中..." : t("wb.emptyScanLan")}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="studio-btn studio-btn-sm"
+              onClick={() => quickInputRef.current?.focus()}
+            >
+              <IconBolt size={13} />
+              <span>{t("wb.emptyFocusInput")}</span>
+            </button>
+            {(tray?.hostCode != null || directAddrs.length > 0) && (
+              <button
+                type="button"
+                className="studio-btn studio-btn-sm"
+                onClick={() => void copyHostInvite()}
+              >
+                <IconCopy size={13} />
+                <span>{t("wb.emptyCopySelf")}</span>
+              </button>
+            )}
           </div>
         </div>
       ) : filtered.length === 0 ? (
@@ -734,20 +827,23 @@ export function StudioWorkbench() {
           <div className="desk-devices-main">
             {viewMode === "grid" ? (
               <div className="hw-grid">
-                {filtered.map((d) => (
-                  <StudioDeviceCard
-                    key={d.code}
-                    d={d}
-                    lanHost={lanByName.get(deviceTitle(d).toLowerCase())}
-                    relayOnline={onlineCodes.has(Number(d.code.replace(/\D/g, "")))}
-                    session={openMap.get(d.code)}
-                    selected={selectedDevice?.code === d.code}
-                    disabled={busy || !online}
-                    onSelect={() => setSelectedCode(d.code)}
-                    onOpen={() => openDevice(d)}
-                    onExplorer={() => setExplorerTarget(targetFromDevice(d))}
-                  />
-                ))}
+                {filtered.map((d) => {
+                  const matchedLan = lanByName.get(deviceTitle(d).toLowerCase()) ?? (d.name ? lanByName.get(d.name.toLowerCase()) : undefined);
+                  return (
+                    <StudioDeviceCard
+                      key={d.code}
+                      d={d}
+                      lanHost={matchedLan}
+                      relayOnline={onlineCodes.has(Number(d.code.replace(/\D/g, "")))}
+                      session={openMap.get(d.code)}
+                      selected={selectedDevice?.code === d.code}
+                      disabled={busy || (!online && !matchedLan)}
+                      onSelect={() => setSelectedCode(d.code)}
+                      onOpen={() => openDevice(d)}
+                      onExplorer={() => setExplorerTarget(targetFromDevice(d))}
+                    />
+                  );
+                })}
               </div>
             ) : (
               <div className="studio-card" style={{ padding: 0, overflow: "hidden" }}>
@@ -765,7 +861,8 @@ export function StudioWorkbench() {
                       const sess = openMap.get(d.code);
                       const live = sess?.state === "live";
                       const title = deviceTitle(d);
-                      const off = (busy || !online) && !sess;
+                      const matchedLan = lanByName.get(title.toLowerCase()) ?? (d.name ? lanByName.get(d.name.toLowerCase()) : undefined);
+                      const off = (busy || (!online && !matchedLan)) && !sess;
                       return (
                         <tr
                           key={d.code}
@@ -819,7 +916,7 @@ export function StudioWorkbench() {
             <StudioInspector
               d={selectedDevice}
               session={openMap.get(selectedDevice.code)}
-              disabled={busy || !online}
+              disabled={busy || (!online && !findLanEndpointForDevice(selectedDevice))}
               editing={editing === selectedDevice.code}
               powerBusy={powerBusy}
               onOpen={() => openDevice(selectedDevice)}
@@ -987,7 +1084,7 @@ function StudioDeviceCard({
               onOpen();
             }}
           >
-            {session ? "切换画面" : "立即控屏"}
+            {session ? "切换画面" : lanHost ? t("wb.lanConnect") : "立即控屏"}
           </button>
           {isDesktop ? (
             <button
@@ -1130,7 +1227,7 @@ function StudioInspector({
         </div>
         <div className="studio-row-b studio-xs">
           <span className="studio-t3">画质策略</span>
-          <span className="mono">{d.quality ? (p ? presetName(p) : t("connect.customQuality")) : presetName("balanced")}</span>
+          <span className="mono">{d.quality ? (p ? presetName(p) : t("connect.customQuality")) : presetName(DEFAULT_PRESET)}</span>
         </div>
       </div>
 

@@ -262,6 +262,21 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const dropCancelRef = useRef<{ cancelled: boolean; dispose?: () => void }>({ cancelled: false });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diagDismissed, setDiagDismissed] = useState(false);
+  const [showFirstTip, setShowFirstTip] = useState(() => {
+    try {
+      return globalThis.localStorage?.getItem("airhand.sessionTipSeen.v1") !== "1";
+    } catch {
+      return false;
+    }
+  });
+  const dismissFirstTip = useCallback(() => {
+    setShowFirstTip(false);
+    try {
+      globalThis.localStorage?.setItem("airhand.sessionTipSeen.v1", "1");
+    } catch {
+      // ignore
+    }
+  }, []);
   const [imeGuard, setImeGuard] = useState(() => globalThis.localStorage?.getItem("airhand.imeGuard.v1") === "1");
   const [pairing, setPairing] = useState("");
   const [rttHistory, setRttHistory] = useState<number[]>([]);
@@ -345,18 +360,33 @@ export function SessionView({ s }: { s: RemoteSession }) {
     };
   }, [s.code, s.state]);
 
-  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  // Auto-dismiss first-session quick tip after 9s once live
+  useEffect(() => {
+    if (!showFirstTip || s.state !== "live") return;
+    const id = window.setTimeout(dismissFirstTip, 9000);
+    return () => window.clearTimeout(id);
+  }, [showFirstTip, s.state, dismissFirstTip]);
+
+  // Global Ctrl+K / Cmd+K Command Palette shortcut + Enter quick-reconnect when closed
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !e.altKey) {
         e.preventDefault();
         e.stopPropagation();
         setPaletteOpen((v) => !v);
+        return;
+      }
+      if (e.key === "Enter" && s.state === "closed" && !needsPairing) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "BUTTON") {
+          e.preventDefault();
+          s.reconnect();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [s, s.state, needsPairing]);
 
   // IME conflict guard: switch native OS IME to English ASCII (Windows IMM32 / macOS TIS) + block stray composition
   useEffect(() => {
@@ -1133,9 +1163,19 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
 
+        {/* 首次控屏轻量提示胶囊（9秒自动消失或一键关闭，不挡操作） */}
+        {live && showFirstTip && (
+          <div className="diag-capsule" role="status">
+            <span>{t("session.firstTip")}</span>
+            <button type="button" className="diag-btn" onClick={dismissFirstTip}>
+              {t("session.gotIt")}
+            </button>
+          </div>
+        )}
+
         {/* 自愈诊断胶囊：高延迟中转或 CPU 软编时给出人话提示与一键优化 */}
-        {live && !diagDismissed && (
-          rtt != null && rtt > 140 && !st.direct ? (
+        {live && !diagDismissed && !showFirstTip && (
+          rtt != null && rtt > 80 && !st.direct ? (
             <div className="diag-capsule" role="status">
               <IconWarn size={14} />
               <span>{t("diag.highRttRelay", { rtt })}</span>
@@ -1512,7 +1552,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     placeholder="000 000"
                     aria-label={t("connect.pairing")}
                     autoFocus
-                    onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    onChange={(e) => {
+                      const next = e.target.value.replace(/\D/g, "").slice(0, 6);
+                      setPairing(next);
+                      if (next.length === 6) s.pairWith(next);
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
                     }}
@@ -1525,9 +1569,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       {t("session.pairAndReconnect")}
                     </button>
                   ) : (
-                    <button className="primary-btn small" onClick={() => s.reconnect()}>
+                    <button className="primary-btn small" title={t("session.enterToReconnect")} onClick={() => s.reconnect()}>
                       <IconRefresh size={16} />
-                      {t("session.reconnect")}
+                      {t("session.reconnect")} (Enter)
                     </button>
                   )}
                   <button className="ghost-btn" onClick={() => closeTab(s.id)}>

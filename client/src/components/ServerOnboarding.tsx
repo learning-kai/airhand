@@ -125,6 +125,25 @@ export function ServerOnboarding() {
           </div>
         </div>
 
+        <div className="onboarding-preview" style={{ marginBottom: 14 }}>
+          <div className="sp-actions" style={{ justifyContent: "stretch", marginBottom: 6 }}>
+            <button
+              type="button"
+              className="primary-btn"
+              style={{ width: "100%" }}
+              disabled={saving}
+              onClick={() => store.setSkipRelayOnboarding(true)}
+            >
+              {t("server.skipDirectOnly")}
+            </button>
+          </div>
+          <div className="muted small">{t("server.lanQuickDesc")}</div>
+        </div>
+
+        <div className="onboarding-divider" style={{ marginBottom: 10 }}>
+          <span className="muted small">{t("server.relaySectionTitle")}</span>
+        </div>
+
         <form className="sp-form" onSubmit={(e) => void submitInvite(e)}>
           <div className="am-row-line">
             <span className="am-label">{t("server.importInvite")}</span>
@@ -139,7 +158,6 @@ export function ServerOnboarding() {
             onChange={(e) => void inspectInvite(e.target.value)}
             placeholder={t("server.invitePlaceholder")}
             spellCheck={false}
-            autoFocus
             disabled={saving}
           />
           {parsed && (
@@ -212,16 +230,6 @@ export function ServerOnboarding() {
             </div>
           </form>
         )}
-        <div className="onboarding-divider">
-          <button
-            type="button"
-            className="link-btn"
-            disabled={saving}
-            onClick={() => store.setSkipRelayOnboarding(true)}
-          >
-            {t("server.skipDirectOnly")}
-          </button>
-        </div>
       </div>
     </div>
   );

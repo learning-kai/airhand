@@ -36,13 +36,23 @@ pub(crate) fn transport_for(kind: PathKind) -> TransportConfig {
     t.max_concurrent_uni_streams(VarInt::from_u32(256));
     t.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(1)));
-    t.initial_rtt(Duration::from_millis(50));
+    // 局域网采用类似 Sunshine/Moonlight 的极低延迟起步参数：5ms 初始 RTT、1ms 最大 ACK 延迟、512 KiB 初始窗口，
+    // 消除内网首帧慢启动卡顿与 ACK 聚合粘滞感；广域网/Tailscale 保持保守参数防丢包抖动。
+    t.initial_rtt(if kind == PathKind::Lan {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_millis(50)
+    });
     t.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(64 * 1024 * 1024));
     t.send_window(64 * 1024 * 1024);
     t.datagram_send_buffer_size(crate::net::DATAGRAM_SEND_BUFFER);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
-    ack_freq.max_ack_delay(Some(Duration::from_millis(2)));
+    ack_freq.max_ack_delay(Some(if kind == PathKind::Lan {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(2)
+    }));
     ack_freq.reordering_threshold(VarInt::from_u32(1));
     t.ack_frequency_config(Some(ack_freq));
     if kind == PathKind::Tailscale {
@@ -51,9 +61,13 @@ pub(crate) fn transport_for(kind: PathKind) -> TransportConfig {
         t.mtu_discovery_config(None);
     }
     // 默认 10*MTU (~12 KiB) 会让首帧 IDR 与切入直连后的前几帧被迫经历 4-6 个 RTT 慢启动；
-    // 提升至 128 KiB 配合应用层 FlowState Warm-Start (8 Mbps 起步) 既不撑爆路由又消除首帧 CWND 饥饿
+    // 局域网提升至 512 KiB、广域网 128 KiB，消除首帧 CWND 饥饿
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(128 * 1024);
+    bbr.initial_window(if kind == PathKind::Lan {
+        512 * 1024
+    } else {
+        128 * 1024
+    });
     t.congestion_controller_factory(Arc::new(bbr));
     t
 }

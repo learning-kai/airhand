@@ -56,6 +56,46 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   if (!st.draft) store.newTab();
   if (store.get().draft?.busy) return;
   store.patchDraft({ digits: code.split(""), busy: true, error: null });
+  // 局域网优先透明直连（参考 Moonlight）：若目标设备已在同局域网被自动发现，先直接尝试 1 跳局域网直连，
+  // 不绕中转服务器；若防火墙阻断或已离开局域网，静默无缝回退到中转 / P2P，用户零感知。
+  if (api.kind === "desktop" && targetKey) {
+    const normKey = targetKey.trim().toLowerCase();
+    const lanHit = store
+      .get()
+      .lanHosts.find((h) => h.pathKind === "lan" && h.hostKey.trim().toLowerCase() === normKey && h.addrs.length > 0);
+    if (lanHit) {
+      const rawAddr = lanHit.addrs[0].trim();
+      const lanEndpoint = rawAddr.includes(":") && !rawAddr.startsWith("[") && rawAddr.split(":").length === 2
+        ? rawAddr
+        : rawAddr.startsWith("[")
+          ? (rawAddr.includes("]:") ? rawAddr : `${rawAddr}:${lanHit.directPort || 4434}`)
+          : rawAddr.includes(":")
+            ? `[${rawAddr}]:${lanHit.directPort || 4434}`
+            : `${rawAddr}:${lanHit.directPort || 4434}`;
+      const lanSession = new RemoteSession(lanEndpoint, settings, saved, opts.pairing, lanEndpoint, !!opts.viewOnly);
+      pending = lanSession;
+      try {
+        await lanSession.open();
+        if (pending !== lanSession) {
+          lanSession.dispose();
+          return;
+        }
+        store.add(lanSession);
+        if (lanSession.sid !== null) rememberSession(lanSession);
+        lanSession.onConnected = rememberSession;
+        lanSession.onSettingsChange = rememberQuality;
+        lanSession.onInputSettingsChange = rememberInputSettings;
+        if (pending === lanSession) pending = null;
+        return;
+      } catch {
+        lanSession.dispose();
+        if (pending !== lanSession) return;
+        pending = null;
+        // 局域网直连失败：静默回退到常规中转 / P2P 连接
+      }
+    }
+  }
+
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
   const s = new RemoteSession(code, settings, saved, opts.pairing, undefined, !!opts.viewOnly);

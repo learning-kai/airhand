@@ -2,8 +2,16 @@
 import { useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { bestCodec } from "../lib/codec";
-import { CODEC_LABEL } from "../lib/presets";
-import { useT } from "../lib/i18n";
+import { CODEC_LABEL, DEFAULT_PRESET } from "../lib/presets";
+import { useT, type MsgKey } from "../lib/i18n";
+import { OS } from "../lib/platform";
+import {
+  SETTINGS_SCENARIOS,
+  detectActiveScenario,
+  searchSettings,
+  type SettingsScenarioSpec,
+  type SettingsSearchEntry,
+} from "../lib/settingsSearch";
 import { store, useStore, type NavPage, type SettingsSection } from "../lib/store";
 import {
   DropSettingsTab,
@@ -327,6 +335,83 @@ function SettingsPage() {
   const tabs = rawTabs.filter((x) => x.show);
   const activeSection: SettingsSection = tabs.some((x) => x.id === section) ? section : "general";
 
+  const [query, setQuery] = useState("");
+  const [scenarioNotice, setScenarioNotice] = useState<string | null>(null);
+  const draftPreset = useStore((s) => s.draft?.preset ?? DEFAULT_PRESET);
+  const autoClipboardSync = useStore((s) => s.autoClipboardSync);
+
+  const activeScenario = detectActiveScenario({
+    preset: draftPreset,
+    autoClipboardSync,
+    lockOnEnd: tray?.lockOnEnd ?? null,
+    preventSleep: tray?.preventSleep ?? null,
+    allowRemoteFs: tray?.allowRemoteFs ?? null,
+    allowRemoteTerm: tray?.allowRemoteTerm ?? null,
+  });
+
+  const applyScenario = (sc: SettingsScenarioSpec) => {
+    store.patchDraft({ preset: sc.preset });
+    store.setAutoClipboardSync(sc.autoClipboardSync);
+    if (tray && api.tray) {
+      if (tray.lockOnEnd !== null && tray.lockOnEnd !== sc.lockOnEnd) void api.tray.action("lock_on_end");
+      if (tray.preventSleep !== null && tray.preventSleep !== sc.preventSleep) void api.tray.action("prevent_sleep");
+      if (sc.allowRemoteFs !== undefined && tray.allowRemoteFs != null && tray.allowRemoteFs !== sc.allowRemoteFs) {
+        void api.tray.action("allow_remote_fs");
+      }
+      if (sc.allowRemoteTerm !== undefined && tray.allowRemoteTerm != null && tray.allowRemoteTerm !== sc.allowRemoteTerm) {
+        void api.tray.action("allow_remote_term");
+      }
+    }
+    const name = t(`settings.scenario.${sc.id}.title` as MsgKey);
+    setScenarioNotice(t("settings.scenarioApplied", { name }));
+    window.setTimeout(() => setScenarioNotice(null), 3200);
+  };
+
+  const searchHits = searchSettings(
+    query,
+    {
+      isDesktop: !web,
+      hasHost,
+      hasServer,
+      hasSync,
+      isMac: OS === "mac",
+    },
+    (k) => t(k as MsgKey),
+  );
+
+  const toggleStateFor = (entry: SettingsSearchEntry): { checked: boolean; toggle: () => void } | null => {
+    switch (entry.action) {
+      case "toggle_clipboard":
+        return { checked: autoClipboardSync, toggle: () => store.setAutoClipboardSync(!autoClipboardSync) };
+      case "toggle_autostart":
+        return tray && tray.autostart !== null
+          ? { checked: tray.autostart, toggle: () => void api.tray?.action("autostart") }
+          : null;
+      case "toggle_lock_on_end":
+        return tray && tray.lockOnEnd !== null
+          ? { checked: tray.lockOnEnd, toggle: () => void api.tray?.action("lock_on_end") }
+          : null;
+      case "toggle_prevent_sleep":
+        return tray && tray.preventSleep !== null
+          ? { checked: tray.preventSleep, toggle: () => void api.tray?.action("prevent_sleep") }
+          : null;
+      case "toggle_pause_awdl":
+        return tray && tray.pauseAwdl !== null
+          ? { checked: tray.pauseAwdl, toggle: () => void api.tray?.action("pause_awdl") }
+          : null;
+      case "toggle_remote_fs":
+        return tray && tray.allowRemoteFs != null
+          ? { checked: tray.allowRemoteFs, toggle: () => void api.tray?.action("allow_remote_fs") }
+          : null;
+      case "toggle_remote_term":
+        return tray && tray.allowRemoteTerm != null
+          ? { checked: tray.allowRemoteTerm, toggle: () => void api.tray?.action("allow_remote_term") }
+          : null;
+      default:
+        return null;
+    }
+  };
+
   return (
     <PageShell
       title={t("settings.title")}
@@ -352,6 +437,113 @@ function SettingsPage() {
         ) : undefined
       }
     >
+      {/* 全局设置秒搜栏 + 一键场景推荐卡片 */}
+      <div className="st-stack" style={{ marginBottom: 14, gap: 10 }}>
+        <div className="studio-row" style={{ gap: 8 }}>
+          <input
+            type="search"
+            className="studio-input"
+            style={{ flex: 1 }}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            placeholder={t("settings.searchPlaceholder")}
+            aria-label={t("settings.searchPlaceholder")}
+          />
+          {query && (
+            <button type="button" className="studio-btn studio-btn-xs" onClick={() => setQuery("")}>
+              {t("confirm.cancel")}
+            </button>
+          )}
+        </div>
+
+        {query.trim() ? (
+          <div className="st-card">
+            {searchHits.length === 0 ? (
+              <div className="st-row">
+                <span className="muted small">{t("settings.searchEmpty")}</span>
+              </div>
+            ) : (
+              searchHits.map((entry) => {
+                const sw = toggleStateFor(entry);
+                return (
+                  <div key={entry.id} className="st-row">
+                    <div className="st-row-main">
+                      <span className="st-row-title">{t(entry.titleKey as MsgKey)}</span>
+                      <span className="st-row-hint">{t(entry.descKey as MsgKey)}</span>
+                    </div>
+                    <div className="studio-row" style={{ gap: 8 }}>
+                      {sw && (
+                        <input
+                          type="checkbox"
+                          className="switch"
+                          checked={sw.checked}
+                          onChange={sw.toggle}
+                          aria-label={t(entry.titleKey as MsgKey)}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="studio-btn studio-btn-xs"
+                        onClick={() => {
+                          store.setSettingsSection(entry.section);
+                          setQuery("");
+                        }}
+                      >
+                        {t("settings.searchJump")}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <section className="st-section" style={{ marginBottom: 0 }}>
+            <div className="studio-row-b" style={{ marginBottom: 6 }}>
+              <span className="st-section-title" style={{ margin: 0 }}>
+                {t("settings.scenarioTitle")}
+              </span>
+              {scenarioNotice && (
+                <span className="studio-xs" style={{ color: "var(--studio-p2p)" }}>
+                  {scenarioNotice}
+                </span>
+              )}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 8 }}>
+              {SETTINGS_SCENARIOS.map((sc) => {
+                const isActive = activeScenario === sc.id;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    className="studio-card-subtle studio-col"
+                    style={{
+                      textAlign: "left",
+                      gap: 5,
+                      padding: "10px 12px",
+                      cursor: "pointer",
+                      borderColor: isActive ? "var(--accent)" : undefined,
+                    }}
+                    onClick={() => applyScenario(sc)}
+                  >
+                    <div className="studio-row-b">
+                      <span className="fw-600 studio-sm">{t(`settings.scenario.${sc.id}.title` as MsgKey)}</span>
+                      <span className={`studio-pill ${isActive ? "pill-p2p" : ""}`} style={{ height: 18, fontSize: 10 }}>
+                        {t(isActive ? "settings.scenarioActive" : "settings.scenarioApply")}
+                      </span>
+                    </div>
+                    <span className="studio-xs studio-t3" style={{ lineHeight: 1.45 }}>
+                      {t(`settings.scenario.${sc.id}.desc` as MsgKey)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+      </div>
+
       {activeSection === "general" && (
         <div className="st-stack">
           {update?.enabled && api.updates && (

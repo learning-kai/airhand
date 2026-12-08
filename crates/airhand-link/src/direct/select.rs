@@ -26,7 +26,7 @@ pub const SAMPLES: usize = 40;
 /// 至少这么多次才算量出来了
 const MIN_SAMPLES: usize = 3;
 /// 局域网首轮探针直接秒切的安全 RTT 上限（毫秒）
-const LAN_FAST_SWITCH_MS: f64 = 8.0;
+const LAN_FAST_SWITCH_MS: f64 = 15.0;
 /// 直连比中转慢不超过这么多（毫秒）也走直连（跨运营商直连虽可能比同城 BGP 中转多 30–70ms，但带宽远大于小水管自建中转）
 pub const PREFER_DIRECT_MS: f64 = 80.0;
 /// 直连一直不比中转慢这么久才换过去（第一次除外）
@@ -147,7 +147,7 @@ impl Selector {
         }
     }
 
-    /// 局域网首轮探测 <= 8ms 时，第 1 个 Echo 即可触发快速切换
+    /// 局域网首轮探测 <= 15ms（覆盖有线与常见 Wi-Fi 局域网）时，第 1 个 Echo 即可触发快速切换
     pub fn can_fast_switch_lan(&self) -> bool {
         self.direct_kind == PathKind::Lan
             && !self.used_direct
@@ -461,10 +461,17 @@ mod tests {
         assert_eq!(s.decide(now), Some(to(Via::Direct, false)));
         assert_eq!(s.media(), Via::Direct);
 
-        // High RTT (>8ms) waits for normal 3-sample calibration
+        // Typical Wi-Fi LAN (<=15ms) also fast-switches on first Echo
+        let mut wifi_lan = Selector::with_direct_kind(PathKind::Lan);
+        now += PROBE_EVERY;
+        wifi_lan.sample(Via::Direct, 12.0, now);
+        assert!(wifi_lan.can_fast_switch_lan());
+        assert_eq!(wifi_lan.decide(now), Some(to(Via::Direct, false)));
+
+        // High RTT (>15ms) waits for normal 3-sample calibration
         let mut slow_lan = Selector::with_direct_kind(PathKind::Lan);
         now += PROBE_EVERY;
-        slow_lan.sample(Via::Direct, 15.0, now);
+        slow_lan.sample(Via::Direct, 25.0, now);
         assert!(!slow_lan.can_fast_switch_lan());
         assert_eq!(slow_lan.decide(now), None);
     }

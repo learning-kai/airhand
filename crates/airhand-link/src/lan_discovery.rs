@@ -260,6 +260,12 @@ async fn discover_tailscale_peer_ips(hints: &[String]) -> (Vec<Ipv4Addr>, Vec<Ip
         }
     }
 
+    // 本机未启用 Tailscale 路由时，直接跳过 Quad100 HTTP 探测与 CLI 子进程调用，
+    // 让纯局域网发现零阻塞直接进入回包接收（保留已解析的私网 LAN/Tailscale 提示地址）。
+    if self_ts_ip.is_none() {
+        return (ts_peers.into_iter().collect(), lan_peers.into_iter().collect());
+    }
+
     // 1. 并发探测 Quad100 `/api/data`（获取 TailnetName 用于 MagicDNS，跨平台含无 Root Android）与桌面端 `tailscale status --json`
     let quad100 = SocketAddr::from((QUAD100, 80));
     let quad_probe = async {
@@ -559,7 +565,7 @@ pub(crate) async fn discover_lan_on_with_hints(
 
     let total = timeout.clamp(Duration::from_millis(80), Duration::from_secs(5));
     let deadline = Instant::now() + total;
-    let second_burst = Instant::now() + total.min(Duration::from_millis(250));
+    let second_burst = Instant::now() + total.min(Duration::from_millis(150));
     let mut second_sent = false;
     let mut found: BTreeMap<String, DiscoveredHost> = BTreeMap::new();
     let mut lan_buf = [0u8; MAX_PACKET];
