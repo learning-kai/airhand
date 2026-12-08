@@ -14,6 +14,8 @@
 //!   （4K、Retina 屏上这些加起来每帧十几毫秒）；
 //! * **CPU 回退**：软件编码、Linux 或显卡不支持零拷贝时，读出 BGRA，按需缩放并转换成 YUV 4:2:0。
 
+#[cfg(target_os = "linux")]
+mod linux_hw;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
@@ -29,7 +31,7 @@ use airhand_proto::session::{Codec, EncoderInfo, Notice, QualitySettings};
 use anyhow::{Context, Result, anyhow, bail};
 use fast_image_resize as fir;
 use tracing::info;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use tracing::warn;
 
 use super::capture::{Frame, GpuFrame};
@@ -185,7 +187,7 @@ pub fn available_codecs() -> Vec<Codec> {
         .get_or_init(|| {
             #[allow(unused_mut)]
             let mut list = vec![Codec::H264];
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             for c in [Codec::H265, Codec::AV1] {
                 if has_hardware(c) {
                     list.push(c);
@@ -238,6 +240,11 @@ fn has_hardware(codec: Codec) -> bool {
     vt::has_hardware(codec)
 }
 
+#[cfg(target_os = "linux")]
+fn has_hardware(codec: Codec) -> bool {
+    linux_hw::has_hardware(codec)
+}
+
 #[cfg(windows)]
 fn hardware_encoder(
     codec: Codec,
@@ -267,6 +274,18 @@ fn hardware_encoder(
     _want_hdr: bool,
 ) -> Result<Box<dyn VideoEncoder>> {
     Ok(Box::new(vt::VtEncoder::new(codec, w, h, fps, kbps, gpu)?))
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_encoder(
+    codec: Codec,
+    (w, h): (u32, u32),
+    fps: u8,
+    kbps: u32,
+    _gpu: Option<&GpuFrame>,
+    _want_hdr: bool,
+) -> Result<Box<dyn VideoEncoder>> {
+    Ok(Box::new(linux_hw::LinuxHwEncoder::new(codec, w, h, fps, kbps)?))
 }
 
 /// 缩放 + 编码。持有可复用的缩放缓冲区。
@@ -320,7 +339,7 @@ impl Encoder {
         #[allow(unused_mut)]
         let mut inner: Option<Box<dyn VideoEncoder>> = None;
 
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if allow_hw {
             let mut order = vec![s.codec];
             if s.codec != Codec::H264 {
@@ -339,7 +358,7 @@ impl Encoder {
                 }
             }
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = (allow_hw, gpu, want_hdr);
 
         let inner = match inner {

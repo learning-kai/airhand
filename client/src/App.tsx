@@ -66,6 +66,7 @@ function Console() {
   const immersive = useStore((s) => s.immersive);
   const app = useStore((s) => s.app);
   const account = useStore((s) => s.account);
+  const trayHostCode = useStore((s) => s.tray?.hostCode ?? null);
   const skipRelay = useStore((s) => s.skipRelayOnboarding);
   const qrModal = useStore((s) => s.qrModal);
 
@@ -191,6 +192,35 @@ function Console() {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
     };
   }, [hydrateAuthorized]);
+
+  // 本机被控端拿到 6 位控制码后立即补做一次账号云同步，确保同账号其他设备立刻看到本机
+  const syncedHostCodeRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (account?.enabled && !account.loggedIn) {
+      syncedHostCodeRef.current = null;
+      return;
+    }
+    if (trayHostCode == null) return;
+    const key = `${account?.userId ?? ""}:${trayHostCode}`;
+    if (syncedHostCodeRef.current === key) return;
+    syncedHostCodeRef.current = key;
+    const timer = window.setTimeout(() => void runWebDavAutoSync(), 600);
+    return () => window.clearTimeout(timer);
+  }, [trayHostCode, account?.enabled, account?.loggedIn, account?.userId]);
+
+  // 窗口切回前台时（节流 20 秒）自动拉取同账号最新设备列表
+  const lastFocusSyncRef = useRef(0);
+  useEffect(() => {
+    if (!account?.enabled || !account.loggedIn) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 20_000) return;
+      lastFocusSyncRef.current = now;
+      void runWebDavAutoSync();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [account?.enabled, account?.loggedIn]);
 
   // 退出沉浸模式（包括关掉了全屏中的会话、切到了别的页面）时，窗口也退出全屏
   const wasImmersive = useRef(immersive);

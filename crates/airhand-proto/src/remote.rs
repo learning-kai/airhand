@@ -182,6 +182,10 @@ pub enum TermCtrl {
         #[n(4)]
         #[serde(default)]
         shell: Option<String>,
+        /// 是否以管理员权限打开终端（Windows 服务模式下使用登录用户的提权管理员令牌或 SYSTEM 令牌）
+        #[n(5)]
+        #[serde(default)]
+        elevated: Option<bool>,
     },
     /// 向终端写入原始按键/字节流（UTF-8 或 VT 序列）
     #[n(1)]

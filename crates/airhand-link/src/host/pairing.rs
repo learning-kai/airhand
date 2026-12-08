@@ -36,6 +36,9 @@ pub struct Paired {
     pub name: String,
     /// 配对的时间（Unix 毫秒）
     pub since: i64,
+    /// 来源标记：`"account"` 表示同账号云同步自动互信（踢出设备后自动吊销），`None` 表示手动 6 位码配对
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// 要保存、要显示的配对状态
@@ -97,6 +100,7 @@ fn sanitize(saved: Option<PairingState>) -> (Option<String>, bool, Vec<Paired>) 
                 key,
                 name: p.name.chars().take(MAX_NAME).collect(),
                 since: p.since,
+                source: p.source,
             })
         })
         .collect();
@@ -231,6 +235,7 @@ impl PairingAttempt for Attempt<'_> {
             key: k,
             name: name.chars().take(MAX_NAME).collect(),
             since: now_ms(),
+            source: None,
         });
         let extra = paired.len().saturating_sub(MAX_PAIRED);
         paired.drain(..extra);
@@ -306,11 +311,13 @@ mod tests {
                     key: good.to_ascii_uppercase(),
                     name: "x".repeat(100),
                     since: 1,
+                    source: None,
                 },
                 Paired {
                     key: "not a key".into(),
                     name: "bad".into(),
                     since: 2,
+                    source: None,
                 },
             ],
         };

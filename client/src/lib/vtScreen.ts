@@ -4,6 +4,7 @@
 export interface VtSpan {
   text: string;
   color?: string;
+  bg?: string;
   bold?: boolean;
   dim?: boolean;
 }
@@ -11,6 +12,7 @@ export interface VtSpan {
 interface Cell {
   ch: string;
   fg: string;
+  bg: string;
   bold: boolean;
   dim: boolean;
 }
@@ -43,6 +45,7 @@ export class VtScreen {
   private savedMainRow = 0;
   private savedMainCol = 0;
   inAltScreen = false;
+  cursorVisible = true;
 
   private curRow = 0;
   private curCol = 0;
@@ -53,6 +56,7 @@ export class VtScreen {
   private pendingWrap = false;
 
   private curFg = "";
+  private curBg = "";
   private curBold = false;
   private curDim = false;
   private curInverse = false;
@@ -60,7 +64,7 @@ export class VtScreen {
   private state: "text" | "esc" | "csi" | "osc" | "osc_esc" = "text";
   private csiBuf = "";
 
-  constructor(cols = 110, rows = 32, maxScrollback = 500) {
+  constructor(cols = 110, rows = 32, maxScrollback = 1200) {
     this.cols = cols;
     this.rows = rows;
     this.maxScrollback = maxScrollback;
@@ -69,7 +73,7 @@ export class VtScreen {
   }
 
   private blankCell(): Cell {
-    return { ch: " ", fg: "", bold: false, dim: false };
+    return { ch: " ", fg: "", bg: "", bold: false, dim: false };
   }
 
   private blankLine(): Cell[] {
@@ -169,8 +173,14 @@ export class VtScreen {
     }
     const cell = this.grid[this.curRow][this.curCol];
     cell.ch = ch;
-    cell.fg = this.curInverse ? "#93c5fd" : this.curFg;
-    cell.bold = this.curBold || this.curInverse;
+    if (this.curInverse) {
+      cell.fg = this.curBg || "#0d1117";
+      cell.bg = this.curFg || "#e6edf3";
+    } else {
+      cell.fg = this.curFg;
+      cell.bg = this.curBg;
+    }
+    cell.bold = this.curBold;
     cell.dim = this.curDim;
     if (this.curCol >= this.cols - 1) {
       this.pendingWrap = true;
@@ -223,6 +233,7 @@ export class VtScreen {
 
   private resetAttrs(): void {
     this.curFg = "";
+    this.curBg = "";
     this.curBold = false;
     this.curDim = false;
     this.curInverse = false;
@@ -369,7 +380,9 @@ export class VtScreen {
     if (cmd !== "h" && cmd !== "l") return;
     const enable = cmd === "h";
     for (const mode of this.parseParams(raw)) {
-      if (mode === 1049 || mode === 1047 || mode === 47) {
+      if (mode === 25) {
+        this.cursorVisible = enable;
+      } else if (mode === 1049 || mode === 1047 || mode === 47) {
         if (enable && !this.inAltScreen) {
           this.savedMainGrid = this.grid;
           this.savedMainRow = this.curRow;
@@ -435,6 +448,9 @@ export class VtScreen {
       else if (code === 39) this.curFg = "";
       else if (code >= 30 && code <= 37) this.curFg = ANSI_16[code - 30];
       else if (code >= 90 && code <= 97) this.curFg = ANSI_16[code - 90 + 8];
+      else if (code === 49) this.curBg = "";
+      else if (code >= 40 && code <= 47) this.curBg = ANSI_16[code - 40];
+      else if (code >= 100 && code <= 107) this.curBg = ANSI_16[code - 100 + 8];
       else if (code === 38) {
         const m = params[i + 1];
         if (m === 5 && i + 2 < params.length) {
@@ -449,59 +465,95 @@ export class VtScreen {
         }
       } else if (code === 48) {
         const m = params[i + 1];
-        if (m === 5 && i + 2 < params.length) i += 2;
-        else if (m === 2 && i + 4 < params.length) i += 4;
+        if (m === 5 && i + 2 < params.length) {
+          this.curBg = xterm256(params[i + 2]);
+          i += 2;
+        } else if (m === 2 && i + 4 < params.length) {
+          const r = Math.max(0, Math.min(255, params[i + 2]));
+          const g = Math.max(0, Math.min(255, params[i + 3]));
+          const b = Math.max(0, Math.min(255, params[i + 4]));
+          this.curBg = `rgb(${r},${g},${b})`;
+          i += 4;
+        }
       }
     }
   }
 
-  renderSpans(): VtSpan[] {
+  renderSpans(showCursor = false): VtSpan[] {
+    const drawCursor = showCursor && this.cursorVisible;
     const lines: Cell[][] = [];
+    const scrollOffset = this.inAltScreen ? 0 : this.scrollback.length;
     if (!this.inAltScreen) lines.push(...this.scrollback);
     let lastNonEmpty = -1;
     for (let r = this.rows - 1; r >= 0; r--) {
-      if (this.grid[r].some((c) => c.ch !== " ") || (this.inAltScreen && r === this.curRow)) {
+      if (this.grid[r].some((c) => c.ch !== " " || c.bg !== "") || ((this.inAltScreen || drawCursor) && r === this.curRow)) {
         lastNonEmpty = r;
         break;
       }
     }
     const limit = this.inAltScreen ? Math.max(1, lastNonEmpty + 1) : lastNonEmpty + 1;
     for (let r = 0; r < limit; r++) lines.push(this.grid[r]);
+    const cursorLineIdx = scrollOffset + this.curRow;
 
     const spans: VtSpan[] = [];
     let curText = "";
     let curColor: string | undefined;
+    let curBg: string | undefined;
     let curBold = false;
     let curDim = false;
     const flush = () => {
       if (!curText) return;
-      spans.push({ text: curText, color: curColor, bold: curBold || undefined, dim: curDim || undefined });
+      spans.push({
+        text: curText,
+        color: curColor,
+        bg: curBg,
+        bold: curBold || undefined,
+        dim: curDim || undefined,
+      });
       curText = "";
     };
 
     for (let li = 0; li < lines.length; li++) {
       const line = lines[li];
+      const isCursorLine = drawCursor && li === cursorLineIdx;
       let end = line.length - 1;
-      while (end >= 0 && line[end].ch === " ") end--;
+      while (end >= 0 && line[end].ch === " " && line[end].bg === "") end--;
+      if (isCursorLine) {
+        end = Math.max(end, Math.min(this.curCol, line.length - 1));
+      }
       for (let c = 0; c <= end; c++) {
         const cell = line[c];
-        const color = cell.fg || undefined;
-        if (color !== curColor || cell.bold !== curBold || cell.dim !== curDim) {
+        const isCursorCell = isCursorLine && c === this.curCol;
+        const color = isCursorCell ? "#0d1117" : cell.fg || undefined;
+        const bg = isCursorCell ? "#60a5fa" : cell.bg || undefined;
+        const bold = isCursorCell ? true : cell.bold;
+        const dim = isCursorCell ? false : cell.dim;
+        if (color !== curColor || bg !== curBg || bold !== curBold || dim !== curDim) {
           flush();
           curColor = color;
-          curBold = cell.bold;
-          curDim = cell.dim;
+          curBg = bg;
+          curBold = bold;
+          curDim = dim;
         }
         curText += cell.ch;
       }
-      if (li < lines.length - 1) curText += "\n";
+      if (li < lines.length - 1) {
+        if (curBg !== undefined) {
+          flush();
+          curColor = undefined;
+          curBg = undefined;
+          curBold = false;
+          curDim = false;
+        }
+        curText += "\n";
+      }
     }
     flush();
     return spans;
   }
 
   plainText(): string {
-    return this.renderSpans()
+    return this.renderSpans(false)
       .map((s) => s.text)
       .join("");
   }

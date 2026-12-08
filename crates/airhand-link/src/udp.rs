@@ -20,7 +20,11 @@ static ANDROID_PHYSICAL_NET_HANDLE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
 pub fn set_android_physical_network(handle: u64) {
-    ANDROID_PHYSICAL_NET_HANDLE.store(handle, Ordering::Release);
+    let prev = ANDROID_PHYSICAL_NET_HANDLE.swap(handle, Ordering::AcqRel);
+    if prev != handle {
+        #[cfg(feature = "client")]
+        crate::net::notify_network_changed();
+    }
 }
 
 #[cfg(target_os = "android")]

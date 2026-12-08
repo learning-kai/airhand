@@ -102,6 +102,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private var manualLandscape: Boolean? = null
     private var currentSurface: Surface? = null
     private var exitingExplicitly = false
+    private var suspendingToBackground = false
 
     override val isLive: Boolean
         get() = session?.let { it.phase.value == RemoteSession.Phase.Live && it.frameReady.value } == true
@@ -200,7 +201,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         setContent {
             val settings by app.settings.flow.collectAsState()
             AirhandTheme(dark = if (tv) true else resolveDarkTheme(settings.themeMode)) {
-                FullScreenToolOverlayHost {
+                FullScreenToolOverlayHost(inSessionActivity = true) {
                     when {
                         monitor -> MonitorSession(s, view, landscape.value, onRotate = ::rotate, onExit = ::exit)
                         tv -> TvSession(s, view, onExit = ::exit)
@@ -208,7 +209,10 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                             s, view, keyboard, keyboardOpen, landscape.value,
                             inPip = inPip.value,
                             displayHz = displayHz.floatValue,
-                            onRotate = ::rotate, onPinScreen = ::toggleScreenPin, onExit = ::exit,
+                            onRotate = ::rotate,
+                            onPinScreen = ::toggleScreenPin,
+                            onSuspend = ::suspendToBackground,
+                            onExit = ::exit,
                         )
                     }
                 }
@@ -425,8 +429,23 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         applyOrientation()
     }
 
+    /** 暂时挂起远控窗口（保持后台 P2P 会话低功耗保活，回到主界面浮窗一键瞬时恢复） */
+    fun suspendToBackground() {
+        suspendingToBackground = true
+        exitingExplicitly = true
+        updatePipParams()
+        if (screenPinnedByUs && screenPinState() != ActivityManager.LOCK_TASK_MODE_NONE) {
+            runCatching { stopLockTask() }
+        }
+        app.setSessionSuspended(true)
+        session?.setBackground(true)
+        Toast.makeText(this, "远控已挂起后台运行，点击浮窗可快速恢复", Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
     /** 结束会话并离开 */
     fun exit() {
+        suspendingToBackground = false
         exitingExplicitly = true
         updatePipParams()
         if (screenPinnedByUs && screenPinState() != ActivityManager.LOCK_TASK_MODE_NONE) {
@@ -466,6 +485,9 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     override fun onStart() {
         super.onStart()
+        suspendingToBackground = false
+        exitingExplicitly = false
+        app.setSessionSuspended(false)
         val cur = app.session.value
         if (cur != null && cur !== session) {
             recreate()
@@ -504,7 +526,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
      */
     override fun onDestroy() {
         val s = session
-        if (s != null && isFinishing && !isChangingConfigurations && app.session.value === s) {
+        if (s != null && isFinishing && !isChangingConfigurations && !suspendingToBackground && app.session.value === s) {
             android.util.Log.i("airhand", "the session screen went away (task removed), disconnecting")
             app.endSession(s)
         }

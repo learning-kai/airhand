@@ -183,6 +183,13 @@ fn file_message(req: u32, r: Result<&[u8], FileError>) -> Bytes {
 
 /// 控制台 → 服务的命令
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceTargetArg {
+    pub code: u32,
+    pub resume: airhand_proto::signal::ResumeToken,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Call {
     AppInfo,
@@ -211,6 +218,10 @@ pub enum Call {
         timeout_ms: Option<u64>,
         #[serde(default)]
         hints: Vec<String>,
+    },
+    /// 批量查询已保存设备的跨网在线状态（基于 resume token 防撞库）
+    CheckPresence {
+        targets: Vec<PresenceTargetArg>,
     },
     /// 测量控制台到这里的往返时间
     Ping,
@@ -807,6 +818,25 @@ impl Console {
                     out.reply(
                         req.id,
                         serde_json::to_value(list).map_err(Problem::failed),
+                    );
+                });
+                return;
+            }
+            Call::CheckPresence { targets } => {
+                while self.tasks.try_join_next().is_some() {}
+                let parsed: Vec<airhand_proto::signal::PresenceTarget> = targets
+                    .into_iter()
+                    .map(|t| airhand_proto::signal::PresenceTarget {
+                        code: t.code,
+                        resume: t.resume,
+                    })
+                    .collect();
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc.check_presence(parsed).await;
+                    out.reply(
+                        req.id,
+                        r.and_then(|online| serde_json::to_value(online).map_err(Problem::failed)),
                     );
                 });
                 return;

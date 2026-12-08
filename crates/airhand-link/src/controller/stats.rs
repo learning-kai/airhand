@@ -14,15 +14,16 @@ use std::collections::VecDeque;
 use airhand_proto::media::FrameTiming;
 use serde::Serialize;
 
-/// 单个阶段的 P50 / P95 耗时（毫秒）
+/// 单个阶段的 P50 / P95 / P99 耗时（毫秒）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StageMetric {
     pub p50: f32,
     pub p95: f32,
+    pub p99: f32,
 }
 
-/// 端到端被控端+网络阶段耗时统计（毫秒）
+/// 端到端被控端+网络+解码渲染阶段耗时与冻屏率统计
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineTimingStats {
@@ -35,6 +36,16 @@ pub struct PipelineTimingStats {
     /// 网络传输到完整收包（ms，完成 RTT/2 时钟校准后有效）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net_ms: Option<StageMetric>,
+    /// 解码耗时（ms，由前端/原生解码器回传时有效）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_ms: Option<StageMetric>,
+    /// 渲染/上屏耗时（ms，由前端/原生渲染器回传时有效）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_ms: Option<StageMetric>,
+    /// 冻屏率（最近窗口中帧间隔 > 100ms 且 <= 2000ms 的占比，0.0..=100.0）
+    pub freeze_pct: f32,
+    /// 最近窗口中触发冻屏（帧间隔 > 100ms）的帧次数
+    pub freeze_count: u32,
 }
 
 /// 滑动窗口分位数统计（最近 `CAP` 帧）
@@ -71,6 +82,7 @@ impl StageWindow {
         Some(StageMetric {
             p50: percentile(&sorted, 0.50),
             p95: percentile(&sorted, 0.95),
+            p99: percentile(&sorted, 0.99),
         })
     }
 }
@@ -127,21 +139,33 @@ impl ClockSync {
     }
 }
 
-/// 聚合主机采集/编码/发送与网络传输阶段耗时
+/// 帧间隔超过 100ms 视为一次冻屏（超过 2000ms 视为桌面静止无变化，不计入冻屏）
+const FREEZE_THRESHOLD_MS: f32 = 100.0;
+const STATIC_IDLE_GAP_MS: f32 = 2000.0;
+
+/// 聚合主机采集/编码/发送、网络传输、解码/渲染阶段耗时与冻屏率
 pub(super) struct PipelineTracker {
     capture: StageWindow,
     encode: StageWindow,
     send: StageWindow,
     net: StageWindow,
+    decode: StageWindow,
+    render: StageWindow,
+    last_recv_us: Option<u64>,
+    intervals: VecDeque<bool>,
 }
 
 impl Default for PipelineTracker {
     fn default() -> Self {
         Self {
-            capture: StageWindow::new(120),
-            encode: StageWindow::new(120),
-            send: StageWindow::new(120),
-            net: StageWindow::new(120),
+            capture: StageWindow::new(240),
+            encode: StageWindow::new(240),
+            send: StageWindow::new(240),
+            net: StageWindow::new(240),
+            decode: StageWindow::new(240),
+            render: StageWindow::new(240),
+            last_recv_us: None,
+            intervals: VecDeque::with_capacity(240),
         }
     }
 }
@@ -168,6 +192,19 @@ impl PipelineTracker {
         self.encode.push(enc_ms);
         self.send.push(send_ms);
 
+        if let Some(prev) = self.last_recv_us {
+            if recv_complete_us >= prev {
+                let gap_ms = (recv_complete_us - prev) as f32 / 1000.0;
+                if gap_ms <= STATIC_IDLE_GAP_MS {
+                    if self.intervals.len() == 240 {
+                        self.intervals.pop_front();
+                    }
+                    self.intervals.push_back(gap_ms > FREEZE_THRESHOLD_MS);
+                }
+            }
+        }
+        self.last_recv_us = Some(recv_complete_us);
+
         let net_ms = clock_offset_us.map(|off| {
             let host_send_us = capture_us.saturating_add(timing.send_us.max(timing.encode_end_us) as u64);
             let recv_in_host_us = (recv_complete_us as i128) + (off as i128);
@@ -182,12 +219,33 @@ impl PipelineTracker {
         (cap_ms, enc_ms, send_ms, net_ms)
     }
 
+    /// 记录解码/渲染端耗时（毫秒），供原生或网页解码管线补齐完整 glass-to-glass 遥测
+    #[allow(dead_code)]
+    pub fn record_decode_render(&mut self, decode_ms: Option<f32>, render_ms: Option<f32>) {
+        if let Some(d) = decode_ms {
+            self.decode.push(d);
+        }
+        if let Some(r) = render_ms {
+            self.render.push(r);
+        }
+    }
+
     pub fn snapshot(&self) -> Option<PipelineTimingStats> {
+        let freeze_count = self.intervals.iter().filter(|&&f| f).count() as u32;
+        let freeze_pct = if self.intervals.is_empty() {
+            0.0
+        } else {
+            (freeze_count as f32 / self.intervals.len() as f32) * 100.0
+        };
         Some(PipelineTimingStats {
             capture_ms: self.capture.summary()?,
             encode_ms: self.encode.summary()?,
             send_ms: self.send.summary()?,
             net_ms: self.net.summary(),
+            decode_ms: self.decode.summary(),
+            render_ms: self.render.summary(),
+            freeze_pct,
+            freeze_count,
         })
     }
 }
@@ -205,6 +263,30 @@ mod tests {
         let s = w.summary().unwrap();
         assert!((s.p50 - 50.0).abs() <= 1.0, "{s:?}");
         assert!((s.p95 - 95.0).abs() <= 1.0, "{s:?}");
+        assert!((s.p99 - 99.0).abs() <= 1.0, "{s:?}");
+    }
+
+    #[test]
+    fn tracker_measures_freeze_rate_and_decode_render() {
+        let mut tracker = PipelineTracker::default();
+        let t = FrameTiming {
+            frame_id: 1,
+            encode_start_us: 1_000,
+            encode_end_us: 3_000,
+            send_us: 3_500,
+        };
+        // 4 frames: gaps = 16ms (ok), 150ms (freeze), 16ms (ok), 3500ms (static idle, ignored)
+        tracker.record(1_000_000, t, 1_000_000, None);
+        tracker.record(1_016_000, t, 1_016_000, None);
+        tracker.record(1_166_000, t, 1_166_000, None);
+        tracker.record(1_182_000, t, 1_182_000, None);
+        tracker.record(4_682_000, t, 4_682_000, None);
+        tracker.record_decode_render(Some(4.2), Some(1.8));
+        let snap = tracker.snapshot().unwrap();
+        assert_eq!(snap.freeze_count, 1);
+        assert!((snap.freeze_pct - 33.3333).abs() < 0.1, "{snap:?}");
+        assert!((snap.decode_ms.unwrap().p99 - 4.2).abs() < 0.01);
+        assert!((snap.render_ms.unwrap().p99 - 1.8).abs() < 0.01);
     }
 
     #[test]

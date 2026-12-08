@@ -490,7 +490,14 @@ async fn send_file(
             .wait_for(|u| *u > pos)
             .await
             .map_err(|_| Stop::Broken)?;
-        let n = (until - pos).min(CHUNK as u64).min(req.size - pos) as usize;
+        let (yield_delay, max_chunk) = inner.yield_ctl.backoff();
+        if !yield_delay.is_zero() {
+            tokio::time::sleep(yield_delay).await;
+        }
+        let n = (until - pos)
+            .min(max_chunk as u64)
+            .min(CHUNK as u64)
+            .min(req.size - pos) as usize;
         let (r, frame) = tokio::task::spawn_blocking(move || {
             let mut frame = Vec::with_capacity(PREFIX + n + SEAL_OVERHEAD);
             frame.resize(PREFIX + n, 0);
@@ -565,5 +572,25 @@ mod tests {
             panic!()
         };
         assert!(entries.is_empty() && next.is_none());
+    }
+
+    #[test]
+    fn file_yield_backs_off_on_congestion_and_input() {
+        let y = super::super::FileYield::new();
+        assert_eq!(y.backoff(), (Duration::ZERO, CHUNK));
+
+        y.record_congestion(12.0);
+        assert_eq!(y.backoff(), (Duration::ZERO, CHUNK));
+
+        y.record_congestion(30.0);
+        let (delay, chunk) = y.backoff();
+        assert_eq!(delay, Duration::from_millis(30));
+        assert_eq!(chunk, super::super::FileYield::YIELD_CHUNK);
+
+        y.record_congestion(0.0);
+        y.record_input();
+        let (delay, chunk) = y.backoff();
+        assert_eq!(delay, Duration::from_millis(12));
+        assert_eq!(chunk, super::super::FileYield::YIELD_CHUNK);
     }
 }

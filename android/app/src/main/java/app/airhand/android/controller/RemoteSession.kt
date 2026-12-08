@@ -1012,7 +1012,9 @@ class RemoteSession(
             }
             "stats" -> {
                 fun parseMetric(o: JSONObject?): StageMetric? = o?.let {
-                    StageMetric(it.optDouble("p50").toFloat(), it.optDouble("p95").toFloat())
+                    val p95 = it.optDouble("p95").toFloat()
+                    val p99 = if (it.has("p99")) it.optDouble("p99").toFloat() else p95
+                    StageMetric(it.optDouble("p50").toFloat(), p95, p99)
                 }
                 val stagesObj = e.optJSONObject("stages")
                 val stages = stagesObj?.let { s ->
@@ -1020,8 +1022,12 @@ class RemoteSession(
                     val enc = parseMetric(s.optJSONObject("encodeMs"))
                     val snd = parseMetric(s.optJSONObject("sendMs"))
                     val net = parseMetric(s.optJSONObject("netMs"))
+                    val dec = parseMetric(s.optJSONObject("decodeMs"))
+                    val ren = parseMetric(s.optJSONObject("renderMs"))
+                    val freezePct = s.optDouble("freezePct", 0.0).toFloat()
+                    val freezeCount = s.optInt("freezeCount", 0)
                     if (cap != null && enc != null && snd != null) {
-                        PipelineStages(cap, enc, snd, net)
+                        PipelineStages(cap, enc, snd, net, dec, ren, freezePct, freezeCount)
                     } else null
                 }
                 val isDirect = e.optBoolean("direct")

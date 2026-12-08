@@ -2,6 +2,8 @@
 //!
 //! 环境变量：
 //! * `AIRHAND_LISTEN`        监听地址，默认 `0.0.0.0:4433`（UDP）
+//! * `AIRHAND_LISTEN_ALT_UDP` 可选第二 UDP 监听地址（例如 `0.0.0.0:443`，与主端口共享 Broker）
+//! * `AIRHAND_LISTEN_TCP`    可选 TCP/TLS 443 兜底隧道监听地址（例如 `0.0.0.0:443`，内置防 HOLB 丢旧帧队列）
 //! * `AIRHAND_CERT`          证书路径，默认 `data/cert.pem`，`data` 是服务端程序旁边的文件夹（不存在则自动创建，证书不存在则自动生成）
 //! * `AIRHAND_KEY`           私钥路径，默认 `data/key.pem`（同上）
 //! * `AIRHAND_DB`            SQLite 数据库（固定控制码的绑定表、作废了的控制码，见 [`codes`]），默认和证书放在同一个目录（默认 `data/airhand.db`）
@@ -307,6 +309,9 @@ async fn main() -> Result<()> {
     info!("Certificate SHA-256 fingerprint: {}", cert.fingerprint);
     log_share_invite(&cert.fingerprint);
 
+    let quic_cfg = server_config(cert.chain.clone(), cert.key.clone_key())?;
+    let tcp_tls_cfg = build_tcp_tunnel_tls_config(cert.chain, cert.key)?;
+
     // 收发缓冲区调大了的 socket（见 airhand_link::udp；Linux 上还要在宿主机上调大 net.core.rmem_max / wmem_max）
     let socket = airhand_link::udp::bind(listen, false)
         .with_context(|| format!("can't listen on {listen}"))?;
@@ -318,11 +323,12 @@ async fn main() -> Result<()> {
     );
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
-        Some(server_config(cert.chain, cert.key)?),
+        Some(quic_cfg.clone()),
         wrapped,
-        runtime,
+        runtime.clone(),
     )
     .with_context(|| format!("can't listen on {listen}"))?;
+    let local_quic_addr = endpoint.local_addr().unwrap_or(listen);
     info!(
         "Airhand server started on udp://{listen} (ECN-safe + DPI-camouflage auto-detect), up to {max_sessions} sessions per host"
     );
@@ -345,6 +351,65 @@ async fn main() -> Result<()> {
     })?;
     tokio::spawn(broker.clone().janitor());
     telemetry::spawn_from_env(broker.clone(), listen);
+
+    // 可选 UDP 443 副端口监听（与主端口共享同一 Broker）
+    let alt_udp_endpoint = if let Some(raw) = opt_env("AIRHAND_LISTEN_ALT_UDP") {
+        let alt_addr: SocketAddr = raw
+            .parse()
+            .with_context(|| format!("invalid AIRHAND_LISTEN_ALT_UDP: {raw:?}"))?;
+        let alt_sock = airhand_link::udp::bind(alt_addr, false)
+            .with_context(|| format!("can't listen on alt UDP {alt_addr}"))?;
+        let alt_wrapped = ServerUdpSocket::new(
+            runtime
+                .wrap_udp_socket(alt_sock)
+                .with_context(|| format!("can't wrap alt UDP socket on {alt_addr}"))?,
+        );
+        let alt_ep = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(quic_cfg),
+            alt_wrapped,
+            runtime,
+        )
+        .with_context(|| format!("can't listen on alt UDP {alt_addr}"))?;
+        info!("Airhand alt UDP listener started on udp://{alt_addr}");
+        let ep_bg = alt_ep.clone();
+        let broker_bg = broker.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = ep_bg.accept().await {
+                tokio::spawn(broker_bg.clone().handle_incoming(incoming));
+            }
+        });
+        Some(alt_ep)
+    } else {
+        None
+    };
+
+    // 可选 TCP/TLS 443 兜底隧道监听（用于全封 UDP 的企业/医院/酒店内网，内置防 HOLB 丢旧帧队列）
+    if let Some(raw) = opt_env("AIRHAND_LISTEN_TCP") {
+        let tcp_addr: SocketAddr = raw
+            .parse()
+            .with_context(|| format!("invalid AIRHAND_LISTEN_TCP: {raw:?}"))?;
+        let listener = tokio::net::TcpListener::bind(tcp_addr)
+            .await
+            .with_context(|| format!("can't listen on TCP {tcp_addr}"))?;
+        let loopback_target = if local_quic_addr.ip().is_unspecified() {
+            if local_quic_addr.is_ipv6() {
+                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], local_quic_addr.port()))
+            } else {
+                SocketAddr::from(([127, 0, 0, 1], local_quic_addr.port()))
+            }
+        } else {
+            local_quic_addr
+        };
+        info!(
+            "Airhand TCP/TLS 443 anti-HOLB fallback listener started on tls://{tcp_addr} -> udp://{loopback_target}"
+        );
+        tokio::spawn(run_tcp_fallback_listener(
+            listener,
+            tcp_tls_cfg,
+            loopback_target,
+        ));
+    }
     {
         let broker = broker.clone();
         tokio::spawn(async move {
@@ -382,6 +447,9 @@ async fn main() -> Result<()> {
         }
     }
     endpoint.close(VarInt::from_u32(0), b"server shutdown");
+    if let Some(alt) = &alt_udp_endpoint {
+        alt.close(VarInt::from_u32(0), b"server shutdown");
+    }
     let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
     broker.flush_bindings().await;
     Ok(())
@@ -705,5 +773,169 @@ mod size_tests {
         assert!(qr.lines().count() > 10);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+fn build_tcp_tunnel_tls_config(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .context("invalid cert/key for TCP/TLS fallback")?;
+    tls.alpn_protocols = vec![airhand_link::tcp_fallback::TCP_TUNNEL_ALPN.to_vec()];
+    Ok(Arc::new(tls))
+}
+
+async fn run_tcp_fallback_listener(
+    listener: tokio::net::TcpListener,
+    tls_cfg: Arc<rustls::ServerConfig>,
+    loopback_quic: SocketAddr,
+) {
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let cfg = tls_cfg.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_tcp_fallback_client(stream, cfg, loopback_quic).await {
+                tracing::debug!(%peer, err = %e, "TCP/TLS fallback client ended");
+            }
+        });
+    }
+}
+
+async fn handle_tcp_fallback_client(
+    mut tcp: tokio::net::TcpStream,
+    tls_cfg: Arc<rustls::ServerConfig>,
+    loopback_quic: SocketAddr,
+) -> Result<()> {
+    use std::io::{Read, Write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = tcp.set_nodelay(true);
+    let mut tls = rustls::ServerConnection::new(tls_cfg)?;
+    let mut wire_out = Vec::with_capacity(16384);
+    let mut net_in = [0u8; 16384];
+
+    // 1. 完成 TLS 1.3 握手
+    while tls.is_handshaking() {
+        wire_out.clear();
+        while tls.wants_write() {
+            if tls.write_tls(&mut wire_out)? == 0 {
+                break;
+            }
+        }
+        if !wire_out.is_empty() {
+            tcp.write_all(&wire_out).await?;
+        }
+        if tls.wants_read() {
+            let n = tokio::time::timeout(Duration::from_secs(10), tcp.read(&mut net_in))
+                .await
+                .context("TCP/TLS handshake timeout")??;
+            if n == 0 {
+                anyhow::bail!("TCP/TLS peer closed during handshake");
+            }
+            let mut slice = &net_in[..n];
+            while !slice.is_empty() {
+                if tls.read_tls(&mut slice)? == 0 {
+                    break;
+                }
+                tls.process_new_packets()?;
+            }
+        }
+    }
+    wire_out.clear();
+    while tls.wants_write() {
+        if tls.write_tls(&mut wire_out)? == 0 {
+            break;
+        }
+    }
+    if !wire_out.is_empty() {
+        tcp.write_all(&wire_out).await?;
+    }
+
+    // 2. 为该 TCP 客户端分配独立回环 UDP socket 桥接到本机 QUIC 端点
+    let bind_addr: SocketAddr = if loopback_quic.is_ipv6() {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    };
+    let udp = tokio::net::UdpSocket::bind(bind_addr).await?;
+    udp.connect(loopback_quic).await?;
+
+    let mut plain_in = Vec::with_capacity(65536);
+    let mut tmp = [0u8; 8192];
+    let mut udp_buf = [0u8; 65536];
+    let mut outbound_q = airhand_link::tcp_fallback::AntiHolbQueue::default();
+
+    loop {
+        while let Some(pkt) = outbound_q.pop() {
+            let len = (pkt.len() as u16).to_be_bytes();
+            tls.writer().write_all(&len)?;
+            tls.writer().write_all(&pkt)?;
+        }
+        wire_out.clear();
+        while tls.wants_write() {
+            if tls.write_tls(&mut wire_out)? == 0 {
+                break;
+            }
+        }
+        if !wire_out.is_empty() {
+            tcp.write_all(&wire_out).await?;
+        }
+
+        tokio::select! {
+            res = tcp.read(&mut net_in) => {
+                let n = res?;
+                if n == 0 {
+                    return Ok(());
+                }
+                let mut slice = &net_in[..n];
+                while !slice.is_empty() {
+                    if tls.read_tls(&mut slice)? == 0 {
+                        break;
+                    }
+                    tls.process_new_packets()?;
+                    loop {
+                        match tls.reader().read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(m) => plain_in.extend_from_slice(&tmp[..m]),
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                while plain_in.len() >= 2 {
+                    let dlen = u16::from_be_bytes([plain_in[0], plain_in[1]]) as usize;
+                    if dlen == 0 || dlen > airhand_link::tcp_fallback::MAX_DATAGRAM_LEN {
+                        anyhow::bail!("invalid TCP tunnel datagram length: {dlen}");
+                    }
+                    if plain_in.len() < 2 + dlen {
+                        break;
+                    }
+                    let pkt = &plain_in[2..2 + dlen];
+                    let _ = udp.send(pkt).await;
+                    plain_in.drain(..2 + dlen);
+                }
+            }
+            res = udp.recv(&mut udp_buf) => {
+                let n = res?;
+                if n > 0 {
+                    outbound_q.push(udp_buf[..n].to_vec());
+                    // 把当前回环缓冲里已就绪的数据报批量收入 AntiHolbQueue（积压时自动淘汰旧 1-RTT 帧）
+                    while let Ok(m) = udp.try_recv(&mut udp_buf) {
+                        if m > 0 {
+                            outbound_q.push(udp_buf[..m].to_vec());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

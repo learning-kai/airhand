@@ -2009,6 +2009,7 @@ fn host_security_in(doc: &DocumentMut) -> HostSecurity {
                         }
                         _ => 0,
                     },
+                    source: t.get("source").and_then(Item::as_str).map(str::to_string),
                 })
             })
             .collect();
@@ -2043,6 +2044,9 @@ fn put_paired(doc: &mut DocumentMut, list: &[Paired]) {
         let mut t = toml_edit::Table::new();
         t["key"] = toml_edit::value(&p.key);
         t["name"] = toml_edit::value(&p.name);
+        if let Some(source) = &p.source {
+            t["source"] = toml_edit::value(source);
+        }
         if let Some(dt) = crate::devices::from_millis(p.since) {
             t["since"] = toml_edit::value(dt);
         }
@@ -2553,6 +2557,7 @@ mod tests {
             key: "cd".repeat(32),
             name: "DESIGN-PC".into(),
             since: 1_762_597_230_000,
+            source: None,
         }];
         put_paired(&mut doc, &paired);
         let text = doc.to_string();

@@ -392,7 +392,7 @@ export type FsResp =
   | { kind: "err"; message: string };
 
 export type TermCtrl =
-  | { op: "open"; termId: number; cols: number; rows: number; cwd?: string | null; shell?: string | null }
+  | { op: "open"; termId: number; cols: number; rows: number; cwd?: string | null; shell?: string | null; elevated?: boolean }
   | { op: "input"; termId: number; data: string }
   | { op: "resize"; termId: number; cols: number; rows: number }
   | { op: "close"; termId: number };
@@ -850,6 +850,8 @@ export interface Backend {
   ): Promise<SessionInfo>;
   /** 主动扫描局域网与 Tailscale 在线被控端 */
   discoverLan(timeoutMs?: number, hints?: string[]): Promise<DiscoveredHost[]>;
+  /** 批量查询已保存设备的跨网在线状态（需携带 resume 凭证防撞库） */
+  checkPresence?(targets: { code: number; resume: ResumeToken }[]): Promise<number[]>;
   /** 在等的被控端（connect 返回过 hostOffline）重新上线了，参数是控制码（数字）。返回取消订阅的函数 */
   onHostOnline(cb: (code: number) => void): () => void;
   /** 对会话的操作（画面的确认由 Worker 在收到画面时自己发） */

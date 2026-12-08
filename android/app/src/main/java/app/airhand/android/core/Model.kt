@@ -200,15 +200,19 @@ data class Notice(
     val retryAfterSecs: Long = 0L,
 )
 
-/** 单个管线阶段的 P50 / P95 耗时（毫秒） */
-data class StageMetric(val p50: Float, val p95: Float)
+/** 单个管线阶段的 P50 / P95 / P99 耗时（毫秒） */
+data class StageMetric(val p50: Float, val p95: Float, val p99: Float = p95)
 
-/** 被控端与网络阶段耗时（毫秒） */
+/** 被控端与网络阶段耗时及冻屏率统计 */
 data class PipelineStages(
     val captureMs: StageMetric,
     val encodeMs: StageMetric,
     val sendMs: StageMetric,
     val netMs: StageMetric? = null,
+    val decodeMs: StageMetric? = null,
+    val renderMs: StageMetric? = null,
+    val freezePct: Float = 0f,
+    val freezeCount: Int = 0,
 )
 
 enum class PathKind {

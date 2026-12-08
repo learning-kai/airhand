@@ -42,7 +42,7 @@ use tracing::{info, warn};
 
 use crate::direct::Punch;
 use crate::problem::Problem;
-use crate::udp::{InterfaceRoute, PhysicalRoutes};
+use crate::udp::PhysicalRoutes;
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
@@ -263,7 +263,11 @@ struct Seen {
 }
 
 /// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
-fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
+fn tls_client_config(
+    expected: Option<[u8; 32]>,
+    seen: Arc<Seen>,
+    alpn: Vec<u8>,
+) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -274,10 +278,28 @@ fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientCo
             seen,
         }))
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn];
+    Ok(tls)
+}
+
+fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
+    let tls = tls_client_config(expected, seen, ALPN.to_vec())?;
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(Arc::new(transport_config()));
     Ok(cfg)
+}
+
+static NETWORK_CHANGE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> =
+    std::sync::OnceLock::new();
+
+fn network_change_notify() -> &'static Arc<tokio::sync::Notify> {
+    NETWORK_CHANGE_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+/// 平台网络变化回调入口（Android `ConnectivityManager.NetworkCallback` / iOS `NWPathMonitor` /
+/// Windows `NotifyRouteChange2`）：立即唤醒活跃连接迁移监听任务，重新绑定物理网卡并触发 QUIC 路径迁移。
+pub fn notify_network_changed() {
+    network_change_notify().notify_waiters();
 }
 
 /// 解析服务器地址，返回 (全部地址，按连接的先后排好, SNI)。
@@ -361,23 +383,62 @@ async fn interface_addresses(name: &str, addrs: Vec<SocketAddr>) -> Result<Vec<R
     Ok(addrs)
 }
 
-/// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹
-type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
+/// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹、是否启用了伪装、是否走 TCP 兜底
+type Attempt = (Endpoint, Punch, Connection, [u8; 32], bool, bool);
 
-/// 连上服务器的一个地址（QUIC + TLS）。`masked` 为 true 时对 Long Header 握手包启用无特征伪装以绕过校园网 DPI
+#[derive(Clone, Copy)]
+enum AttemptMode {
+    UdpPlain,
+    UdpMasked,
+    TcpTlsFallback,
+}
+
+/// 连上服务器的一个地址（QUIC over UDP 或 TCP/TLS 443 防 HOLB 兜底隧道）
 async fn attempt(
     (addr, routes): RelayAddress,
-    masked: bool,
+    mode: AttemptMode,
     sni: Arc<str>,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
 ) -> Result<Attempt> {
     let seen = Arc::new(Seen::default());
-    let (socket, punch, runtime) =
-        crate::direct::bind_relay(addr, masked, routes).with_context(|| match routes.and_then(|r| r.for_peer(addr)) {
-            Some(route) => format!("can't bind a UDP socket to {}", route.ip),
-            None => "can't create a UDP socket".into(),
-        })?;
+    let (socket, punch, runtime, masked, is_tcp) = match mode {
+        AttemptMode::UdpPlain | AttemptMode::UdpMasked => {
+            let masked = matches!(mode, AttemptMode::UdpMasked);
+            let (socket, punch, runtime) =
+                crate::direct::bind_relay(addr, masked, routes).with_context(|| {
+                    match routes.and_then(|r| r.for_peer(addr)) {
+                        Some(route) => format!("can't bind a UDP socket to {}", route.ip),
+                        None => "can't create a UDP socket".into(),
+                    }
+                })?;
+            (socket, punch, runtime, masked, false)
+        }
+        AttemptMode::TcpTlsFallback => {
+            let tcp_seen = Arc::new(Seen::default());
+            let tls_cfg = Arc::new(tls_client_config(
+                expected,
+                tcp_seen.clone(),
+                crate::tcp_fallback::TCP_TUNNEL_ALPN.to_vec(),
+            )?);
+            let tcp_sock = crate::tcp_fallback::client::TcpTlsSocket::connect(addr, &sni, tls_cfg)
+                .await
+                .inspect_err(|_| {
+                    if tcp_seen.mismatch.load(Ordering::Relaxed) {
+                        mismatch.store(true, Ordering::Relaxed);
+                    }
+                })?;
+            let (_, punch, runtime) = crate::direct::bind_relay(addr, false, None)
+                .context("can't create auxiliary punch handle for TCP fallback")?;
+            (
+                tcp_sock as Arc<dyn quinn::AsyncUdpSocket>,
+                punch,
+                runtime,
+                false,
+                true,
+            )
+        }
+    };
     let mut endpoint =
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
             .context("can't create a QUIC endpoint")?;
@@ -392,13 +453,15 @@ async fn attempt(
         .lock()
         .unwrap()
         .ok_or_else(|| anyhow!("{addr} didn't present a certificate"))?;
-    info!(%addr, masked, "QUIC relay handshake completed");
-    Ok((endpoint, punch, conn, fp))
+    info!(%addr, masked, is_tcp, "QUIC relay handshake completed");
+    Ok((endpoint, punch, conn, fp, masked, is_tcp))
 }
 
-/// Happy Eyeballs（RFC 8305）+ 校园网 DPI 自动竞速回退：
-/// 先按标准明文 QUIC（已清零 ECN 防黑洞）每隔 250 ms 依次尝试各地址；若 500 ms 仍未连上，
-/// 自动并发发起 Long Header 无特征伪装握手（绕过拦截 QUIC Initial 的校园网/企业网 DPI），先连上者胜出。
+/// Happy Eyeballs（RFC 8305）+ 校园网 DPI 伪装 + UDP 443 + TCP/TLS 443 防 HOLB 自动竞速回退：
+/// 1. 先按标准明文 QUIC（已清零 ECN）每隔 250ms 依次尝试；
+/// 2. 随后并发发起 Long Header 无特征伪装握手（绕过拦截 QUIC Initial 的 DPI）；
+/// 3. 若主端口非 443，并发尝试 UDP 443；
+/// 4. 若所有 UDP 均被企业/医院/酒店防火墙一刀切封禁，自动回退到 TCP/TLS 443 防 HOLB 隧道。
 async fn connect_any(
     server: &str,
     addrs: Vec<RelayAddress>,
@@ -408,20 +471,38 @@ async fn connect_any(
 ) -> Result<Attempt> {
     const PLAIN_STAGGER: Duration = Duration::from_millis(250);
     const MASKED_STAGGER: Duration = Duration::from_millis(500);
+    const FALLBACK_STAGGER: Duration = Duration::from_millis(700);
     type Attempts = JoinSet<Result<Attempt>>;
     let sni: Arc<str> = sni.into();
-    let candidates: Vec<(RelayAddress, bool)> = addrs
-        .iter()
-        .map(|&a| (a, false))
-        .chain(addrs.iter().map(|&a| (a, true)))
-        .collect();
+
+    let mut candidates: Vec<(RelayAddress, AttemptMode)> = Vec::new();
+    for &a in &addrs {
+        candidates.push((a, AttemptMode::UdpPlain));
+    }
+    for &a in &addrs {
+        candidates.push((a, AttemptMode::UdpMasked));
+    }
+    // 收集去重后的 IP 用于 UDP 443 与 TCP/TLS 443 兜底竞速
+    let mut seen_ips = Vec::new();
+    for &(addr, routes) in &addrs {
+        if !seen_ips.contains(&addr.ip()) {
+            seen_ips.push(addr.ip());
+            if addr.port() != 443 {
+                let udp443 = (SocketAddr::new(addr.ip(), 443), routes);
+                candidates.push((udp443, AttemptMode::UdpMasked));
+            }
+            let tcp443 = (SocketAddr::new(addr.ip(), 443), None);
+            candidates.push((tcp443, AttemptMode::TcpTlsFallback));
+        }
+    }
+
     let mut next = candidates.into_iter().peekable();
     let mut tasks: Attempts = JoinSet::new();
     let mut last_err: Option<anyhow::Error> = None;
-    let spawn = |tasks: &mut Attempts, (addr, masked): (RelayAddress, bool)| {
+    let spawn = |tasks: &mut Attempts, (addr, mode): (RelayAddress, AttemptMode)| {
         tasks.spawn(attempt(
             addr,
-            masked,
+            mode,
             sni.clone(),
             expected,
             mismatch.clone(),
@@ -433,10 +514,11 @@ async fn connect_any(
     let deadline = tokio::time::sleep(CONNECT_TIMEOUT);
     tokio::pin!(deadline);
     loop {
-        let wait = if next.peek().is_some_and(|&(_, masked)| masked) {
-            MASKED_STAGGER
-        } else {
-            PLAIN_STAGGER
+        let wait = match next.peek().map(|&(_, m)| m) {
+            Some(AttemptMode::UdpPlain) => PLAIN_STAGGER,
+            Some(AttemptMode::UdpMasked) => MASKED_STAGGER,
+            Some(AttemptMode::TcpTlsFallback) => FALLBACK_STAGGER,
+            None => PLAIN_STAGGER,
         };
         let stagger = tokio::time::sleep(wait);
         tokio::select! {
@@ -463,6 +545,103 @@ async fn connect_any(
             }
         }
     }
+}
+
+/// 主动连接迁移监听器：因为客户端 socket 为绕过代理 TUN 显式绑定了物理网卡（`IP_UNICAST_IF` /
+/// `IP_BOUND_IF` / `android_setsocknetwork`），Wi-Fi ↔ 5G 或有线 ↔ Wi-Fi 切换时旧网卡失效后
+/// Quinn 不会自动换网卡。本任务监听物理路由变化（每 2 秒轮询 + 平台回调零延迟唤醒），
+/// 检测到主物理网卡变更后立即绑定新物理 socket 并调用 `endpoint.rebind_abstract` 触发 QUIC 连接迁移。
+/// Windows 原生网络地址变更监听：首次启动时拉起单个后台阻塞线程调用 `NotifyAddrChange`，
+/// 网卡切换/IP 变更瞬间零延迟唤醒 [`notify_network_changed`]，不再等待 2 秒轮询周期。
+#[cfg(windows)]
+fn ensure_windows_route_hook() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("airhand-win-netwatch".into())
+            .spawn(|| unsafe {
+                use windows_sys::Win32::NetworkManagement::IpHelper::NotifyAddrChange;
+                loop {
+                    let mut handle = std::ptr::null_mut();
+                    let rc = NotifyAddrChange(&mut handle, std::ptr::null());
+                    if rc == 0 {
+                        notify_network_changed();
+                    } else {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                }
+            });
+    });
+}
+
+fn spawn_route_migration_watcher(
+    endpoint: Endpoint,
+    conn: Connection,
+    server: String,
+    peer: SocketAddr,
+    masked: bool,
+) {
+    #[cfg(windows)]
+    ensure_windows_route_hook();
+    tokio::spawn(async move {
+        let notify = network_change_notify().clone();
+        let initial_discovery = crate::nic::discover(&server).await;
+        let mut last_routes = initial_discovery.physical.map(|p| PhysicalRoutes {
+            v4: p.v4,
+            v6: p.v6,
+        });
+        #[cfg(target_os = "android")]
+        let mut last_android_net = crate::udp::android_physical_network();
+
+        let mut poll = tokio::time::interval(Duration::from_secs(2));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        poll.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = conn.closed() => break,
+                _ = notify.notified() => {}
+                _ = poll.tick() => {}
+            }
+            if conn.close_reason().is_some() {
+                break;
+            }
+            let discovery = crate::nic::discover(&server).await;
+            let cur_routes = discovery.physical.map(|p| PhysicalRoutes {
+                v4: p.v4,
+                v6: p.v6,
+            });
+            #[cfg(target_os = "android")]
+            let cur_android_net = crate::udp::android_physical_network();
+            #[cfg(target_os = "android")]
+            let changed = cur_routes != last_routes || cur_android_net != last_android_net;
+            #[cfg(not(target_os = "android"))]
+            let changed = cur_routes != last_routes;
+
+            if !changed {
+                continue;
+            }
+            last_routes = cur_routes;
+            #[cfg(target_os = "android")]
+            {
+                last_android_net = cur_android_net;
+            }
+
+            match crate::direct::bind_relay(peer, masked, cur_routes) {
+                Ok((new_socket, _, _)) => match endpoint.rebind_abstract(new_socket) {
+                    Ok(()) => {
+                        info!(%peer, ?cur_routes, "physical NIC changed; rebound QUIC endpoint for active connection migration");
+                    }
+                    Err(e) => {
+                        warn!(%peer, err = %e, "failed to rebind QUIC endpoint after NIC change");
+                    }
+                },
+                Err(e) => {
+                    warn!(%peer, err = %e, "failed to bind fresh physical UDP socket on NIC change");
+                }
+            }
+        }
+    });
 }
 
 /// 连上服务器（QUIC + TLS，所有地址一起算）最多等这么久
@@ -638,8 +817,17 @@ async fn handshake(
         }
     };
     let expected = cfg.expected();
-    let (endpoint, punch, conn, fp) =
+    let (endpoint, punch, conn, fp, masked, is_tcp) =
         connect_any(&cfg.server, addrs, sni, expected, mismatch).await?;
+    if !is_tcp && explicit_iface.is_none() {
+        spawn_route_migration_watcher(
+            endpoint.clone(),
+            conn.clone(),
+            cfg.server.clone(),
+            conn.remote_address(),
+            masked,
+        );
+    }
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
     let mut out = framing::encode(&hello);

@@ -3,6 +3,7 @@ package app.airhand.android.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
@@ -28,6 +29,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -61,12 +63,18 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
@@ -90,11 +98,14 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -109,6 +120,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -135,10 +152,14 @@ import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Code
 import app.airhand.android.core.OsKind
 import app.airhand.android.data.SavedDevice
+import app.airhand.android.ui.session.SessionActivity
 import app.airhand.android.ui.theme.Mono
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -162,18 +183,37 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
  */
 class FullScreenToolOverlayController {
     var owner by mutableStateOf<Any?>(null)
-    var content by mutableStateOf<(@Composable () -> Unit)?>(null)
+    var content by mutableStateOf<(@Composable () -> Unit)?>(null, neverEqualPolicy())
+    var revision by mutableIntStateOf(0)
 }
 
 val LocalFullScreenToolOverlay = staticCompositionLocalOf<FullScreenToolOverlayController?> { null }
 
 @Composable
-fun FullScreenToolOverlayHost(content: @Composable () -> Unit) {
+fun FullScreenToolOverlayHost(
+    inSessionActivity: Boolean = false,
+    content: @Composable () -> Unit,
+) {
     val controller = remember { FullScreenToolOverlayController() }
+    val app = AirhandApp.instance
     CompositionLocalProvider(LocalFullScreenToolOverlay provides controller) {
         Box(Modifier.fillMaxSize()) {
             content()
-            controller.content?.invoke()
+            FullScreenToolOverlaySlot(controller)
+            GlobalLiveTerminalOverlay(app.terminal)
+            SuspendedSessionsDock(app = app, inSessionActivity = inSessionActivity)
+        }
+    }
+}
+
+@Composable
+private fun FullScreenToolOverlaySlot(controller: FullScreenToolOverlayController) {
+    val overlay = controller.content ?: return
+    // 在独立 RecomposeScope 内订阅 revision，避免主内容循环重组，同时绕过 Compose 复用同一 ComposableLambdaImpl 引用导致的更新丢失
+    val rev = controller.revision
+    key(controller.owner) {
+        Box(Modifier.fillMaxSize()) {
+            if (rev >= 0) overlay()
         }
     }
 }
@@ -188,8 +228,16 @@ private fun FullScreenModalContainer(
     if (host != null) {
         val token = remember { Any() }
         val dismissState = rememberUpdatedState(onDismiss)
-        val contentState = rememberUpdatedState(content)
+        // 必须使用 neverEqualPolicy：Compose 编译器会复用同一个 ComposableLambdaImpl 实例并原地改写 _block，
+        // 若用默认 rememberUpdatedState（结构相等）会导致 state 认为值未变而吞掉覆盖层重组！
+        val contentHolder = remember { mutableStateOf(content, neverEqualPolicy()) }
+        contentHolder.value = content
         val ctx = LocalContext.current
+        SideEffect {
+            if (host.owner === token) {
+                host.revision++
+            }
+        }
         DisposableEffect(host, darkBars) {
             val window = ctx.findActivity()?.window
             val insetsCtrl = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -210,13 +258,15 @@ private fun FullScreenModalContainer(
                             indication = null,
                         ) {},
                 ) {
-                    contentState.value()
+                    contentHolder.value()
                 }
             }
+            host.revision++
             onDispose {
                 if (host.owner === token) {
                     host.owner = null
                     host.content = null
+                    host.revision++
                     if (insetsCtrl != null && prevLightStatus != null && prevLightNav != null) {
                         insetsCtrl.isAppearanceLightStatusBars = prevLightStatus
                         insetsCtrl.isAppearanceLightNavigationBars = prevLightNav
@@ -1073,74 +1123,207 @@ private val TERM_BORDER = Color(0xFF30363D)
 private val TERM_ACCENT = Color(0xFF3B82F6)
 private val TERM_TEXT = Color(0xFFE6EDF3)
 private val TERM_MUTED = Color(0xFF8B949E)
+private const val DIRECT_SENTINEL = " "
 
 /**
- * 远端交互式终端对话框：可从设备列表直接打开，无需启动远控视频流。
- * 支持全面屏安全区 + 软键盘顶起、ANSI 彩色渲染、长按选择复制、字号缩放，
- * 以及基于历史命令、常用开发/运维命令、子命令与远端真实文件目录的智能代码补全。
+ * 全局常驻远端终端会话管理器（挂载于 AirhandApp）：
+ * 支持挂起到后台持续运行 `codex` / 编译 / 脚本任务，并在应用内任意页面一键瞬时恢复，
+ * 同时管理双输入模式（终端直输 / 命令栏）、管理员权限切换、1200 行滚动历史与命令历史。
  */
-@Composable
-fun RemoteTerminalDialog(
-    device: SavedDevice,
-    initialCwd: String? = null,
-    onDismiss: () -> Unit,
-) {
-    val app = AirhandApp.instance
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val inputFocusRequester = remember { FocusRequester() }
-    val isWin = OsKind.of(device.hostOs) == OsKind.WINDOWS
+class LiveTerminalManager(private val app: AirhandApp) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    var handle by remember { mutableStateOf<ToolLinkHandle?>(null) }
-    var termId by remember { mutableIntStateOf(1) }
-    var shellPref by remember { mutableStateOf(if (isWin) "powershell" else "") }
-    var shellLabel by remember { mutableStateOf("") }
-    var cwd by remember { mutableStateOf(initialCwd.orEmpty()) }
-    var status by remember { mutableStateOf("connecting") }
-    var restartTick by remember { mutableIntStateOf(0) }
-    val vt = remember(device.code, shellPref, restartTick) { VtScreen(cols = 84, rows = 28) }
-    var vtRev by remember { mutableIntStateOf(0) }
-    var inputVal by remember { mutableStateOf(TextFieldValue("")) }
-    var inputFocused by remember { mutableStateOf(false) }
-    var fontSizeSp by remember { mutableIntStateOf(13) }
-    var quickRoots by remember { mutableStateOf<List<RemoteFsRoot>>(emptyList()) }
-    var dirPickerOpen by remember { mutableStateOf(false) }
-    var dirPickerInput by remember { mutableStateOf("") }
+    var device by mutableStateOf<SavedDevice?>(null)
+        private set
+    var minimized by mutableStateOf(false)
+        private set
+    var hasUnreadOutput by mutableStateOf(false)
+        private set
+    var status by mutableStateOf("idle")
+        private set
+    var shellPref by mutableStateOf("powershell")
+        private set
+    var elevated by mutableStateOf(false)
+        private set
+    var shellLabel by mutableStateOf("")
+        private set
+    var cwd by mutableStateOf("")
+        private set
+    var fontSizeSp by mutableIntStateOf(12)
+    var directInput by mutableStateOf(false)
+    var vt by mutableStateOf(VtScreen(cols = 64, rows = 24))
+        private set
+    var vtRev by mutableIntStateOf(0)
+        private set
+    val history = mutableStateListOf<String>()
+    internal var quickRoots by mutableStateOf<List<RemoteFsRoot>>(emptyList())
+        private set
+    val dirCache = ConcurrentHashMap<String, List<RemoteDirEntry>>()
 
-    val history = remember { mutableStateListOf<String>() }
-    var historyCursor by remember { mutableIntStateOf(-1) }
-    val dirCache = remember { ConcurrentHashMap<String, List<RemoteDirEntry>>() }
-    var remoteEntries by remember { mutableStateOf<List<RemoteDirEntry>>(emptyList()) }
+    val isActive: Boolean
+        get() = device != null
 
-    val scrollState = rememberScrollState()
-    val hScrollState = rememberScrollState()
-    val showJumpBottom by remember {
-        derivedStateOf { scrollState.maxValue > 80 && scrollState.value < scrollState.maxValue - 80 }
-    }
-    val annotatedOutput = remember(vt, vtRev) { vt.renderAnnotated() }
-    val inAltScreen = remember(vt, vtRev) { vt.inAltScreen }
+    private var handle: ToolLinkHandle? = null
+    private var connectJob: Job? = null
+    private var resizeJob: Job? = null
+    private var termId = 1
+    private var termCols = 64
+    private var termRows = 24
+    private var lastSentSize: Pair<Int, Int>? = null
+    private var initialCwd: String? = null
+    private val utf8Decoder = Utf8StreamDecoder()
 
-    val pathQuery = remember(inputVal.text, cwd, isWin) {
-        extractRemotePathQuery(inputVal.text, cwd, isWin)
-    }
-
-    // 当用户输入目录/文件参数时，通过同一会话的 fs.list 实时补全远端真实文件夹与文件
-    LaunchedEffect(pathQuery?.dirPath, handle, status) {
-        val q = pathQuery
-        val h = handle
-        if (q == null || h == null || status != "open") {
-            remoteEntries = emptyList()
-            return@LaunchedEffect
+    fun open(target: SavedDevice, cwdHint: String? = null) {
+        val existing = device
+        if (existing != null && existing.code == target.code && status != "idle") {
+            minimized = false
+            hasUnreadOutput = false
+            if (!cwdHint.isNullOrBlank() && cwdHint != cwd && status == "open") {
+                changeDir(cwdHint)
+            }
+            return
         }
-        val cacheKey = q.dirPath.lowercase()
-        dirCache[cacheKey]?.let {
-            remoteEntries = it
-            return@LaunchedEffect
+        closeHandleAsync()
+        device = target
+        minimized = false
+        hasUnreadOutput = false
+        initialCwd = cwdHint?.takeIf { it.isNotBlank() }
+        cwd = initialCwd.orEmpty()
+        shellPref = if (OsKind.of(target.hostOs) == OsKind.WINDOWS) "powershell" else ""
+        elevated = false
+        directInput = false
+        termId++
+        startSession()
+    }
+
+    fun resume() {
+        if (device != null) {
+            minimized = false
+            hasUnreadOutput = false
         }
-        delay(150L)
-        runCatching {
-            val resp = h.fsCall(JSONObject().put("op", "list").put("path", q.dirPath), timeoutMs = 4_000L)
+    }
+
+    fun suspend() {
+        if (device != null) {
+            minimized = true
+        }
+    }
+
+    fun close() {
+        connectJob?.cancel()
+        connectJob = null
+        resizeJob?.cancel()
+        resizeJob = null
+        closeHandleAsync()
+        device = null
+        minimized = false
+        hasUnreadOutput = false
+        status = "idle"
+        shellLabel = ""
+        cwd = ""
+        quickRoots = emptyList()
+        dirCache.clear()
+        vt = VtScreen(cols = termCols, rows = termRows)
+        vtRev++
+    }
+
+    fun switchShell(next: String) {
+        if (device == null || shellPref == next) return
+        shellPref = next
+        termId++
+        startSession()
+    }
+
+    fun toggleElevated() {
+        if (device == null) return
+        elevated = !elevated
+        termId++
+        startSession()
+    }
+
+    fun restart() {
+        if (device == null) return
+        termId++
+        startSession()
+    }
+
+    fun clearScreen() {
+        vt.clear()
+        vtRev++
+        if (status == "open") sendBytes("\u000C")
+    }
+
+    fun recordHistory(cmd: String) {
+        val trimmed = cmd.trim()
+        if (trimmed.isEmpty()) return
+        history.remove(trimmed)
+        history.add(0, trimmed)
+        if (history.size > 150) history.removeAt(history.lastIndex)
+        val isWin = device?.let { OsKind.of(it.hostOs) == OsKind.WINDOWS } ?: false
+        val nextCwd = predictCwdAfterCommand(cwd, trimmed, isWin)
+        if (nextCwd != cwd) {
+            cwd = nextCwd
+            dirCache.clear()
+        }
+    }
+
+    fun changeDir(targetPath: String) {
+        val clean = targetPath.trim()
+        if (clean.isEmpty() || status != "open") return
+        val isWin = device?.let { OsKind.of(it.hostOs) == OsKind.WINDOWS } ?: false
+        val cmd = if (isWin && shellPref == "cmd") "cd /d \"$clean\"" else "cd \"$clean\""
+        sendBytes("$cmd\r")
+        cwd = clean
+        dirCache.clear()
+    }
+
+    fun sendBytes(raw: String) {
+        val h = handle ?: return
+        if (raw.isEmpty()) return
+        val tid = termId
+        val b64 = Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        scope.launch(Dispatchers.IO) {
+            h.session.sendTerm(JSONObject().put("op", "input").put("termId", tid).put("data", b64))
+        }
+    }
+
+    fun updateSize(cols: Int, rows: Int) {
+        val tc = cols.coerceIn(32, 240)
+        val tr = rows.coerceIn(8, 100)
+        if (tc == termCols && tr == termRows && lastSentSize == (tc to tr)) return
+        termCols = tc
+        termRows = tr
+        vt.resize(tc, tr)
+        vtRev++
+        val h = handle ?: return
+        if (status != "open") return
+        val targetSize = tc to tr
+        if (lastSentSize == targetSize) return
+        resizeJob?.cancel()
+        val tid = termId
+        resizeJob = scope.launch {
+            delay(120L)
+            if (handle !== h || status != "open") return@launch
+            lastSentSize = targetSize
+            withContext(Dispatchers.IO) {
+                h.session.sendTerm(
+                    JSONObject()
+                        .put("op", "resize")
+                        .put("termId", tid)
+                        .put("cols", targetSize.first)
+                        .put("rows", targetSize.second),
+                )
+            }
+        }
+    }
+
+    suspend fun listRemoteDir(dirPath: String): List<RemoteDirEntry> {
+        val h = handle ?: return emptyList()
+        if (status != "open") return emptyList()
+        val cacheKey = dirPath.lowercase()
+        dirCache[cacheKey]?.let { return it }
+        return runCatching {
+            val resp = h.fsCall(JSONObject().put("op", "list").put("path", dirPath), timeoutMs = 4_000L)
             if (resp.optString("kind") == "listing") {
                 val arr = resp.optJSONArray("entries")
                 val list = ArrayList<RemoteDirEntry>(arr?.length() ?: 0)
@@ -1151,41 +1334,353 @@ fun RemoteTerminalDialog(
                     }
                 }
                 dirCache[cacheKey] = list
-                remoteEntries = list
+                list
             } else {
-                remoteEntries = emptyList()
+                emptyList()
             }
-        }.onFailure {
-            remoteEntries = emptyList()
+        }.getOrElse { emptyList() }
+    }
+
+    private fun closeHandleAsync() {
+        val old = handle
+        val oldTid = termId
+        handle = null
+        if (old != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { old.session.sendTerm(JSONObject().put("op", "close").put("termId", oldTid)) }
+                old.close()
+            }
         }
     }
 
-    val suggestions = remember(inputVal.text, isWin, history.toList(), pathQuery, remoteEntries) {
+    private fun startSession() {
+        val target = device ?: return
+        val isWin = OsKind.of(target.hostOs) == OsKind.WINDOWS
+        connectJob?.cancel()
+        resizeJob?.cancel()
+        closeHandleAsync()
+        lastSentSize = null
+        status = "connecting"
+        shellLabel = ""
+        vt = VtScreen(cols = termCols, rows = termRows)
+        utf8Decoder.reset()
+        vtRev++
+        dirCache.clear()
+        val tid = termId
+        val wantShell = shellPref
+        val wantElevated = elevated
+        val cwdHint = cwd.ifBlank { initialCwd.orEmpty() }.takeIf { it.isNotBlank() }
+
+        connectJob = scope.launch {
+            val res = acquireToolLink(app, target)
+            if (res.isFailure) {
+                status = "error"
+                vt.feed("\u001B[31m${res.exceptionOrNull()?.message ?: "connect failed"}\u001B[0m\r\n")
+                vtRev++
+                return@launch
+            }
+            val h = res.getOrThrow()
+            handle = h
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                var sawReconnect = false
+                h.session.phase.collect { p ->
+                    if (p is RemoteSession.Phase.Reconnecting) {
+                        sawReconnect = true
+                        return@collect
+                    }
+                    if (p == RemoteSession.Phase.Live && sawReconnect) {
+                        sawReconnect = false
+                        termId++
+                        startSession()
+                        return@collect
+                    }
+                    val errReason = when (p) {
+                        is RemoteSession.Phase.Failed -> Messages.problem(app, p.reason)
+                        is RemoteSession.Phase.Ended -> Messages.problem(app, p.reason)
+                        is RemoteSession.Phase.WaitingHost -> app.getString(R.string.device_waiting)
+                        RemoteSession.Phase.Closed -> "session closed"
+                        else -> null
+                    }
+                    if (errReason != null && status != "error" && status != "exited") {
+                        status = "error"
+                        vt.feed("\r\n\u001B[31m[$errReason]\u001B[0m\r\n")
+                        vtRev++
+                    }
+                }
+            }
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                h.session.fsEvents.collect { (id, resp) -> h.onFsResp(id, resp) }
+            }
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                h.session.termEvents.collect { ev ->
+                    if (ev.optInt("termId", -1) != tid) return@collect
+                    when (ev.optString("kind")) {
+                        "opened" -> {
+                            shellLabel = ev.optString("shell", "")
+                            val remoteCwd = ev.optString("cwd", "")
+                            if (remoteCwd.isNotBlank()) cwd = remoteCwd
+                            status = "open"
+                        }
+                        "output" -> {
+                            if (status == "connecting") status = "open"
+                            val b64 = ev.optString("data", "")
+                            if (b64.isNotEmpty()) {
+                                val raw = utf8Decoder.decode(Base64.decode(b64, Base64.DEFAULT))
+                                if (raw.isNotEmpty()) {
+                                    val prevAlt = vt.inAltScreen
+                                    vt.feed(raw)
+                                    // 进入/退出全屏 TUI（codex/claude/vim）时自动切换直输/命令栏模式
+                                    if (!prevAlt && vt.inAltScreen) {
+                                        directInput = true
+                                    } else if (prevAlt && !vt.inAltScreen) {
+                                        directInput = false
+                                    }
+                                    vtRev++
+                                    if (minimized) hasUnreadOutput = true
+                                }
+                            }
+                        }
+                        "exited" -> {
+                            status = "exited"
+                            vt.feed("\r\n\u001B[90m[exited]\u001B[0m\r\n")
+                            vtRev++
+                        }
+                        "error" -> {
+                            status = "error"
+                            vt.feed("\r\n\u001B[31m[error: ${ev.optString("message")}]\u001B[0m\r\n")
+                            vtRev++
+                        }
+                    }
+                }
+            }
+
+            val resolvedCwdTriple = withContext(Dispatchers.IO) {
+                var detectedHome: String? = null
+                runCatching {
+                    val r = h.fsCall(JSONObject().put("op", "roots"), timeoutMs = 2_500L)
+                    if (r.optString("kind") == "roots") {
+                        val home = r.optString("home", "")
+                        val arr = r.optJSONArray("roots")
+                        val parsedRoots = ArrayList<RemoteFsRoot>()
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                parsedRoots.add(RemoteFsRoot(o.optString("label"), o.optString("path"), o.optString("kind")))
+                            }
+                        }
+                        val lowHome = home.lowercase()
+                        val isSysProfile = home.isBlank() ||
+                            lowHome.contains("\\systemprofile") ||
+                            lowHome.contains("\\localservice") ||
+                            lowHome.contains("\\networkservice")
+                        if (!isSysProfile) {
+                            detectedHome = home
+                        } else if (isWin) {
+                            val listing = h.fsCall(JSONObject().put("op", "list").put("path", "C:\\Users"), timeoutMs = 2_500L)
+                            if (listing.optString("kind") == "listing") {
+                                val entriesArr = listing.optJSONArray("entries")
+                                val skip = setOf("public", "default", "default user", "all users", "defaultapppool")
+                                var bestPath: String? = null
+                                var bestMtime = -1L
+                                if (entriesArr != null) {
+                                    for (i in 0 until entriesArr.length()) {
+                                        val e = entriesArr.optJSONObject(i) ?: continue
+                                        if (!e.optBoolean("isDir")) continue
+                                        val name = e.optString("name")
+                                        if (name.lowercase() in skip) continue
+                                        val mt = e.optLong("mtime", 0L)
+                                        if (bestPath == null || mt > bestMtime) {
+                                            bestMtime = mt
+                                            bestPath = e.optString("path")
+                                        }
+                                    }
+                                }
+                                if (!bestPath.isNullOrBlank()) {
+                                    detectedHome = bestPath
+                                    parsedRoots.add(0, RemoteFsRoot("Home", bestPath, "shortcut"))
+                                }
+                            }
+                        }
+                        withContext(Dispatchers.Main) {
+                            quickRoots = parsedRoots
+                        }
+                    }
+                }
+
+                val targetCwd = when {
+                    !cwdHint.isNullOrBlank() -> cwdHint
+                    !detectedHome.isNullOrBlank() -> detectedHome
+                    else -> null
+                }
+                val openCols = termCols
+                val openRows = termRows
+                val openCmd = JSONObject()
+                    .put("op", "open")
+                    .put("termId", tid)
+                    .put("cols", openCols)
+                    .put("rows", openRows)
+                if (!targetCwd.isNullOrBlank()) openCmd.put("cwd", targetCwd)
+                if (wantShell.isNotBlank()) openCmd.put("shell", wantShell)
+                if (wantElevated) openCmd.put("elevated", true)
+                val sent = h.session.sendTerm(openCmd)
+                Triple(targetCwd, sent, openCols to openRows)
+            }
+            val (resolvedCwd, openSent, openedSize) = resolvedCwdTriple
+            if (!resolvedCwd.isNullOrBlank() && cwd.isBlank()) {
+                cwd = resolvedCwd
+            }
+            if (!openSent) {
+                status = "error"
+                vt.feed("\r\n\u001B[31m[error: failed to send terminal open command]\u001B[0m\r\n")
+                vtRev++
+                return@launch
+            }
+            lastSentSize = openedSize
+            launch {
+                delay(12_000L)
+                if (status == "connecting") {
+                    status = "error"
+                    vt.feed("\r\n\u001B[31m[error: terminal open timed out, tap refresh to retry]\u001B[0m\r\n")
+                    vtRev++
+                }
+            }
+        }
+    }
+}
+
+/** 兼容入口：直接委托全局常驻终端管理器打开并在需要时回调清理本地状态 */
+@Composable
+fun RemoteTerminalDialog(
+    device: SavedDevice,
+    initialCwd: String? = null,
+    onDismiss: () -> Unit,
+) {
+    val app = AirhandApp.instance
+    LaunchedEffect(device.code, initialCwd) {
+        app.terminal.open(device, initialCwd)
+        onDismiss()
+    }
+}
+
+/**
+ * 全局全屏远端终端覆盖层：支持双输入模式（终端直输 / 底部命令栏）、上下丝滑拖动看 1200 行历史、
+ * 选字复制切换、清屏、命令历史面板、管理员终端以及一键挂起后台运行。
+ */
+@Composable
+private fun GlobalLiveTerminalOverlay(mgr: LiveTerminalManager) {
+    val device = mgr.device
+    if (device == null || mgr.minimized) return
+
+    val app = AirhandApp.instance
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val inputFocusRequester = remember { FocusRequester() }
+    val directFocusRequester = remember { FocusRequester() }
+    val isWin = OsKind.of(device.hostOs) == OsKind.WINDOWS
+
+    var inputVal by remember { mutableStateOf(TextFieldValue("")) }
+    var inputFocused by remember { mutableStateOf(false) }
+    var directFieldVal by remember { mutableStateOf(TextFieldValue(DIRECT_SENTINEL, TextRange(DIRECT_SENTINEL.length))) }
+    var directFocused by remember { mutableStateOf(false) }
+    var selectMode by remember { mutableStateOf(false) }
+    var dirPickerOpen by remember { mutableStateOf(false) }
+    var dirPickerInput by remember { mutableStateOf("") }
+    var historySheetOpen by remember { mutableStateOf(false) }
+    var historyCursor by remember { mutableIntStateOf(-1) }
+    var remoteEntries by remember { mutableStateOf<List<RemoteDirEntry>>(emptyList()) }
+
+    val scrollState = rememberScrollState()
+    val hScrollState = rememberScrollState()
+    val showJumpBottom by remember {
+        derivedStateOf { scrollState.maxValue > 80 && scrollState.value < scrollState.maxValue - 80 }
+    }
+
+    val status = mgr.status
+    val vt = mgr.vt
+    val vtRev = mgr.vtRev
+    val liveAltScreen = remember(vt, vtRev) { vt.inAltScreen }
+    val liveOutput = remember(vt, vtRev, mgr.directInput) {
+        vt.renderAnnotated(showCursor = mgr.directInput || vt.inAltScreen)
+    }
+    val liveDotColor = when (status) {
+        "open" -> Color(0xFF22C55E)
+        "connecting" -> Color(0xFFF59E0B)
+        else -> Color(0xFFEF4444)
+    }
+
+    // 展开全屏终端时自动将状态栏/导航栏切换为浅色图标（适配深色背景），挂起或关闭时还原
+    DisposableEffect(Unit) {
+        val window = ctx.findActivity()?.window
+        val insetsCtrl = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val prevLightStatus = insetsCtrl?.isAppearanceLightStatusBars
+        val prevLightNav = insetsCtrl?.isAppearanceLightNavigationBars
+        if (insetsCtrl != null) {
+            insetsCtrl.isAppearanceLightStatusBars = false
+            insetsCtrl.isAppearanceLightNavigationBars = false
+        }
+        onDispose {
+            if (insetsCtrl != null && prevLightStatus != null && prevLightNav != null) {
+                insetsCtrl.isAppearanceLightStatusBars = prevLightStatus
+                insetsCtrl.isAppearanceLightNavigationBars = prevLightNav
+            }
+        }
+    }
+
+    // 返回键默认挂起终端（保持后台运行），避免误关正在跑的 codex / 脚本
+    BackHandler {
+        when {
+            historySheetOpen -> historySheetOpen = false
+            dirPickerOpen -> dirPickerOpen = false
+            else -> {
+                keyboardController?.hide()
+                mgr.suspend()
+                Toast.makeText(ctx, "终端已挂起后台运行，点击浮窗可快速恢复", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val pathQuery = remember(inputVal.text, mgr.cwd, isWin) {
+        extractRemotePathQuery(inputVal.text, mgr.cwd, isWin)
+    }
+
+    LaunchedEffect(pathQuery?.dirPath, status, mgr.directInput) {
+        val q = pathQuery
+        if (q == null || status != "open" || mgr.directInput) {
+            remoteEntries = emptyList()
+            return@LaunchedEffect
+        }
+        delay(150L)
+        remoteEntries = mgr.listRemoteDir(q.dirPath)
+    }
+
+    val suggestions = remember(inputVal.text, isWin, mgr.history.toList(), pathQuery, remoteEntries) {
         computeTerminalSuggestions(
             input = inputVal.text,
             isWindows = isWin,
-            history = history.toList(),
+            history = mgr.history.toList(),
             pathQuery = pathQuery,
             remoteEntries = remoteEntries,
             limit = 12,
         )
     }
 
-    fun sendBytes(raw: String) {
-        val h = handle ?: return
-        if (raw.isEmpty()) return
-        val b64 = Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        scope.launch(Dispatchers.IO) {
-            h.session.sendTerm(JSONObject().put("op", "input").put("termId", termId).put("data", b64))
-        }
+    fun focusInputAndShowKeyboard() {
+        runCatching { inputFocusRequester.requestFocus() }
+        keyboardController?.show()
+    }
+
+    fun focusDirectAndShowKeyboard() {
+        directFieldVal = TextFieldValue(DIRECT_SENTINEL, TextRange(DIRECT_SENTINEL.length))
+        runCatching { directFocusRequester.requestFocus() }
+        keyboardController?.show()
     }
 
     fun applySuggestion(s: TermSuggestion) {
         val pos = (s.cursorPos ?: s.insertText.length).coerceIn(0, s.insertText.length)
         inputVal = TextFieldValue(s.insertText, selection = TextRange(pos))
         historyCursor = -1
-        runCatching { inputFocusRequester.requestFocus() }
-        keyboardController?.show()
+        focusInputAndShowKeyboard()
     }
 
     fun submitCurrentCommand() {
@@ -1194,181 +1689,27 @@ fun RemoteTerminalDialog(
             Toast.makeText(ctx, R.string.terminal_connecting, Toast.LENGTH_SHORT).show()
             return
         }
-        sendBytes("$cmd\r")
-        val trimmed = cmd.trim()
-        if (trimmed.isNotEmpty()) {
-            history.remove(trimmed)
-            history.add(0, trimmed)
-            if (history.size > 100) history.removeAt(history.lastIndex)
-            val nextCwd = predictCwdAfterCommand(cwd, trimmed, isWin)
-            if (nextCwd != cwd) {
-                cwd = nextCwd
-                dirCache.clear()
-            }
-        }
+        mgr.sendBytes("$cmd\r")
+        mgr.recordHistory(cmd)
         historyCursor = -1
         inputVal = TextFieldValue("")
     }
 
-    fun focusInputAndShowKeyboard() {
-        runCatching { inputFocusRequester.requestFocus() }
-        keyboardController?.show()
-    }
-
-    LaunchedEffect(vtRev) {
-        if (!showJumpBottom) {
+    LaunchedEffect(vtRev, liveAltScreen) {
+        if (liveAltScreen) {
+            scrollState.scrollTo(0)
+        } else if (!showJumpBottom) {
             scrollState.scrollTo(scrollState.maxValue)
         }
     }
 
-    LaunchedEffect(device.code, shellPref, restartTick) {
-        handle?.close()
-        handle = null
-        status = "connecting"
-        vt.clear()
-        vtRev++
-        dirCache.clear()
-        val tid = termId
-        val res = acquireToolLink(app, device)
-        if (res.isFailure) {
-            status = "error"
-            vt.feed("\u001B[31m${res.exceptionOrNull()?.message ?: "connect failed"}\u001B[0m\r\n")
-            vtRev++
-            return@LaunchedEffect
-        }
-        val h = res.getOrThrow()
-        handle = h
-        // 同步注册订阅，彻底杜绝打开事件竞态丢失
-        launch(start = CoroutineStart.UNDISPATCHED) {
-            h.session.fsEvents.collect { (id, resp) -> h.onFsResp(id, resp) }
-        }
-        launch(start = CoroutineStart.UNDISPATCHED) {
-            h.session.termEvents.collect { ev ->
-                if (ev.optInt("termId", -1) != tid) return@collect
-                when (ev.optString("kind")) {
-                    "opened" -> {
-                        shellLabel = ev.optString("shell", "")
-                        val remoteCwd = ev.optString("cwd", "")
-                        if (remoteCwd.isNotBlank()) cwd = remoteCwd
-                        status = "open"
-                    }
-                    "output" -> {
-                        if (status == "connecting") status = "open"
-                        val b64 = ev.optString("data", "")
-                        if (b64.isNotEmpty()) {
-                            val raw = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
-                            vt.feed(raw)
-                            vtRev++
-                        }
-                    }
-                    "exited" -> {
-                        status = "exited"
-                        vt.feed("\r\n\u001B[90m[exited]\u001B[0m\r\n")
-                        vtRev++
-                    }
-                    "error" -> {
-                        status = "error"
-                        vt.feed("\r\n\u001B[31m[error: ${ev.optString("message")}]\u001B[0m\r\n")
-                        vtRev++
-                    }
-                }
-            }
-        }
-        val resolvedCwd = withContext(Dispatchers.IO) {
-            // 拉取远端快捷目录（用于点击路径栏快速切换）；若对方是旧版 Windows 服务主机（默认落在 systemprofile），
-            // 自动查询 C:\Users 找到真实登录用户主目录作为终端默认启动目录。
-            var detectedHome: String? = null
-            runCatching {
-                val r = h.fsCall(JSONObject().put("op", "roots"), timeoutMs = 2_500L)
-                if (r.optString("kind") == "roots") {
-                    val home = r.optString("home", "")
-                    val arr = r.optJSONArray("roots")
-                    val parsedRoots = ArrayList<RemoteFsRoot>()
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            parsedRoots.add(RemoteFsRoot(o.optString("label"), o.optString("path"), o.optString("kind")))
-                        }
-                    }
-                    val lowHome = home.lowercase()
-                    val isSysProfile = home.isBlank() ||
-                        lowHome.contains("\\systemprofile") ||
-                        lowHome.contains("\\localservice") ||
-                        lowHome.contains("\\networkservice")
-                    if (!isSysProfile) {
-                        detectedHome = home
-                    } else if (isWin) {
-                        val listing = h.fsCall(JSONObject().put("op", "list").put("path", "C:\\Users"), timeoutMs = 2_500L)
-                        if (listing.optString("kind") == "listing") {
-                            val entriesArr = listing.optJSONArray("entries")
-                            val skip = setOf("public", "default", "default user", "all users", "defaultapppool")
-                            var bestPath: String? = null
-                            var bestMtime = -1L
-                            if (entriesArr != null) {
-                                for (i in 0 until entriesArr.length()) {
-                                    val e = entriesArr.optJSONObject(i) ?: continue
-                                    if (!e.optBoolean("isDir")) continue
-                                    val name = e.optString("name")
-                                    if (name.lowercase() in skip) continue
-                                    val mt = e.optLong("mtime", 0L)
-                                    if (bestPath == null || mt > bestMtime) {
-                                        bestMtime = mt
-                                        bestPath = e.optString("path")
-                                    }
-                                }
-                            }
-                            if (!bestPath.isNullOrBlank()) {
-                                detectedHome = bestPath
-                                parsedRoots.add(0, RemoteFsRoot("Home", bestPath, "shortcut"))
-                            }
-                        }
-                    }
-                    withContext(Dispatchers.Main) {
-                        quickRoots = parsedRoots
-                    }
-                }
-            }
-
-            val targetCwd = when {
-                !initialCwd.isNullOrBlank() -> initialCwd
-                !detectedHome.isNullOrBlank() -> detectedHome
-                else -> null
-            }
-            val openCmd = JSONObject()
-                .put("op", "open")
-                .put("termId", tid)
-                .put("cols", 84)
-                .put("rows", 28)
-            if (!targetCwd.isNullOrBlank()) openCmd.put("cwd", targetCwd)
-            if (shellPref.isNotBlank()) openCmd.put("shell", shellPref)
-            h.session.sendTerm(openCmd)
-            targetCwd
-        }
-        if (!resolvedCwd.isNullOrBlank() && cwd.isBlank()) {
-            cwd = resolvedCwd
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val h = handle
-            val tid = termId
-            if (h != null) {
-                runCatching { h.session.sendTerm(JSONObject().put("op", "close").put("termId", tid)) }
-                h.close()
-            }
-        }
-    }
-
-    val statusDotColor = when (status) {
-        "open" -> Color(0xFF22C55E)
-        "connecting" -> Color(0xFFF59E0B)
-        else -> Color(0xFFEF4444)
-    }
-
-    FullScreenModalContainer(
-        onDismiss = onDismiss,
-        darkBars = true,
+    Box(
+        Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {},
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -1376,7 +1717,7 @@ fun RemoteTerminalDialog(
             contentColor = TERM_TEXT,
         ) {
             Column(Modifier.fillMaxSize()) {
-                // 顶部紧凑双行控制栏（与状态栏同色无缝衔接，彻底杜绝徽标竖排换行）
+                // 顶部紧凑双行控制栏
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -1389,16 +1730,24 @@ fun RemoteTerminalDialog(
                             .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, stringResource(R.string.close), tint = TERM_TEXT)
+                        // 挂起（后台运行，随时一键恢复）
+                        IconButton(
+                            onClick = {
+                                keyboardController?.hide()
+                                mgr.suspend()
+                                Toast.makeText(ctx, "终端已挂起后台运行", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(Icons.Outlined.KeyboardArrowDown, "挂起", tint = Color(0xFF93C5FD), modifier = Modifier.size(22.dp))
                         }
                         Box(
                             Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(statusDotColor),
+                                .background(liveDotColor),
                         )
-                        Spacer(Modifier.width(7.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             device.title().ifBlank { Code.format(device.code) },
                             color = Color.White,
@@ -1409,115 +1758,176 @@ fun RemoteTerminalDialog(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(4.dp))
 
                         if (isWin) {
                             Surface(
                                 onClick = {
-                                    termId++
-                                    shellPref = if (shellPref == "powershell") "cmd" else "powershell"
+                                    mgr.switchShell(if (mgr.shellPref == "powershell") "cmd" else "powershell")
                                 },
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(7.dp),
                                 color = TERM_CARD,
                                 border = BorderStroke(1.dp, TERM_BORDER),
                             ) {
                                 Text(
-                                    if (shellPref == "powershell") "PS" else "CMD",
+                                    if (mgr.shellPref == "powershell") "PS" else "CMD",
                                     color = Color(0xFF93C5FD),
                                     fontFamily = Mono,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                                 )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            // 管理员权限终端开关
+                            Surface(
+                                onClick = {
+                                    mgr.toggleElevated()
+                                    Toast.makeText(
+                                        ctx,
+                                        if (mgr.elevated) "正在切换到管理员终端…" else "正在切换回普通终端…",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                                shape = RoundedCornerShape(7.dp),
+                                color = if (mgr.elevated) Color(0xFF451A03) else TERM_CARD,
+                                border = BorderStroke(1.dp, if (mgr.elevated) Color(0xFFF59E0B) else TERM_BORDER),
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Shield,
+                                        contentDescription = null,
+                                        tint = if (mgr.elevated) Color(0xFFFBBF24) else TERM_MUTED,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        "管理",
+                                        color = if (mgr.elevated) Color(0xFFFCD34D) else TERM_MUTED,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (mgr.elevated) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
                             }
                             Spacer(Modifier.width(4.dp))
                         }
 
-                        // 字号缩放（含 10px 便于完整查看 codex / claude 等 84 列 TUI 界面）
+                        // 字号缩放（10px ~ 16px）
                         Surface(
-                            onClick = { fontSizeSp = if (fontSizeSp >= 16) 10 else fontSizeSp + 1 },
-                            shape = RoundedCornerShape(8.dp),
+                            onClick = { mgr.fontSizeSp = if (mgr.fontSizeSp >= 16) 10 else mgr.fontSizeSp + 1 },
+                            shape = RoundedCornerShape(7.dp),
                             color = TERM_CARD,
                             border = BorderStroke(1.dp, TERM_BORDER),
                         ) {
                             Text(
-                                "${fontSizeSp}px",
+                                "${mgr.fontSizeSp}px",
                                 color = TERM_TEXT,
                                 fontFamily = Mono,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                             )
                         }
 
                         IconButton(
                             onClick = {
-                                val plain = annotatedOutput.text
+                                val plain = liveOutput.text
                                 if (plain.isNotBlank()) {
                                     app.clipboard.write(plain)
                                     Toast.makeText(ctx, R.string.copied, Toast.LENGTH_SHORT).show()
                                 }
                             },
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(32.dp),
                         ) {
-                            Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy_code), tint = TERM_MUTED, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy_code), tint = TERM_MUTED, modifier = Modifier.size(16.dp))
                         }
                         IconButton(
-                            onClick = {
-                                vt.clear()
-                                vtRev++
-                                if (status == "open") sendBytes("\u000C")
-                            },
-                            modifier = Modifier.size(34.dp),
+                            onClick = { mgr.clearScreen() },
+                            modifier = Modifier.size(32.dp),
                         ) {
-                            Icon(Icons.Outlined.DeleteOutline, stringResource(R.string.terminal_clear), tint = TERM_MUTED, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Outlined.DeleteOutline, stringResource(R.string.terminal_clear), tint = TERM_MUTED, modifier = Modifier.size(16.dp))
                         }
                         IconButton(
-                            onClick = {
-                                termId++
-                                restartTick++
-                            },
-                            modifier = Modifier.size(34.dp),
+                            onClick = { mgr.restart() },
+                            modifier = Modifier.size(32.dp),
                         ) {
-                            Icon(Icons.Outlined.Refresh, null, tint = TERM_TEXT, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Outlined.Refresh, null, tint = TERM_TEXT, modifier = Modifier.size(16.dp))
+                        }
+                        // 彻底结束终端进程
+                        IconButton(
+                            onClick = {
+                                keyboardController?.hide()
+                                mgr.close()
+                            },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(Icons.Outlined.Close, stringResource(R.string.close), tint = Color(0xFFFCA5A5), modifier = Modifier.size(17.dp))
                         }
                     }
 
-                    // 第二行：Shell 标识 + 当前工作目录（点击可快速切换目录）
-                    if (shellLabel.isNotBlank() || cwd.isNotBlank()) {
+                    // 第二行：Shell 标识 + TUI 标记 + 工作目录 + 选字/直输快捷切换
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF11161D))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Row(
                             Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFF11161D))
+                                .weight(1f)
                                 .clickable {
-                                    dirPickerInput = cwd
+                                    dirPickerInput = mgr.cwd
                                     dirPickerOpen = true
-                                }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                },
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            if (shellLabel.isNotBlank()) {
+                            if (mgr.shellLabel.isNotBlank()) {
+                                val isAdminLabel = mgr.elevated || mgr.shellLabel.contains("管理员")
                                 Surface(
-                                    color = Color(0xFF1E3A5F),
+                                    color = if (isAdminLabel) Color(0xFF451A03) else Color(0xFF1E3A5F),
                                     shape = RoundedCornerShape(5.dp),
                                 ) {
                                     Text(
-                                        shellLabel,
-                                        color = Color(0xFF93C5FD),
+                                        mgr.shellLabel,
+                                        color = if (isAdminLabel) Color(0xFFFCD34D) else Color(0xFF93C5FD),
                                         fontSize = 10.sp,
                                         fontFamily = Mono,
                                         maxLines = 1,
                                         softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                            if (liveAltScreen) {
+                                Surface(
+                                    color = Color(0xFF3B0764),
+                                    shape = RoundedCornerShape(5.dp),
+                                ) {
+                                    Text(
+                                        "TUI",
+                                        color = Color(0xFFD8B4FE),
+                                        fontSize = 10.sp,
+                                        fontFamily = Mono,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                     )
                                 }
                             }
                             Text(
-                                cwd.ifBlank { "~" },
+                                mgr.cwd.ifBlank { "~" },
                                 color = TERM_MUTED,
                                 fontSize = 11.sp,
                                 fontFamily = Mono,
@@ -1526,11 +1936,51 @@ fun RemoteTerminalDialog(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            Icon(
-                                Icons.Outlined.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = TERM_MUTED,
-                                modifier = Modifier.size(16.dp),
+                        }
+
+                        // 选字模式开关（默认关闭以保障单指上下丝滑拖动浏览历史）
+                        if (!liveAltScreen) {
+                            Surface(
+                                onClick = { selectMode = !selectMode },
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (selectMode) Color(0xFF1E3A5F) else TERM_CARD,
+                                border = BorderStroke(1.dp, if (selectMode) Color(0xFF3B82F6) else TERM_BORDER),
+                            ) {
+                                Text(
+                                    if (selectMode) "选字中" else "选字",
+                                    color = if (selectMode) Color(0xFF93C5FD) else TERM_MUTED,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+
+                        // 双输入模式一键切换：终端直输 vs 底部命令栏
+                        Surface(
+                            onClick = {
+                                val next = !mgr.directInput
+                                mgr.directInput = next
+                                if (next) {
+                                    selectMode = false
+                                    focusDirectAndShowKeyboard()
+                                } else {
+                                    focusInputAndShowKeyboard()
+                                }
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (mgr.directInput) Color(0xFF14532D) else TERM_CARD,
+                            border = BorderStroke(1.dp, if (mgr.directInput) Color(0xFF22C55E) else TERM_BORDER),
+                        ) {
+                            Text(
+                                if (mgr.directInput) "直输" else "命令栏",
+                                color = if (mgr.directInput) Color(0xFF86EFAC) else Color(0xFF93C5FD),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
                     }
@@ -1538,63 +1988,199 @@ fun RemoteTerminalDialog(
 
                 HorizontalDivider(color = TERM_BORDER, thickness = 1.dp)
 
-                // 终端输出区域（支持 ANSI 彩色、长按复制与悬浮回到底部按钮）
-                Box(
+                // 终端输出主视口：支持上下拖动查看 1200 行滚动历史 + 点击屏幕直接输入（直输模式）
+                BoxWithConstraints(
                     Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .background(TERM_BG),
                 ) {
-                    val viewportMod = if (inAltScreen) {
-                        Modifier
-                            .fillMaxSize()
-                            .verticalScroll(scrollState)
-                            .horizontalScroll(hScrollState)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    val visCols = ((maxWidth.value - 20f) / (mgr.fontSizeSp * 0.62f)).toInt().coerceIn(44, 140)
+                    val visRows = ((maxHeight.value - 16f) / (mgr.fontSizeSp + 4.5f)).toInt().coerceIn(10, 60)
+                    LaunchedEffect(visCols, visRows, status) {
+                        mgr.updateSize(visCols, visRows)
+                    }
+
+                    // 直输模式隐藏 IME 捕获输入框：实时把每个键入字符 / 中文上屏 / 退格 / 回车直传 PTY
+                    if (mgr.directInput) {
+                        BasicTextField(
+                            value = directFieldVal,
+                            onValueChange = { next ->
+                                if (next.composition != null) {
+                                    // 中文拼音等组合输入期间保留中间态，等选词上屏后再发送到 PTY
+                                    directFieldVal = next
+                                    return@BasicTextField
+                                }
+                                val t = next.text
+                                when {
+                                    t.isEmpty() -> {
+                                        mgr.sendBytes("\u007F")
+                                        directFieldVal = TextFieldValue(DIRECT_SENTINEL, TextRange(DIRECT_SENTINEL.length))
+                                    }
+                                    t == DIRECT_SENTINEL -> {
+                                        directFieldVal = TextFieldValue(DIRECT_SENTINEL, TextRange(DIRECT_SENTINEL.length))
+                                    }
+                                    else -> {
+                                        val payload = if (t.startsWith(DIRECT_SENTINEL)) {
+                                            t.substring(DIRECT_SENTINEL.length)
+                                        } else {
+                                            t
+                                        }.replace("\n", "\r")
+                                        if (payload.isNotEmpty()) {
+                                            mgr.sendBytes(payload)
+                                        }
+                                        directFieldVal = TextFieldValue(DIRECT_SENTINEL, TextRange(DIRECT_SENTINEL.length))
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                            cursorBrush = SolidColor(Color.Transparent),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Text,
+                                imeAction = ImeAction.Send,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onSend = { mgr.sendBytes("\r") },
+                                onDone = { mgr.sendBytes("\r") },
+                            ),
+                            modifier = Modifier
+                                .size(1.dp)
+                                .focusRequester(directFocusRequester)
+                                .onFocusChanged { directFocused = it.isFocused }
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    val seq = when {
+                                        ev.isCtrlPressed && ev.key == Key.C -> "\u0003"
+                                        ev.isCtrlPressed && ev.key == Key.D -> "\u0004"
+                                        ev.isCtrlPressed && ev.key == Key.L -> {
+                                            mgr.clearScreen()
+                                            return@onPreviewKeyEvent true
+                                        }
+                                        ev.key == Key.Escape -> "\u001B"
+                                        ev.key == Key.Tab -> "\t"
+                                        ev.key == Key.Enter || ev.key == Key.NumPadEnter -> "\r"
+                                        ev.key == Key.Backspace -> "\u007F"
+                                        ev.key == Key.DirectionUp -> "\u001B[A"
+                                        ev.key == Key.DirectionDown -> "\u001B[B"
+                                        ev.key == Key.DirectionLeft -> "\u001B[D"
+                                        ev.key == Key.DirectionRight -> "\u001B[C"
+                                        else -> null
+                                    }
+                                    if (seq != null) {
+                                        mgr.sendBytes(seq)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                        )
+                    }
+
+                    val viewportTapModifier = if (mgr.directInput) {
+                        Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { focusDirectAndShowKeyboard() }
                     } else {
                         Modifier
-                            .fillMaxSize()
-                            .verticalScroll(scrollState)
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
                     }
-                    SelectionContainer(modifier = viewportMod) {
-                        if (status == "connecting" && annotatedOutput.text.isEmpty()) {
+
+                    if (liveAltScreen) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scrollState)
+                                .horizontalScroll(hScrollState)
+                                .then(viewportTapModifier)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
                             Text(
-                                text = stringResource(R.string.terminal_connecting),
-                                color = TERM_MUTED,
-                                fontFamily = Mono,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp + 5).sp,
-                            )
-                        } else {
-                            Text(
-                                text = annotatedOutput,
+                                text = liveOutput,
                                 color = TERM_TEXT,
                                 fontFamily = Mono,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp + 5).sp,
-                                softWrap = !inAltScreen,
+                                fontSize = mgr.fontSizeSp.sp,
+                                lineHeight = (mgr.fontSizeSp + 4).sp,
+                                softWrap = false,
                             )
+                        }
+                    } else {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scrollState)
+                                .then(viewportTapModifier)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            val bodyContent: @Composable () -> Unit = {
+                                if (status == "connecting" && liveOutput.text.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.terminal_connecting),
+                                        color = TERM_MUTED,
+                                        fontFamily = Mono,
+                                        fontSize = mgr.fontSizeSp.sp,
+                                        lineHeight = (mgr.fontSizeSp + 5).sp,
+                                    )
+                                } else {
+                                    Text(
+                                        text = liveOutput,
+                                        color = TERM_TEXT,
+                                        fontFamily = Mono,
+                                        fontSize = mgr.fontSizeSp.sp,
+                                        lineHeight = (mgr.fontSizeSp + 5).sp,
+                                    )
+                                }
+                            }
+                            if (selectMode) {
+                                SelectionContainer { bodyContent() }
+                            } else {
+                                bodyContent()
+                            }
                         }
                     }
 
-                    if (showJumpBottom) {
-                        Surface(
-                            onClick = { scope.launch { scrollState.animateScrollTo(scrollState.maxValue) } },
-                            shape = RoundedCornerShape(999.dp),
-                            color = TERM_CARD.copy(alpha = 0.94f),
-                            border = BorderStroke(1.dp, TERM_BORDER),
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(12.dp),
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    // 底部悬浮快捷按钮（直输唤起键盘 + 回到最新底部）
+                    Row(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (mgr.directInput && !directFocused) {
+                            Surface(
+                                onClick = { focusDirectAndShowKeyboard() },
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0xFF14532D).copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
                             ) {
-                                Icon(Icons.Outlined.KeyboardArrowDown, null, tint = Color(0xFF93C5FD), modifier = Modifier.size(16.dp))
-                                Text("底部", color = TERM_TEXT, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                Row(
+                                    Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Keyboard, null, tint = Color(0xFF86EFAC), modifier = Modifier.size(15.dp))
+                                    Text("点击直输", color = Color(0xFF86EFAC), fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                        if (!liveAltScreen && showJumpBottom) {
+                            Surface(
+                                onClick = { scope.launch { scrollState.animateScrollTo(scrollState.maxValue) } },
+                                shape = RoundedCornerShape(999.dp),
+                                color = TERM_CARD.copy(alpha = 0.94f),
+                                border = BorderStroke(1.dp, TERM_BORDER),
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(Icons.Outlined.KeyboardArrowDown, null, tint = Color(0xFF93C5FD), modifier = Modifier.size(16.dp))
+                                    Text("底部", color = TERM_TEXT, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -1602,7 +2188,7 @@ fun RemoteTerminalDialog(
 
                 HorizontalDivider(color = TERM_BORDER, thickness = 1.dp)
 
-                // 底部功能区（补全栏 + 快捷键栏 + 输入栏），统一贴合底部安全区并随软键盘平滑顶起
+                // 底部功能区：直输模式下收敛为超紧凑单行快捷键条（为 TUI 腾出约 95dp 纵向视口），命令栏模式展示完整补全与输入框
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -1610,260 +2196,308 @@ fun RemoteTerminalDialog(
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
-                    // 智能命令 / 代码 / 远端路径自动补全条（LazyRow 保证单行横向滚动永不挤压换行）
-                    LazyRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF11161D))
-                            .padding(vertical = 6.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (suggestions.isNotEmpty()) {
-                            items(suggestions, key = { "${it.kind.name}:${it.insertText}" }) { s ->
-                                val (tagText, tagBg, tagFg) = when (s.kind) {
-                                    TermSuggestKind.DIR -> Triple("DIR", Color(0xFF1E3A5F), Color(0xFF93C5FD))
-                                    TermSuggestKind.FILE -> Triple("FILE", Color(0xFF164E63), Color(0xFF67E8F9))
-                                    TermSuggestKind.HISTORY -> Triple("历史", Color(0xFF451A03), Color(0xFFFCD34D))
-                                    TermSuggestKind.SUBCMD -> Triple("子命令", Color(0xFF3B0764), Color(0xFFD8B4FE))
-                                    TermSuggestKind.CMD -> Triple("CMD", Color(0xFF1F2937), Color(0xFF9CA3AF))
+                    if (mgr.directInput) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(TERM_BAR)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TermQuickKeyChip("命令栏", accent = true) {
+                                    mgr.directInput = false
+                                    focusInputAndShowKeyboard()
                                 }
-                                Surface(
-                                    onClick = { applySuggestion(s) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = TERM_CARD,
-                                    border = BorderStroke(1.dp, TERM_BORDER),
-                                ) {
-                                    Row(
-                                        Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                TermQuickKeyChip("Esc") { mgr.sendBytes("\u001B") }
+                                TermQuickKeyChip("Tab") { mgr.sendBytes("\t") }
+                                TermQuickKeyChip("Ctrl+C", danger = true) { mgr.sendBytes("\u0003") }
+                                TermQuickKeyChip("↑") { mgr.sendBytes("\u001B[A") }
+                                TermQuickKeyChip("↓") { mgr.sendBytes("\u001B[B") }
+                                TermQuickKeyChip("←") { mgr.sendBytes("\u001B[D") }
+                                TermQuickKeyChip("→") { mgr.sendBytes("\u001B[C") }
+                                TermQuickKeyChip("↵") { mgr.sendBytes("\r") }
+                                TermQuickKeyChip("历史") { historySheetOpen = true }
+                                TermQuickKeyChip("清屏") { mgr.clearScreen() }
+                                TermQuickKeyChip("Ctrl+D") { mgr.sendBytes("\u0004") }
+                            }
+                            Surface(
+                                onClick = { focusDirectAndShowKeyboard() },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (directFocused) Color(0xFF14532D) else TERM_CARD,
+                                border = BorderStroke(1.dp, if (directFocused) Color(0xFF22C55E) else TERM_BORDER),
+                            ) {
+                                Box(Modifier.padding(horizontal = 9.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Outlined.Keyboard,
+                                        contentDescription = "键盘",
+                                        tint = if (directFocused) Color(0xFF86EFAC) else TERM_TEXT,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // 智能命令 / 代码 / 远端路径自动补全条
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF11161D))
+                                .padding(vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (suggestions.isNotEmpty()) {
+                                items(suggestions, key = { "${it.kind.name}:${it.insertText}" }) { s ->
+                                    val (tagText, tagBg, tagFg) = when (s.kind) {
+                                        TermSuggestKind.DIR -> Triple("DIR", Color(0xFF1E3A5F), Color(0xFF93C5FD))
+                                        TermSuggestKind.FILE -> Triple("FILE", Color(0xFF164E63), Color(0xFF67E8F9))
+                                        TermSuggestKind.HISTORY -> Triple("历史", Color(0xFF451A03), Color(0xFFFCD34D))
+                                        TermSuggestKind.SUBCMD -> Triple("子命令", Color(0xFF3B0764), Color(0xFFD8B4FE))
+                                        TermSuggestKind.CMD -> Triple("CMD", Color(0xFF1F2937), Color(0xFF9CA3AF))
+                                    }
+                                    Surface(
+                                        onClick = { applySuggestion(s) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = TERM_CARD,
+                                        border = BorderStroke(1.dp, TERM_BORDER),
                                     ) {
-                                        Surface(color = tagBg, shape = RoundedCornerShape(4.dp)) {
+                                        Row(
+                                            Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Surface(color = tagBg, shape = RoundedCornerShape(4.dp)) {
+                                                Text(
+                                                    tagText,
+                                                    color = tagFg,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                                )
+                                            }
                                             Text(
-                                                tagText,
-                                                color = tagFg,
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                            )
-                                        }
-                                        Text(
-                                            s.label,
-                                            color = TERM_TEXT,
-                                            fontFamily = Mono,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                        if (s.hint.isNotBlank() && s.kind != TermSuggestKind.HISTORY) {
-                                            Text(
-                                                s.hint,
-                                                color = TERM_MUTED,
-                                                fontSize = 10.5.sp,
+                                                s.label,
+                                                color = TERM_TEXT,
+                                                fontFamily = Mono,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
                                                 softWrap = false,
                                             )
+                                            if (s.hint.isNotBlank() && s.kind != TermSuggestKind.HISTORY) {
+                                                Text(
+                                                    s.hint,
+                                                    color = TERM_MUTED,
+                                                    fontSize = 10.5.sp,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        } else {
-                            item {
-                                Surface(
-                                    onClick = { sendBytes("\t") },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = TERM_CARD,
-                                    border = BorderStroke(1.dp, TERM_BORDER),
-                                ) {
-                                    Text(
-                                        "按 Tab 发送远端 Shell 补全",
-                                        color = TERM_MUTED,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    )
+                            } else {
+                                item {
+                                    Surface(
+                                        onClick = { mgr.sendBytes("\t") },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = TERM_CARD,
+                                        border = BorderStroke(1.dp, TERM_BORDER),
+                                    ) {
+                                        Text(
+                                            "按 Tab 发送远端 Shell 补全",
+                                            color = TERM_MUTED,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // 常用终端快捷键与符号条
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(TERM_BAR)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // 智能 Tab：输入非空时优先补全第一条候选，输入为空时向远端 PTY 发送真实 \t
-                        TermQuickKeyChip(
-                            label = "Tab",
-                            accent = true,
-                            onClick = {
-                                if (inputVal.text.isNotBlank() && suggestions.isNotEmpty()) {
-                                    applySuggestion(suggestions.first())
-                                } else {
-                                    sendBytes("\t")
-                                }
-                            },
-                        )
-                        // 历史命令回填到输入框，便于修改后重发
-                        if (history.isNotEmpty()) {
-                            TermQuickKeyChip(
-                                label = "历史↑",
-                                onClick = {
-                                    val nextIdx = (historyCursor + 1).coerceAtMost(history.lastIndex)
-                                    historyCursor = nextIdx
-                                    val cmd = history[nextIdx]
-                                    inputVal = TextFieldValue(cmd, selection = TextRange(cmd.length))
-                                    focusInputAndShowKeyboard()
-                                },
-                            )
-                        }
-                        TermQuickKeyChip("Ctrl+C", danger = true) { sendBytes("\u0003") }
-                        TermQuickKeyChip("↵") { sendBytes("\r") }
-                        TermQuickKeyChip("↑") { sendBytes("\u001B[A") }
-                        TermQuickKeyChip("↓") { sendBytes("\u001B[B") }
-                        TermQuickKeyChip("←") { sendBytes("\u001B[D") }
-                        TermQuickKeyChip("→") { sendBytes("\u001B[C") }
-                        TermQuickKeyChip("Esc") { sendBytes("\u001B") }
-
-                        val insertSymbols = listOf("/", "\\", "-", "|", "~", "\"", "*")
-                        insertSymbols.forEach { sym ->
-                            TermQuickKeyChip(sym) {
-                                val t = inputVal.text
-                                val start = inputVal.selection.min.coerceIn(0, t.length)
-                                val end = inputVal.selection.max.coerceIn(0, t.length)
-                                val next = t.substring(0, start) + sym + t.substring(end)
-                                inputVal = TextFieldValue(next, selection = TextRange(start + sym.length))
-                                focusInputAndShowKeyboard()
-                            }
-                        }
-                        TermQuickKeyChip("Ctrl+D") { sendBytes("\u0004") }
-                        TermQuickKeyChip("Ctrl+L") {
-                            vt.clear()
-                            vtRev++
-                            sendBytes("\u000C")
-                        }
-                    }
-
-                    // 高对比度、始终可点击的底部命令输入胶囊
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(TERM_BAR)
-                            .padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                        // 常用终端快捷键与符号条
                         Row(
                             Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 46.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(TERM_BG)
-                                .border(
-                                    width = if (inputFocused) 1.5.dp else 1.dp,
-                                    color = if (inputFocused) TERM_ACCENT else TERM_BORDER,
-                                    shape = RoundedCornerShape(14.dp),
-                                )
-                                .clickable { focusInputAndShowKeyboard() }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .fillMaxWidth()
+                                .background(TERM_BAR)
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = if (isWin && shellPref == "powershell") "PS>" else "$",
-                                color = Color(0xFF60A5FA),
-                                fontFamily = Mono,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
+                            TermQuickKeyChip(
+                                label = "Tab",
+                                accent = true,
+                                onClick = {
+                                    if (inputVal.text.isNotBlank() && suggestions.isNotEmpty()) {
+                                        applySuggestion(suggestions.first())
+                                    } else {
+                                        mgr.sendBytes("\t")
+                                    }
+                                },
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                if (inputVal.text.isEmpty()) {
-                                    Text(
-                                        text = stringResource(R.string.terminal_input_hint),
-                                        color = TERM_MUTED,
-                                        fontFamily = Mono,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                BasicTextField(
-                                    value = inputVal,
-                                    onValueChange = {
-                                        inputVal = it
-                                        historyCursor = -1
+                            TermQuickKeyChip(
+                                label = if (mgr.history.isNotEmpty()) "历史(${mgr.history.size})" else "历史",
+                                onClick = { historySheetOpen = true },
+                            )
+                            if (mgr.history.isNotEmpty()) {
+                                TermQuickKeyChip(
+                                    label = "上条",
+                                    onClick = {
+                                        val nextIdx = (historyCursor + 1).coerceAtMost(mgr.history.lastIndex)
+                                        historyCursor = nextIdx
+                                        val cmd = mgr.history[nextIdx]
+                                        inputVal = TextFieldValue(cmd, selection = TextRange(cmd.length))
+                                        focusInputAndShowKeyboard()
                                     },
-                                    singleLine = true,
-                                    textStyle = TextStyle(
-                                        color = Color.White,
-                                        fontFamily = Mono,
-                                        fontSize = 14.sp,
-                                    ),
-                                    cursorBrush = SolidColor(Color(0xFF60A5FA)),
-                                    keyboardOptions = KeyboardOptions(
-                                        capitalization = KeyboardCapitalization.None,
-                                        autoCorrectEnabled = false,
-                                        keyboardType = KeyboardType.Text,
-                                        imeAction = ImeAction.Send,
-                                    ),
-                                    keyboardActions = KeyboardActions(
-                                        onSend = { submitCurrentCommand() },
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusRequester(inputFocusRequester)
-                                        .onFocusChanged { inputFocused = it.isFocused },
                                 )
                             }
-                            if (inputVal.text.isNotEmpty()) {
-                                Icon(
-                                    Icons.Outlined.Close,
-                                    contentDescription = stringResource(R.string.close),
-                                    tint = TERM_MUTED,
-                                    modifier = Modifier
-                                        .size(20.dp)
-                                        .clickable {
-                                            inputVal = TextFieldValue("")
-                                            historyCursor = -1
-                                        },
-                                )
+                            TermQuickKeyChip("Ctrl+C", danger = true) { mgr.sendBytes("\u0003") }
+                            TermQuickKeyChip("↵") { mgr.sendBytes("\r") }
+                            TermQuickKeyChip("↑") { mgr.sendBytes("\u001B[A") }
+                            TermQuickKeyChip("↓") { mgr.sendBytes("\u001B[B") }
+                            TermQuickKeyChip("←") { mgr.sendBytes("\u001B[D") }
+                            TermQuickKeyChip("→") { mgr.sendBytes("\u001B[C") }
+                            TermQuickKeyChip("Esc") { mgr.sendBytes("\u001B") }
+
+                            val insertSymbols = listOf("/", "\\", "-", "|", "~", "\"", "*")
+                            insertSymbols.forEach { sym ->
+                                TermQuickKeyChip(sym) {
+                                    val t = inputVal.text
+                                    val start = inputVal.selection.min.coerceIn(0, t.length)
+                                    val end = inputVal.selection.max.coerceIn(0, t.length)
+                                    val next = t.substring(0, start) + sym + t.substring(end)
+                                    inputVal = TextFieldValue(next, selection = TextRange(start + sym.length))
+                                    focusInputAndShowKeyboard()
+                                }
                             }
+                            TermQuickKeyChip("Ctrl+D") { mgr.sendBytes("\u0004") }
+                            TermQuickKeyChip("清屏") { mgr.clearScreen() }
                         }
 
-                        Surface(
-                            onClick = { submitCurrentCommand() },
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (status == "open") TERM_ACCENT else TERM_CARD,
-                            modifier = Modifier.size(46.dp),
+                        // 底部命令输入胶囊
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(TERM_BAR)
+                                .padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                if (status == "connecting") {
-                                    CircularProgressIndicator(
-                                        color = Color(0xFF93C5FD),
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(18.dp),
+                            Row(
+                                Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 46.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(TERM_BG)
+                                    .border(
+                                        width = if (inputFocused) 1.5.dp else 1.dp,
+                                        color = if (inputFocused) TERM_ACCENT else TERM_BORDER,
+                                        shape = RoundedCornerShape(14.dp),
                                     )
-                                } else {
+                                    .clickable { focusInputAndShowKeyboard() }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (isWin && mgr.shellPref == "powershell") "PS>" else "$",
+                                    color = if (mgr.elevated) Color(0xFFFBBF24) else Color(0xFF60A5FA),
+                                    fontFamily = Mono,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                    if (inputVal.text.isEmpty()) {
+                                        Text(
+                                            text = stringResource(R.string.terminal_input_hint),
+                                            color = TERM_MUTED,
+                                            fontFamily = Mono,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = inputVal,
+                                        onValueChange = {
+                                            inputVal = it
+                                            historyCursor = -1
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(
+                                            color = Color.White,
+                                            fontFamily = Mono,
+                                            fontSize = 14.sp,
+                                        ),
+                                        cursorBrush = SolidColor(Color(0xFF60A5FA)),
+                                        keyboardOptions = KeyboardOptions(
+                                            capitalization = KeyboardCapitalization.None,
+                                            autoCorrectEnabled = false,
+                                            keyboardType = KeyboardType.Text,
+                                            imeAction = ImeAction.Send,
+                                        ),
+                                        keyboardActions = KeyboardActions(
+                                            onSend = { submitCurrentCommand() },
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(inputFocusRequester)
+                                            .onFocusChanged { inputFocused = it.isFocused },
+                                    )
+                                }
+                                if (inputVal.text.isNotEmpty()) {
                                     Icon(
-                                        Icons.AutoMirrored.Outlined.Send,
-                                        contentDescription = stringResource(R.string.terminal_send),
-                                        tint = Color.White,
-                                        modifier = Modifier.size(20.dp),
+                                        Icons.Outlined.Close,
+                                        contentDescription = stringResource(R.string.close),
+                                        tint = TERM_MUTED,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clickable {
+                                                inputVal = TextFieldValue("")
+                                                historyCursor = -1
+                                            },
                                     )
+                                }
+                            }
+
+                            Surface(
+                                onClick = { submitCurrentCommand() },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (status == "open") TERM_ACCENT else TERM_CARD,
+                                modifier = Modifier.size(46.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (status == "connecting") {
+                                        CircularProgressIndicator(
+                                            color = Color(0xFF93C5FD),
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.Send,
+                                            contentDescription = stringResource(R.string.terminal_send),
+                                            tint = Color.White,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1872,28 +2506,21 @@ fun RemoteTerminalDialog(
             }
         }
     }
+
+    // 工作目录切换对话框
     if (dirPickerOpen) {
         fun jumpToDir(targetPath: String) {
-            val clean = targetPath.trim()
             dirPickerOpen = false
-            if (clean.isEmpty() || status != "open") return
-            val cmd = if (isWin && shellPref == "cmd") {
-                "cd /d \"$clean\""
-            } else {
-                "cd \"$clean\""
-            }
-            sendBytes("$cmd\r")
-            cwd = clean
-            dirCache.clear()
+            mgr.changeDir(targetPath)
         }
         AlertDialog(
             onDismissRequest = { dirPickerOpen = false },
             title = { Text("切换工作目录") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (quickRoots.isNotEmpty()) {
+                    if (mgr.quickRoots.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(quickRoots, key = { "${it.kind}:${it.path}" }) { r ->
+                            items(mgr.quickRoots, key = { "${it.kind}:${it.path}" }) { r ->
                                 val label = when {
                                     r.kind == "shortcut" && r.label == "Desktop" -> stringResource(R.string.explorer_root_desktop)
                                     r.kind == "shortcut" && r.label == "Downloads" -> stringResource(R.string.explorer_root_downloads)
@@ -1902,7 +2529,7 @@ fun RemoteTerminalDialog(
                                     else -> r.label
                                 }
                                 FilterChip(
-                                    selected = cwd.equals(r.path, ignoreCase = true),
+                                    selected = mgr.cwd.equals(r.path, ignoreCase = true),
                                     onClick = { jumpToDir(r.path) },
                                     label = { Text(label, maxLines = 1, softWrap = false) },
                                 )
@@ -1931,6 +2558,242 @@ fun RemoteTerminalDialog(
             },
         )
     }
+
+    // 命令历史浏览与快捷重放对话框
+    if (historySheetOpen) {
+        AlertDialog(
+            onDismissRequest = { historySheetOpen = false },
+            title = {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.History, null, modifier = Modifier.size(20.dp))
+                        Text("命令历史 (${mgr.history.size})")
+                    }
+                    if (mgr.history.isNotEmpty()) {
+                        TextButton(onClick = { mgr.history.clear() }) {
+                            Text("清空")
+                        }
+                    }
+                }
+            },
+            text = {
+                if (mgr.history.isEmpty()) {
+                    Text(
+                        "暂无命令历史。通过命令栏发送的命令会自动记录在这里，支持点击回填或一键重放。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(300.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(mgr.history.toList(), key = { it }) { cmd ->
+                            Surface(
+                                onClick = {
+                                    historySheetOpen = false
+                                    mgr.directInput = false
+                                    inputVal = TextFieldValue(cmd, selection = TextRange(cmd.length))
+                                    focusInputAndShowKeyboard()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        cmd,
+                                        fontFamily = Mono,
+                                        fontSize = 12.5.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            historySheetOpen = false
+                                            if (status == "open") {
+                                                mgr.sendBytes("$cmd\r")
+                                                mgr.recordHistory(cmd)
+                                            }
+                                        },
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.PlayArrow,
+                                            contentDescription = "运行",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { historySheetOpen = false }) {
+                    Text(stringResource(R.string.close))
+                }
+            },
+        )
+    }
+}
+
+/**
+ * 全局挂起会话快捷恢复浮窗：
+ * - 远控挂起时显示「远控中 · 设备名」胶囊（点击 0ms 瞬时切回画面，× 彻底断开）
+ * - 终端挂起时显示「终端 · 设备名」胶囊（带新输出提醒红/蓝点，点击 0ms 瞬时展开，× 结束终端）
+ */
+@Composable
+private fun BoxScopeSuspendedSessionsDock(
+    app: AirhandApp,
+    inSessionActivity: Boolean,
+    modifier: Modifier,
+) {
+    val ctx = LocalContext.current
+    val session by app.session.collectAsState()
+    val sessionSuspended by app.sessionSuspended.collectAsState()
+    val showDesktopPill = !inSessionActivity && session != null && sessionSuspended
+    val showTermPill = app.terminal.isActive && app.terminal.minimized
+    if (!showDesktopPill && !showTermPill) return
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showDesktopPill) {
+            val s = session!!
+            val phase by s.phase.collectAsState()
+            val hostName by s.hostName.collectAsState()
+            val dotColor = when (phase) {
+                RemoteSession.Phase.Live -> Color(0xFF22C55E)
+                is RemoteSession.Phase.Reconnecting,
+                RemoteSession.Phase.Connecting,
+                is RemoteSession.Phase.WaitingHost,
+                -> Color(0xFFF59E0B)
+                else -> Color(0xFFEF4444)
+            }
+            val title = hostName.ifBlank { Code.format(s.code) }
+            Surface(
+                onClick = {
+                    app.setSessionSuspended(false)
+                    ctx.startActivity(Intent(ctx, SessionActivity::class.java))
+                },
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFF0F172A).copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.65f)),
+                shadowElevation = 10.dp,
+            ) {
+                Row(
+                    Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                    Icon(Icons.Outlined.DesktopWindows, null, tint = Color(0xFF93C5FD), modifier = Modifier.size(15.dp))
+                    Text(
+                        "远控 · $title",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(
+                        onClick = { app.endSession(s) },
+                        modifier = Modifier.size(24.dp),
+                    ) {
+                        Icon(Icons.Outlined.Close, stringResource(R.string.disconnect), tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
+        }
+
+        if (showTermPill) {
+            val dev = app.terminal.device
+            val title = dev?.title()?.ifBlank { Code.format(dev.code) } ?: "终端"
+            val dotColor = when (app.terminal.status) {
+                "open" -> Color(0xFF22C55E)
+                "connecting" -> Color(0xFFF59E0B)
+                else -> Color(0xFFEF4444)
+            }
+            Surface(
+                onClick = { app.terminal.resume() },
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFF0D1117).copy(alpha = 0.94f),
+                border = BorderStroke(
+                    1.dp,
+                    if (app.terminal.hasUnreadOutput) Color(0xFF22C55E).copy(alpha = 0.8f) else TERM_BORDER,
+                ),
+                shadowElevation = 10.dp,
+            ) {
+                Row(
+                    Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                    Icon(Icons.Outlined.Terminal, null, tint = Color(0xFF86EFAC), modifier = Modifier.size(15.dp))
+                    Text(
+                        if (inSessionActivity) "终端" else "终端 · $title",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (app.terminal.hasUnreadOutput) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFF38BDF8)))
+                    }
+                    IconButton(
+                        onClick = { app.terminal.close() },
+                        modifier = Modifier.size(24.dp),
+                    ) {
+                        Icon(Icons.Outlined.Close, stringResource(R.string.close), tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.SuspendedSessionsDock(
+    app: AirhandApp,
+    inSessionActivity: Boolean,
+) {
+    val dockModifier = if (inSessionActivity) {
+        Modifier
+            .align(Alignment.TopEnd)
+            .statusBarsPadding()
+            .padding(top = 10.dp, end = 12.dp)
+    } else {
+        Modifier
+            .align(Alignment.BottomCenter)
+            .navigationBarsPadding()
+            .padding(bottom = 86.dp, start = 12.dp, end = 12.dp)
+    }
+    BoxScopeSuspendedSessionsDock(
+        app = app,
+        inSessionActivity = inSessionActivity,
+        modifier = dockModifier,
+    )
 }
 
 @Composable

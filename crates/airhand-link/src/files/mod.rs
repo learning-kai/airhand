@@ -19,8 +19,9 @@ mod fetch;
 mod local;
 mod serve;
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airhand_proto::files::{DropHint, FileEntry, FileError, FileMsg};
 use tokio::sync::{mpsc, watch};
@@ -88,6 +89,68 @@ pub(crate) struct Inner {
     pending: watch::Sender<Option<u32>>,
     notices: Mutex<Option<mpsc::UnboundedSender<FileNotice>>>,
     closed: watch::Sender<bool>,
+    /// 拥塞与交互活跃退让控制器：画面排队时延 > 15ms 或键鼠操作活跃时自动限速并缩小分片让路
+    yield_ctl: FileYield,
+}
+
+/// 文件流显式拥塞退让控制器（无锁原子实现）。
+/// 当检测到视频排队时延 `standing_queue_ms > 15ms` 或最近 250ms 内有键鼠输入时，
+/// 主动缩小发送分片（256 KiB → 32 KiB）并插入退让间隔，避免文件流在 BBR 队列中挤占交互帧。
+pub(super) struct FileYield {
+    origin: Instant,
+    standing_queue_ms: AtomicU32,
+    last_input_ms: AtomicU64,
+}
+
+impl FileYield {
+    /// 排队时延超过该阈值（ms）即触发显式退让
+    const QUEUE_THRESHOLD_MS: u32 = 15;
+    /// 键鼠输入活跃窗口（ms）
+    const INPUT_ACTIVE_WINDOW_MS: u64 = 250;
+    /// 退让期间的分片大小上限（32 KiB），防止单个 256 KiB 大块阻塞 QUIC 调度
+    pub(super) const YIELD_CHUNK: usize = 32 * 1024;
+
+    pub(super) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            standing_queue_ms: AtomicU32::new(0),
+            last_input_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record_congestion(&self, standing_queue_ms: f64) {
+        let ms = if standing_queue_ms.is_finite() && standing_queue_ms > 0.0 {
+            standing_queue_ms.round().min(u32::MAX as f64) as u32
+        } else {
+            0
+        };
+        self.standing_queue_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_input(&self) {
+        let now_ms = self.origin.elapsed().as_millis().max(1) as u64;
+        self.last_input_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// 返回当前应采取的 `(退让等待时长, 本次分片大小上限)`
+    pub(super) fn backoff(&self) -> (Duration, usize) {
+        let q = self.standing_queue_ms.load(Ordering::Relaxed);
+        let last_in = self.last_input_ms.load(Ordering::Relaxed);
+        let input_active = if last_in > 0 {
+            let now_ms = self.origin.elapsed().as_millis() as u64;
+            now_ms.saturating_sub(last_in) <= Self::INPUT_ACTIVE_WINDOW_MS
+        } else {
+            false
+        };
+        if q > Self::QUEUE_THRESHOLD_MS {
+            let delay_ms = ((q - Self::QUEUE_THRESHOLD_MS).min(65) + 15) as u64;
+            (Duration::from_millis(delay_ms), Self::YIELD_CHUNK)
+        } else if input_active {
+            (Duration::from_millis(12), Self::YIELD_CHUNK)
+        } else {
+            (Duration::ZERO, airhand_proto::files::CHUNK)
+        }
+    }
 }
 
 impl Files {
@@ -115,6 +178,7 @@ impl Files {
             pending: watch::Sender::new(None),
             notices: Mutex::default(),
             closed: watch::Sender::new(false),
+            yield_ctl: FileYield::new(),
         });
         let task = OwnedTask(tokio::spawn(fetch::accept(inner.clone(), files)));
         (Self(inner), task)
@@ -159,6 +223,16 @@ impl Files {
     /// 是否有正在发送、等待确认或正在接收的文件传输任务（用于后台快传防误断线）
     pub fn is_busy(&self) -> bool {
         serve::serving(&self.0) > 0 || self.awaiting_ready() || fetch::active_fetches(&self.0) > 0
+    }
+
+    /// 上报当前视频路径的单向排队时延（ms），供文件发送端在 `> 15ms` 时自动退让让路
+    pub fn notify_congestion(&self, standing_queue_ms: f64) {
+        self.0.yield_ctl.record_congestion(standing_queue_ms);
+    }
+
+    /// 上报键鼠交互活跃，供文件发送端在操作期间自动限速与缩小分片
+    pub fn notify_input_activity(&self) {
+        self.0.yield_ctl.record_input();
     }
 
     /// 对方的剪贴板换成了文字：它之前的公告不再是最新的（[`RemoteOffer::is_current`]；正在读的照样读得完）

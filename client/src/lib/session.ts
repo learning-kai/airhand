@@ -74,6 +74,7 @@ const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
 export interface StageMetric {
   p50: number;
   p95: number;
+  p99?: number;
 }
 
 export interface PipelineStages {
@@ -81,6 +82,10 @@ export interface PipelineStages {
   encodeMs: StageMetric;
   sendMs: StageMetric;
   netMs?: StageMetric;
+  decodeMs?: StageMetric;
+  renderMs?: StageMetric;
+  freezePct?: number;
+  freezeCount?: number;
 }
 
 export interface TunProxyInfo {

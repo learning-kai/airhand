@@ -344,7 +344,13 @@ fun ConnectTab(
         // 已经在连这台了（连点两下、输入法重复提交）
         val cur = app.session.value
         val effViewOnly = viewOnly || monitorMode
-        if (cur != null && cur.directAddr == null && cur.code == parsed && cur.monitorMode == monitorMode && cur.viewOnly == effViewOnly && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
+        if (cur != null && cur.directAddr == null && cur.code == parsed && cur.monitorMode == monitorMode && cur.viewOnly == effViewOnly && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) {
+            if (app.sessionSuspended.value) {
+                app.setSessionSuspended(false)
+                ctx.startActivity(Intent(ctx, app.airhand.android.ui.session.SessionActivity::class.java))
+            }
+            return
+        }
         error = null
         errorCode = null
         val knownOs = devices.firstOrNull { it.code == parsed }?.hostOs?.let(OsKind::of)
@@ -364,7 +370,13 @@ fun ConnectTab(
             directAddr = trimmed
         }
         val cur = app.session.value
-        if (cur != null && cur.directAddr == trimmed && cur.monitorMode == monitorMode && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
+        if (cur != null && cur.directAddr == trimmed && cur.monitorMode == monitorMode && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) {
+            if (app.sessionSuspended.value) {
+                app.setSessionSuspended(false)
+                ctx.startActivity(Intent(ctx, app.airhand.android.ui.session.SessionActivity::class.java))
+            }
+            return
+        }
         error = null
         errorCode = null
         app.startDirectSession(

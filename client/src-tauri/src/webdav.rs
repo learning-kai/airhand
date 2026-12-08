@@ -359,6 +359,12 @@ pub struct DeviceProfile {
     /// 本机直连地址（含 Tailscale 100.x 与局域网 IP:port），供同账号其他设备零配置扫描发现
     #[serde(default)]
     pub direct_addrs: Vec<String>,
+    /// 本机被控端公钥（64 位小写 hex）：同账号设备自动固定对方身份，免首次 TOFU 确认
+    #[serde(default)]
+    pub host_pubkey: Option<String>,
+    /// 本机控制端公钥（64 位小写 hex）：同账号其他设备同步后自动加入信任列表，免输 6 位配对码
+    #[serde(default)]
+    pub controller_pubkey: Option<String>,
 }
 
 /// 前端传来的桌面偏好快照（保存在 WebView localStorage 的项）
@@ -450,6 +456,11 @@ pub fn load_config() -> WebDavConfig {
         cfg.source_profile = default_source_profile();
         cfg.backup_retention = 1;
         cfg.sync_server = false;
+        cfg.auto_sync = true;
+        cfg.sync_devices = true;
+        if cfg.auto_sync_interval_min == 0 || cfg.auto_sync_interval_min > 2 {
+            cfg.auto_sync_interval_min = 2;
+        }
     } else {
         cfg.backup_retention = clamp_retention(cfg.backup_retention);
     }
@@ -976,6 +987,59 @@ pub fn list_profiles(doc: &SyncDocument, self_profile_id: &str) -> Vec<RemotePro
 /// * 若来源是其他设备档案且该设备公开了自己的 `host_code`，自动将其作为可连接主机一并带入（满足 A/B/C 互连复用）；
 /// * `merge_with_local == true`（智能同步）时按 `last_used` 合并并尊重 `deleted_devices` 删除墓碑；
 /// * `merge_with_local == false`（恢复覆盖）时以所选来源档案为主，但保留本机已有的 `resume` 重连凭证。
+/// 同账号零配对互信与自动吊销：
+/// 1. 将同步文档中其他活跃同账号设备的 `controller_pubkey` 自动加入本机受信任控制端列表（标记 `source = "account"`）；
+/// 2. 若某台此前通过账号互信加入的设备已不在活跃档案中（被踢出/注销），自动吊销其公钥；手动 6 位码配对不受影响。
+fn trust_same_account_controllers(doc: &SyncDocument, self_profile_id: &str) -> usize {
+    let mut sec = crate::config::host_security();
+    let mut active_keys = std::collections::HashSet::new();
+    let mut added = 0usize;
+    let ts = now_ms();
+    for prof in doc.profiles.values() {
+        if prof.profile_id == self_profile_id {
+            continue;
+        }
+        let Some(raw_key) = prof.controller_pubkey.as_deref() else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        if airhand_link::secure::unhex32(&key).is_none() {
+            continue;
+        }
+        active_keys.insert(key.clone());
+        if sec.pairing.paired.iter().any(|p| p.key == key) {
+            continue;
+        }
+        let name: String = if prof.device_name.trim().is_empty() {
+            format!("Same-Account ({})", prof.platform)
+        } else {
+            prof.device_name.chars().take(64).collect()
+        };
+        sec.pairing.paired.push(crate::config::Paired {
+            key,
+            name,
+            since: ts,
+            source: Some("account".to_string()),
+        });
+        added += 1;
+    }
+    let before_len = sec.pairing.paired.len();
+    sec.pairing.paired.retain(|p| {
+        p.source.as_deref() != Some("account") || active_keys.contains(&p.key)
+    });
+    let revoked = before_len.saturating_sub(sec.pairing.paired.len());
+    if added > 0 || revoked > 0 {
+        if let Err(e) = crate::config::save_pairing_state(&sec.pairing) {
+            tracing::warn!("webdav: failed to persist same-account trusted controllers: {e:#}");
+            return 0;
+        }
+        if revoked > 0 {
+            tracing::info!(revoked, "webdav: revoked removed same-account controller pubkeys");
+        }
+    }
+    added
+}
+
 pub fn select_devices(
     doc: &SyncDocument,
     source_profile: &str,
@@ -1088,7 +1152,7 @@ pub fn select_devices(
                 alias: None,
                 name: prof.device_name.clone(),
                 os: prof.host_os.clone(),
-                host_key: None,
+                host_key: prof.host_pubkey.clone(),
                 last_used: prof.updated_at.min(now_ms()),
                 swap_ctrl_command: false,
                 mouse: None,
@@ -1289,6 +1353,12 @@ pub fn build_local_profile(
         direct_addrs: airhand_link::direct::local_direct_addrs(
             airhand_link::direct_listen::DEFAULT_DIRECT_PORT,
         ),
+        host_pubkey: crate::config::host_security().key.map(|k| {
+            airhand_link::secure::hex(airhand_link::secure::Identity::from_private(k).public())
+        }),
+        controller_pubkey: Some(airhand_link::secure::hex(
+            crate::config::controller_identity().0.public(),
+        )),
     }
 }
 
@@ -1428,6 +1498,10 @@ pub fn pull_or_sync(
                 .and_then(|p| p.host_code.clone())
         })
         .or_else(crate::config::saved_host_code_digits);
+
+    if selection.sync_devices {
+        trust_same_account_controllers(&source_doc, &cfg.profile_id);
+    }
 
     let applied_devices = if selection.sync_devices {
         Some(select_devices(

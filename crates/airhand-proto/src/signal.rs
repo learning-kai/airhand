@@ -183,6 +183,23 @@ pub enum ClientMsg {
         #[n(4)]
         direct_bytes: u64,
     },
+    /// 控制端批量查询已保存设备的在线状态（必须携带有效重连凭证，防猜码撞库），同时对离线设备订阅上线通知。
+    #[n(6)]
+    CheckPresence {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        targets: Vec<PresenceTarget>,
+    },
+}
+
+/// 在线状态查询目标（必须附带服务器签发的重连凭证）
+#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresenceTarget {
+    #[n(0)]
+    pub code: u32,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub resume: ResumeToken,
 }
 
 /// 重连凭证（见模块说明）。对客户端来说是不透明的，原样带回即可
@@ -244,6 +261,14 @@ pub enum ServerMsg {
     Rekeyed {
         #[cbor(n(0), with = "minicbor::bytes")]
         secret: [u8; 16],
+    },
+    /// 对 [`ClientMsg::CheckPresence`] 的应答：返回当前在线且凭证有效的控制码列表。
+    #[n(6)]
+    PresenceResult {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        online_codes: Vec<u32>,
     },
 }
 

@@ -39,7 +39,10 @@ import { Popover } from "./Popover";
 import { QualityDrawerPrimary, QualityDrawerPro, fmtKbps } from "./QualityPanel";
 import { RemoteExplorerModal } from "./RemoteExplorerModal";
 import { RemoteTerminalModal } from "./RemoteTerminalModal";
-import { targetFromSession } from "../lib/remoteTools";
+import { RemoteToolLink, targetFromSession } from "../lib/remoteTools";
+import { captureCanvasThumbnail, saveLastWebSession } from "../lib/thumbnails";
+import { SessionCommandPalette, type PaletteCommand } from "./SessionCommandPalette";
+import { presetSettings } from "../lib/presets";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
 export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: boolean }) {
@@ -255,6 +258,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState<{ open: boolean; cwd?: string }>({ open: false });
   const [dropping, setDropping] = useState(false);
+  const [dropProgress, setDropProgress] = useState<{ name: string; pct: number; idx: number; total: number; speedLabel?: string } | null>(null);
+  const dropCancelRef = useRef<{ cancelled: boolean; dispose?: () => void }>({ cancelled: false });
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [diagDismissed, setDiagDismissed] = useState(false);
+  const [imeGuard, setImeGuard] = useState(() => globalThis.localStorage?.getItem("airhand.imeGuard.v1") === "1");
   const [pairing, setPairing] = useState("");
   const [rttHistory, setRttHistory] = useState<number[]>([]);
 
@@ -323,6 +331,155 @@ export function SessionView({ s }: { s: RemoteSession }) {
       setToast(fmtCode(s.code));
     } catch {
       setToast(fmtCode(s.code));
+    }
+  };
+
+  // Remember last active web session & capture local-only thumbnail on leave
+  useEffect(() => {
+    if (api.kind === "web" && s.state === "live") {
+      saveLastWebSession(s.code);
+    }
+    return () => {
+      const canvas = document.querySelector<HTMLCanvasElement>(".remote-canvas");
+      captureCanvasThumbnail(s.code, canvas);
+    };
+  }, [s.code, s.state]);
+
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  // IME conflict guard: switch native OS IME to English ASCII (Windows IMM32 / macOS TIS) + block stray composition
+  useEffect(() => {
+    if (!imeGuard) return;
+    const switchNativeIme = (ascii: boolean) => {
+      if (api.kind !== "desktop") return;
+      void import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("set_ime_ascii_mode", { ascii }))
+        .catch(() => {});
+    };
+    switchNativeIme(true);
+    const onFocus = () => switchNativeIme(true);
+    const onComp = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("compositionstart", onComp, true);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("compositionstart", onComp, true);
+    };
+  }, [imeGuard]);
+
+  type SceneId = "office" | "balanced" | "cinema" | "game" | "rescue";
+  const applyScenePreset = (scene: SceneId) => {
+    const codec = s.settings.codec;
+    if (scene === "office") {
+      s.updateSettings({ ...presetSettings("native", codec), fps: 60 });
+      s.setAvSync(false);
+      s.setMouseMode("desktop");
+    } else if (scene === "balanced") {
+      s.updateSettings(presetSettings("balanced", codec));
+      s.setAvSync(false);
+      s.setMouseMode("auto");
+    } else if (scene === "cinema") {
+      s.updateSettings({ ...presetSettings("hd", codec), fps: 60 });
+      s.setAudioEnabled(true);
+      s.setAvSync(true);
+      s.setMouseMode("desktop");
+    } else if (scene === "game") {
+      s.updateSettings({ ...presetSettings("extreme", codec), fps: 120 });
+      s.setAvSync(false);
+      s.setMouseMode("game");
+    } else if (scene === "rescue") {
+      s.updateSettings({ ...presetSettings("saver", codec), fps: 24, bitrateKbps: 1200 });
+      s.setAvSync(false);
+      s.setMouseMode("desktop");
+    }
+    const labelMap: Record<SceneId, MsgKey> = {
+      office: "scene.office",
+      balanced: "scene.balanced",
+      cinema: "scene.cinema",
+      game: "scene.game",
+      rescue: "scene.rescue",
+    };
+    setToast(t("scene.applied", { name: t(labelMap[scene]) }));
+    s.focus();
+  };
+
+  const uploadDroppedFilesToRemote = async (fileList: FileList) => {
+    const list = Array.from(fileList);
+    if (list.length === 0) return;
+    const target = targetFromSession(s);
+    if (!target) {
+      const files = LocalFiles.fromDataTransfer({ files: fileList } as DataTransfer);
+      if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
+      return;
+    }
+    const link = new RemoteToolLink();
+    dropCancelRef.current = { cancelled: false, dispose: () => link.dispose() };
+    const fmtSpeed = (bps: number) =>
+      bps >= 1024 * 1024
+        ? `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
+        : `${Math.max(1, Math.round(bps / 1024))} KB/s`;
+    try {
+      await link.connect(target);
+      const resp = await link.fsCall({ op: "roots" });
+      if (resp.kind !== "roots") throw new Error(resp.kind === "err" ? resp.message : "roots failed");
+      const desktopRoot = resp.roots.find((r) => /desktop|桌面/i.test(r.label)) ?? resp.roots[0];
+      const basePath = desktopRoot?.path || resp.home || "";
+      const sep = resp.sep || (basePath.includes("\\") ? "\\" : "/");
+      for (let i = 0; i < list.length; i++) {
+        if (dropCancelRef.current.cancelled) break;
+        const f = list[i];
+        const startedAt = performance.now();
+        setDropProgress({ name: f.name, pct: 0, idx: i + 1, total: list.length });
+        const buf = new Uint8Array(await f.arrayBuffer());
+        if (dropCancelRef.current.cancelled) break;
+        const remotePath = basePath
+          ? `${basePath.replace(/[\\/]+$/, "")}${sep}${f.name}`
+          : f.name;
+        await link.uploadFile(remotePath, buf, (done, total) => {
+          if (dropCancelRef.current.cancelled) return;
+          const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+          const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+          setDropProgress({
+            name: f.name,
+            pct,
+            idx: i + 1,
+            total: list.length,
+            speedLabel: fmtSpeed(done / elapsedSec),
+          });
+        });
+      }
+      if (dropCancelRef.current.cancelled) {
+        setToast(t("drop.cancelled"));
+      } else {
+        setToast(t("drop.uploaded", { count: list.length }));
+      }
+    } catch (e) {
+      if (dropCancelRef.current.cancelled) {
+        setToast(t("drop.cancelled"));
+      } else {
+        setToast(t("drop.uploadFailed", { err: errorText(e) }));
+      }
+    } finally {
+      dropCancelRef.current = { cancelled: false };
+      setDropProgress(null);
+      link.dispose();
+      s.focus();
     }
   };
 
@@ -459,20 +616,29 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     <>
                       <div className="dd-sep" />
                       <div>
-                        cap: {st.stages.captureMs.p50.toFixed(1)} / {st.stages.captureMs.p95.toFixed(1)} ms
+                        cap: {st.stages.captureMs.p50.toFixed(1)} / {st.stages.captureMs.p95.toFixed(1)}
+                        {st.stages.captureMs.p99 != null ? ` / ${st.stages.captureMs.p99.toFixed(1)}` : ""} ms
                       </div>
                       <div>
-                        enc: {st.stages.encodeMs.p50.toFixed(1)} / {st.stages.encodeMs.p95.toFixed(1)} ms
+                        enc: {st.stages.encodeMs.p50.toFixed(1)} / {st.stages.encodeMs.p95.toFixed(1)}
+                        {st.stages.encodeMs.p99 != null ? ` / ${st.stages.encodeMs.p99.toFixed(1)}` : ""} ms
                       </div>
                       <div>
-                        snd: {st.stages.sendMs.p50.toFixed(1)} / {st.stages.sendMs.p95.toFixed(1)} ms
+                        snd: {st.stages.sendMs.p50.toFixed(1)} / {st.stages.sendMs.p95.toFixed(1)}
+                        {st.stages.sendMs.p99 != null ? ` / ${st.stages.sendMs.p99.toFixed(1)}` : ""} ms
                       </div>
                       {st.stages.netMs && (
                         <div>
-                          net: {st.stages.netMs.p50.toFixed(1)} / {st.stages.netMs.p95.toFixed(1)} ms
+                          net: {st.stages.netMs.p50.toFixed(1)} / {st.stages.netMs.p95.toFixed(1)}
+                          {st.stages.netMs.p99 != null ? ` / ${st.stages.netMs.p99.toFixed(1)}` : ""} ms
                         </div>
                       )}
                       <div>dec: {st.decodeMs.toFixed(1)} ms</div>
+                      {st.stages.freezePct != null && (
+                        <div>
+                          freeze (&gt;100ms): {st.stages.freezePct.toFixed(1)}% ({st.stages.freezeCount ?? 0})
+                        </div>
+                      )}
                     </>
                   )}
                   {st.tunProxy && (
@@ -937,7 +1103,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
       <div
         className={`stage ${dropping ? "dropping" : ""}`}
         onDragOver={(e) => {
-          if (api.kind !== "web" || !live || s.viewOnly || !e.dataTransfer.types.includes("Files")) return;
+          if (!live || s.viewOnly || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           if (!dropping) setDropping(true);
@@ -946,15 +1112,80 @@ export function SessionView({ s }: { s: RemoteSession }) {
           if (e.currentTarget === e.target) setDropping(false);
         }}
         onDrop={(e) => {
-          if (api.kind !== "web" || !live || s.viewOnly) return;
+          if (!live || s.viewOnly) return;
           e.preventDefault();
           setDropping(false);
-          const files = LocalFiles.fromDataTransfer(e.dataTransfer);
-          if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
+          if (api.kind === "web") {
+            const files = LocalFiles.fromDataTransfer(e.dataTransfer);
+            if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
+          } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            void uploadDroppedFilesToRemote(e.dataTransfer.files);
+          }
         }}
       >
         <CanvasHost s={s} interactive={s.state === "live" && !s.viewOnly} />
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
+
+        {/* 网络切换/重连中的轻量流光胶囊（保留最后一帧不黑屏） */}
+        {s.state === "connecting" && st.width > 0 && (
+          <div className="diag-capsule" role="status">
+            <span>{t("session.migrating")}</span>
+          </div>
+        )}
+
+        {/* 自愈诊断胶囊：高延迟中转或 CPU 软编时给出人话提示与一键优化 */}
+        {live && !diagDismissed && (
+          rtt != null && rtt > 140 && !st.direct ? (
+            <div className="diag-capsule" role="status">
+              <IconWarn size={14} />
+              <span>{t("diag.highRttRelay", { rtt })}</span>
+              <button type="button" className="diag-btn" onClick={() => applyScenePreset("rescue")}>
+                {t("diag.actionRescue")}
+              </button>
+              <button type="button" className="diag-btn subtle" onClick={() => setDiagDismissed(true)}>
+                {t("diag.actionDismiss")}
+              </button>
+            </div>
+          ) : s.encoder && !s.encoder.hardware ? (
+            <div className="diag-capsule" role="status">
+              <IconWarn size={14} />
+              <span>{t("diag.softEncode")}</span>
+              <button type="button" className="diag-btn" onClick={() => applyScenePreset("balanced")}>
+                {t("diag.actionBalanced")}
+              </button>
+              <button type="button" className="diag-btn subtle" onClick={() => setDiagDismissed(true)}>
+                {t("diag.actionDismiss")}
+              </button>
+            </div>
+          ) : null
+        )}
+
+        {/* 拖拽上传悬浮进度胶囊（含实时速率与取消按钮） */}
+        {dropProgress && (
+          <div className="drop-progress-capsule" role="status">
+            <div className="drop-progress-top">
+              <span>{t("drop.uploading", { name: dropProgress.name, pct: dropProgress.pct })}</span>
+              <span>
+                {dropProgress.speedLabel ? `${dropProgress.speedLabel} · ` : ""}
+                {dropProgress.idx}/{dropProgress.total}
+                <button
+                  type="button"
+                  className="diag-btn subtle"
+                  style={{ marginLeft: 8, padding: "1px 6px" }}
+                  onClick={() => {
+                    dropCancelRef.current.cancelled = true;
+                    dropCancelRef.current.dispose?.();
+                  }}
+                >
+                  {t("drop.cancel")}
+                </button>
+              </span>
+            </div>
+            <div className="drop-progress-bar">
+              <div className="drop-progress-fill" style={{ width: `${dropProgress.pct}%` }} />
+            </div>
+          </div>
+        )}
 
         {/* 右侧边缘拉手：一键唤出 / 收起控制抽屉 */}
         <button
@@ -1013,6 +1244,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 ) : (
                   <span>{st.width > 0 ? `${st.width}×${st.height}` : "—"}</span>
                 )}
+              </div>
+            </div>
+
+            {/* 场景一键预设 */}
+            <div className="hud-section">
+              <div className="hud-section-cap">{t("scene.title")}</div>
+              <div className="scene-pills">
+                {(["office", "balanced", "cinema", "game", "rescue"] as const).map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className="scene-pill"
+                    onClick={() => applyScenePreset(id)}
+                  >
+                    {t(`scene.${id}` as MsgKey)}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1088,13 +1336,35 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <label className="hud-toggle-row">
                 <span className="hud-toggle-left">
                   <IconFit size={16} />
-                  <span className="hud-toggle-text">{t("session.fullscreen")}</span>
+                  <span className="hud-toggle-text">{t("session.autoHideHud")}</span>
                 </span>
                 <input
                   type="checkbox"
                   className="switch"
                   checked={autoHideHud}
                   onChange={(e) => setAutoHideHud(e.target.checked)}
+                />
+              </label>
+
+              <label className="hud-toggle-row" title={t("ime.guardHint")}>
+                <span className="hud-toggle-left">
+                  <IconKeyboard size={16} />
+                  <span className="hud-toggle-text">{t("ime.guard")}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={imeGuard}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setImeGuard(next);
+                    try {
+                      globalThis.localStorage?.setItem("airhand.imeGuard.v1", next ? "1" : "0");
+                    } catch {
+                      // ignore
+                    }
+                    setToast(t(next ? "ime.guardOn" : "ime.guardOff"));
+                  }}
                 />
               </label>
             </div>
@@ -1321,6 +1591,103 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
         {toast && <div className="toast">{toast}</div>}
+        <SessionCommandPalette
+          open={paletteOpen}
+          onClose={() => {
+            setPaletteOpen(false);
+            s.focus();
+          }}
+          commands={[
+            {
+              id: "scene-office",
+              group: t("scene.title"),
+              label: t("scene.office"),
+              keywords: "office text sharp 办公 文字 代码",
+              run: () => applyScenePreset("office"),
+            },
+            {
+              id: "scene-balanced",
+              group: t("scene.title"),
+              label: t("scene.balanced"),
+              keywords: "balanced 日常 均衡",
+              run: () => applyScenePreset("balanced"),
+            },
+            {
+              id: "scene-cinema",
+              group: t("scene.title"),
+              label: t("scene.cinema"),
+              keywords: "video cinema audio sync 影音 同步",
+              run: () => applyScenePreset("cinema"),
+            },
+            {
+              id: "scene-game",
+              group: t("scene.title"),
+              label: t("scene.game"),
+              keywords: "game 120fps low latency 游戏 低延迟",
+              run: () => applyScenePreset("game"),
+            },
+            {
+              id: "scene-rescue",
+              group: t("scene.title"),
+              label: t("scene.rescue"),
+              keywords: "rescue weak network 弱网 救急 卡顿",
+              run: () => applyScenePreset("rescue"),
+            },
+            {
+              id: "toggle-privacy",
+              group: t("privacy.toggle"),
+              label: privacyActive(s) ? `${t("privacy.toggle")} (OFF)` : `${t("privacy.toggle")} (ON)`,
+              keywords: "privacy black screen 防窥 黑屏",
+              disabled: s.privacyState === null || !privacyUsable(s),
+              run: () => s.setPrivacy(!privacyActive(s)),
+            },
+            {
+              id: "open-explorer",
+              group: t("explorer.title"),
+              label: t("explorer.title"),
+              keywords: "files explorer upload download 文件 管理",
+              disabled: !isDesktopHost || !live,
+              run: () => setExplorerOpen(true),
+            },
+            {
+              id: "open-terminal",
+              group: t("terminal.title"),
+              label: t("terminal.title"),
+              keywords: "terminal shell cmd powershell 终端",
+              disabled: !isDesktopHost || !live,
+              run: () => setTerminalOpen({ open: true }),
+            },
+            {
+              id: "toggle-fullscreen",
+              group: t("session.fullscreen"),
+              label: t("session.fullscreen"),
+              keywords: "fullscreen 全屏",
+              run: () => void fullscreen(),
+            },
+            {
+              id: "toggle-audio",
+              group: t("session.playSound"),
+              label: s.audioEnabled ? `${t("session.playSound")} (OFF)` : `${t("session.playSound")} (ON)`,
+              keywords: "audio sound 声音 静音",
+              run: () => s.setAudioEnabled(!s.audioEnabled),
+            },
+            {
+              id: "toggle-viewonly",
+              group: t("viewOnly.toggle"),
+              label: s.viewOnly ? `${t("viewOnly.toggle")} (OFF)` : `${t("viewOnly.toggle")} (ON)`,
+              keywords: "view only 仅观看",
+              run: () => s.setViewOnly(!s.viewOnly),
+            },
+            ...combosFor(s.hostPlatform, s.hostOs).map((c) => ({
+              id: `combo-${c.label}`,
+              group: t("session.shortcuts"),
+              label: t(c.label),
+              keywords: "shortcut key 快捷键",
+              disabled: !live || s.viewOnly,
+              run: () => s.sendCombo(c.keys),
+            })),
+          ] satisfies PaletteCommand[]}
+        />
         {explorerOpen && live && (
           <RemoteExplorerModal
             target={targetFromSession(s)}

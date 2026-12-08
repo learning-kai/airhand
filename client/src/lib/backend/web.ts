@@ -233,11 +233,24 @@ class WebConsole extends ConsoleLink implements Backend {
   onWindowFullscreenExit() {
     return () => {};
   }
-  // 网页版不保存"我的设备"（不写浏览器的存储）：只在本页面的内存里，刷新后清空
+  // 网页版使用浏览器 localStorage 持久化“我的设备”，刷新页面后不再丢失
   async loadDevices() {
-    return null;
+    try {
+      const raw = globalThis.localStorage?.getItem("airhand.web.devices.v1");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
   }
-  async saveDevices() {}
+  async saveDevices(devices: unknown[]) {
+    try {
+      globalThis.localStorage?.setItem("airhand.web.devices.v1", JSON.stringify(devices));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
 }
 
 export function webBackend(): Backend {

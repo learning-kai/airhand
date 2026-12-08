@@ -463,6 +463,11 @@ export class ConsoleLink {
     });
   }
 
+  async checkPresence(targets: { code: number; resume: import("./api").ResumeToken }[]): Promise<number[]> {
+    if (targets.length === 0) return [];
+    return await this.call<number[]>("checkPresence", { targets });
+  }
+
   // ───────────────────────── 剪贴板里的文件（见 files.ts） ─────────────────────────
 
   async offerFiles(sid: number, files: LocalFiles): Promise<void> {

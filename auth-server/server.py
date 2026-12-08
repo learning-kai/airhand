@@ -94,7 +94,7 @@ TELEMETRY_TOKEN = os.environ.get("TELEMETRY_TOKEN", "").strip()
 TELEMETRY_STALE_MS = 12_000
 AIRHAND_SERVER = (os.environ.get("AIRHAND_SERVER") or os.environ.get("RELAY_SERVER") or "121.43.180.198:4433").strip()
 AIRHAND_SERVER_FP = (os.environ.get("AIRHAND_SERVER_FP") or os.environ.get("RELAY_SERVER_FP") or "55eb6103075a55d9cf97e3ca91bfcca36094dbdb4aee5ba070c2552541f94b47").strip()
-AIRHAND_SCANDROP_URL = (os.environ.get("AIRHAND_SCANDROP_URL") or os.environ.get("SCANDROP_URL") or "").strip()
+AIRHAND_SCANDROP_URL = (os.environ.get("AIRHAND_SCANDROP_URL") or os.environ.get("SCANDROP_URL") or "http://121.43.180.198:8899").strip()
 
 
 def client_server_config() -> dict[str, str]:

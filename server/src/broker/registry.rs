@@ -510,15 +510,25 @@ impl Broker {
         let mut waiting: Vec<u32> = Vec::new();
         let result = async {
             while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
-                let ClientMsg::Connect {
-                    req_id,
-                    code,
-                    resume,
-                    init,
-                } = msg
-                else {
-                    warn!(%peer, "invalid message from controller");
-                    continue;
+                let (req_id, code, resume, init) = match msg {
+                    ClientMsg::Connect {
+                        req_id,
+                        code,
+                        resume,
+                        init,
+                    } => (req_id, code, resume, init),
+                    ClientMsg::CheckPresence { req_id, targets } => {
+                        let online_codes = self.check_presence(&ctrl, &targets, &mut waiting);
+                        let _ = tx.send(ServerMsg::PresenceResult {
+                            req_id,
+                            online_codes,
+                        });
+                        continue;
+                    }
+                    _ => {
+                        warn!(%peer, "invalid message from controller");
+                        continue;
+                    }
                 };
                 // 握手的第一条消息原样交给被控端：太大的话被控端读不了通知（我们的客户端不会发这么大的）
                 if init.len() > MAX_MSG {
@@ -544,6 +554,32 @@ impl Broker {
             forget_waiter(&mut all, code, conn_id);
         }
         result
+    }
+
+    /// 批量检查已保存设备的在线状态（基于重连凭证防枚举），并对离线设备自动订阅 `HostOnline` 通知。
+    fn check_presence(
+        &self,
+        ctrl: &Ctrl,
+        targets: &[airhand_proto::signal::PresenceTarget],
+        waiting: &mut Vec<u32>,
+    ) -> Vec<u32> {
+        let hosts = self.hosts.lock();
+        let mut online = Vec::new();
+        for target in targets.iter().take(64) {
+            if !self.vouches(target.code, &target.resume) {
+                continue;
+            }
+            match hosts.get(&target.code) {
+                Some(h) if h.ready && ct_eq(&self.resume_token(target.code, &h.secrets.cur), &target.resume) => {
+                    online.push(target.code);
+                }
+                None => {
+                    self.wait(ctrl, target.code, waiting);
+                }
+                _ => {}
+            }
+        }
+        online
     }
 
     /// `resume` 是控制端带来的重连凭证（见 [`Broker::resume_token`]）。

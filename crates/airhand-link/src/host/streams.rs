@@ -236,6 +236,13 @@ impl Express {
         *self.heard.lock().unwrap() = tokio::time::Instant::now();
     }
 
+    /// 查询第 `stream` 路当前单向排队时延（ms），用于驱动文件流拥塞让路
+    pub(crate) fn standing_queue_ms(&self, stream: u8) -> f64 {
+        self.acks
+            .get()
+            .map_or(0.0, |a| a.standing_queue_ms(stream))
+    }
+
     /// 一个控制数据报
     pub(crate) fn datagram(&self, m: ControllerDatagram) {
         self.heard();
@@ -821,8 +828,14 @@ async fn read_all(r: Readers) -> Result<()> {
                 ControllerDatagram::Echo { t } => {
                     let _ = echoes.try_send((via, t));
                 }
-                ControllerDatagram::Ack { .. }
-                | ControllerDatagram::Lost { .. }
+                ControllerDatagram::Ack { stream, .. } => {
+                    express.datagram(m);
+                    if let Some(f) = &files {
+                        f.notify_congestion(express.standing_queue_ms(stream));
+                    }
+                    continue;
+                }
+                ControllerDatagram::Lost { .. }
                 | ControllerDatagram::Report { .. } => {}
             }
             express.datagram(m);
@@ -883,6 +896,9 @@ async fn read_all(r: Readers) -> Result<()> {
             };
             if events.is_empty() {
                 continue;
+            }
+            if let Some(f) = &files {
+                f.notify_input_activity();
             }
             if let Some(fallback) = express.inject_input(events)
                 && input_control_tx.send(Request::Input(fallback)).await.is_err()
@@ -946,6 +962,9 @@ async fn read_all(r: Readers) -> Result<()> {
                     continue;
                 }
                 ControllerMsg::Input { t, events } => {
+                    if let Some(f) = &files {
+                        f.notify_input_activity();
+                    }
                     let stale = clock.lock().unwrap().stale(t, Instant::now());
                     if !stale {
                         released = false;

@@ -26,6 +26,11 @@ export function RemoteTerminalModal({
   const t = useT();
   const isWin = /win/i.test(target.os || "");
   const [shellPref, setShellPref] = useState<string>(isWin ? "powershell" : "");
+  const [elevated, setElevated] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+  const [hasUnread, setHasUnread] = useState(false);
+  const [screenFocused, setScreenFocused] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [shellLabel, setShellLabel] = useState("");
   const [cwdLabel, setCwdLabel] = useState(initialCwd ?? "");
   const [status, setStatus] = useState<"connecting" | "open" | "exited" | "error">("connecting");
@@ -43,6 +48,8 @@ export function RemoteTerminalModal({
 
   const linkRef = useRef<RemoteToolLink | null>(null);
   const termIdRef = useRef(1);
+  const minimizedRef = useRef(false);
+  minimizedRef.current = minimized;
   const screenRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const dirCacheRef = useRef<Map<string, RemoteDirEntry[]>>(new Map());
@@ -78,6 +85,7 @@ export function RemoteTerminalModal({
         const raw = decoderRef.current.decode(b64ToBytes(ev.data), { stream: true });
         vtRef.current.feed(raw);
         setVtRev((v) => v + 1);
+        if (minimizedRef.current) setHasUnread(true);
       } else if (ev.kind === "exited") {
         setStatus("exited");
         vtRef.current.feed(`\r\n\x1b[90m[process exited${ev.code != null ? ` (code ${ev.code})` : ""}]\x1b[0m\r\n`);
@@ -135,6 +143,7 @@ export function RemoteTerminalModal({
           rows: 32,
           cwd: targetCwd,
           shell: shellPref || null,
+          elevated: elevated || undefined,
         });
       } catch (e) {
         if (!alive) return;
@@ -151,7 +160,7 @@ export function RemoteTerminalModal({
       link.dispose();
       linkRef.current = null;
     };
-  }, [target, initialCwd, shellPref, restartTick]);
+  }, [target, initialCwd, shellPref, elevated, restartTick]);
 
   useEffect(() => {
     const el = screenRef.current;
@@ -220,7 +229,7 @@ export function RemoteTerminalModal({
     });
   }, []);
 
-  const spans = useMemo(() => vtRef.current.renderSpans(), [vtRev]);
+  const spans = useMemo(() => vtRef.current.renderSpans(screenFocused || vtRef.current.inAltScreen), [vtRev, screenFocused]);
   const inAltScreen = vtRef.current.inAltScreen;
 
   const handleScreenKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -334,111 +343,120 @@ export function RemoteTerminalModal({
 
   const statusColor = status === "open" ? "#22c55e" : status === "connecting" ? "#f59e0b" : "#ef4444";
 
+  if (minimized) {
+    return (
+      <div
+        data-tauri-drag-region="false"
+        className="studio-term-pill"
+        style={{
+          borderColor: hasUnread ? "var(--studio-p2p)" : undefined,
+        }}
+        onClick={() => {
+          setMinimized(false);
+          setHasUnread(false);
+        }}
+      >
+        <span className="studio-led" style={{ background: statusColor }} />
+        <IconTerminal size={14} />
+        <span className="studio-sm fw-600">
+          {t("terminal.title")} · {target.name}
+        </span>
+        {elevated && <span className="studio-pill pill-relay">管理</span>}
+        {hasUnread && <span className="studio-led" style={{ background: "var(--studio-cobalt)" }} />}
+        <button
+          type="button"
+          className="studio-btn studio-btn-xs studio-btn-ghost"
+          style={{ width: 22, padding: 0 }}
+          title={t("window.close")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClose();
+          }}
+        >
+          <IconClose size={13} />
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       className="modal-backdrop"
       data-tauri-drag-region="false"
-      onPointerDown={(e) => e.target === e.currentTarget && onClose()}
+      onPointerDown={(e) => e.target === e.currentTarget && setMinimized(true)}
       style={{ zIndex: 1210 }}
     >
       <div
-        className="modal"
+        className="modal studio-term-modal"
         role="dialog"
         aria-modal="true"
-        style={{
-          width: "min(980px, 94vw)",
-          height: "min(680px, 88vh)",
-          maxWidth: "none",
-          padding: 0,
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-          background: "#0d1117",
-          color: "#e6edf3",
-          border: "1px solid #30363d",
-          borderRadius: 12,
-        }}
       >
         {/* 顶部工具条 */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "10px 14px",
-            borderBottom: "1px solid #30363d",
-            background: "#161b22",
-            gap: 8,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: "50%",
-                background: statusColor,
-                flexShrink: 0,
-              }}
-            />
-            <IconTerminal size={17} />
-            <strong className="ellipsis" style={{ fontSize: 13.5 }}>
+        <div className="studio-term-head">
+          <div className="studio-row" style={{ gap: 7, minWidth: 0 }}>
+            <span className="studio-led" style={{ background: statusColor }} />
+            <IconTerminal size={15} />
+            <strong className="ellipsis" style={{ fontSize: 13 }}>
               {t("terminal.title")} · {target.name}
             </strong>
-            {shellLabel && (
-              <span
-                className="mono"
-                style={{
-                  fontSize: 11,
-                  padding: "2px 7px",
-                  borderRadius: 999,
-                  background: "rgba(59,130,246,0.18)",
-                  color: "#93c5fd",
-                }}
-              >
-                {shellLabel}
-              </span>
-            )}
+            {shellLabel && <span className="studio-pill pill-lan mono">{shellLabel}</span>}
             {cwdLabel && (
-              <span className="mono ellipsis" style={{ fontSize: 11.5, color: "#8b949e", maxWidth: 280 }}>
+              <span className="mono ellipsis studio-xs studio-t3" style={{ maxWidth: 260 }}>
                 {cwdLabel}
               </span>
             )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div className="studio-row" style={{ gap: 5, flexShrink: 0 }}>
             {isWin && (
-              <select
-                value={shellPref}
-                onChange={(e) => {
-                  termIdRef.current += 1;
-                  setShellPref(e.target.value);
-                }}
-                style={{
-                  height: 28,
-                  borderRadius: 6,
-                  background: "#21262d",
-                  color: "#e6edf3",
-                  border: "1px solid #30363d",
-                  fontSize: 12,
-                  padding: "0 8px",
-                }}
-              >
-                <option value="powershell">PowerShell</option>
-                <option value="cmd">CMD</option>
-              </select>
+              <>
+                <select
+                  value={shellPref}
+                  className="studio-input"
+                  style={{ width: "auto", height: 26, fontSize: 11.5, padding: "0 8px" }}
+                  onChange={(e) => {
+                    termIdRef.current += 1;
+                    setShellPref(e.target.value);
+                  }}
+                >
+                  <option value="powershell">PowerShell</option>
+                  <option value="cmd">CMD</option>
+                </select>
+                <button
+                  type="button"
+                  className={`studio-btn studio-btn-sm ${elevated ? "studio-btn-primary" : ""}`}
+                  onClick={() => {
+                    termIdRef.current += 1;
+                    setElevated((v) => !v);
+                  }}
+                >
+                  {elevated ? "管理员 ✓" : "管理员"}
+                </button>
+              </>
             )}
             <button
               type="button"
-              className="btn btn-sm"
-              style={{ background: "#21262d", color: "#e6edf3", borderColor: "#30363d", fontSize: 11.5 }}
+              className={`studio-btn studio-btn-sm ${historyOpen ? "studio-btn-primary" : ""}`}
+              onClick={() => setHistoryOpen((v) => !v)}
+            >
+              历史{history.length > 0 ? `(${history.length})` : ""}
+            </button>
+            <button
+              type="button"
+              className="studio-btn studio-btn-sm"
+              onClick={() => setMinimized(true)}
+            >
+              挂起
+            </button>
+            <button
+              type="button"
+              className="studio-btn studio-btn-sm mono"
               onClick={() => setFontSize((s) => (s >= 16 ? 11 : s + 1))}
             >
               {fontSize}px
             </button>
             <button
               type="button"
-              className="btn btn-sm"
-              style={{ background: "#21262d", color: "#e6edf3", borderColor: "#30363d" }}
+              className="studio-btn studio-btn-sm"
               onClick={() => {
                 const plain = spans.map((sp) => sp.text).join("");
                 if (plain) {
@@ -452,8 +470,7 @@ export function RemoteTerminalModal({
             </button>
             <button
               type="button"
-              className="btn btn-sm"
-              style={{ background: "#3f1d24", color: "#fca5a5", borderColor: "rgba(239,68,68,0.4)" }}
+              className="studio-btn studio-btn-sm studio-btn-danger"
               onClick={() => sendRaw("\x03")}
               disabled={status !== "open"}
             >
@@ -461,8 +478,7 @@ export function RemoteTerminalModal({
             </button>
             <button
               type="button"
-              className="btn btn-sm"
-              style={{ background: "#21262d", color: "#e6edf3", borderColor: "#30363d" }}
+              className="studio-btn studio-btn-sm"
               onClick={() => {
                 vtRef.current.clear();
                 setVtRev((v) => v + 1);
@@ -473,40 +489,75 @@ export function RemoteTerminalModal({
             </button>
             <button
               type="button"
-              className="icon-btn"
-              style={{ color: "#e6edf3" }}
+              className="studio-btn studio-btn-sm studio-btn-ghost"
+              style={{ width: 26, padding: 0 }}
               title={t("session.reconnect")}
               onClick={() => {
                 termIdRef.current += 1;
                 setRestartTick((v) => v + 1);
               }}
             >
-              <IconRefresh size={14} />
+              <IconRefresh size={13} />
             </button>
-            <button type="button" className="icon-btn" style={{ color: "#e6edf3" }} onClick={onClose}>
-              <IconClose size={16} />
+            <button
+              type="button"
+              className="studio-btn studio-btn-sm studio-btn-ghost"
+              style={{ width: 26, padding: 0 }}
+              onClick={onClose}
+            >
+              <IconClose size={14} />
             </button>
           </div>
         </div>
 
-        {/* 终端输出屏（点击聚焦可直接键盘交互） */}
+        {/* 历史命令快捷面板 */}
+        {historyOpen && (
+          <div className="studio-term-history">
+            {history.length === 0 ? (
+              <span className="studio-sm studio-t3">暂无命令历史</span>
+            ) : (
+              history.map((cmd) => (
+                <div key={cmd} className="studio-term-history-row">
+                  <span
+                    className="mono ellipsis"
+                    style={{ fontSize: 12, flex: 1, cursor: "pointer" }}
+                    onClick={() => {
+                      setCmdInput(cmd);
+                      setHistoryOpen(false);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    {cmd}
+                  </span>
+                  <button
+                    type="button"
+                    className="studio-btn studio-btn-xs studio-btn-primary"
+                    onClick={() => {
+                      setHistoryOpen(false);
+                      if (status === "open") sendRaw(`${cmd}\r`);
+                    }}
+                  >
+                    运行
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* 终端输出屏（保持深色终端画布确保 ANSI/TUI 真彩清晰可读） */}
         <div
           ref={screenRef}
           tabIndex={0}
+          onFocus={() => setScreenFocused(true)}
+          onBlur={() => setScreenFocused(false)}
           onKeyDown={handleScreenKeyDown}
+          className="studio-term-screen"
           style={{
-            flex: 1,
-            minHeight: 0,
-            overflowY: "auto",
             overflowX: inAltScreen ? "auto" : "hidden",
-            padding: "12px 14px",
-            fontFamily: "ui-monospace, SFMono-Regular, Consolas, 'Cascadia Mono', monospace",
             fontSize,
-            lineHeight: 1.55,
             whiteSpace: inAltScreen ? "pre" : "pre-wrap",
             wordBreak: inAltScreen ? "normal" : "break-word",
-            outline: "none",
-            userSelect: "text",
           }}
         >
           {status === "connecting" && spans.length === 0 && (
@@ -518,6 +569,7 @@ export function RemoteTerminalModal({
               key={i}
               style={{
                 color: sp.color,
+                backgroundColor: sp.bg,
                 fontWeight: sp.bold ? 600 : undefined,
                 opacity: sp.dim ? 0.65 : undefined,
               }}
@@ -527,68 +579,45 @@ export function RemoteTerminalModal({
           ))}
         </div>
 
-        {/* 智能命令 / 代码 / 远端文件自动补全栏（Tab 一键补全，点击直接填入） */}
+        {/* 智能命令 / 代码 / 远端文件自动补全栏 */}
         {suggestions.length > 0 && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "6px 12px",
-              overflowX: "auto",
-              borderTop: "1px solid #30363d",
-              background: "#11161d",
-            }}
-          >
+          <div className="studio-term-suggest">
             {suggestions.map((s, idx) => {
-              const badge =
+              const badgeCls =
                 s.kind === "dir"
-                  ? { label: "DIR", bg: "#1e3a5f", fg: "#93c5fd" }
+                  ? "pill-lan"
                   : s.kind === "file"
-                    ? { label: "FILE", bg: "#164e63", fg: "#67e8f9" }
+                    ? "pill-p2p"
                     : s.kind === "history"
-                      ? { label: "HIST", bg: "#451a03", fg: "#fcd34d" }
+                      ? "pill-relay"
+                      : "";
+              const badgeLabel =
+                s.kind === "dir"
+                  ? "DIR"
+                  : s.kind === "file"
+                    ? "FILE"
+                    : s.kind === "history"
+                      ? "HIST"
                       : s.kind === "subcmd"
-                        ? { label: "SUB", bg: "#3b0764", fg: "#d8b4fe" }
-                        : { label: "CMD", bg: "#1f2937", fg: "#9ca3af" };
+                        ? "SUB"
+                        : "CMD";
               const active = idx === activeSuggestIdx && cmdInput.trim().length > 0;
               return (
                 <button
                   key={`${s.kind}-${s.insertText}`}
                   type="button"
+                  className={`studio-btn studio-btn-sm ${active ? "studio-btn-primary" : ""}`}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applySuggestion(s);
                   }}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    padding: "4px 8px",
-                    borderRadius: 8,
-                    background: active ? "#1e3a5f" : "#21262d",
-                    border: `1px solid ${active ? "#3b82f6" : "#30363d"}`,
-                    color: "#e6edf3",
-                    cursor: "pointer",
-                    whiteSpace: "nowrap",
-                    fontSize: 12,
-                  }}
                 >
-                  <span
-                    style={{
-                      fontSize: 10,
-                      fontWeight: 600,
-                      padding: "1px 4px",
-                      borderRadius: 4,
-                      background: badge.bg,
-                      color: badge.fg,
-                    }}
-                  >
-                    {badge.label}
+                  <span className={`studio-pill ${badgeCls}`} style={{ height: 16, padding: "0 4px", fontSize: 9.5 }}>
+                    {badgeLabel}
                   </span>
                   <span className="mono">{s.label}</span>
                   {s.hint && s.kind !== "history" && (
-                    <span style={{ color: "#8b949e", fontSize: 11 }}>{s.hint}</span>
+                    <span className="studio-xs" style={{ opacity: 0.72 }}>{s.hint}</span>
                   )}
                 </button>
               );
@@ -596,22 +625,15 @@ export function RemoteTerminalModal({
           </div>
         )}
 
-        {/* 底部命令行输入框（始终可聚焦，支持 Tab 补全、↑/↓ 历史回溯、中文输入法） */}
+        {/* 底部命令行输入框 */}
         <form
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "9px 12px",
-            borderTop: "1px solid #30363d",
-            background: "#161b22",
-          }}
+          className="studio-term-foot"
           onSubmit={(e) => {
             e.preventDefault();
             submitLine();
           }}
         >
-          <span className="mono" style={{ color: "#60a5fa", fontWeight: 700, fontSize: 12.5 }}>
+          <span className="mono studio-sm fw-600" style={{ color: "var(--studio-cobalt)" }}>
             {isWin && shellPref === "powershell" ? "PS>" : "$"}
           </span>
           <input
@@ -623,23 +645,13 @@ export function RemoteTerminalModal({
             }}
             onKeyDown={handleInputKeyDown}
             placeholder={t("terminal.inputPlaceholder")}
-            className="mono"
-            style={{
-              flex: 1,
-              height: 36,
-              background: "#0d1117",
-              color: "#f9fafb",
-              border: "1px solid #30363d",
-              borderRadius: 8,
-              padding: "0 11px",
-              fontSize: 13,
-              outline: "none",
-            }}
+            className="studio-input mono"
+            style={{ flex: 1, height: 32, fontSize: 12.5 }}
           />
           <button
             type="button"
-            className="btn btn-sm"
-            style={{ background: "#1e3a5f", color: "#93c5fd", borderColor: "rgba(59,130,246,0.5)", height: 36 }}
+            className="studio-btn"
+            style={{ height: 32 }}
             onClick={() => {
               if (cmdInput.trim() && suggestions.length > 0) {
                 applySuggestion(suggestions[Math.min(activeSuggestIdx, suggestions.length - 1)]);
@@ -652,8 +664,8 @@ export function RemoteTerminalModal({
           </button>
           <button
             type="submit"
-            className="btn btn-sm btn-primary"
-            style={{ height: 36, padding: "0 14px" }}
+            className="studio-btn studio-btn-primary"
+            style={{ height: 32, padding: "0 14px" }}
             disabled={status !== "open"}
           >
             {t("sd.send")}

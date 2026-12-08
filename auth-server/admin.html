@@ -625,7 +625,88 @@
     .topo-watermark-bl { left: 14px; }
     .topo-watermark-br { right: 14px; }
 
-    #topology-svg { width: 100%; height: 100%; flex: 1; display: block; user-select: none; }
+    #topology-svg { width: 100%; height: 100%; flex: 1; display: block; user-select: none; cursor: grab; touch-action: none; }
+    #topology-svg.is-panning { cursor: grabbing; }
+    .topo-node-g { cursor: grab; }
+    .topo-node-g.is-dragging { cursor: grabbing; }
+    .topo-search-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .topo-search-wrap:focus-within { border-color: var(--accent, var(--sig-lan)); }
+    .topo-search-input {
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text);
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      width: 150px;
+    }
+    .topo-search-input::placeholder { color: var(--muted); }
+    .topo-controls {
+      position: absolute;
+      left: 12px;
+      bottom: 30px;
+      z-index: 12;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+    }
+    .topo-ctrl-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 24px;
+      min-width: 24px;
+      padding: 0 7px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text-2);
+      font-size: 11px;
+      font-family: var(--font-mono);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .topo-ctrl-btn:hover { background: var(--surface-2); color: var(--text); }
+    .topo-ctrl-btn.active { background: var(--surface-2); color: var(--sig-p2p); border-color: var(--sig-p2p-border); }
+    .topo-ctrl-sep { width: 1px; height: 14px; background: var(--border); margin: 0 2px; }
+    .topo-tooltip {
+      position: absolute;
+      z-index: 25;
+      pointer-events: none;
+      min-width: 190px;
+      max-width: 280px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+      font-size: 11px;
+      color: var(--text);
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+    .topo-tooltip.visible { opacity: 1; transform: translateY(0); }
+    .topo-tooltip-title { font-weight: 700; font-size: 12px; margin-bottom: 3px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .topo-tooltip-meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-2); line-height: 1.5; }
+    .copyable { cursor: pointer; border-bottom: 1px dashed transparent; transition: border-color 0.12s ease, color 0.12s ease; }
+    .copyable:hover { border-bottom-color: currentColor; color: var(--text); }
+    .kbd-hint { font-family: var(--font-mono); font-size: 9.5px; padding: 1px 4px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); }
 
     .inspector-pane {
       background: var(--surface);
@@ -1106,44 +1187,65 @@
                 </div>
               </div>
 
-              <div class="legend-bar">
-                <span class="legend-item"><span class="legend-line" style="background:var(--sig-p2p);"></span>P2P 直连</span>
-                <span class="legend-item"><span class="legend-line" style="background:var(--sig-lan);"></span>LAN 局域网</span>
-                <span class="legend-item"><span class="legend-line" style="background:var(--sig-relay);"></span>QUIC 中继转发</span>
+              <div class="row" style="gap:8px;">
+                <div class="topo-search-wrap" title="按 / 快速搜索节点、IP 或控制码">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+                  <input id="topo-search" class="topo-search-input" type="text" placeholder="搜索节点 / IP / 控制码" oninput="setTopoSearch(this.value)" onkeydown="if(event.key==='Enter'){focusFirstSearchMatch();}else if(event.key==='Escape'){this.value='';setTopoSearch('');this.blur();}" />
+                  <span class="kbd-hint">/</span>
+                </div>
+                <div class="legend-bar">
+                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-p2p);"></span>P2P 绕行直连</span>
+                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-lan);"></span>LAN 局域网</span>
+                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-relay);"></span>QUIC 中继转发</span>
+                </div>
               </div>
             </div>
 
             <svg id="topology-svg" viewBox="0 0 920 560" preserveAspectRatio="xMidYMid meet">
-              <g id="layer-links"></g>
-              <g id="layer-packets"></g>
+              <g id="topo-viewport">
+                <g id="layer-links"></g>
+                <g id="layer-packets"></g>
 
-              <!-- Center Hardware Node: AIRHAND QUIC RELAY -->
-              <g id="center-relay-node" transform="translate(460, 280)" style="cursor:pointer;" onclick="selectCenterServer()">
-                <circle r="52" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1" />
-                <circle r="46" fill="none" stroke="var(--surface-2)" stroke-width="3" />
-                <circle id="relay-load-ring" r="46" fill="none" stroke="var(--muted)" stroke-width="3"
-                  stroke-dasharray="289.02" stroke-dashoffset="289.02" transform="rotate(-90)"
-                  style="transition: stroke-dashoffset 0.4s ease, stroke 0.3s ease;" />
+                <!-- Center Hardware Node: AIRHAND QUIC RELAY (Draggable) -->
+                <g id="center-relay-node" class="topo-node-g" transform="translate(460, 280)">
+                  <circle r="52" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1" />
+                  <circle r="46" fill="none" stroke="var(--surface-2)" stroke-width="3" />
+                  <circle id="relay-load-ring" r="46" fill="none" stroke="var(--muted)" stroke-width="3"
+                    stroke-dasharray="289.02" stroke-dashoffset="289.02" transform="rotate(-90)"
+                    style="transition: stroke-dashoffset 0.4s ease, stroke 0.3s ease;" />
 
-                <rect x="-24" y="-24" width="48" height="48" rx="4" fill="var(--bg)" stroke="var(--border-strong)" stroke-width="1" />
-                <line x1="-14" y1="-10" x2="14" y2="-10" stroke="var(--text-2)" stroke-width="1.5" />
-                <line x1="-14" y1="0" x2="14" y2="0" stroke="var(--text-2)" stroke-width="1.5" />
-                <line x1="-14" y1="10" x2="14" y2="10" stroke="var(--text-2)" stroke-width="1.5" />
-                <circle id="relay-core-led" cx="12" cy="-10" r="2.5" fill="var(--muted)" />
+                  <rect x="-24" y="-24" width="48" height="48" rx="4" fill="var(--bg)" stroke="var(--border-strong)" stroke-width="1" />
+                  <line x1="-14" y1="-10" x2="14" y2="-10" stroke="var(--text-2)" stroke-width="1.5" />
+                  <line x1="-14" y1="0" x2="14" y2="0" stroke="var(--text-2)" stroke-width="1.5" />
+                  <line x1="-14" y1="10" x2="14" y2="10" stroke="var(--text-2)" stroke-width="1.5" />
+                  <circle id="relay-core-led" cx="12" cy="-10" r="2.5" fill="var(--muted)" />
 
-                <text y="67" text-anchor="middle" fill="var(--text)" font-family="var(--font-mono)" font-size="10.5" font-weight="700" letter-spacing="0.06em">AIRHAND QUIC RELAY</text>
-                <text id="svg-relay-addr-text" y="81" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-mono)" font-size="10">未接入遥测 · 等待 airhand-server 上报</text>
-                <g transform="translate(0, 94)">
-                  <rect x="-74" y="-8" width="148" height="17" rx="3" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-                  <text id="svg-relay-status-text" y="3.5" text-anchor="middle" fill="var(--muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="600">OFFLINE · 等待上报</text>
+                  <text y="67" text-anchor="middle" fill="var(--text)" font-family="var(--font-mono)" font-size="10.5" font-weight="700" letter-spacing="0.06em">AIRHAND QUIC RELAY</text>
+                  <text id="svg-relay-addr-text" y="81" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-mono)" font-size="10">未接入遥测 · 等待 airhand-server 上报</text>
+                  <g transform="translate(0, 94)">
+                    <rect x="-74" y="-8" width="148" height="17" rx="3" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
+                    <text id="svg-relay-status-text" y="3.5" text-anchor="middle" fill="var(--muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="600">OFFLINE · 等待上报</text>
+                  </g>
                 </g>
-              </g>
 
-              <g id="layer-nodes"></g>
+                <g id="layer-nodes"></g>
+              </g>
               <g id="layer-empty"></g>
             </svg>
 
-            <div class="topo-watermark-bl">AIRHAND LIVE TELEMETRY // REAL QUIC RELAY DATA</div>
+            <div class="topo-tooltip" id="topo-tooltip"></div>
+
+            <div class="topo-controls" aria-label="拓扑画布控制">
+              <button type="button" class="topo-ctrl-btn" title="缩小" onclick="zoomTopology(0.85)">−</button>
+              <button type="button" class="topo-ctrl-btn" id="topo-zoom-label" title="重置缩放 100%" onclick="resetTopoZoom()">100%</button>
+              <button type="button" class="topo-ctrl-btn" title="放大" onclick="zoomTopology(1.18)">+</button>
+              <span class="topo-ctrl-sep"></span>
+              <button type="button" class="topo-ctrl-btn" title="适应画布 (快捷键 F)" onclick="fitTopologyView()">适应</button>
+              <button type="button" class="topo-ctrl-btn" title="智能整理布局并清除手动位置 (快捷键 R)" onclick="resetTopologyLayout()">智能整理</button>
+              <button type="button" class="topo-ctrl-btn" id="topo-snap-btn" title="拖拽吸附 24px 网格 (也可按住 Shift 临时吸附)" onclick="toggleTopoSnap()">网格</button>
+            </div>
+
+            <div class="topo-watermark-bl">拖拽节点/服务器自由排布 · 滚轮缩放 · 拖空白处平移 · 快捷键 / F R Space</div>
             <div class="topo-watermark-br" id="topo-tick-stamp">LAST REPORT: --:--:--</div>
           </div>
 
@@ -1768,8 +1870,169 @@
       linkFilter: "all",
       selectedType: "server",
       selectedId: "relay",
-      isLive: true
+      isLive: true,
+      search: "",
+      hoverType: null,
+      hoverId: null
     };
+
+    const TOPO_POS_KEY = "airhand_topo_positions_v1";
+    const topoViewport = { tx: 0, ty: 0, zoom: 1 };
+    const topoInteract = {
+      dragging: null,
+      snapGrid: false,
+      inited: false
+    };
+    let topoPositions = {};
+    try {
+      const saved = JSON.parse(localStorage.getItem(TOPO_POS_KEY) || "{}");
+      if (saved && typeof saved === "object") topoPositions = saved;
+    } catch (_) {}
+    if (topoPositions.__relay__ && Number.isFinite(topoPositions.__relay__.x) && Number.isFinite(topoPositions.__relay__.y)) {
+      RELAY_CENTER.x = topoPositions.__relay__.x;
+      RELAY_CENTER.y = topoPositions.__relay__.y;
+    }
+
+    function saveTopoPositions() {
+      try { localStorage.setItem(TOPO_POS_KEY, JSON.stringify(topoPositions)); } catch (_) {}
+    }
+
+    function applyTopoViewport() {
+      const vp = $("topo-viewport");
+      if (vp) vp.setAttribute("transform", `translate(${topoViewport.tx.toFixed(1)}, ${topoViewport.ty.toFixed(1)}) scale(${topoViewport.zoom.toFixed(3)})`);
+      const lbl = $("topo-zoom-label");
+      if (lbl) lbl.textContent = `${Math.round(topoViewport.zoom * 100)}%`;
+      const srv = $("center-relay-node");
+      if (srv) srv.setAttribute("transform", `translate(${RELAY_CENTER.x.toFixed(1)}, ${RELAY_CENTER.y.toFixed(1)})`);
+    }
+
+    function clientToSvg(clientX, clientY) {
+      const svg = $("topology-svg");
+      if (!svg) return { x: 460, y: 280 };
+      const pt = svg.createSVGPoint();
+      pt.x = clientX;
+      pt.y = clientY;
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return { x: 460, y: 280 };
+      const p = pt.matrixTransform(ctm.inverse());
+      return { x: p.x, y: p.y };
+    }
+
+    function clientToWorld(clientX, clientY) {
+      const sp = clientToSvg(clientX, clientY);
+      return {
+        x: (sp.x - topoViewport.tx) / topoViewport.zoom,
+        y: (sp.y - topoViewport.ty) / topoViewport.zoom
+      };
+    }
+
+    function copyText(text, label) {
+      if (!text) return;
+      navigator.clipboard?.writeText(String(text)).then(() => {
+        showToast(`已复制${label ? " " + label : ""}: ${text}`, "ok");
+      }).catch(() => {});
+    }
+
+    function setTopoSearch(val) {
+      nocState.search = String(val || "").trim().toLowerCase();
+      renderTopology();
+    }
+
+    function focusFirstSearchMatch() {
+      if (!nocState.search) return;
+      const m = endpointsData.find(ep =>
+        `${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`.toLowerCase().includes(nocState.search)
+      );
+      if (m) {
+        selectNode(m.id);
+        focusWorldPoint(m.x, m.y);
+      }
+    }
+
+    function focusWorldPoint(wx, wy) {
+      topoViewport.tx = 460 - wx * topoViewport.zoom;
+      topoViewport.ty = 280 - wy * topoViewport.zoom;
+      applyTopoViewport();
+    }
+
+    function zoomTopology(factor, anchorSvg) {
+      const next = Math.max(0.45, Math.min(2.4, topoViewport.zoom * factor));
+      const ax = anchorSvg ? anchorSvg.x : 460;
+      const ay = anchorSvg ? anchorSvg.y : 280;
+      const wx = (ax - topoViewport.tx) / topoViewport.zoom;
+      const wy = (ay - topoViewport.ty) / topoViewport.zoom;
+      topoViewport.zoom = next;
+      topoViewport.tx = ax - wx * next;
+      topoViewport.ty = ay - wy * next;
+      applyTopoViewport();
+    }
+
+    function resetTopoZoom() {
+      topoViewport.tx = 0;
+      topoViewport.ty = 0;
+      topoViewport.zoom = 1;
+      applyTopoViewport();
+    }
+
+    function fitTopologyView() {
+      const pts = [{ x: RELAY_CENTER.x, y: RELAY_CENTER.y, pad: 105 }];
+      endpointsData.forEach(ep => pts.push({ x: ep.x, y: ep.y, pad: 70 }));
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      pts.forEach(p => {
+        minX = Math.min(minX, p.x - p.pad);
+        maxX = Math.max(maxX, p.x + p.pad);
+        minY = Math.min(minY, p.y - p.pad);
+        maxY = Math.max(maxY, p.y + p.pad);
+      });
+      const bw = Math.max(240, maxX - minX);
+      const bh = Math.max(200, maxY - minY);
+      const zoom = Math.max(0.5, Math.min(1.35, Math.min(860 / bw, 490 / bh)));
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      topoViewport.zoom = zoom;
+      topoViewport.tx = 460 - cx * zoom;
+      topoViewport.ty = 280 - cy * zoom;
+      applyTopoViewport();
+    }
+
+    function toggleTopoSnap() {
+      topoInteract.snapGrid = !topoInteract.snapGrid;
+      const btn = $("topo-snap-btn");
+      if (btn) btn.classList.toggle("active", topoInteract.snapGrid);
+      showToast(topoInteract.snapGrid ? "已开启 24px 网格吸附" : "已关闭网格吸附", "ok");
+    }
+
+    function resetTopologyLayout() {
+      topoPositions = {};
+      saveTopoPositions();
+      RELAY_CENTER.x = 460;
+      RELAY_CENTER.y = 280;
+      if (telemetryData) buildTopologyFromTelemetry(telemetryData);
+      resetTopoZoom();
+      renderTopology();
+      fitTopologyView();
+      showToast("已按防交叉智能布局重新整理拓扑", "ok");
+    }
+
+    function showTopoTooltip(clientX, clientY, html) {
+      const tip = $("topo-tooltip");
+      const pane = document.querySelector(".topo-pane");
+      if (!tip || !pane) return;
+      const rect = pane.getBoundingClientRect();
+      let left = clientX - rect.left + 14;
+      let top = clientY - rect.top + 14;
+      if (left + 260 > rect.width) left = Math.max(10, clientX - rect.left - 250);
+      if (top + 120 > rect.height) top = Math.max(10, clientY - rect.top - 110);
+      tip.innerHTML = html;
+      tip.style.left = `${left}px`;
+      tip.style.top = `${top}px`;
+      tip.classList.add("visible");
+    }
+
+    function hideTopoTooltip() {
+      const tip = $("topo-tooltip");
+      if (tip) tip.classList.remove("visible");
+    }
 
     function getEp(id) { return endpointsData.find(e => e.id === id); }
 
@@ -1895,12 +2158,42 @@
         });
       });
 
-      // 3. Radial deterministic layout around RELAY_CENTER (460, 280)
-      const nodes = Array.from(nodeMap.values());
+      // 3. Smart anti-crossing layout (keep direct P2P/LAN peers adjacent on the same arc) + restore manual drags
+      const rawNodes = Array.from(nodeMap.values());
+      const ordered = [];
+      const placed = new Set();
+      links.forEach(l => {
+        if (l.type === "p2p" || l.type === "lan") {
+          [l.source, l.target].forEach(id => {
+            if (!placed.has(id) && nodeMap.has(id)) {
+              placed.add(id);
+              ordered.push(nodeMap.get(id));
+            }
+          });
+        }
+      });
+      rawNodes.forEach(ep => {
+        if (!placed.has(ep.id)) {
+          placed.add(ep.id);
+          ordered.push(ep);
+        }
+      });
+      const nodes = ordered;
       const n = nodes.length;
-      const rx = 330, ry = 195;
+      const rx = 335, ry = 195;
       nodes.forEach((ep, idx) => {
-        const angle = -Math.PI / 2 + (2 * Math.PI * idx) / Math.max(1, n);
+        const saved = topoPositions[ep.id];
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+          ep.x = saved.x;
+          ep.y = saved.y;
+          return;
+        }
+        let angle;
+        if (n === 2) {
+          angle = idx === 0 ? -Math.PI * 0.78 : -Math.PI * 0.22;
+        } else {
+          angle = -Math.PI * 0.75 + (2 * Math.PI * idx) / Math.max(1, n);
+        }
         ep.x = Math.round(RELAY_CENTER.x + Math.cos(angle) * rx);
         ep.y = Math.round(RELAY_CENTER.y + Math.sin(angle) * ry);
       });
@@ -1934,7 +2227,7 @@
         }));
         buildTopologyFromTelemetry(t);
         updateNocKPIs();
-        if (currentTab === "topology") {
+        if (currentTab === "topology" && !topoInteract.dragging) {
           renderTopology();
           renderInspector();
         } else if (currentTab === "billing") {
@@ -2029,21 +2322,65 @@
       }
     }
 
-    function computeLinkGeom(link) {
+    function computeLinkGeom(link, linkIdx = 0, pairOffset = 0) {
       const a = getEp(link.source), b = getEp(link.target);
       if (!a || !b) return null;
+      const sx = RELAY_CENTER.x, sy = RELAY_CENTER.y;
       if (link.type === "relay") {
-        return { mode: "relay", d: `M ${a.x} ${a.y} L ${RELAY_CENTER.x} ${RELAY_CENTER.y} L ${b.x} ${b.y}`, labelX: (a.x + RELAY_CENTER.x) / 2, labelY: (a.y + RELAY_CENTER.y) / 2 - 10, a, b };
+        const lx = (a.x + sx) / 2;
+        const ly = (a.y + sy) / 2 - 10 + pairOffset * 18;
+        return { mode: "relay", d: `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} L ${sx.toFixed(1)} ${sy.toFixed(1)} L ${b.x.toFixed(1)} ${b.y.toFixed(1)}`, labelX: lx, labelY: ly, a, b, sx, sy };
       }
-      if (link.type === "lan") {
-        return { mode: "lan", d: `M ${a.x} ${a.y} L ${b.x} ${b.y}`, labelX: (a.x + b.x) / 2, labelY: (a.y + b.y) / 2 - 10, a, b };
-      }
+      // Direct bypass routing (P2P / LAN / Signaling): obstacle-aware Bezier that NEVER crosses the center server
+      const vx = b.x - a.x, vy = b.y - a.y;
+      const segLen = Math.hypot(vx, vy) || 1;
       const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
-      const dx = midX - RELAY_CENTER.x, dy = midY - RELAY_CENTER.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const push = dist < 170 ? (170 - dist) * 0.75 + 24 : 26;
-      const ctrlX = midX + (dx / dist) * push, ctrlY = midY + (dy / dist) * push;
-      return { mode: link.type, d: `M ${a.x} ${a.y} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${b.x} ${b.y}`, ctrlX, ctrlY, labelX: 0.25 * a.x + 0.5 * ctrlX + 0.25 * b.x, labelY: 0.25 * a.y + 0.5 * ctrlY + 0.25 * b.y - 8, a, b };
+
+      let nx = -vy / segLen, ny = vx / segLen;
+      const smx = midX - sx, smy = midY - sy;
+      const dot = smx * nx + smy * ny;
+      if (Math.abs(dot) < 1e-3) {
+        const sign = (linkIdx % 2 === 0) ? 1 : -1;
+        nx *= sign; ny *= sign;
+      } else if (dot < 0) {
+        nx = -nx; ny = -ny;
+      }
+
+      // Server exclusion ellipse: clears 52px circle + 94px bottom status tag cleanly
+      const CLEAR_X = 122, CLEAR_Y = 132;
+      const isInsideServer = (px, py) => {
+        const ex = (px - sx) / CLEAR_X;
+        const ey = (py - (sy + 18)) / CLEAR_Y;
+        return (ex * ex + ey * ey) < 1.0;
+      };
+
+      let ctrlDist = (link.type === "lan" ? 24 : 38) + pairOffset * 42;
+      for (let iter = 0; iter < 18; iter++) {
+        const cx = midX + nx * ctrlDist;
+        const cy = midY + ny * ctrlDist;
+        let collides = false;
+        for (const t of [0.22, 0.35, 0.5, 0.65, 0.78]) {
+          const inv = 1 - t;
+          const px = inv * inv * a.x + 2 * inv * t * cx + t * t * b.x;
+          const py = inv * inv * a.y + 2 * inv * t * cy + t * t * b.y;
+          if (isInsideServer(px, py)) { collides = true; break; }
+        }
+        if (!collides) break;
+        ctrlDist += 42;
+      }
+
+      const ctrlX = midX + nx * ctrlDist;
+      const ctrlY = midY + ny * ctrlDist;
+      const peakX = 0.25 * a.x + 0.5 * ctrlX + 0.25 * b.x;
+      const peakY = 0.25 * a.y + 0.5 * ctrlY + 0.25 * b.y;
+      return {
+        mode: "curve",
+        d: `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`,
+        ctrlX, ctrlY,
+        labelX: peakX,
+        labelY: peakY - 10,
+        a, b
+      };
     }
 
     function deviceIconSvg(type) {
@@ -2084,8 +2421,18 @@
         return;
       }
 
-      linksData.forEach(link => {
-        const geom = computeLinkGeom(link);
+      applyTopoViewport();
+      const pairCount = new Map();
+      const q = nocState.search;
+      const matchesSearch = (ep) => !q || `${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`.toLowerCase().includes(q);
+
+      linksData.forEach((link, linkIdx) => {
+        const pairKey = [link.source, link.target].sort().join("::");
+        const seen = pairCount.get(pairKey) || 0;
+        pairCount.set(pairKey, seen + 1);
+        const pairOffset = seen === 0 ? 0 : (seen % 2 === 1 ? Math.ceil(seen / 2) : -Math.ceil(seen / 2));
+
+        const geom = computeLinkGeom(link, linkIdx, pairOffset);
         if (!geom) return;
         link._geom = geom;
         const isHidden = nocState.linkFilter !== "all" && nocState.linkFilter !== link.type;
@@ -2094,21 +2441,46 @@
           (nocState.selectedType === "link" && nocState.selectedId === link.id) ||
           (nocState.selectedType === "node" && (link.source === nocState.selectedId || link.target === nocState.selectedId)) ||
           (nocState.selectedType === "server" && link.type === "relay");
+        const isHover =
+          (nocState.hoverType === "link" && nocState.hoverId === link.id) ||
+          (nocState.hoverType === "node" && (link.source === nocState.hoverId || link.target === nocState.hoverId)) ||
+          (nocState.hoverType === "server" && link.type === "relay");
 
         const col = link.type === "relay" ? "var(--sig-relay)" : (link.type === "lan" ? "var(--sig-lan)" : (link.type === "p2p" ? "var(--sig-p2p)" : "var(--muted)"));
         link._color = col;
 
         const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
         g.setAttribute("style", "cursor:pointer;");
-        g.setAttribute("opacity", isHidden ? "0.08" : (isSel ? "1" : "0.55"));
+        const baseOp = isHidden ? 0.08 : (nocState.hoverType ? (isHover ? 1 : 0.22) : (isSel ? 1 : 0.62));
+        g.setAttribute("opacity", String(baseOp));
         g.onclick = (e) => { e.stopPropagation(); selectLink(link.id); };
+        g.onpointerenter = (e) => {
+          if (topoInteract.dragging) return;
+          nocState.hoverType = "link"; nocState.hoverId = link.id;
+          const a = getEp(link.source), b = getEp(link.target);
+          showTopoTooltip(e.clientX, e.clientY, `
+            <div class="topo-tooltip-title"><span>${esc(link.id)} · ${link.type.toUpperCase()}</span><span style="color:${col};">${link.bitrate.toFixed(2)} Mbps</span></div>
+            <div class="topo-tooltip-meta">${esc(a?.name || "Controller")} ⇄ ${esc(b?.name || "Host")}<br/>RTT ${link.rtt}ms · 丢包 ${link.loss.toFixed(2)}% · 点击查看详情</div>
+          `);
+        };
+        g.onpointermove = (e) => {
+          if (topoInteract.dragging) return;
+          const tip = $("topo-tooltip");
+          if (tip && tip.classList.contains("visible")) showTopoTooltip(e.clientX, e.clientY, tip.innerHTML);
+        };
+        g.onpointerleave = () => {
+          if (nocState.hoverType === "link" && nocState.hoverId === link.id) {
+            nocState.hoverType = null; nocState.hoverId = null;
+          }
+          hideTopoTooltip();
+        };
 
         const hit = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        hit.setAttribute("d", geom.d); hit.setAttribute("fill", "none"); hit.setAttribute("stroke", "transparent"); hit.setAttribute("stroke-width", "16");
+        hit.setAttribute("d", geom.d); hit.setAttribute("fill", "none"); hit.setAttribute("stroke", "transparent"); hit.setAttribute("stroke-width", "18");
         g.appendChild(hit);
 
         const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", geom.d); path.setAttribute("fill", "none"); path.setAttribute("stroke", col); path.setAttribute("stroke-width", isSel ? "2.2" : "1.5");
+        path.setAttribute("d", geom.d); path.setAttribute("fill", "none"); path.setAttribute("stroke", col); path.setAttribute("stroke-width", (isSel || isHover) ? "2.4" : "1.6");
         if (link.type === "relay" || link.type === "signaling") path.setAttribute("stroke-dasharray", "5 4");
         g.appendChild(path);
 
@@ -2123,7 +2495,7 @@
           const w = txt.length * 6.5 + 14;
           const tag = document.createElementNS("http://www.w3.org/2000/svg", "g");
           tag.setAttribute("transform", `translate(${geom.labelX.toFixed(1)}, ${geom.labelY.toFixed(1)})`);
-          tag.innerHTML = `<rect x="${-w / 2}" y="-9" width="${w}" height="17" rx="3" fill="${isSel ? "var(--surface-2)" : "var(--surface)"}" stroke="${isSel ? col : "var(--border)"}" stroke-width="1"/><text y="2.5" text-anchor="middle" fill="${isSel ? col : "var(--text-2)"}" font-family="var(--font-mono)" font-size="9.5" font-weight="${isSel ? "700" : "500"}">${esc(txt)}</text>`;
+          tag.innerHTML = `<rect x="${-w / 2}" y="-9" width="${w}" height="17" rx="3" fill="${(isSel || isHover) ? "var(--surface-2)" : "var(--surface)"}" stroke="${(isSel || isHover) ? col : "var(--border)"}" stroke-width="1"/><text y="2.5" text-anchor="middle" fill="${(isSel || isHover) ? col : "var(--text-2)"}" font-family="var(--font-mono)" font-size="9.5" font-weight="${(isSel || isHover) ? "700" : "500"}">${esc(txt)}</text>`;
           g.appendChild(tag);
         }
         layerLinks.appendChild(g);
@@ -2131,12 +2503,51 @@
 
       endpointsData.forEach(ep => {
         const isSel = nocState.selectedType === "node" && nocState.selectedId === ep.id;
+        const isMatch = matchesSearch(ep);
         const hasRelay = linksData.some(l => (l.source === ep.id || l.target === ep.id) && l.type === "relay");
         const accent = hasRelay ? "var(--sig-relay)" : (ep.kind === "host" ? "var(--sig-lan)" : "var(--sig-p2p)");
         const ng = document.createElementNS("http://www.w3.org/2000/svg", "g");
-        ng.setAttribute("transform", `translate(${ep.x}, ${ep.y})`);
-        ng.setAttribute("style", "cursor:pointer;");
-        ng.onclick = (e) => { e.stopPropagation(); selectNode(ep.id); };
+        ng.setAttribute("class", "topo-node-g");
+        ng.setAttribute("data-node-id", ep.id);
+        ng.setAttribute("transform", `translate(${ep.x.toFixed(1)}, ${ep.y.toFixed(1)})`);
+        ng.setAttribute("opacity", isMatch ? "1" : "0.22");
+
+        ng.onpointerdown = (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          hideTopoTooltip();
+          const w = clientToWorld(e.clientX, e.clientY);
+          topoInteract.dragging = {
+            kind: "node",
+            id: ep.id,
+            el: ng,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            offsetX: ep.x - w.x,
+            offsetY: ep.y - w.y,
+            moved: false
+          };
+          ng.classList.add("is-dragging");
+          try { $("topology-svg").setPointerCapture(e.pointerId); } catch (_) {}
+        };
+        ng.ondblclick = (e) => {
+          e.stopPropagation();
+          selectNode(ep.id);
+          focusWorldPoint(ep.x, ep.y);
+        };
+        ng.onpointerenter = (e) => {
+          if (topoInteract.dragging) return;
+          showTopoTooltip(e.clientX, e.clientY, `
+            <div class="topo-tooltip-title"><span>${esc(ep.name)}</span><span style="color:${accent};">${ep.kind === "host" ? "被控端" : "主控端"}</span></div>
+            <div class="topo-tooltip-meta">IP ${esc(ep.ip)}${ep.code ? ` · #${ep.code}` : ""}<br/>系统 ${esc(ep.os)} · 中继 RTT ${ep.rtt_ms}ms · 拖拽可自由移动</div>
+          `);
+        };
+        ng.onpointermove = (e) => {
+          if (topoInteract.dragging) return;
+          const tip = $("topo-tooltip");
+          if (tip && tip.classList.contains("visible")) showTopoTooltip(e.clientX, e.clientY, tip.innerHTML);
+        };
+        ng.onpointerleave = () => hideTopoTooltip();
 
         const brackets = isSel ? `<path d="M -24 -16 L -24 -24 L -16 -24 M 16 -24 L 24 -24 L 24 -16 M 24 16 L 24 24 L 16 24 M -16 24 L -24 24 L -24 16" fill="none" stroke="var(--text)" stroke-width="1.5"/>` : "";
         const subLabel = ep.code ? `${ep.ip} · #${ep.code}` : `${ep.ip} · ${ep.os}`;
@@ -2166,9 +2577,6 @@
             if (g.mode === "relay") {
               if (t < 0.5) { const lt = t * 2; x = g.a.x + (RELAY_CENTER.x - g.a.x) * lt; y = g.a.y + (RELAY_CENTER.y - g.a.y) * lt; }
               else { const lt = (t - 0.5) * 2; x = RELAY_CENTER.x + (g.b.x - RELAY_CENTER.x) * lt; y = RELAY_CENTER.y + (g.b.y - RELAY_CENTER.y) * lt; }
-            } else if (g.mode === "lan") {
-              x = g.a.x + (g.b.x - g.a.x) * t;
-              y = g.a.y + (g.b.y - g.a.y) * t;
             } else {
               const inv = 1 - t;
               x = inv * inv * g.a.x + 2 * inv * t * g.ctrlX + t * t * g.b.x;
@@ -2226,7 +2634,7 @@
             ${!connected ? `
               <div class="nat-box">
                 在运行 <code>airhand-server</code> 的宿主机或 Docker Compose 中配置以下环境变量，即可实时推送真实拓扑、会话码率、RTT、丢包率与分通道流量：
-                <div class="mono small" style="margin-top:8px; color:var(--text); word-break:break-all;">AIRHAND_TELEMETRY_URL=http://127.0.0.1:8787/v1/telemetry/report</div>
+                <div class="mono small copyable" title="点击复制环境变量" onclick="copyText('AIRHAND_TELEMETRY_URL=http://127.0.0.1:8787/v1/telemetry/report', '遥测配置')" style="margin-top:8px; color:var(--text); word-break:break-all;">AIRHAND_TELEMETRY_URL=http://127.0.0.1:8787/v1/telemetry/report</div>
                 ${t && t.telemetry_token_set ? `<div class="mono small" style="margin-top:4px; color:var(--sig-relay);">AIRHAND_TELEMETRY_TOKEN=&lt;与 TELEMETRY_TOKEN 一致&gt;</div>` : ""}
               </div>
             ` : rel.length ? rel.map(l => {
@@ -2252,7 +2660,7 @@
               <span class="badge badge-neutral">${esc(ep.os)}</span>
             </div>
             <div style="font-size:14px; font-weight:700;">${esc(ep.name)}</div>
-            <div class="mono small text-2" style="margin-top:2px;">${esc(ep.ip)}${ep.code ? ` · 控制码 #${ep.code}` : ""}</div>
+            <div class="mono small text-2" style="margin-top:2px;"><span class="copyable" title="点击复制 IP" onclick="copyText('${esc(ep.ip)}', 'IP')">${esc(ep.ip)}</span>${ep.code ? ` · <span class="copyable" title="点击复制控制码" onclick="copyText('${esc(ep.code)}', '控制码')">控制码 #${ep.code}</span>` : ""}</div>
           </div>
           <div class="telemetry-grid">
             <div class="telemetry-cell"><span class="micro-label">到中继 RTT</span><div class="telemetry-val">${ep.rtt_ms}<span class="kpi-unit">ms</span></div></div>
@@ -3108,7 +3516,155 @@
       loadTelemetry();
     }, 2000);
 
+    function initTopologyInteractions() {
+      if (topoInteract.inited) return;
+      topoInteract.inited = true;
+      const svg = $("topology-svg");
+      const centerNode = $("center-relay-node");
+      if (!svg) return;
+
+      if (centerNode) {
+        centerNode.onpointerdown = (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          hideTopoTooltip();
+          const w = clientToWorld(e.clientX, e.clientY);
+          topoInteract.dragging = {
+            kind: "server",
+            id: "relay",
+            el: centerNode,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            offsetX: RELAY_CENTER.x - w.x,
+            offsetY: RELAY_CENTER.y - w.y,
+            moved: false
+          };
+          centerNode.classList.add("is-dragging");
+          try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+        };
+        centerNode.ondblclick = (e) => {
+          e.stopPropagation();
+          selectCenterServer();
+          focusWorldPoint(RELAY_CENTER.x, RELAY_CENTER.y);
+        };
+        centerNode.onpointerenter = (e) => {
+          if (topoInteract.dragging) return;
+          const addr = telemetryData?.relay?.addr || "未接入";
+          showTopoTooltip(e.clientX, e.clientY, `
+            <div class="topo-tooltip-title"><span>AIRHAND QUIC RELAY</span><span style="color:var(--sig-relay);">中心服务器</span></div>
+            <div class="topo-tooltip-meta">地址 ${esc(addr)}<br/>仅中继流量穿过此节点 · P2P/LAN 自动绕行 · 可拖拽移动</div>
+          `);
+        };
+        centerNode.onpointerleave = () => hideTopoTooltip();
+      }
+
+      svg.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        if (topoInteract.dragging) return;
+        hideTopoTooltip();
+        topoInteract.dragging = {
+          kind: "pan",
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startTx: topoViewport.tx,
+          startTy: topoViewport.ty,
+          moved: false
+        };
+        svg.classList.add("is-panning");
+        try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+
+      svg.addEventListener("pointermove", (e) => {
+        const d = topoInteract.dragging;
+        if (!d) return;
+        const distPx = Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY);
+        if (distPx >= 4) d.moved = true;
+        if (!d.moved) return;
+
+        if (d.kind === "pan") {
+          const p0 = clientToSvg(d.startClientX, d.startClientY);
+          const p1 = clientToSvg(e.clientX, e.clientY);
+          topoViewport.tx = d.startTx + (p1.x - p0.x);
+          topoViewport.ty = d.startTy + (p1.y - p0.y);
+          applyTopoViewport();
+          return;
+        }
+
+        const w = clientToWorld(e.clientX, e.clientY);
+        let nx = w.x + d.offsetX;
+        let ny = w.y + d.offsetY;
+        if (topoInteract.snapGrid || e.shiftKey) {
+          nx = Math.round(nx / 24) * 24;
+          ny = Math.round(ny / 24) * 24;
+        }
+
+        if (d.kind === "server") {
+          RELAY_CENTER.x = nx;
+          RELAY_CENTER.y = ny;
+          topoPositions.__relay__ = { x: Math.round(nx), y: Math.round(ny) };
+        } else if (d.kind === "node") {
+          const ep = getEp(d.id);
+          if (ep) {
+            ep.x = nx;
+            ep.y = ny;
+            topoPositions[ep.id] = { x: Math.round(nx), y: Math.round(ny) };
+          }
+        }
+        renderTopology();
+      });
+
+      const endDrag = (e) => {
+        const d = topoInteract.dragging;
+        if (!d) return;
+        topoInteract.dragging = null;
+        svg.classList.remove("is-panning");
+        if (d.el) d.el.classList.remove("is-dragging");
+        try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
+
+        if (d.moved) {
+          if (d.kind === "node" || d.kind === "server") saveTopoPositions();
+          renderTopology();
+        } else {
+          if (d.kind === "node") selectNode(d.id);
+          else if (d.kind === "server") selectCenterServer();
+        }
+      };
+
+      svg.addEventListener("pointerup", endDrag);
+      svg.addEventListener("pointercancel", endDrag);
+
+      svg.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const anchor = clientToSvg(e.clientX, e.clientY);
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        zoomTopology(factor, anchor);
+      }, { passive: false });
+
+      document.addEventListener("keydown", (e) => {
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+        if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === "/") {
+          const inp = $("topo-search");
+          if (inp && currentTab === "topology") { e.preventDefault(); inp.focus(); inp.select(); }
+        } else if (e.key === "f" || e.key === "F") {
+          if (currentTab === "topology") { e.preventDefault(); fitTopologyView(); }
+        } else if (e.key === "r" || e.key === "R") {
+          if (currentTab === "topology") { e.preventDefault(); resetTopologyLayout(); }
+        } else if (e.key === " ") {
+          if (currentTab === "topology") { e.preventDefault(); toggleTelemetry(); }
+        } else if (e.key >= "1" && e.key <= "6") {
+          const tabs = ["topology", "billing", "users", "audit", "settings", "security"];
+          const targetTab = tabs[Number(e.key) - 1];
+          if (targetTab && document.querySelector(`.nav-item[data-tab="${targetTab}"]`)) {
+            e.preventDefault();
+            switchTab(targetTab);
+          }
+        }
+      });
+    }
+
     window.addEventListener("DOMContentLoaded", () => {
+      initTopologyInteractions();
       updateNocKPIs();
       renderTopology();
       renderInspector();

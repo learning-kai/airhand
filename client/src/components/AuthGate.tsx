@@ -111,7 +111,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
   const t = useT();
   const account = useStore((s) => s.account);
   const app = useStore((s) => s.app);
-  const [mode, setMode] = useState<AuthMode>("qr");
+  const [mode, setMode] = useState<AuthMode>("sms");
 
   // 表单字段
   const [phone, setPhone] = useState("");

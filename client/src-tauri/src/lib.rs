@@ -2105,6 +2105,11 @@ async fn webdav_sync(
 // ───────────────────────────── 入口 ─────────────────────────────
 
 pub fn run() {
+    // Windows：系统服务（--agent）以登录用户身份拉起的轻量 ConPTY 代理子进程（见 host::term::pty_helper_cli）
+    #[cfg(windows)]
+    if let Some(code) = host::term::pty_helper_cli() {
+        std::process::exit(code);
+    }
     // Windows：安装程序给卸载程序的环境变量不往下传（见 winsvc::forget_installer_env）
     #[cfg(windows)]
     winsvc::forget_installer_env();
@@ -2236,6 +2241,7 @@ pub fn run() {
             clipboard_text,
             set_fullscreen,
             window_fullscreen,
+            set_ime_ascii_mode,
             warp_pointer,
             popout_set_fullscreen,
             popout_fullscreen,
@@ -3305,4 +3311,93 @@ async fn scandrop_p2p_binary(request: tauri::ipc::Request<'_>) -> Result<(), Str
     let owned = bytes.to_vec();
     let _ = tauri::async_runtime::spawn_blocking(move || scandrop::handle_p2p_binary(&owned)).await;
     Ok(())
+}
+
+
+/// 切换本机输入法到英文 ASCII 模式（Windows IMM32 / macOS Carbon TIS），
+/// 防止远程控屏时本机中文输入法抢占快捷键或乱打拼音。
+#[tauri::command]
+fn set_ime_ascii_mode(ascii: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        use windows::core::{s, w};
+
+        type ImmGetContextFn = unsafe extern "system" fn(isize) -> isize;
+        type ImmGetConvFn = unsafe extern "system" fn(isize, *mut u32, *mut u32) -> i32;
+        type ImmSetConvFn = unsafe extern "system" fn(isize, u32, u32) -> i32;
+        type ImmReleaseContextFn = unsafe extern "system" fn(isize, isize) -> i32;
+
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return false;
+            }
+            let Ok(lib) = LoadLibraryExW(w!("imm32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+                return false;
+            };
+            let (Some(p_get), Some(p_get_conv), Some(p_set_conv), Some(p_rel)) = (
+                GetProcAddress(lib, s!("ImmGetContext")),
+                GetProcAddress(lib, s!("ImmGetConversionStatus")),
+                GetProcAddress(lib, s!("ImmSetConversionStatus")),
+                GetProcAddress(lib, s!("ImmReleaseContext")),
+            ) else {
+                return false;
+            };
+            let imm_get: ImmGetContextFn = std::mem::transmute(p_get);
+            let imm_get_conv: ImmGetConvFn = std::mem::transmute(p_get_conv);
+            let imm_set_conv: ImmSetConvFn = std::mem::transmute(p_set_conv);
+            let imm_rel: ImmReleaseContextFn = std::mem::transmute(p_rel);
+
+            let himc = imm_get(hwnd.0 as isize);
+            if himc == 0 {
+                return false;
+            }
+            let (mut conv, mut sent) = (0u32, 0u32);
+            let ok = if imm_get_conv(himc, &mut conv, &mut sent) != 0 {
+                const IME_CMODE_NATIVE: u32 = 0x0001;
+                let next = if ascii {
+                    conv & !IME_CMODE_NATIVE
+                } else {
+                    conv | IME_CMODE_NATIVE
+                };
+                imm_set_conv(himc, next, sent) != 0
+            } else {
+                false
+            };
+            let _ = imm_rel(hwnd.0 as isize, himc);
+            let _ = std::ptr::null::<c_void>();
+            ok
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !ascii {
+            return false;
+        }
+        #[link(name = "Carbon", kind = "framework")]
+        unsafe extern "C" {
+            fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *mut std::ffi::c_void;
+            fn TISSelectInputSource(source: *mut std::ffi::c_void) -> i32;
+            fn CFRelease(cf: *mut std::ffi::c_void);
+        }
+        unsafe {
+            let src = TISCopyCurrentASCIICapableKeyboardInputSource();
+            if src.is_null() {
+                return false;
+            }
+            let status = TISSelectInputSource(src);
+            CFRelease(src);
+            status == 0
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = ascii;
+        false
+    }
 }

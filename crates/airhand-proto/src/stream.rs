@@ -58,11 +58,12 @@ impl SessionLane {
         }
     }
 
-    /// QUIC 发送优先级：控制不等画面，文件使用剩余带宽。
+    /// QUIC 发送优先级：控制不等画面，画面高于大块剪贴板，文件使用剩余带宽。
     pub const fn priority(self) -> i32 {
         match self {
             Self::Control => 10,
-            Self::Bulk | Self::Video(_) => 1,
+            Self::Video(_) => 2,
+            Self::Bulk => 1,
             Self::File => 0,
         }
     }
@@ -116,5 +117,12 @@ mod tests {
                 assert!(h.is_none());
             }
         }
+    }
+
+    #[test]
+    fn priorities_protect_control_and_video_over_bulk_and_file() {
+        assert!(SessionLane::Control.priority() > SessionLane::Video(0).priority());
+        assert!(SessionLane::Video(0).priority() > SessionLane::Bulk.priority());
+        assert!(SessionLane::Bulk.priority() > SessionLane::File.priority());
     }
 }

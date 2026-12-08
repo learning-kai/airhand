@@ -308,12 +308,12 @@ private fun PhoneHome(
         )
     }
 
-    // 连上了（或者在等对方上线时对方上线了）：打开远程画面
+    // 连上了（或者在等对方上线时对方上线了）：打开远程画面（若用户主动挂起后台则不自动抢回前台）
     LaunchedEffect(session) {
         val s = session ?: return@LaunchedEffect
-        var opened = false
+        var opened = app.sessionSuspended.value
         s.phase.collect { p ->
-            if (p is RemoteSession.Phase.Live && !opened) {
+            if (p is RemoteSession.Phase.Live && !opened && !app.sessionSuspended.value) {
                 opened = true
                 ctx.startActivity(Intent(ctx, SessionActivity::class.java))
             }

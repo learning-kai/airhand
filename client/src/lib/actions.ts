@@ -275,7 +275,8 @@ export async function refreshWebDavPeriodicSync(cfg?: WebDavConfig): Promise<voi
     if (accountMode && !st.account?.loggedIn) return;
     const c = cfg ?? (await dav.loadConfig());
     if (!c.autoSync || (!accountMode && !c.url.trim()) || c.autoSyncIntervalMin <= 0) return;
-    const ms = Math.max(60_000, c.autoSyncIntervalMin * 60_000);
+    const effMin = accountMode ? Math.min(c.autoSyncIntervalMin, 2) : c.autoSyncIntervalMin;
+    const ms = Math.max(60_000, effMin * 60_000);
     periodicSyncTimer = window.setInterval(() => {
       void runWebDavAutoSync();
     }, ms);

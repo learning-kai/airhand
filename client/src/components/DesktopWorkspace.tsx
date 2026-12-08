@@ -65,7 +65,7 @@ export function DesktopWorkspace() {
   const sideItems: SideNavItem[] = [
     {
       id: "devices",
-      label: "设备与工作台",
+      label: t("nav.devices"),
       icon: <IconMonitor size={15} />,
       active: activePage === "devices",
       show: true,
@@ -73,7 +73,7 @@ export function DesktopWorkspace() {
     },
     {
       id: "remote",
-      label: "远程控屏会话",
+      label: t("nav.remote"),
       icon: <IconBolt size={15} />,
       badge: sessions.length > 0 ? sessions.length : null,
       active: activePage === "remote",
@@ -85,7 +85,7 @@ export function DesktopWorkspace() {
     },
     {
       id: "drop",
-      label: "快传与剪贴板",
+      label: t("nav.drop"),
       icon: <IconDrop size={15} />,
       active: activePage === "drop",
       show: hasDrop,
@@ -93,7 +93,7 @@ export function DesktopWorkspace() {
     },
     {
       id: "servers",
-      label: "多服务器与配置码",
+      label: t("nav.servers"),
       icon: <IconServer size={15} />,
       active: activePage === "settings" && settingsSection === "server",
       show: hasServer,
@@ -101,7 +101,7 @@ export function DesktopWorkspace() {
     },
     {
       id: "security",
-      label: "画质与安全策略",
+      label: t("nav.security"),
       icon: <IconShield size={15} />,
       active: activePage === "settings" && settingsSection === "host",
       show: hasHost,
@@ -109,7 +109,7 @@ export function DesktopWorkspace() {
     },
     {
       id: "account",
-      label: accountMode ? "账号与云同步" : "配置同步",
+      label: t(accountMode ? "nav.account" : "nav.sync"),
       icon: <IconGlobe size={15} />,
       active: activePage === "settings" && settingsSection === "sync",
       show: hasSync,
@@ -117,7 +117,7 @@ export function DesktopWorkspace() {
     },
     {
       id: "general",
-      label: "偏好与更新",
+      label: t("nav.general"),
       icon: <IconSettings size={15} />,
       dot: hasUpdateBadge,
       active: activePage === "settings" && settingsSection === "general",

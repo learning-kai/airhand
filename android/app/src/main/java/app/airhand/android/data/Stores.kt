@@ -404,11 +404,11 @@ data class Settings(
                 webdavPassword = o.optString("webdavPassword", d.webdavPassword),
                 webdavRemoteFile = if (BuildConfig.AUTH_URL.isNotBlank()) WebDavSync.DEFAULT_REMOTE_FILE else o.optString("webdavRemoteFile", d.webdavRemoteFile).ifBlank { d.webdavRemoteFile },
                 webdavProfileId = o.optString("webdavProfileId", d.webdavProfileId),
-                webdavAutoSync = o.optBoolean("webdavAutoSync", d.webdavAutoSync),
+                webdavAutoSync = if (BuildConfig.AUTH_URL.isNotBlank()) true else o.optBoolean("webdavAutoSync", d.webdavAutoSync),
                 webdavAutoSyncIntervalMin = o.optInt("webdavAutoSyncIntervalMin", d.webdavAutoSyncIntervalMin).coerceAtLeast(0),
                 webdavBackupRetention = if (BuildConfig.AUTH_URL.isNotBlank()) 1 else o.optInt("webdavBackupRetention", d.webdavBackupRetention)
                     .coerceIn(WebDavSync.MIN_BACKUP_RETENTION, WebDavSync.MAX_BACKUP_RETENTION),
-                webdavSyncDevices = o.optBoolean("webdavSyncDevices", d.webdavSyncDevices),
+                webdavSyncDevices = if (BuildConfig.AUTH_URL.isNotBlank()) true else o.optBoolean("webdavSyncDevices", d.webdavSyncDevices),
                 webdavSyncServer = if (BuildConfig.LOCK_SERVERS || BuildConfig.AUTH_URL.isNotBlank()) false else o.optBoolean("webdavSyncServer", d.webdavSyncServer),
                 webdavSyncSettings = o.optBoolean("webdavSyncSettings", d.webdavSyncSettings),
                 webdavSourceProfile = if (BuildConfig.AUTH_URL.isNotBlank()) WebDavSync.SOURCE_ALL else o.optString("webdavSourceProfile", d.webdavSourceProfile).ifBlank { d.webdavSourceProfile },

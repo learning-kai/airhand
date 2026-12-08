@@ -99,6 +99,7 @@ class VideoDecoder(
     private var activeCsdHash = 0
     private var activeLowLatency = false
     private var lowLatencyBroken = false
+    private var firstFrameWatchdog: Runnable? = null
 
     /** 现在用的解码器（[onStats] 报的）和上次报的时刻（elapsedRealtime） */
     private var active: DecoderStats? = null
@@ -553,6 +554,7 @@ class VideoDecoder(
                     if (isHdr) add("HDR10")
                 }.joinToString(", ")
                 Log.i(TAG, "decoder ${mc.name} started: ${p.codec.label} ${p.width}x${p.height}${if (tags.isNotEmpty()) " ($tags)" else ""}")
+                scheduleFirstFrameWatchdog(mc)
                 return true
             } catch (e: Exception) {
                 Log.w(TAG, "can't start ${mc.name}: $e")
@@ -580,7 +582,36 @@ class VideoDecoder(
         return h
     }
 
+    private fun cancelFirstFrameWatchdog() {
+        firstFrameWatchdog?.let { handler.removeCallbacks(it) }
+        firstFrameWatchdog = null
+    }
+
+    private fun scheduleFirstFrameWatchdog(expected: MediaCodec) {
+        cancelFirstFrameWatchdog()
+        if (frameReady) return
+        val task = Runnable {
+            firstFrameWatchdog = null
+            if (released || frameReady || codec !== expected) return@Runnable
+            if (activeLowLatency && !lowLatencyBroken) {
+                Log.w(TAG, "no first frame within 2.5s on low-latency ${expected.name}; falling back to standard decoder config")
+                lowLatencyBroken = true
+                releaseCodec()
+                needKey = true
+                askKeyframe(force = true)
+            } else {
+                Log.w(TAG, "no first frame within 2.5s on ${expected.name}; re-requesting keyframe")
+                needKey = true
+                askKeyframe(force = true)
+                scheduleFirstFrameWatchdog(expected)
+            }
+        }
+        firstFrameWatchdog = task
+        handler.postDelayed(task, 2_500L)
+    }
+
     private fun releaseCodec() {
+        cancelFirstFrameWatchdog()
         handler.removeCallbacks(feedTask)
         activeCallback?.resetOutput()
         activeCallback = null
@@ -637,6 +668,7 @@ class VideoDecoder(
             activeCallback?.onSlotFreed()
             return
         }
+        cancelFirstFrameWatchdog()
         frameReady = true
         onFrameReady(true)
         activeCallback?.onSlotFreed()
@@ -858,8 +890,8 @@ class VideoDecoder(
                 }
                 if (render && !submittedFirstFrame) {
                     submittedFirstFrame = true
-                    // Android 13 and older can omit the rendered-frame callback.
-                    if (!frameReady && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // 部分 Android 13/14/15/16 机型硬解器会漏发 OnFrameRenderedListener 回调，统一做 300ms 兜底揭幕，避免死锁在“等待第一帧画面”
+                    if (!frameReady) {
                         handler.postDelayed({ frameRendered(codec) }, 300)
                     }
                 }
@@ -1013,6 +1045,7 @@ internal class PercentileWindow(private val cap: Int = 120) {
         return StageMetric(
             p50 = percentile(sorted, 0.50f),
             p95 = percentile(sorted, 0.95f),
+            p99 = percentile(sorted, 0.99f),
         )
     }
 

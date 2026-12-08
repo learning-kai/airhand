@@ -66,39 +66,144 @@ pub(crate) fn active_user_home_dir() -> Option<PathBuf> {
 }
 
 /// 为 Windows 系统服务下的子终端进程构造当前活跃登录用户的完整 Unicode 环境变量块
-///（包含真实的 `USERPROFILE`、`HOMEPATH`、`APPDATA` 与用户 `PATH`），同时保持与 ConPTY 同会话。
+///（包含真实的 `USERPROFILE`、`HOMEPATH`、`APPDATA`、用户 `PATH`，并补齐 `TERM`/`COLORTERM`），
+/// 同时可选返回对应的用户主令牌供 `CreateProcessAsUserW` 使用。
 #[cfg(windows)]
-pub(crate) struct UserEnvBlock {
-    ptr: *mut std::ffi::c_void,
-    destroy: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+pub(crate) struct ActiveUserLaunchContext {
+    pub token: windows::Win32::Foundation::HANDLE,
+    /// 以双 NUL 结尾的 UTF-16 环境块，直接传给 `CreateProcessAsUserW` / `CreateProcessW`
+    env_utf16: Vec<u16>,
 }
 
 #[cfg(windows)]
-impl UserEnvBlock {
-    pub fn as_ptr(&self) -> *const std::ffi::c_void {
-        self.ptr as *const std::ffi::c_void
+impl ActiveUserLaunchContext {
+    pub fn env_ptr(&self) -> *const std::ffi::c_void {
+        self.env_utf16.as_ptr() as *const std::ffi::c_void
     }
-}
 
-#[cfg(windows)]
-impl Drop for UserEnvBlock {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                let _ = (self.destroy)(self.ptr);
+    /// 尝试查询当前活跃登录用户关联的 UAC 管理员提权令牌（`TokenLinkedToken`），
+    /// 并复制为主令牌供 `CreateProcessAsUserW` 以「真实用户 + 管理员权限」启动终端；
+    /// 调用方负责在不需要时 `CloseHandle`。
+    pub fn duplicate_elevated_token(&self) -> Option<windows::Win32::Foundation::HANDLE> {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{
+            DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ALL_ACCESS,
+            TOKEN_LINKED_TOKEN, TokenLinkedToken, TokenPrimary,
+        };
+        unsafe {
+            let mut linked = TOKEN_LINKED_TOKEN::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                self.token,
+                TokenLinkedToken,
+                Some(&mut linked as *mut _ as *mut c_void),
+                std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            if !ok || linked.LinkedToken.is_invalid() || linked.LinkedToken.0.is_null() {
+                return None;
             }
-            self.ptr = std::ptr::null_mut();
+            let mut primary = HANDLE::default();
+            let dup = DuplicateTokenEx(
+                linked.LinkedToken,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            )
+            .is_ok();
+            let _ = CloseHandle(linked.LinkedToken);
+            if dup && !primary.is_invalid() && !primary.0.is_null() {
+                Some(primary)
+            } else {
+                None
+            }
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn active_user_env_block() -> Option<UserEnvBlock> {
-    // 仅在系统服务（systemprofile）环境下替换环境块；普通用户态直接继承父进程环境即可
-    let is_sys = dirs::home_dir()
-        .as_deref()
-        .map(is_windows_system_profile)
-        .unwrap_or(false);
+impl Drop for ActiveUserLaunchContext {
+    fn drop(&mut self) {
+        if !self.token.is_invalid() && !self.token.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.token);
+            }
+            self.token = windows::Win32::Foundation::HANDLE::default();
+        }
+    }
+}
+
+/// 将 Windows `CreateEnvironmentBlock` 返回的双 NUL 结尾 UTF-16 环境块复制为可编辑 `Vec<u16>`，
+/// 并确保包含 `TERM=xterm-256color` 与 `COLORTERM=truecolor`，让 `codex` / `claude` 等 TUI CLI 识别真彩终端。
+#[cfg(windows)]
+unsafe fn clone_env_with_term_defaults(raw: *const u16) -> Vec<u16> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut p = raw;
+    loop {
+        let mut len = 0usize;
+        while unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        if len == 0 {
+            break;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(p, len) };
+        entries.push(String::from_utf16_lossy(slice));
+        p = unsafe { p.add(len + 1) };
+    }
+
+    let has_term = entries.iter().any(|e| {
+        e.split_once('=')
+            .map(|(name, _)| name.eq_ignore_ascii_case("TERM"))
+            .unwrap_or(false)
+    });
+    let has_colorterm = entries.iter().any(|e| {
+        e.split_once('=')
+            .map(|(name, _)| name.eq_ignore_ascii_case("COLORTERM"))
+            .unwrap_or(false)
+    });
+    if !has_term {
+        entries.push("TERM=xterm-256color".to_string());
+    }
+    if !has_colorterm {
+        entries.push("COLORTERM=truecolor".to_string());
+    }
+
+    // Windows 要求环境块按键名（不区分大小写，按大写码点序）排序
+    entries.sort_by(|a, b| {
+        let key = |s: &str| {
+            let split_at = if s.starts_with('=') {
+                s[1..].find('=').map(|i| i + 1)
+            } else {
+                s.find('=')
+            };
+            split_at.map(|i| &s[..i]).unwrap_or(s).to_ascii_uppercase()
+        };
+        key(a).cmp(&key(b))
+    });
+
+    let mut out: Vec<u16> = Vec::new();
+    for e in entries {
+        out.extend(e.encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn active_user_launch_context() -> Option<ActiveUserLaunchContext> {
+    // 仅在系统服务（--agent / systemprofile）环境下切换为活跃登录用户身份；
+    // 普通用户态安装直接继承当前用户身份与环境即可。
+    let is_sys = crate::winsvc::is_agent()
+        || dirs::home_dir()
+            .as_deref()
+            .map(is_windows_system_profile)
+            .unwrap_or(false);
     if !is_sys {
         return None;
     }
@@ -141,14 +246,13 @@ pub(crate) fn active_user_env_block() -> Option<UserEnvBlock> {
         }
         let mut env_ptr: *mut c_void = std::ptr::null_mut();
         let ok = create_env(&mut env_ptr, token, 0) != 0;
-        let _ = CloseHandle(token);
         if !ok || env_ptr.is_null() {
+            let _ = CloseHandle(token);
             return None;
         }
-        Some(UserEnvBlock {
-            ptr: env_ptr,
-            destroy: destroy_env,
-        })
+        let env_utf16 = clone_env_with_term_defaults(env_ptr as *const u16);
+        let _ = destroy_env(env_ptr);
+        Some(ActiveUserLaunchContext { token, env_utf16 })
     }
 }
 

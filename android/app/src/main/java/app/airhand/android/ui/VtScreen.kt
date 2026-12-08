@@ -12,20 +12,26 @@ import androidx.compose.ui.text.font.FontWeight
  * 光标定位（CUP/CUU/CUD/CUF/CUB/CHA）、清屏清行（ED/EL）、滚动区域、备用屏（?1049h/?1049l）与真彩渲染。
  */
 class VtScreen(
-    val cols: Int = 84,
-    val rows: Int = 28,
-    private val maxScrollback: Int = 400,
+    cols: Int = 84,
+    rows: Int = 28,
+    private val maxScrollback: Int = 1200,
 ) {
+    var cols: Int = cols.coerceIn(32, 240)
+        private set
+    var rows: Int = rows.coerceIn(8, 100)
+        private set
+
     private class Cell(
         var ch: Char = ' ',
         var fg: Int = 0, // 0 表示默认前景色，否则 ARGB
+        var bg: Int = 0, // 0 表示默认背景色，否则 ARGB
         var bold: Boolean = false,
         var dim: Boolean = false,
     )
 
-    private fun blankLine(): Array<Cell> = Array(cols) { Cell() }
+    private fun blankLine(width: Int = cols): Array<Cell> = Array(width) { Cell() }
 
-    private var grid: Array<Array<Cell>> = Array(rows) { blankLine() }
+    private var grid: Array<Array<Cell>> = Array(this.rows) { blankLine(this.cols) }
     private val scrollback = ArrayDeque<Array<Cell>>(maxScrollback)
     private var altGrid: Array<Array<Cell>>? = null
     private var savedMainGrid: Array<Array<Cell>>? = null
@@ -33,16 +39,22 @@ class VtScreen(
     private var savedMainCursorCol = 0
     var inAltScreen: Boolean = false
         private set
+    var cursorVisible: Boolean = true
+        private set
+
+    val scrollbackSize: Int
+        get() = scrollback.size
 
     private var curRow = 0
     private var curCol = 0
     private var savedRow = 0
     private var savedCol = 0
     private var scrollTop = 0
-    private var scrollBottom = rows - 1
+    private var scrollBottom = this.rows - 1
     private var pendingWrap = false
 
     private var curFg = 0
+    private var curBg = 0
     private var curBold = false
     private var curDim = false
     private var curInverse = false
@@ -50,6 +62,48 @@ class VtScreen(
     private enum class ParseState { TEXT, ESC, CSI, OSC, OSC_ESC }
     private var state = ParseState.TEXT
     private val csiBuf = StringBuilder()
+
+    fun resize(newCols: Int, newRows: Int) {
+        val tc = newCols.coerceIn(32, 240)
+        val tr = newRows.coerceIn(8, 100)
+        if (tc == cols && tr == rows) return
+        // 普通模式下窗口变矮（如手机弹出软键盘）时，把顶部多余行滚入 scrollback，保住底部当前提示符与光标行
+        var rowOffset = 0
+        if (!inAltScreen && tr < rows && curRow >= tr) {
+            rowOffset = curRow - (tr - 1)
+            for (r in 0 until rowOffset) {
+                if (r < grid.size) {
+                    scrollback.addLast(grid[r])
+                    while (scrollback.size > maxScrollback) scrollback.removeFirst()
+                }
+            }
+        }
+        val next = Array(tr) { r ->
+            val srcRow = r + rowOffset
+            Array(tc) { c ->
+                if (srcRow < grid.size && c < grid[srcRow].size) grid[srcRow][c] else Cell()
+            }
+        }
+        grid = next
+        altGrid = null
+        if (savedMainGrid != null) {
+            val prevMain = savedMainGrid!!
+            savedMainGrid = Array(tr) { r ->
+                Array(tc) { c ->
+                    if (r < prevMain.size && c < prevMain[r].size) prevMain[r][c] else Cell()
+                }
+            }
+        }
+        cols = tc
+        rows = tr
+        scrollTop = 0
+        scrollBottom = tr - 1
+        curRow = (curRow - rowOffset).coerceIn(0, tr - 1)
+        curCol = curCol.coerceIn(0, tc - 1)
+        savedRow = savedRow.coerceIn(0, tr - 1)
+        savedCol = savedCol.coerceIn(0, tc - 1)
+        pendingWrap = false
+    }
 
     fun clear() {
         grid = Array(rows) { blankLine() }
@@ -153,8 +207,14 @@ class VtScreen(
         }
         val cell = grid[curRow][curCol]
         cell.ch = ch
-        cell.fg = if (curInverse) 0xFF0D1117.toInt() else curFg
-        cell.bold = curBold || curInverse
+        if (curInverse) {
+            cell.fg = if (curBg != 0) curBg else 0xFF0D1117.toInt()
+            cell.bg = if (curFg != 0) curFg else 0xFFE6EDF3.toInt()
+        } else {
+            cell.fg = curFg
+            cell.bg = curBg
+        }
+        cell.bold = curBold
         cell.dim = curDim
         if (curCol >= cols - 1) {
             pendingWrap = true
@@ -207,6 +267,7 @@ class VtScreen(
 
     private fun resetAttrs() {
         curFg = 0
+        curBg = 0
         curBold = false
         curDim = false
         curInverse = false
@@ -336,6 +397,7 @@ class VtScreen(
         val enable = cmd == 'h'
         for (mode in parseParams(raw)) {
             when (mode) {
+                25 -> cursorVisible = enable
                 1049, 1047, 47 -> {
                     if (enable && !inAltScreen) {
                         savedMainGrid = grid
@@ -407,6 +469,9 @@ class VtScreen(
                 39 -> curFg = 0
                 in 30..37 -> curFg = ANSI_16_ARGB[code - 30]
                 in 90..97 -> curFg = ANSI_16_ARGB[code - 90 + 8]
+                49 -> curBg = 0
+                in 40..47 -> curBg = ANSI_16_ARGB[code - 40]
+                in 100..107 -> curBg = ANSI_16_ARGB[code - 100 + 8]
                 38 -> {
                     val mode = params.getOrNull(i + 1)
                     if (mode == 5 && i + 2 < params.size) {
@@ -422,8 +487,16 @@ class VtScreen(
                 }
                 48 -> {
                     val mode = params.getOrNull(i + 1)
-                    if (mode == 5 && i + 2 < params.size) i += 2
-                    else if (mode == 2 && i + 4 < params.size) i += 4
+                    if (mode == 5 && i + 2 < params.size) {
+                        curBg = xterm256ToArgb(params[i + 2])
+                        i += 2
+                    } else if (mode == 2 && i + 4 < params.size) {
+                        val r = params[i + 2].coerceIn(0, 255)
+                        val g = params[i + 3].coerceIn(0, 255)
+                        val b = params[i + 4].coerceIn(0, 255)
+                        curBg = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        i += 4
+                    }
                 }
             }
             i++
@@ -431,15 +504,17 @@ class VtScreen(
     }
 
     /** 渲染当前完整可视缓冲（普通模式下含回滚历史；备用屏模式下渲染精确 2D TUI 画面）。 */
-    fun renderAnnotated(): AnnotatedString {
+    fun renderAnnotated(showCursor: Boolean = false): AnnotatedString {
+        val drawCursor = showCursor && cursorVisible
         val allLines = ArrayList<Array<Cell>>(if (inAltScreen) rows else scrollback.size + rows)
+        val scrollOffset = if (inAltScreen) 0 else scrollback.size
         if (!inAltScreen) {
             allLines.addAll(scrollback)
         }
         // 找到最后一个非空行（避免满屏尾部空行）
         var lastNonEmpty = -1
         for (r in rows - 1 downTo 0) {
-            if (grid[r].any { it.ch != ' ' } || (inAltScreen && r == curRow)) {
+            if (grid[r].any { it.ch != ' ' || it.bg != 0 } || ((inAltScreen || drawCursor) && r == curRow)) {
                 lastNonEmpty = r
                 break
             }
@@ -448,15 +523,21 @@ class VtScreen(
         for (r in 0 until limit) {
             allLines.add(grid[r])
         }
+        val cursorLineIdx = scrollOffset + curRow
 
         return buildAnnotatedString {
             for (lineIdx in allLines.indices) {
                 val line = allLines[lineIdx]
+                val isCursorLine = drawCursor && lineIdx == cursorLineIdx
                 var end = line.size - 1
-                while (end >= 0 && line[end].ch == ' ') end--
+                while (end >= 0 && line[end].ch == ' ' && line[end].bg == 0) end--
+                if (isCursorLine) {
+                    end = maxOf(end, curCol.coerceAtMost(line.size - 1))
+                }
 
                 var runStart = length
                 var runFg = 0
+                var runBg = 0
                 var runBold = false
                 var runDim = false
                 var hasRun = false
@@ -468,10 +549,12 @@ class VtScreen(
                         runDim -> Color(0xFF8B949E)
                         else -> Color.Unspecified
                     }
-                    if (color != Color.Unspecified || runBold) {
+                    val bgColor = if (runBg != 0) Color(runBg) else Color.Unspecified
+                    if (color != Color.Unspecified || bgColor != Color.Unspecified || runBold) {
                         addStyle(
                             SpanStyle(
                                 color = color,
+                                background = bgColor,
                                 fontWeight = if (runBold) FontWeight.SemiBold else null,
                             ),
                             runStart,
@@ -482,12 +565,18 @@ class VtScreen(
 
                 for (c in 0..end) {
                     val cell = line[c]
-                    if (!hasRun || cell.fg != runFg || cell.bold != runBold || cell.dim != runDim) {
+                    val isCursorCell = isCursorLine && c == curCol
+                    val effFg = if (isCursorCell) 0xFF0D1117.toInt() else cell.fg
+                    val effBg = if (isCursorCell) 0xFF60A5FA.toInt() else cell.bg
+                    val effBold = if (isCursorCell) true else cell.bold
+                    val effDim = if (isCursorCell) false else cell.dim
+                    if (!hasRun || effFg != runFg || effBg != runBg || effBold != runBold || effDim != runDim) {
                         flushRun()
                         runStart = length
-                        runFg = cell.fg
-                        runBold = cell.bold
-                        runDim = cell.dim
+                        runFg = effFg
+                        runBg = effBg
+                        runBold = effBold
+                        runDim = effDim
                         hasRun = true
                     }
                     append(cell.ch)
@@ -498,7 +587,7 @@ class VtScreen(
         }
     }
 
-    fun plainText(): String = renderAnnotated().text
+    fun plainText(): String = renderAnnotated(showCursor = false).text
 }
 
 private val ANSI_16_ARGB = intArrayOf(
@@ -533,4 +622,50 @@ private fun xterm256ToArgb(idx: Int): Int {
     }
     val gray = 8 + (n - 232) * 10
     return (0xFF shl 24) or (gray shl 16) or (gray shl 8) or gray
+}
+
+/**
+ * 流式 UTF-8 解码器：自动缓存被网络分片截断的多字节 UTF-8 尾字节（如中文、制表符、Codex 盲文字符），
+ * 防止跨分片出现乱码替换符。
+ */
+class Utf8StreamDecoder {
+    private var pending = ByteArray(0)
+
+    fun reset() {
+        pending = ByteArray(0)
+    }
+
+    fun decode(chunk: ByteArray): String {
+        if (chunk.isEmpty()) return ""
+        val combined = if (pending.isEmpty()) chunk else pending + chunk
+        val completeLen = completeUtf8PrefixLen(combined)
+        pending = if (completeLen < combined.size) {
+            combined.copyOfRange(completeLen, combined.size)
+        } else {
+            ByteArray(0)
+        }
+        return if (completeLen > 0) String(combined, 0, completeLen, Charsets.UTF_8) else ""
+    }
+
+    private fun completeUtf8PrefixLen(bytes: ByteArray): Int {
+        val n = bytes.size
+        if (n == 0) return 0
+        // 从末尾向前最多检查 3 个字节，寻找未闭合的多字节起始字节
+        val startCheck = (n - 3).coerceAtLeast(0)
+        for (i in n - 1 downTo startCheck) {
+            val b = bytes[i].toInt() and 0xFF
+            if ((b and 0x80) == 0) return n // ASCII 结尾，完整
+            if ((b and 0xC0) != 0x80) {
+                val expected = when {
+                    (b and 0xE0) == 0xC0 -> 2
+                    (b and 0xF0) == 0xE0 -> 3
+                    (b and 0xF8) == 0xF0 -> 4
+                    else -> return n
+                }
+                val avail = n - i
+                return if (avail < expected) i else n
+            }
+        }
+        return n
+    }
 }

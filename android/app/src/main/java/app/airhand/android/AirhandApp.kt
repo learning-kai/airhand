@@ -25,6 +25,7 @@ import app.airhand.android.data.SettingsStore
 import app.airhand.android.data.UnlockVault
 import app.airhand.android.data.WebDavSync
 import app.airhand.android.host.HostService
+import app.airhand.android.host.HostState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +34,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -71,15 +74,30 @@ class AirhandApp : Application() {
     lateinit var backgroundTransfer: app.airhand.android.core.BackgroundTransferManager
         private set
 
+    /** 全局常驻远端终端管理器（支持挂起后台运行与跨页面瞬时恢复） */
+    lateinit var terminal: app.airhand.android.ui.LiveTerminalManager
+        private set
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var autoSyncJob: Job? = null
     private var periodicSyncJob: Job? = null
     private val autoSyncInFlight = AtomicBoolean(false)
+    @Volatile private var lastForegroundSyncAtMs: Long = 0L
+    @Volatile private var lastSyncedHostCode: String? = null
 
     private val _session = MutableStateFlow<RemoteSession?>(null)
 
     /** 当前的远程会话（同一时间只有一个） */
     val session: StateFlow<RemoteSession?> = _session.asStateFlow()
+
+    private val _sessionSuspended = MutableStateFlow(false)
+
+    /** 远控会话是否处于用户主动挂起到后台的状态（点击浮窗可瞬时恢复窗口） */
+    val sessionSuspended: StateFlow<Boolean> = _sessionSuspended.asStateFlow()
+
+    fun setSessionSuspended(suspended: Boolean) {
+        _sessionSuspended.value = suspended && _session.value != null
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -136,6 +154,7 @@ class AirhandApp : Application() {
         app.airhand.android.core.TransferHistory.init(this)
         scandrop = app.airhand.android.core.ScanDropClient(this)
         backgroundTransfer = app.airhand.android.core.BackgroundTransferManager(this)
+        terminal = app.airhand.android.ui.LiveTerminalManager(this)
         app.airhand.android.core.ClipFiles.cleanupDropCache(this)
         app.airhand.android.core.TransferNotification.refresh(this)
 
@@ -146,6 +165,11 @@ class AirhandApp : Application() {
                     controller.setForeground(true)
                     backgroundTransfer.setForeground(true)
                     if (account.enabled) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastForegroundSyncAtMs >= 20_000L) {
+                            lastForegroundSyncAtMs = now
+                            scheduleWebDavAutoSync(delayMs = 600L)
+                        }
                         sessionPollJob?.cancel()
                         sessionPollJob = appScope.launch {
                             while (true) {
@@ -180,6 +204,21 @@ class AirhandApp : Application() {
         } else {
             backgroundTransfer.disconnect()
         }
+
+        // 本机作为被控端拿到新的 6 位控制码后立即补做一次账号云同步
+        appScope.launch {
+            HostState.flow
+                .map { it.code }
+                .distinctUntilChanged()
+                .collect { code ->
+                    if (code.isNullOrBlank() || !account.enabled || !account.isAuthenticatedLocal()) return@collect
+                    val key = "${account.state.value.userId}:$code"
+                    if (key != lastSyncedHostCode) {
+                        lastSyncedHostCode = key
+                        scheduleWebDavAutoSync(delayMs = 800L)
+                    }
+                }
+        }
     }
 
     /** 私有版登录成功后立即激活所有服务并拉取云端统一配置 */
@@ -197,7 +236,10 @@ class AirhandApp : Application() {
     fun onAccountLoggedOut() {
         autoSyncJob?.cancel()
         periodicSyncJob?.cancel()
+        lastSyncedHostCode = null
+        lastForegroundSyncAtMs = 0L
         endSession()
+        if (::terminal.isInitialized) terminal.close()
         backgroundTransfer.disconnect()
         HostService.stop(this)
         scandrop.disconnect()
@@ -215,7 +257,8 @@ class AirhandApp : Application() {
         periodicSyncJob = null
         val s = settings.value
         if (!canCloudSync(s) || s.webdavAutoSyncIntervalMin <= 0) return
-        val intervalMs = s.webdavAutoSyncIntervalMin.coerceAtLeast(1) * 60_000L
+        val effMin = if (account.enabled) minOf(s.webdavAutoSyncIntervalMin, 2).coerceAtLeast(1) else s.webdavAutoSyncIntervalMin.coerceAtLeast(1)
+        val intervalMs = effMin * 60_000L
         periodicSyncJob = appScope.launch {
             while (isActive) {
                 delay(intervalMs)
@@ -272,6 +315,7 @@ class AirhandApp : Application() {
             "connecting to $code${if (monitorMode) " (second monitor)" else if (viewOnly) " (view only)" else ""}",
         )
         backgroundTransfer.onRemoteSessionStarted()
+        _sessionSuspended.value = false
         _session.value?.close()
         val saved = devices.get(code)
         val s = RemoteSession(
@@ -310,6 +354,7 @@ class AirhandApp : Application() {
             "direct connecting to $addr${if (monitorMode) " (second monitor)" else if (viewOnly) " (view only)" else ""}",
         )
         backgroundTransfer.onRemoteSessionStarted()
+        _sessionSuspended.value = false
         _session.value?.close()
         val s = RemoteSession(
             this,
@@ -335,6 +380,7 @@ class AirhandApp : Application() {
     fun endSession(s: RemoteSession? = _session.value) {
         s?.close()
         if (s != null && _session.value === s) {
+            _sessionSuspended.value = false
             _session.value = null
             app.airhand.android.core.TransferNotification.refresh(this)
             backgroundTransfer.refresh()

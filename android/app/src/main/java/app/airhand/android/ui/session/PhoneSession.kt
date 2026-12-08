@@ -77,6 +77,7 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.QrCodeScanner
@@ -93,8 +94,10 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -239,6 +242,7 @@ fun PhoneSession(
     displayHz: Float = 0f,
     onRotate: () -> Unit,
     onPinScreen: () -> Unit,
+    onSuspend: () -> Unit = {},
     onExit: () -> Unit,
 ) {
     val app = AirhandApp.instance
@@ -263,7 +267,7 @@ fun PhoneSession(
         if (live || controlsStarted) {
             PhoneSessionControls(
                 session, view, kb, keyboardOpen, landscape, inPip, displayHz, live, covered,
-                onRotate, onPinScreen, onExit,
+                onRotate, onPinScreen, onSuspend, onExit,
             )
         } else if (!inPip) {
             BackHandler(onBack = onExit)
@@ -287,6 +291,7 @@ private fun PhoneSessionControls(
     covered: Boolean,
     onRotate: () -> Unit,
     onPinScreen: () -> Unit,
+    onSuspend: () -> Unit,
     onExit: () -> Unit,
 ) {
     val app = AirhandApp.instance
@@ -702,6 +707,10 @@ private fun PhoneSessionControls(
                         },
                         onPage = { page = it },
                         onClose = { menu = false },
+                        onSuspend = {
+                            menu = false
+                            onSuspend()
+                        },
                         onDisconnect = {
                             menu = false
                             confirmExit = true
@@ -875,15 +884,42 @@ private fun PhoneSessionControls(
     }
 
     if (confirmExit) {
-        ConfirmDialog(
-            title = stringResource(R.string.disconnect_title),
-            text = stringResource(R.string.disconnect_text, name.ifBlank { Code.format(session.code) }),
-            confirm = stringResource(R.string.disconnect),
-            destructive = true,
-            onDismiss = { confirmExit = false },
-            onConfirm = {
-                confirmExit = false
-                onExit()
+        AlertDialog(
+            onDismissRequest = { confirmExit = false },
+            title = { Text(stringResource(R.string.disconnect_title)) },
+            text = {
+                Text(
+                    "${stringResource(R.string.disconnect_text, name.ifBlank { Code.format(session.code) })}\n\n也可选择「暂时挂起」，保持后台连接并随时点击浮窗快速恢复画面。",
+                )
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            confirmExit = false
+                            onSuspend()
+                        },
+                    ) {
+                        Text("暂时挂起")
+                    }
+                    Button(
+                        onClick = {
+                            confirmExit = false
+                            onExit()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                    ) {
+                        Text(stringResource(R.string.disconnect))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExit = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
             },
         )
     }
@@ -1603,6 +1639,7 @@ private fun MainMenu(
     onKeyboard: () -> Unit,
     onPage: (Page) -> Unit,
     onClose: () -> Unit,
+    onSuspend: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val stats by session.stats.collectAsState()
@@ -1701,6 +1738,7 @@ private fun MainMenu(
         Action(Icons.Outlined.KeyboardCommandKey, stringResource(R.string.cat_keyboard), cell) { onPage(Page.KEYBOARD) }
         Action(Icons.Outlined.SportsEsports, stringResource(R.string.cat_on_screen_keys), cell, active = gameOn) { onPage(Page.ON_SCREEN_KEYS) }
         Action(Icons.Outlined.Visibility, stringResource(R.string.view_only_toggle), cell, active = viewOnlyOn, onClick = onToggleViewOnly)
+        Action(Icons.Outlined.PictureInPictureAlt, "挂起后台", cell, onClick = onSuspend)
         if (os == OsKind.WINDOWS) {
             Action(Icons.Outlined.PowerSettingsNew, stringResource(R.string.power_menu), cell) { onPage(Page.POWER) }
         }

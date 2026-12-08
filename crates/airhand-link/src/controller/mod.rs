@@ -340,6 +340,7 @@ impl Command {
 }
 
 type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Problem>>>>>;
+type PresencePending = Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u32>>>>>;
 
 /// 怎样连这台被控端（除了控制码），开始时的画质和声音。界面保管这些，下次连时带上。
 ///
@@ -393,6 +394,7 @@ struct Live {
     router: Arc<Router>,
     tx: mpsc::Sender<ClientMsg>,
     pending: Pending,
+    presence_pending: PresencePending,
     /// 一次粘贴经中转最多传多少（服务器在版本握手里说的，见 `airhand_proto::files`）
     file_limit: Option<u64>,
     /// 本机当前用于信令/传输的网卡名称
@@ -901,6 +903,42 @@ impl ControllerService {
         self.discover_lan_with_hints(timeout_ms, Vec::new()).await
     }
 
+    /// 批量查询已保存设备的实时在线状态（基于 `resume` 凭证防撞库；离线设备自动订阅 `HostOnline`）
+    pub async fn check_presence(
+        &self,
+        targets: Vec<airhand_proto::signal::PresenceTarget>,
+    ) -> Result<Vec<u32>, Problem> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let live = self
+            .inner
+            .live
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(Problem::NotConnected)?;
+        let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        live.presence_pending.lock().unwrap().insert(req_id, tx);
+        if live
+            .tx
+            .send(ClientMsg::CheckPresence { req_id, targets })
+            .await
+            .is_err()
+        {
+            live.presence_pending.lock().unwrap().remove(&req_id);
+            return Err(Problem::NotConnected);
+        }
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(online)) => Ok(online),
+            _ => {
+                live.presence_pending.lock().unwrap().remove(&req_id);
+                Err(Problem::NotConnected)
+            }
+        }
+    }
+
     /// 扫描局域网 / Tailscale 在线被控端（支持额外传入已知 Tailscale IP 或主机名提示，并自动过滤本机）
     pub async fn discover_lan_with_hints(
         &self,
@@ -1087,6 +1125,7 @@ impl ControllerService {
     fn input(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        s.files.notify_input_activity();
         let mut held = s.held.lock().unwrap();
         if let Some(q) = held.as_mut() {
             q.push_back(msg);
@@ -1275,6 +1314,7 @@ async fn run(inner: Arc<Inner>, report: Report) {
         if let Some(live) = live {
             // 让所有等待中的连接请求立即失败
             live.pending.lock().unwrap().clear();
+            live.presence_pending.lock().unwrap().clear();
         }
         reconnect.end("controller", result).await;
     }
@@ -1290,6 +1330,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
     let direct_cert = direct::tls::Cert::generate().ok().map(Arc::new);
     let (tx, mut rx) = mpsc::channel::<ClientMsg>(64);
     let pending: Pending = Arc::default();
+    let presence_pending: PresencePending = Arc::default();
     // 被控端的通道、数据报按会话 ID 交给会话（见模块说明的"通道和数据报"）
     let (router, _router): (_, OwnedTask<()>) = Router::start(&sig.conn);
     *inner.live.lock().unwrap() = Some(Live {
@@ -1299,6 +1340,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         router,
         tx,
         pending: pending.clone(),
+        presence_pending: presence_pending.clone(),
         file_limit: sig.file_limit,
         nic: sig.nic.clone(),
         tun_proxy: sig.tun_proxy.clone(),
@@ -1332,6 +1374,11 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
                 ServerMsg::HostOnline { code } => {
                     info!(code, "a host we were waiting for is back");
                     (inner.host_online)(code);
+                }
+                ServerMsg::PresenceResult { req_id, online_codes } => {
+                    if let Some(tx) = presence_pending.lock().unwrap().remove(&req_id) {
+                        let _ = tx.send(online_codes);
+                    }
                 }
                 other => warn!("ignoring server message: {other:?}"),
             }

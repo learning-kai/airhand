@@ -23,3 +23,19 @@ test("handles carriage return progress overwrite and erase line", () => {
   vt.feed("Downloading 10%\rDownloading 100%\x1b[K");
   assert.equal(vt.plainText(), "Downloading 100%");
 });
+
+test("renders background colors, inverse highlight, and cursor block", () => {
+  const vt = new VtScreen(40, 6);
+  vt.feed("\x1b[42mBG\x1b[0m \x1b[7mSEL\x1b[27m ");
+  const spans = vt.renderSpans(false);
+  assert.ok(spans.some((s) => s.text === "BG" && s.bg === "#4ade80"));
+  assert.ok(spans.some((s) => s.text === "SEL" && s.bg === "#e6edf3" && s.color === "#0d1117"));
+
+  const withCursor = vt.renderSpans(true);
+  assert.ok(withCursor.some((s) => s.bg === "#60a5fa"));
+
+  vt.feed("\x1b[?25l");
+  assert.equal(vt.cursorVisible, false);
+  const hidden = vt.renderSpans(true);
+  assert.ok(!hidden.some((s) => s.bg === "#60a5fa"));
+});
