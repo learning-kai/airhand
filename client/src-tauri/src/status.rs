@@ -118,6 +118,7 @@ impl Default for HostStatus {
             code: None,
             controllers: Vec::new(),
             pairing: None,
+            permanent_pairing: None,
             pairing_locked: false,
             paired: 0,
             paired_devices: Vec::new(),

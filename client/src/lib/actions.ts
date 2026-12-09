@@ -49,15 +49,15 @@ function loadLastQuality(): QualitySettings | null {
       typeof q.fps === "number" &&
       typeof q.bitrateKbps === "number" &&
       typeof q.maxShort === "number" &&
-      typeof q.adaptive === "boolean"
+      typeof q.adaptive === "boolean" &&
+      (q.codec === "h264" || q.codec === "h265" || q.codec === "av1")
     ) {
       return {
         fps: q.fps,
         bitrateKbps: q.bitrateKbps,
         maxShort: q.maxShort,
         adaptive: q.adaptive,
-        ...(q.codec ? { codec: q.codec } : {}),
-        ...(typeof q.hdr === "boolean" ? { hdr: q.hdr } : {}),
+        codec: q.codec,
       };
     }
   } catch {
@@ -75,8 +75,7 @@ function saveLastQuality(q: QualitySettings) {
         bitrateKbps: q.bitrateKbps,
         maxShort: q.maxShort,
         adaptive: q.adaptive,
-        ...(q.codec ? { codec: q.codec } : {}),
-        ...(typeof q.hdr === "boolean" ? { hdr: q.hdr } : {}),
+        codec: q.codec,
       }),
     );
   } catch {

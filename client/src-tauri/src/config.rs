@@ -2579,6 +2579,7 @@ mod tests {
         assert_eq!(s.key, Some(key));
         let state = PairingState {
             code: "482913".into(),
+            permanent_code: None,
             locked: true,
             paired: paired.clone(),
         };
@@ -2595,6 +2596,7 @@ mod tests {
         let mut doc = again;
         let next = PairingState {
             code: "731205".into(),
+            permanent_code: None,
             locked: false,
             paired: Vec::new(),
         };

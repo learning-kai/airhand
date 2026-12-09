@@ -781,6 +781,7 @@ export interface TraySnapshot {
   hostServer: ServerState;
   hostCode: number | null;
   pairing: string | null;
+  permanentPairing?: string | null;
   pairingLocked: boolean;
   paired: number;
   pairedDevices?: PairedDevice[];
