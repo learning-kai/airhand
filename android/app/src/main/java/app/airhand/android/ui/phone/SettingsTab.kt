@@ -1692,7 +1692,7 @@ fun SettingsTab(
             onDismiss = { dialog = null },
             onSelect = { p ->
                 dialog = null
-                app.updateSettings { it.copy(preset = p.id) }
+                app.updateSettings { it.copy(preset = p.id, lastQuality = null) }
             },
         )
         "mode" -> ChoiceDialog(

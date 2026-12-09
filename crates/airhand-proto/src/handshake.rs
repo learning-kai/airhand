@@ -154,12 +154,18 @@ pub struct HandshakeInit {
     /// 握手的模式。被控端不认识（[`Pattern::Unknown`]）就回答 [`HandshakeError::Unsupported`]
     #[n(0)]
     pub pattern: Pattern,
-    /// SPAKE2 的第一条消息（配对时）
+    /// SPAKE2 的第一条消息（一次性临时密码通道）
     #[cbor(n(1), with = "minicbor::bytes")]
     pub pake: Option<Vec<u8>>,
-    /// Noise 的第 1 条消息
+    /// Noise 的第 1 条消息（一次性临时密码通道）
     #[cbor(n(2), with = "minicbor::bytes")]
     pub noise: Vec<u8>,
+    /// SPAKE2 的第一条消息（永久连接码并行候选通道，旧版被控端自动忽略）
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub pake_permanent: Option<Vec<u8>>,
+    /// Noise 的第 1 条消息（永久连接码并行候选通道，旧版被控端自动忽略）
+    #[cbor(n(4), with = "minicbor::bytes")]
+    pub noise_permanent: Option<Vec<u8>>,
 }
 
 /// 被控端 → 控制端（握手期间的每一条）
@@ -178,6 +184,12 @@ pub struct HandshakeReply {
     /// 加密的 [`HostVerdict`]：控制通道上被控端 → 控制端的第一个密封单元（计数 0，不带长度前缀）
     #[cbor(n(3), with = "minicbor::bytes")]
     pub verdict: Option<Vec<u8>>,
+    /// SPAKE2 的第二条消息（永久连接码并行候选通道，仅被控端启用永久连接码时返回）
+    #[cbor(n(4), with = "minicbor::bytes")]
+    pub pake_permanent: Option<Vec<u8>>,
+    /// Noise 的第 2 条消息（永久连接码并行候选通道）
+    #[cbor(n(5), with = "minicbor::bytes")]
+    pub noise_permanent: Option<Vec<u8>>,
 }
 
 /// 控制端 → 被控端：Noise 的第 3 条消息（[`Pattern::First`] / [`Pattern::Pairing`]）
@@ -185,6 +197,9 @@ pub struct HandshakeReply {
 pub struct HandshakeFinish {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub noise: Vec<u8>,
+    /// 永久连接码并行候选通道的 Noise 第 3 条消息
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub noise_permanent: Option<Vec<u8>>,
 }
 
 open_enum! {
@@ -406,6 +421,17 @@ pub fn prologue(init: &HandshakeInit) -> Vec<u8> {
     let mut p = b"airhand e2e 9".to_vec();
     p.extend_from_slice(&init.pattern.code().to_le_bytes());
     if let Some(pake) = &init.pake {
+        p.extend_from_slice(&(pake.len() as u32).to_le_bytes());
+        p.extend_from_slice(pake);
+    }
+    p
+}
+
+/// 永久连接码并行候选通道的 prologue（绑定 `init.pake_permanent`）
+pub fn prologue_permanent(init: &HandshakeInit) -> Vec<u8> {
+    let mut p = b"airhand e2e perm 9".to_vec();
+    p.extend_from_slice(&init.pattern.code().to_le_bytes());
+    if let Some(pake) = &init.pake_permanent {
         p.extend_from_slice(&(pake.len() as u32).to_le_bytes());
         p.extend_from_slice(pake);
     }

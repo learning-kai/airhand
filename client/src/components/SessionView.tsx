@@ -307,9 +307,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
       setDropDir("");
     }
   }, [dropDirKey]);
+  const normalizeDropDir = (raw: string) => raw.trim().replace(/^["']+|["']+$/g, "").trim();
   const saveDropDir = useCallback(
     (next: string) => {
-      const trimmed = next.trim();
+      const trimmed = normalizeDropDir(next);
       setDropDir(next);
       if (!dropDirKey) return;
       try {
@@ -534,7 +535,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
         : `${Math.max(1, Math.round(bps / 1024))} KB/s`;
     try {
       await link.connect(target);
-      const customDir = dropDir.trim();
+      const customDir = normalizeDropDir(dropDir);
       let basePath = customDir;
       let sep = customDir.includes("\\") ? "\\" : "/";
       if (!basePath) {

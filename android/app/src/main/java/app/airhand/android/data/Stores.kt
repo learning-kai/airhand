@@ -6,6 +6,8 @@ import android.provider.Settings as SystemSettings
 import android.util.AtomicFile
 import android.util.Log
 import app.airhand.android.BuildConfig
+import app.airhand.android.core.Codec
+import app.airhand.android.core.Quality
 import app.airhand.android.core.UpdateChannel
 import app.airhand.android.core.optStringOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -212,6 +214,8 @@ data class Settings(
     val tabletAutoPip: Boolean = true,
     /** 平板远控会话内隐藏顶部悬浮栏（持久化记住用户上次选择） */
     val tabletTopBarHidden: Boolean = false,
+    /** 上次在远控会话里调整好的画质/码率/帧率参数（退出重连后直接沿用，不再重置为预设默认值） */
+    val lastQuality: Quality? = null,
     /** 远控切回桌面自动变小窗时强制保持横屏 16:9 比例 */
     val pipForceLandscape: Boolean = true,
     /** 界面外观主题：跟随系统（AUTO）/ 浅色（LIGHT）/ 深色（DARK） */
@@ -298,6 +302,7 @@ data class Settings(
         .put("sessionMenuStyle", sessionMenuStyle.id)
         .put("tabletAutoPip", tabletAutoPip)
         .put("tabletTopBarHidden", tabletTopBarHidden)
+        .apply { lastQuality?.let { put("lastQuality", it.toJson()) } }
         .put("pipForceLandscape", pipForceLandscape)
         .put("themeMode", themeMode.id)
         .put("webdavUrl", webdavUrl)
@@ -401,6 +406,21 @@ data class Settings(
                 sessionMenuStyle = SessionMenuStyle.of(o.optStringOrNull("sessionMenuStyle")),
                 tabletAutoPip = o.optBoolean("tabletAutoPip", d.tabletAutoPip),
                 tabletTopBarHidden = o.optBoolean("tabletTopBarHidden", d.tabletTopBarHidden),
+                lastQuality = o.optJSONObject("lastQuality")?.let { q ->
+                    val fps = q.optInt("fps", 0)
+                    val kbps = q.optInt("bitrateKbps", 0)
+                    val maxShort = q.optInt("maxShort", 0)
+                    if (fps > 0 && kbps > 0 && maxShort >= 0) {
+                        Quality(
+                            fps = fps.coerceIn(1, 240),
+                            kbps = kbps.coerceIn(500, 100_000),
+                            maxShort = maxShort,
+                            adaptive = q.optBoolean("adaptive", true),
+                            codec = Codec.fromWire(q.optStringOrNull("codec")) ?: Codec.H264,
+                            hdr = q.optBoolean("hdr", false),
+                        )
+                    } else null
+                },
                 pipForceLandscape = o.optBoolean("pipForceLandscape", d.pipForceLandscape),
                 themeMode = ThemeMode.of(o.optStringOrNull("themeMode")),
                 webdavUrl = o.optString("webdavUrl", d.webdavUrl),
@@ -798,21 +818,29 @@ data class PairedDevice(val key: String, val name: String, val since: Long)
  * 本机作为被控端的配对状态：配对码、有人多次输错之后暂停了没有、配对过的控制端。
  * JSON 的格式和 Rust 的 `airhand_link::host::PairingState` 一样：规则都在 Rust 那边，这里只保存和显示
  */
-data class Pairing(val code: String, val locked: Boolean, val paired: List<PairedDevice>) {
+data class Pairing(
+    val code: String,
+    val locked: Boolean,
+    val paired: List<PairedDevice>,
+    val permanentCode: String? = null,
+) {
     fun toJson(): JSONObject = JSONObject()
         .put("code", code)
         .put("locked", locked)
         .put("paired", JSONArray(paired.map { JSONObject().put("key", it.key).put("name", it.name).put("since", it.since) }))
+        .apply { if (!permanentCode.isNullOrBlank()) put("permanent_code", permanentCode) }
 
     companion object {
         fun parse(o: JSONObject): Pairing {
             val list = o.optJSONArray("paired") ?: JSONArray()
+            val perm = if (o.isNull("permanent_code")) null else o.optString("permanent_code").trim().takeIf { it.length == 6 && it.all(Char::isDigit) }
             return Pairing(
                 code = o.optString("code"),
                 locked = o.optBoolean("locked"),
                 paired = (0 until list.length()).mapNotNull { i ->
                     list.optJSONObject(i)?.let { PairedDevice(it.optString("key"), it.optString("name"), it.optLong("since")) }
                 },
+                permanentCode = perm,
             )
         }
     }
@@ -852,5 +880,28 @@ class PairingStore(context: Context) {
             val next = cur.paired.filterNot { it.key.trim().lowercase() == target }
             if (next.size != cur.paired.size) save(cur.copy(paired = next))
         }
+    }
+
+    /** 未在共享时直接设置或关闭 6 位永久连接码（与当前临时码相同时自动错开临时码） */
+    @Synchronized
+    fun setPermanentCode(raw: String?) {
+        val clean = raw?.filter(Char::isDigit)?.takeIf { it.isNotEmpty() }
+        if (clean != null && clean.length != 6) return
+        val cur = value ?: Pairing(code = "%06d".format((0..999_999).random()), locked = false, paired = emptyList())
+        val nextTemp = if (clean != null && clean == cur.code) {
+            generateSequence { "%06d".format((0..999_999).random()) }.first { it != clean }
+        } else {
+            cur.code
+        }
+        save(cur.copy(code = nextTemp, permanentCode = clean, locked = false))
+    }
+
+    /** 未在共享时直接随机生成一个新的 6 位永久连接码 */
+    @Synchronized
+    fun newPermanentCode() {
+        val cur = value ?: Pairing(code = "%06d".format((0..999_999).random()), locked = false, paired = emptyList())
+        val next = generateSequence { "%06d".format((0..999_999).random()) }
+            .first { it != cur.code && it != cur.permanentCode }
+        save(cur.copy(permanentCode = next, locked = false))
     }
 }

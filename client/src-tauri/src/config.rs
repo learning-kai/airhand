@@ -1983,6 +1983,9 @@ fn host_security_in(doc: &DocumentMut) -> HostSecurity {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|p| airhand_proto::parse_pairing(&p))
             .unwrap_or_default();
+        s.pairing.permanent_code = open("permanent_pairing", secret::Kind::Pairing)
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|p| airhand_proto::parse_pairing(&p));
         s.pairing.locked = t
             .get("pairing_locked")
             .and_then(Item::as_bool)
@@ -2029,9 +2032,18 @@ pub fn save_host_key(key: &[u8; 32]) -> Result<()> {
 /// 保存配对状态：配对码和它有没有暂停（`[host]`），配对过的控制端（`[[paired]]`，整个换掉）
 pub fn save_pairing_state(s: &PairingState) -> Result<()> {
     let sealed = secret::seal_bytes(s.code.as_bytes(), secret::Kind::Pairing)?;
+    let sealed_perm = match &s.permanent_code {
+        Some(c) => Some(secret::seal_bytes(c.as_bytes(), secret::Kind::Pairing)?),
+        None => None,
+    };
     edit(|doc| {
         let t = host_table(doc)?;
         t["pairing"] = toml_edit::value(sealed);
+        if let Some(sp) = sealed_perm {
+            t["permanent_pairing"] = toml_edit::value(sp);
+        } else {
+            t.remove("permanent_pairing");
+        }
         t["pairing_locked"] = toml_edit::value(s.locked);
         put_paired(doc, &s.paired);
         Ok(())

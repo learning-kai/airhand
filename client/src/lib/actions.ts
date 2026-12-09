@@ -38,9 +38,69 @@ function sameOpenSession(
  * 连接控制码为 `code` 的电脑，在新建连接标签里显示进度和错误，连上后这个标签变成会话标签。
  * 已经有这台电脑的标签（含局域网/Tailscale 同 hostKey 会话）：切过去（断开了就重新连接）。
  */
+const LAST_QUALITY_KEY = "airhand.lastQuality.v1";
+
+function loadLastQuality(): QualitySettings | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(LAST_QUALITY_KEY);
+    if (!raw) return null;
+    const q = JSON.parse(raw) as Partial<QualitySettings>;
+    if (
+      typeof q.fps === "number" &&
+      typeof q.bitrateKbps === "number" &&
+      typeof q.maxShort === "number" &&
+      typeof q.adaptive === "boolean"
+    ) {
+      return {
+        fps: q.fps,
+        bitrateKbps: q.bitrateKbps,
+        maxShort: q.maxShort,
+        adaptive: q.adaptive,
+        ...(q.codec ? { codec: q.codec } : {}),
+        ...(typeof q.hdr === "boolean" ? { hdr: q.hdr } : {}),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function saveLastQuality(q: QualitySettings) {
+  try {
+    globalThis.localStorage?.setItem(
+      LAST_QUALITY_KEY,
+      JSON.stringify({
+        fps: q.fps,
+        bitrateKbps: q.bitrateKbps,
+        maxShort: q.maxShort,
+        adaptive: q.adaptive,
+        ...(q.codec ? { codec: q.codec } : {}),
+        ...(typeof q.hdr === "boolean" ? { hdr: q.hdr } : {}),
+      }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+/** 用户在连接页显式切换画质预设时清除上次记忆的全局画质，确保 Last-Write-Wins */
+export function clearLastQuality() {
+  try {
+    globalThis.localStorage?.removeItem(LAST_QUALITY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function resolveInitialQuality(saved: SavedDevice | undefined, fallback: QualitySettings): QualitySettings {
+  return saved?.quality ?? loadLastQuality() ?? fallback;
+}
+
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
   const st = store.get();
   const saved = st.devices.find((d) => d.code === code || (opts.hostKey && devices.isSameDevice(d, { code, hostKey: opts.hostKey })));
+  const effectiveSettings = resolveInitialQuality(saved, settings);
   const targetKey = opts.hostKey ?? saved?.hostKey ?? null;
   const dup = st.sessions.find((s) => sameOpenSession(s, { code, hostKey: targetKey }));
   if (dup) {
@@ -72,7 +132,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
           : rawAddr.includes(":")
             ? `[${rawAddr}]:${lanHit.directPort || 4434}`
             : `${rawAddr}:${lanHit.directPort || 4434}`;
-      const lanSession = new RemoteSession(lanEndpoint, settings, saved, opts.pairing, lanEndpoint, !!opts.viewOnly);
+      const lanSession = new RemoteSession(lanEndpoint, effectiveSettings, saved, opts.pairing, lanEndpoint, !!opts.viewOnly);
       pending = lanSession;
       try {
         await lanSession.open();
@@ -98,7 +158,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
 
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
-  const s = new RemoteSession(code, settings, saved, opts.pairing, undefined, !!opts.viewOnly);
+  const s = new RemoteSession(code, effectiveSettings, saved, opts.pairing, undefined, !!opts.viewOnly);
   pending = s;
   try {
     await s.open();
@@ -131,6 +191,7 @@ export async function openDirectSession(
   if (!cleanAddr) return;
   const st = store.get();
   const saved = st.devices.find((d) => devices.isSameDevice(d, { code: cleanAddr, hostKey: opts.hostKey }));
+  const effectiveSettings = resolveInitialQuality(saved, settings);
   const targetKey = opts.hostKey ?? saved?.hostKey ?? null;
   const dup = st.sessions.find((s) => sameOpenSession(s, { code: cleanAddr, directAddr: cleanAddr, hostKey: targetKey }));
   if (dup) {
@@ -146,7 +207,7 @@ export async function openDirectSession(
   if (!st.draft) store.newTab();
   if (store.get().draft?.busy) return;
   store.patchDraft({ busy: true, error: null });
-  const s = new RemoteSession(cleanAddr, settings, saved, opts.pairing, cleanAddr, !!opts.viewOnly);
+  const s = new RemoteSession(cleanAddr, effectiveSettings, saved, opts.pairing, cleanAddr, !!opts.viewOnly);
   pending = s;
   try {
     await s.open();
@@ -388,6 +449,7 @@ export function rememberSession(s: RemoteSession) {
 
 /** 画质改了：下次用同样的画质连（只更新已经记下的） */
 function rememberQuality(s: RemoteSession) {
+  saveLastQuality(s.settings);
   setDevices(devices.patchDevice(store.get().devices, s.code, { quality: s.settings }, s.hostKey));
 }
 
@@ -499,6 +561,9 @@ const WEB_FULLSCREEN = !(api.frame && OS === "mac");
 
 /** 进入 / 退出全屏（网页全屏 + 键盘锁定 + 窗口全屏）。可以重复调用 */
 export async function applyFullscreen(on: boolean) {
+  if (!on && document.pointerLockElement) {
+    document.exitPointerLock?.();
+  }
   if (WEB_FULLSCREEN && on) {
     // 先进入网页全屏（Keyboard Lock 的前提），再让窗口全屏
     if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.().catch(() => {});

@@ -91,6 +91,12 @@ pub enum ToAgent {
     ForgetPairedOne {
         key: String,
     },
+    /// 设置或关闭 6 位永久连接码
+    SetPermanentPairingCode {
+        code: Option<String>,
+    },
+    /// 随机生成新的 6 位永久连接码
+    NewPermanentPairingCode,
     /// 控制台的身份（那个用户的 DPAPI 加密过，见 [`crate::config::controller_identity`]）写进 config.toml
     SaveControllerKey {
         key: String,
@@ -308,6 +314,17 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
         ToAgent::ForgetPairedOne { key } => {
             let gate = agent.gate.clone();
             let _ = tokio::task::spawn_blocking(move || gate.forget_paired_one(&key)).await;
+        }
+        ToAgent::SetPermanentPairingCode { code } => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = gate.set_permanent_pairing_code(code.as_deref());
+            })
+            .await;
+        }
+        ToAgent::NewPermanentPairingCode => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || gate.new_permanent_pairing_code()).await;
         }
         ToAgent::SaveControllerKey { key } => {
             let r =

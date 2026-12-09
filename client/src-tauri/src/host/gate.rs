@@ -35,14 +35,17 @@ impl PairingStore for ConfigStore {
 
 fn publish(hub: &StatusHub, state: &PairingState) {
     let pairing = Some(state.code.clone());
+    let permanent_pairing = state.permanent_code.clone();
     let (locked, paired) = (state.locked, state.paired.len());
     let paired_devices = state.paired.clone();
     hub.send_if_modified(|s| {
         let changed = s.host.pairing != pairing
+            || s.host.permanent_pairing != permanent_pairing
             || s.host.pairing_locked != locked
             || s.host.paired != paired
             || s.host.paired_devices != paired_devices;
         s.host.pairing = pairing;
+        s.host.permanent_pairing = permanent_pairing;
         s.host.pairing_locked = locked;
         s.host.paired = paired;
         s.host.paired_devices = paired_devices;
@@ -91,6 +94,16 @@ impl DesktopGate {
     /// 忘掉指定的单个已配对控制端：不影响其他已配对设备，也不更换配对码
     pub fn forget_paired_one(&self, key: &str) -> bool {
         self.pairing.forget_one(key)
+    }
+
+    /// 设置或关闭 6 位永久连接码
+    pub fn set_permanent_pairing_code(&self, code: Option<&str>) -> Result<(), &'static str> {
+        self.pairing.set_permanent_code(code)
+    }
+
+    /// 随机生成新的 6 位永久连接码
+    pub fn new_permanent_pairing_code(&self) {
+        self.pairing.new_permanent_code();
     }
 
     /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉

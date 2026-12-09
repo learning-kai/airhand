@@ -78,6 +78,10 @@ export function StudioWorkbench() {
 
   // Host Access Card state
   const [revealPairing, setRevealPairing] = useState(false);
+  const [revealPermanent, setRevealPermanent] = useState(false);
+  const [editingPermanent, setEditingPermanent] = useState(false);
+  const [permanentDraft, setPermanentDraft] = useState("");
+  const [copiedPermanent, setCopiedPermanent] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const quickInputRef = useRef<HTMLInputElement>(null);
@@ -497,6 +501,131 @@ export function StudioWorkbench() {
                     <IconRefresh size={12} />
                   </button>
                 </div>
+              </div>
+
+              <div className="studio-vsep" />
+              <div className="studio-col" style={{ gap: 3 }}>
+                <span className="studio-cap">永久连接码（长期免密配对）</span>
+                {editingPermanent ? (
+                  <form
+                    className="studio-row"
+                    style={{ gap: 4 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const digits = permanentDraft.replace(/\D/g, "");
+                      if (digits.length !== 6) {
+                        setQuickNotice({ ok: false, text: "永久连接码需为 6 位数字" });
+                        return;
+                      }
+                      void api.tray?.setPermanentPairing?.(digits).then(() => {
+                        setEditingPermanent(false);
+                        setRevealPermanent(true);
+                        setQuickNotice({ ok: true, text: "永久连接码已更新" });
+                      });
+                    }}
+                  >
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      className="input mono"
+                      style={{ width: 76, height: 24, fontSize: 13, padding: "2px 6px" }}
+                      placeholder="6位数字"
+                      value={permanentDraft}
+                      onChange={(e) => setPermanentDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      autoFocus
+                    />
+                    <button type="submit" className="studio-btn studio-btn-primary studio-btn-xs">
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => setEditingPermanent(false)}
+                    >
+                      取消
+                    </button>
+                  </form>
+                ) : tray.permanentPairing ? (
+                  <div className="studio-row">
+                    <span className="mono fw-600" style={{ fontSize: 14, minWidth: 62 }}>
+                      {revealPermanent ? formatCode6(tray.permanentPairing) : "••• •••"}
+                    </span>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => setRevealPermanent((v) => !v)}
+                      title={revealPermanent ? "隐藏永久连接码" : "显示永久连接码"}
+                    >
+                      <IconEye size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => {
+                        const code = tray.permanentPairing;
+                        if (!code) return;
+                        void navigator.clipboard.writeText(code).catch(() => {});
+                        setCopiedPermanent(true);
+                        window.setTimeout(() => setCopiedPermanent(false), 1600);
+                      }}
+                      title="复制永久连接码"
+                    >
+                      {copiedPermanent ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => {
+                        setPermanentDraft(tray.permanentPairing ?? "");
+                        setEditingPermanent(true);
+                      }}
+                      title="自定义 6 位永久连接码"
+                    >
+                      修改
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => void api.tray?.setPermanentPairing?.("random")}
+                      title="随机换一个永久连接码"
+                    >
+                      <IconRefresh size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => void api.tray?.setPermanentPairing?.(null)}
+                      title="关闭永久连接码（不影响已配对设备）"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                ) : (
+                  <div className="studio-row">
+                    <span className="studio-xs studio-t2">未开启</span>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-primary studio-btn-xs"
+                      onClick={() => {
+                        setRevealPermanent(true);
+                        void api.tray?.setPermanentPairing?.("random");
+                      }}
+                    >
+                      一键开启
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn studio-btn-xs"
+                      onClick={() => {
+                        setPermanentDraft("");
+                        setEditingPermanent(true);
+                      }}
+                    >
+                      自定义
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}

@@ -107,24 +107,23 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private var currentSurface: Surface? = null
     private var exitingExplicitly = false
     private var suspendingToBackground = false
-    /** 平板合盖/锁屏熄屏时已主动释放远端防窥黑屏，回到本会话时自动恢复 */
-    private var privacyReleasedOnScreenOff = false
     private var screenOffReceiverRegistered = false
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                releasePrivacyForScreenOff()
+                disconnectForScreenOff()
             }
         }
     }
 
-    private fun releasePrivacyForScreenOff() {
-        val s = session ?: return
-        val ps = s.privacyState.value
-        if (ps == PrivacyState.ON || ps == PrivacyState.STARTING) {
-            privacyReleasedOnScreenOff = true
-            s.setPrivacy(false)
-        }
+    /**
+     * 平板合盖/锁屏熄屏时正常断开会话：
+     * 让被控端立即执行标准收尾流程（若开了断开锁屏则先锁屏再释放防窥黑屏，否则立即释放黑屏），
+     * 既不让电脑卡死黑屏 30 秒，也不会把未锁屏桌面暴露在外面，同时避免后台空耗电。
+     */
+    private fun disconnectForScreenOff() {
+        if (exitingExplicitly || isFinishing || session == null) return
+        exit()
     }
 
     override val isLive: Boolean
@@ -525,13 +524,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             return
         }
         session?.setBackground(false)
-        if (privacyReleasedOnScreenOff) {
-            privacyReleasedOnScreenOff = false
-            val s = session
-            if (s != null && s.privacyState.value == PrivacyState.OFF) {
-                s.setPrivacy(true)
-            }
-        }
         if (!inPip.value) {
             applyDisplayRefreshRate(session?.quality?.value?.fps ?: 60)
         }
@@ -550,7 +542,8 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         val pipActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         val screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive != false
         if (!screenInteractive) {
-            releasePrivacyForScreenOff()
+            disconnectForScreenOff()
+            return
         }
         if (!pipActive || !screenInteractive) {
             if (!pipActive) inPip.value = false

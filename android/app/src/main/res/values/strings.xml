@@ -1133,5 +1133,12 @@
     <string name="terminal_clear">Clear</string>
     <string name="terminal_input_hint">Type command and tap send…</string>
     <string name="terminal_send">Send</string>
+    <string name="share_perm_title">Permanent code</string>
+    <string name="share_perm_off">Not enabled (recommended for trusted devices)</string>
+    <string name="share_perm_enable">Enable</string>
+    <string name="share_perm_custom">Custom</string>
+    <string name="share_perm_disable">Disable</string>
+    <string name="share_perm_hint">Set a fixed 6-digit code. Devices connecting with it will be remembered for one-tap reconnection.</string>
+    <string name="share_perm_input_label">6-digit permanent code</string>
 </resources>
 

@@ -77,6 +77,9 @@ pub struct HostStatus {
     /// 配对码（6 位数字，见 `airhand_proto::handshake` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
     #[serde(default)]
     pub pairing: Option<String>,
+    /// 6 位永久连接码（固定访问密码，可选；None 表示未启用）
+    #[serde(default)]
+    pub permanent_pairing: Option<String>,
     /// 有人多次输错配对码，配对暂停了：本机用户换一个配对码才恢复
     #[serde(default)]
     pub pairing_locked: bool,

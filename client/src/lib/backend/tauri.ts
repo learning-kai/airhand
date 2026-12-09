@@ -129,6 +129,7 @@ const trayApi: TrayApi = {
   onChanged: (cb) => unlistenLater(listen<TraySnapshot>("tray-state", (e) => cb(e.payload))),
   action: (action: string) => invoke<void>("tray_action", { action }),
   forgetPairedOne: (key: string) => invoke<void>("tray_forget_paired_one", { key }),
+  setPermanentPairing: (code: string | null) => invoke<void>("tray_set_permanent_pairing", { code }),
 };
 
 /** 严格白名单配置文本导出与导入（见 crates/airhand-link/src/share_cfg.rs） */

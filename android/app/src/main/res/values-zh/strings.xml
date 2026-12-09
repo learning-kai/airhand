@@ -1126,5 +1126,12 @@
     <string name="terminal_clear">清屏</string>
     <string name="terminal_input_hint">输入命令并发送…</string>
     <string name="terminal_send">发送</string>
+    <string name="share_perm_title">永久连接码</string>
+    <string name="share_perm_off">未开启（适合常用设备长期免密连接）</string>
+    <string name="share_perm_enable">一键开启</string>
+    <string name="share_perm_custom">自定义</string>
+    <string name="share_perm_disable">关闭</string>
+    <string name="share_perm_hint">设置固定的 6 位数字。对方输入后不会过期，且会自动记住该设备以便下次直接免密连接。</string>
+    <string name="share_perm_input_label">6 位永久连接码</string>
 </resources>
 

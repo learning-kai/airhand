@@ -153,6 +153,42 @@ type TipKind = "awdl" | "windowsToGo";
 
 let nextId = 1;
 
+const SCALE_MODE_KEY = "airhand.scaleMode.v1";
+const AUDIO_ENABLED_KEY = "airhand.audioEnabled.v1";
+
+function loadSavedScaleMode(): ScaleMode {
+  try {
+    return globalThis.localStorage?.getItem(SCALE_MODE_KEY) === "native" ? "native" : "fit";
+  } catch {
+    return "fit";
+  }
+}
+
+function saveScaleMode(m: ScaleMode) {
+  try {
+    globalThis.localStorage?.setItem(SCALE_MODE_KEY, m);
+  } catch {
+    // ignore
+  }
+}
+
+function loadSavedAudioEnabled(): boolean {
+  try {
+    const v = globalThis.localStorage?.getItem(AUDIO_ENABLED_KEY);
+    return v === null ? true : v === "1";
+  } catch {
+    return true;
+  }
+}
+
+function saveAudioEnabled(v: boolean) {
+  try {
+    globalThis.localStorage?.setItem(AUDIO_ENABLED_KEY, v ? "1" : "0");
+  } catch {
+    // ignore
+  }
+}
+
 export class RemoteSession {
   readonly id = `s${nextId++}`;
   readonly code: string;
@@ -189,13 +225,13 @@ export class RemoteSession {
   /** 被控端为什么采集不到声音（英文技术信息）；正常、或者没开声音时为 null */
   audioError: string | null = null;
   settings: QualitySettings;
-  scaleMode: ScaleMode = "fit";
+  scaleMode: ScaleMode = loadSavedScaleMode();
   /** 本地放大收到的画面；不改变被控端的编码分辨率 */
   zoom = 1;
   /** 双向同步剪贴板文本 */
   clipboardSync = store.get().autoClipboardSync;
   /** 播放远程声音（用户开关；实际只在当前查看的会话上播放） */
-  audioEnabled = true;
+  audioEnabled = loadSavedAudioEnabled();
   /** 静音被控端本机扬声器（仅在控制端播放声音） */
   muteHostAudio = store.get().muteHostAudio;
   /** 仅观看模式：禁用鼠标、键盘、快捷键、文件拖放等远端输入操作 */
@@ -1050,6 +1086,7 @@ export class RemoteSession {
       : null;
     this.scaleMode = m;
     this.zoom = nextZoom;
+    saveScaleMode(m);
     host?.classList.toggle("native", this.nativeScale);
     this.layout();
     this.updateView(true);
@@ -1483,6 +1520,7 @@ export class RemoteSession {
 
   setAudioEnabled(v: boolean) {
     this.audioEnabled = v;
+    saveAudioEnabled(v);
     this.syncAudio();
     this.emit();
   }

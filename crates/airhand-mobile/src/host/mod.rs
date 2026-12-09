@@ -110,6 +110,10 @@ pub enum Op {
     ForgetPaired,
     /// 忘掉指定的单个已配对控制端
     ForgetPairedOne { key: String },
+    /// 设置或关闭 6 位永久连接码（None 或空串表示关闭）
+    SetPermanentPairingCode { code: Option<String> },
+    /// 随机生成一个新的 6 位永久连接码
+    NewPermanentPairingCode,
 }
 
 /// 会话开始时告诉控制端的信息，以及之后的变化
@@ -426,6 +430,12 @@ impl Host {
             Op::ForgetPairedOne { key } => {
                 sh.pairing.forget_one(&key);
             }
+            Op::SetPermanentPairingCode { code } => {
+                sh.pairing
+                    .set_permanent_code(code.as_deref())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+            Op::NewPermanentPairingCode => sh.pairing.new_permanent_code(),
         }
         Ok(())
     }

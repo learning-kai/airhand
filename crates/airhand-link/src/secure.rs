@@ -592,8 +592,10 @@ pub struct InitiatorParams<'a> {
 /// 控制端发出了第一条消息、在等被控端回答的握手（见 [`initiate`]）
 pub struct Initiator {
     hs: snow::HandshakeState,
+    hs_perm: Option<snow::HandshakeState>,
     pattern: Pattern,
     pake: Option<Spake2<Ed25519Group>>,
+    pake_perm: Option<Spake2<Ed25519Group>>,
     /// 介绍（CBOR），`Noise_XX` 时放在第 3 条里
     intro: Vec<u8>,
     version: u16,
@@ -614,10 +616,19 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
             &PakeId::new(PAKE_HOST),
         )
     });
+    let pake_perm = p.pairing.map(|code| {
+        Spake2::<Ed25519Group>::start_a(
+            &Password::new(handshake::pake_password(p.code, code)),
+            &PakeId::new(PAKE_CONTROLLER),
+            &PakeId::new(PAKE_HOST),
+        )
+    });
     let mut init = HandshakeInit {
         pattern,
         pake: pake.as_ref().map(|(_, msg)| msg.clone()),
         noise: Vec::new(),
+        pake_permanent: pake_perm.as_ref().map(|(_, msg)| msg.clone()),
+        noise_permanent: None,
     };
     let prologue = handshake::prologue(&init);
     let mut builder = snow::Builder::new(noise(pattern)?)
@@ -638,13 +649,29 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
     let n = hs.write_message(first, &mut msg)?;
     msg.truncate(n);
     init.noise = msg;
+    let hs_perm = if pattern == Pattern::Pairing {
+        let pro_perm = handshake::prologue_permanent(&init);
+        let mut hsp = snow::Builder::new(noise(pattern)?)
+            .local_private_key(p.me.private())?
+            .prologue(&pro_perm)?
+            .build_initiator()?;
+        let mut msg_perm = noise_buf();
+        let np = hsp.write_message(&[], &mut msg_perm)?;
+        msg_perm.truncate(np);
+        init.noise_permanent = Some(msg_perm);
+        Some(hsp)
+    } else {
+        None
+    };
     let init = framing::to_vec(&init);
     anyhow::ensure!(init.len() <= MAX_MSG, "the handshake message is too large");
     Ok((
         Initiator {
             hs,
+            hs_perm,
             pattern,
             pake: pake.map(|(s, _)| s),
+            pake_perm: pake_perm.map(|(s, _)| s),
             intro,
             version: p.intro.version,
         },
@@ -662,8 +689,10 @@ impl Initiator {
     {
         let Self {
             mut hs,
+            mut hs_perm,
             pattern,
             pake,
+            pake_perm,
             intro,
             version,
         } = self;
@@ -698,13 +727,43 @@ impl Initiator {
                 }
             })?;
 
+        let mut perm_ready = None;
+        if let (Some(mut hsp), Some(spake_p), Some(theirs_p), Some(msg2_p)) = (
+            hs_perm.take(),
+            pake_perm,
+            reply.pake_permanent.as_deref(),
+            reply.noise_permanent.as_deref(),
+        ) {
+            if let Ok(psk_p) = spake_p.finish(theirs_p) {
+                let mut tmp = noise_buf();
+                if hsp.set_psk(3, &psk_p).is_ok() && hsp.read_message(msg2_p, &mut tmp).is_ok() {
+                    perm_ready = Some(hsp);
+                }
+            }
+        }
+
         let verdict = if pattern == Pattern::Known {
             reply.verdict
         } else {
             // First：之前不认识它；Pairing：配对码认的是它，换过身份也没关系
             let n = hs.write_message(&intro, &mut payload)?;
             payload.truncate(n);
-            send_step(send, &HandshakeFinish { noise: payload }).await?;
+            let noise_permanent = if let Some(ref mut hsp) = perm_ready {
+                let mut payload_p = noise_buf();
+                let np = hsp.write_message(&intro, &mut payload_p)?;
+                payload_p.truncate(np);
+                Some(payload_p)
+            } else {
+                None
+            };
+            send_step(
+                send,
+                &HandshakeFinish {
+                    noise: payload,
+                    noise_permanent,
+                },
+            )
+            .await?;
             read_step(recv, &mut buf).await?;
             let reply: HandshakeReply = framing::decode_known(&buf)?;
             if let Some(e) = reply.error {
@@ -713,15 +772,25 @@ impl Initiator {
             reply.verdict
         };
         anyhow::ensure!(hs.is_handshake_finished(), "the handshake didn't finish");
-        let (
-            secured,
-            LaneKeys {
-                mut opener,
-                mut sealer,
-            },
-        ) = KeyMaterial::new(Role::Controller, &mut hs)?.split();
-        let mut verdict = verdict.context("the host sent no verdict")?;
-        opener.open(&mut verdict)?;
+        let raw_verdict = verdict.context("the host sent no verdict")?;
+        let (secured, opener, mut sealer, verdict) = {
+            let (sec, LaneKeys { mut opener, sealer }) =
+                KeyMaterial::new(Role::Controller, &mut hs)?.split();
+            let mut v = raw_verdict.clone();
+            if opener.open(&mut v).is_ok() {
+                (sec, opener, sealer, v)
+            } else if let Some(mut hsp) = perm_ready {
+                anyhow::ensure!(hsp.is_handshake_finished(), "permanent handshake didn't finish");
+                let (sec_p, LaneKeys { mut opener, sealer }) =
+                    KeyMaterial::new(Role::Controller, &mut hsp)?.split();
+                let mut vp = raw_verdict;
+                opener.open(&mut vp)?;
+                (sec_p, opener, sealer, vp)
+            } else {
+                opener.open(&mut v)?;
+                (sec, opener, sealer, v)
+            }
+        };
         let verdict: HostVerdict = framing::decode_known(&verdict)?;
         if verdict.version != version {
             return Err(Problem::PeerIncompatible {
@@ -763,8 +832,16 @@ fn handshake_problem(e: HandshakeError, pattern: Pattern) -> Problem {
 /// 丢弃（包括超时、取消、格式错误）算一次未成功尝试。换配对码后旧尝试不能提交。
 pub trait PairingAttempt: Send {
     fn code(&self) -> &str;
-    /// 在本机同一把锁下检查代际并记住控制端，成功才返回 true。
+    /// 可选的 6 位永久连接码（启用时与一次性临时码并行校验）
+    fn permanent_code(&self) -> Option<&str> {
+        None
+    }
+    /// 一次性临时密码验证成功：立即轮换新码，不把该控制端写入永久已配对列表。
     fn complete(self: Box<Self>, key: PublicKey, name: &str) -> bool;
+    /// 永久连接码验证成功：保持永久连接码不变，并将该控制端写入永久已配对列表。
+    fn complete_permanent(self: Box<Self>, key: PublicKey, name: &str) -> bool {
+        self.complete(key, name)
+    }
 }
 
 /// 被控端：自己是谁，认得哪些控制端，配对尝试的本机预算（见 [`crate::host::pairing`]，各平台自己保存）。
@@ -844,6 +921,7 @@ where
     let me = p.gate.identity();
     let mut reply = HandshakeReply::default();
     let mut psk = None;
+    let mut psk_perm = None;
     let mut pairing = None;
     if pattern == Pattern::Pairing {
         let Some(attempt) = p.gate.begin_pairing() else {
@@ -851,6 +929,9 @@ where
             bail!("a controller tried to pair, but pairing is off");
         };
         let password = handshake::pake_password(p.code, attempt.code());
+        let perm_pw = attempt
+            .permanent_code()
+            .map(|c| handshake::pake_password(p.code, c));
         pairing = Some(attempt);
         let (spake, msg_b) = Spake2::<Ed25519Group>::start_b(
             &Password::new(password),
@@ -866,6 +947,17 @@ where
             }
         }
         reply.pake = Some(msg_b);
+        if let (Some(pw_p), Some(theirs_p)) = (perm_pw, init.pake_permanent.as_deref()) {
+            let (spake_p, msg_bp) = Spake2::<Ed25519Group>::start_b(
+                &Password::new(pw_p),
+                &PakeId::new(PAKE_CONTROLLER),
+                &PakeId::new(PAKE_HOST),
+            );
+            if let Ok(kp) = spake_p.finish(theirs_p) {
+                psk_perm = Some(kp);
+                reply.pake_permanent = Some(msg_bp);
+            }
+        }
     }
     let prologue = handshake::prologue(&init);
     let mut hs = snow::Builder::new(noise(pattern)?)
@@ -894,6 +986,28 @@ where
     msg.truncate(m);
     reply.noise = Some(msg);
 
+    let mut hs_perm = if let (Some(kp), Some(init_np)) = (&psk_perm, init.noise_permanent.as_deref()) {
+        let pro_perm = handshake::prologue_permanent(&init);
+        let mut hsp = snow::Builder::new(noise(pattern)?)
+            .local_private_key(me.private())?
+            .prologue(&pro_perm)?
+            .build_responder()?;
+        hsp.set_psk(3, kp)?;
+        let mut tmp = noise_buf();
+        if hsp.read_message(init_np, &mut tmp).is_ok() {
+            let mut msg_p = noise_buf();
+            let mp = hsp.write_message(&[], &mut msg_p)?;
+            msg_p.truncate(mp);
+            reply.noise_permanent = Some(msg_p);
+            Some(hsp)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut matched_permanent = false;
     let (n, stream) = if pattern == Pattern::Known {
         (n, None)
     } else {
@@ -906,9 +1020,24 @@ where
         match hs.read_message(&finish.noise, &mut payload) {
             Ok(n) => (n, Some(r)),
             Err(_) if pattern == Pattern::Pairing => {
-                drop(pairing.take());
-                fail(send, HandshakeError::PairingFailed).await;
-                bail!("a controller entered a wrong pairing code");
+                if let (Some(mut hsp), Some(fp)) = (hs_perm.take(), finish.noise_permanent.as_deref()) {
+                    match hsp.read_message(fp, &mut payload) {
+                        Ok(np) => {
+                            hs = hsp;
+                            matched_permanent = true;
+                            (np, Some(r))
+                        }
+                        Err(_) => {
+                            drop(pairing.take());
+                            fail(send, HandshakeError::PairingFailed).await;
+                            bail!("a controller entered a wrong pairing code");
+                        }
+                    }
+                } else {
+                    drop(pairing.take());
+                    fail(send, HandshakeError::PairingFailed).await;
+                    bail!("a controller entered a wrong pairing code");
+                }
             }
             Err(_) => {
                 fail(send, HandshakeError::Malformed).await;
@@ -944,14 +1073,19 @@ where
     } else {
         None
     };
-    // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的（第 3 条离不开本端这次的临时密钥）：现在就记住它。
-    // 配对码可能在这期间换掉了：本机在自己的锁里检查，换掉了就不认（见 airhand_proto::handshake 的"配对"）
+    // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的。
+    // 一次性码调用 complete（用后换新、不记住）；永久连接码调用 complete_permanent（保留密码并记住设备）。
     if let (None, Some(attempt)) = (refused, pairing) {
-        if !attempt.complete(secured.peer, &intro.name) {
+        let ok = if matched_permanent {
+            attempt.complete_permanent(secured.peer, &intro.name)
+        } else {
+            attempt.complete(secured.peer, &intro.name)
+        };
+        if !ok {
             fail(send, HandshakeError::PairingUnavailable).await;
             bail!("pairing was revoked during the handshake");
         }
-        info!(name = %intro.name, key = %hex(&secured.peer), "a controller paired with this host");
+        info!(name = %intro.name, key = %hex(&secured.peer), permanent = matched_permanent, "a controller paired with this host");
     }
     let verdict = HostVerdict {
         version: SESSION_VERSION,
@@ -1374,6 +1508,8 @@ mod tests {
             pattern: Pattern::Unknown(7),
             pake: None,
             noise: vec![1, 2, 3],
+            pake_permanent: None,
+            noise_permanent: None,
         });
         let h = respond(&init, &mut hw, async { Ok(hr) }, responder(&gate)).await;
         assert!(h.is_err());

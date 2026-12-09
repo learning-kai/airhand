@@ -3,7 +3,7 @@
 // - MyDevices（设备列表页）：采用和设置中心一致的一行一行圆角分组列表（st-card + 细分割线），右侧配清晰操作按钮。
 import { useEffect, useId, useRef, useState } from "react";
 import { api, toProblem, type PowerAction, type SavedDevice } from "../lib/api";
-import { fmtCode, forgetDevice, openDirectSession, openHostQrModal, openSession, renameDevice, resetDraft, restoreDevice, sendDevicePower } from "../lib/actions";
+import { clearLastQuality, fmtCode, forgetDevice, openDirectSession, openHostQrModal, openSession, renameDevice, resetDraft, restoreDevice, sendDevicePower } from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
@@ -1043,7 +1043,7 @@ export function ConnectView() {
             preset={preset}
             codec={codec}
             disabled={busy}
-            onChange={(id) => store.patchDraft({ preset: id })}
+            onChange={(id) => { clearLastQuality(); store.patchDraft({ preset: id }); }}
           />
 
           {error && (

@@ -62,6 +62,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -129,6 +132,8 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     var confirmNewCode by remember { mutableStateOf(false) }
     var confirmKick by remember { mutableStateOf(false) }
     var confirmForget by remember { mutableStateOf(false) }
+    var editPermanentDialog by remember { mutableStateOf(false) }
+    var permanentInput by remember { mutableStateOf("") }
     var showQrDialog by remember { mutableStateOf(false) }
     val pairing by app.pairing.flow.collectAsState()
     var showA11yGuide by remember { mutableStateOf(false) }
@@ -230,6 +235,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 code = st.code,
                 server = st.server,
                 pairingCode = pairing?.code,
+                permanentCode = pairing?.permanentCode,
                 pairingLocked = pairing?.locked == true,
                 pairedCount = pairing?.paired?.size ?: 0,
                 onCopyCode = {
@@ -255,6 +261,16 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                     }
                 },
                 onNewPairing = { HostService.newPairingCode() },
+                onCopyPermanent = {
+                    pairing?.permanentCode?.let { app.clipboard.write(Code.format(it)) }
+                    scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
+                },
+                onNewPermanent = { app.newPermanentPairingCode() },
+                onEditPermanent = {
+                    permanentInput = pairing?.permanentCode.orEmpty()
+                    editPermanentDialog = true
+                },
+                onDisablePermanent = { app.setPermanentPairingCode(null) },
                 onForgetPaired = { confirmForget = true },
                 onNewCode = { confirmNewCode = true },
                 onStop = { if (st.viewers.isEmpty()) HostService.stop(ctx) else confirmStop = true },
@@ -407,6 +423,43 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     if (showA11yGuide) {
         AccessibilityGuide(onDismiss = { showA11yGuide = false })
     }
+    if (editPermanentDialog) {
+        val digitsOnly = permanentInput.filter(Char::isDigit).take(6)
+        AlertDialog(
+            onDismissRequest = { editPermanentDialog = false },
+            title = { Text(stringResource(R.string.share_perm_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        stringResource(R.string.share_perm_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = digitsOnly,
+                        onValueChange = { permanentInput = it.filter(Char::isDigit).take(6) },
+                        singleLine = true,
+                        label = { Text(stringResource(R.string.share_perm_input_label)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = digitsOnly.length == 6,
+                    onClick = {
+                        app.setPermanentPairingCode(digitsOnly)
+                        editPermanentDialog = false
+                    },
+                ) { Text(stringResource(R.string.save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editPermanentDialog = false }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
+
     if (showQrDialog && st.code != null) {
         val cfg = app.settings.value
         val acc = app.account.state.value
@@ -452,6 +505,7 @@ private fun UnifiedHostPanel(
     code: String?,
     server: ServerState,
     pairingCode: String?,
+    permanentCode: String?,
     pairingLocked: Boolean,
     pairedCount: Int,
     onCopyCode: () -> Unit,
@@ -459,12 +513,17 @@ private fun UnifiedHostPanel(
     onShowQr: () -> Unit,
     onShareText: () -> Unit,
     onNewPairing: () -> Unit,
+    onCopyPermanent: () -> Unit,
+    onNewPermanent: () -> Unit,
+    onEditPermanent: () -> Unit,
+    onDisablePermanent: () -> Unit,
     onForgetPaired: () -> Unit,
     onNewCode: () -> Unit,
     onStop: () -> Unit,
 ) {
     val ctx = LocalContext.current
     var revealPairing by remember { mutableStateOf(false) }
+    var revealPermanent by remember { mutableStateOf(false) }
 
     Card(
         Modifier
@@ -584,6 +643,70 @@ private fun UnifiedHostPanel(
                             TextButton(onClick = onForgetPaired) {
                                 Text(
                                     pluralStringResource(R.plurals.share_forget_paired, pairedCount, pairedCount),
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 永久连接码（常用设备长期免密直连）
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = cardBorder(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                stringResource(R.string.share_perm_title),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                when {
+                                    permanentCode == null -> stringResource(R.string.share_perm_off)
+                                    revealPermanent -> Code.format(permanentCode)
+                                    else -> "••• •••"
+                                },
+                                fontFamily = if (permanentCode == null) null else Mono,
+                                style = if (permanentCode == null) MaterialTheme.typography.bodySmall else MaterialTheme.typography.titleLarge,
+                                color = if (permanentCode == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        if (permanentCode != null) {
+                            IconButton(onClick = { revealPermanent = !revealPermanent }) {
+                                Icon(
+                                    if (revealPermanent) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    null,
+                                    Modifier.size(19.dp),
+                                )
+                            }
+                            IconButton(onClick = onCopyPermanent) {
+                                Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), Modifier.size(19.dp))
+                            }
+                            IconButton(onClick = onNewPermanent) {
+                                Icon(Icons.Outlined.Refresh, stringResource(R.string.share_pairing_new), Modifier.size(19.dp))
+                            }
+                        } else {
+                            FilledTonalButton(onClick = onNewPermanent, shape = RoundedCornerShape(10.dp)) {
+                                Text(stringResource(R.string.share_perm_enable), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = onEditPermanent) {
+                            Text(stringResource(R.string.share_perm_custom), style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (permanentCode != null) {
+                            TextButton(onClick = onDisablePermanent) {
+                                Text(
+                                    stringResource(R.string.share_perm_disable),
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.labelMedium,
                                 )

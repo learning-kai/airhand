@@ -234,11 +234,18 @@ class RemoteSession(
 
     val quality = MutableStateFlow(
         run {
-            val codec = initialCodec(app.settings.value.codec, VideoDecoder.decodable)
+            val st = app.settings.value
+            val fallbackCodec = initialCodec(st.codec, VideoDecoder.decodable)
             if (monitorMode) {
-                Preset.NATIVE.qualityForFps(codec, initialExtend?.hz ?: 60, hdr = app.settings.value.hdr).copy(drawCursor = true)
+                Preset.NATIVE.qualityForFps(fallbackCodec, initialExtend?.hz ?: 60, hdr = st.hdr).copy(drawCursor = true)
             } else {
-                Preset.of(app.settings.value.preset).quality(codec, hdr = app.settings.value.hdr)
+                val saved = st.lastQuality
+                if (saved != null) {
+                    val safeCodec = if (saved.codec in VideoDecoder.decodable) saved.codec else fallbackCodec
+                    saved.copy(codec = safeCodec, drawCursor = false)
+                } else {
+                    Preset.of(st.preset).quality(fallbackCodec, hdr = st.hdr)
+                }
             }
         },
     )
@@ -1537,6 +1544,9 @@ class RemoteSession(
 
     fun setQuality(q: Quality) {
         quality.value = q
+        if (!monitorMode) {
+            app.updateSettings { it.copy(lastQuality = q.copy(drawCursor = false)) }
+        }
         decoder.setTargetFps(if (background) 0 else q.fps)
         sendSettings()
     }

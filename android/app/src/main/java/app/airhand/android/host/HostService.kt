@@ -442,6 +442,24 @@ class HostService : Service() {
             return true
         }
 
+        /** 设置或关闭 6 位永久连接码。没在共享时返回 false：调用方直接改保存的 */
+        fun setPermanentPairingCode(code: String?): Boolean {
+            val h = instance?.handle ?: return false
+            if (h == 0L) return false
+            val payload = JSONObject().put("op", "setPermanentPairingCode")
+            if (code != null) payload.put("code", code) else payload.put("code", JSONObject.NULL)
+            Native.hostCall(h, payload.toString())
+            return true
+        }
+
+        /** 随机生成一个新的 6 位永久连接码。没在共享时返回 false：调用方直接改保存的 */
+        fun newPermanentPairingCode(): Boolean {
+            val h = instance?.handle ?: return false
+            if (h == 0L) return false
+            Native.hostCall(h, JSONObject().put("op", "newPermanentPairingCode").toString())
+            return true
+        }
+
         fun newCode() {
             val h = instance?.handle ?: return
             if (h != 0L) Native.hostCall(h, JSONObject().put("op", "newCode").toString())

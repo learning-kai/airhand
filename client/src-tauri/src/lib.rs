@@ -117,6 +117,10 @@ enum PairingCmd {
     Forget,
     /// 忘掉指定的单个已配对控制端
     ForgetOne(String),
+    /// 设置或关闭 6 位永久连接码
+    SetPermanent(Option<String>),
+    /// 随机生成新的 6 位永久连接码
+    NewPermanent,
 }
 
 impl Hosting {
@@ -191,6 +195,10 @@ impl Hosting {
                     PairingCmd::ForgetOne(key) => {
                         gate.forget_paired_one(&key);
                     }
+                    PairingCmd::SetPermanent(code) => {
+                        let _ = gate.set_permanent_pairing_code(code.as_deref());
+                    }
+                    PairingCmd::NewPermanent => gate.new_permanent_pairing_code(),
                 });
             }
             #[cfg(windows)]
@@ -198,6 +206,10 @@ impl Hosting {
                 PairingCmd::NewCode => winsvc::ipc::ToAgent::NewPairingCode,
                 PairingCmd::Forget => winsvc::ipc::ToAgent::ForgetPaired,
                 PairingCmd::ForgetOne(key) => winsvc::ipc::ToAgent::ForgetPairedOne { key },
+                PairingCmd::SetPermanent(code) => {
+                    winsvc::ipc::ToAgent::SetPermanentPairingCode { code }
+                }
+                PairingCmd::NewPermanent => winsvc::ipc::ToAgent::NewPermanentPairingCode,
             }),
         }
     }
@@ -856,6 +868,7 @@ struct TraySnapshot {
     host_server: ServerState,
     host_code: Option<u32>,
     pairing: Option<String>,
+    permanent_pairing: Option<String>,
     pairing_locked: bool,
     paired: usize,
     paired_devices: Vec<airhand_link::host::Paired>,
@@ -913,6 +926,7 @@ fn build_tray_snapshot(st: &status::AppStatus) -> TraySnapshot {
         host_server: st.host.server.clone(),
         host_code: st.host.code,
         pairing: st.host.pairing.clone(),
+        permanent_pairing: st.host.permanent_pairing.clone(),
         pairing_locked: st.host.pairing_locked,
         paired: st.host.paired,
         paired_devices: st.host.paired_devices.clone(),
@@ -993,6 +1007,30 @@ async fn tray_forget_paired_one(app: AppHandle, key: String) -> Result<(), Probl
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(h) = &a.state::<AppState>().services.lock().unwrap().host {
             h.pairing(PairingCmd::ForgetOne(clean));
+        }
+    })
+    .await
+    .map_err(Problem::failed)?;
+    Ok(())
+}
+
+/// 设置、随机生成或关闭 6 位永久连接码（`code = None` 关闭；`code = Some("random")` 随机生成；6 位数字则自定义）
+#[tauri::command]
+async fn tray_set_permanent_pairing(app: AppHandle, code: Option<String>) -> Result<(), Problem> {
+    let cmd = match code.as_deref().map(str::trim) {
+        None | Some("") => PairingCmd::SetPermanent(None),
+        Some("random") => PairingCmd::NewPermanent,
+        Some(raw) => {
+            let Some(valid) = airhand_proto::parse_pairing(raw) else {
+                return Err(Problem::failed("permanent code must be 6 digits"));
+            };
+            PairingCmd::SetPermanent(Some(valid))
+        }
+    };
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(h) = &a.state::<AppState>().services.lock().unwrap().host {
+            h.pairing(cmd);
         }
     })
     .await
@@ -2341,6 +2379,7 @@ pub fn run() {
             tray_state,
             tray_action,
             tray_forget_paired_one,
+            tray_set_permanent_pairing,
             export_share_config,
             import_share_config,
         ])

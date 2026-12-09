@@ -454,6 +454,16 @@ class AirhandApp : Application() {
         if (!HostService.forgetPairedOne(key)) pairing.forgetOne(key)
     }
 
+    /** 设置或关闭 6 位永久连接码：在共享就交给 Rust，没在共享就直接改保存的 */
+    fun setPermanentPairingCode(code: String?) {
+        if (!HostService.setPermanentPairingCode(code)) pairing.setPermanentCode(code)
+    }
+
+    /** 随机生成一个新的 6 位永久连接码 */
+    fun newPermanentPairingCode() {
+        if (!HostService.newPermanentPairingCode()) pairing.newPermanentCode()
+    }
+
     /** 改设置。服务器、证书指纹、本机名称变了要重新连接（清掉第一次连接时记下的指纹也算） */
     fun updateSettings(f: (Settings) -> Settings) = updateSettings(skipAutoSync = false, f = f)
 

@@ -640,6 +640,7 @@ export interface SyncActionResult {
 export interface HostShareInfo {
   code: string | null;
   pairing: string | null;
+  permanentPairing?: string | null;
   pairingLocked: boolean;
   pairedCount: number;
   hostname: string;
@@ -807,6 +808,7 @@ export interface TrayApi {
   onChanged(cb: (s: TraySnapshot) => void): () => void;
   action(id: string): Promise<void>;
   forgetPairedOne?(key: string): Promise<void>;
+  setPermanentPairing?(code: string | null): Promise<void>;
 }
 
 export interface ShareImportResult {
