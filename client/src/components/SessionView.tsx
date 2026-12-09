@@ -1,5 +1,5 @@
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
+import { closeTab, fmtCode, loadDefaultDropDir, normalizeDropDirPath, toggleFullscreen } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction, type VirtualDisplaySpec } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
@@ -276,7 +276,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
       return false;
     }
   });
-  const [toast, setToast] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<{ text: string; canPickDrop?: boolean } | null>(null);
+  const toast = toastState?.text ?? null;
+  const toastCanPickDrop = toastState?.canPickDrop === true;
+  const setToast = useCallback((next: string | null, canPickDrop = false) => {
+    setToastState(next ? { text: next, canPickDrop } : null);
+  }, []);
   const [confirmPower, setConfirmPower] = useState<PowerAction | null>(null);
   const [powerBusy, setPowerBusy] = useState(false);
   const [explorerOpen, setExplorerOpen] = useState(false);
@@ -307,7 +312,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
       setDropDir("");
     }
   }, [dropDirKey]);
-  const normalizeDropDir = (raw: string) => raw.trim().replace(/^["']+|["']+$/g, "").trim();
+  const normalizeDropDir = normalizeDropDirPath;
+  const effectiveDropDir = normalizeDropDir(dropDir) || loadDefaultDropDir();
   const saveDropDir = useCallback(
     (next: string) => {
       const trimmed = normalizeDropDir(next);
@@ -376,10 +382,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
   }, [rttSample, s.stats.fps]);
 
   useEffect(() => {
-    if (!toast) return;
-    const id = window.setTimeout(() => setToast(null), 2400);
+    if (!toastState) return;
+    const id = window.setTimeout(() => {
+      setToastState(null);
+    }, toastState.canPickDrop ? 4500 : 2400);
     return () => clearTimeout(id);
-  }, [toast]);
+  }, [toastState]);
 
   const pointerLocked = s.pointerLocked;
   const lockHinted = useRef(false);
@@ -535,7 +543,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
         : `${Math.max(1, Math.round(bps / 1024))} KB/s`;
     try {
       await link.connect(target);
-      const customDir = normalizeDropDir(dropDir);
+      const customDir = normalizeDropDir(dropDir) || loadDefaultDropDir();
       let basePath = customDir;
       let sep = customDir.includes("\\") ? "\\" : "/";
       if (!basePath) {
@@ -580,6 +588,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           destLabel
             ? t("drop.uploadedTo", { count: list.length, dir: destLabel })
             : t("drop.uploaded", { count: list.length }),
+          true,
         );
       }
     } catch (e) {
@@ -1237,7 +1246,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
         }}
       >
         <CanvasHost s={s} interactive={s.state === "live" && !s.viewOnly} />
-        {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
+        {dropping && (
+          <div className="drop-hint">
+            {api.kind === "web"
+              ? t("session.dropFiles")
+              : effectiveDropDir
+                ? t("drop.hoverDest", { dir: effectiveDropDir })
+                : t("drop.hoverDesktop")}
+          </div>
+        )}
 
         {/* 网络切换/重连中的轻量流光胶囊（保留最后一帧不黑屏） */}
         {s.state === "connecting" && st.width > 0 && (
@@ -1258,10 +1275,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
         {/* 自愈诊断胶囊：高延迟中转或 CPU 软编时给出人话提示与一键优化 */}
         {live && !diagDismissed && !showFirstTip && (
-          rtt != null && rtt > 80 && !st.direct ? (
+          rtt != null && ((rtt > 80 && !st.direct) || (rtt > 150 && st.direct)) ? (
             <div className="diag-capsule" role="status">
               <IconWarn size={14} />
-              <span>{t("diag.highRttRelay", { rtt })}</span>
+              <span>{t(st.direct ? "diag.highRttDirect" : "diag.highRttRelay", { rtt })}</span>
               <button type="button" className="diag-btn" onClick={() => applyScenePreset("rescue")}>
                 {t("diag.actionRescue")}
               </button>
@@ -1774,7 +1791,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </button>
           </div>
         )}
-        {toast && <div className="toast">{toast}</div>}
+        {toast && (
+          <div className="toast" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span>{toast}</span>
+            {toastCanPickDrop && isDesktopHost && api.kind !== "web" && (
+              <button
+                type="button"
+                className="diag-btn"
+                onClick={() => {
+                  setToast(null);
+                  setExplorerOpen(true);
+                }}
+              >
+                {t("drop.changeDest")}
+              </button>
+            )}
+          </div>
+        )}
         <SessionCommandPalette
           open={paletteOpen}
           onClose={() => {

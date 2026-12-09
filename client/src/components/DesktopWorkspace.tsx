@@ -12,6 +12,7 @@ import {
   type SettingsScenarioSpec,
   type SettingsSearchEntry,
 } from "../lib/settingsSearch";
+import { clearLastQuality } from "../lib/actions";
 import { store, useStore, type NavPage, type SettingsSection } from "../lib/store";
 import {
   DropSettingsTab,
@@ -336,6 +337,7 @@ function SettingsPage() {
   const activeSection: SettingsSection = tabs.some((x) => x.id === section) ? section : "general";
 
   const [query, setQuery] = useState("");
+  const [expandHostAdv, setExpandHostAdv] = useState(false);
   const [scenarioNotice, setScenarioNotice] = useState<string | null>(null);
   const draftPreset = useStore((s) => s.draft?.preset ?? DEFAULT_PRESET);
   const autoClipboardSync = useStore((s) => s.autoClipboardSync);
@@ -350,6 +352,7 @@ function SettingsPage() {
   });
 
   const applyScenario = (sc: SettingsScenarioSpec) => {
+    clearLastQuality();
     store.patchDraft({ preset: sc.preset });
     store.setAutoClipboardSync(sc.autoClipboardSync);
     if (tray && api.tray) {
@@ -486,6 +489,9 @@ function SettingsPage() {
                         type="button"
                         className="studio-btn studio-btn-xs"
                         onClick={() => {
+                          if (entry.id === "remote_term" || entry.id === "pause_awdl") {
+                            setExpandHostAdv(true);
+                          }
                           store.setSettingsSection(entry.section);
                           setQuery("");
                         }}
@@ -498,64 +504,52 @@ function SettingsPage() {
               })
             )}
           </div>
-        ) : (
-          <section className="st-section" style={{ marginBottom: 0 }}>
-            <div className="studio-row-b" style={{ marginBottom: 6 }}>
-              <span className="st-section-title" style={{ margin: 0 }}>
-                {t("settings.scenarioTitle")}
+        ) : activeSection === "general" ? (
+          <div className="studio-row" style={{ flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+            <span className="studio-xs studio-t3" style={{ marginRight: 2 }}>
+              {t("settings.scenarioTitle")}：
+            </span>
+            {SETTINGS_SCENARIOS.map((sc) => {
+              const isActive = activeScenario === sc.id;
+              return (
+                <button
+                  key={sc.id}
+                  type="button"
+                  className={`studio-btn studio-btn-xs ${isActive ? "studio-btn-primary" : ""}`}
+                  title={t(`settings.scenario.${sc.id}.desc` as MsgKey)}
+                  onClick={() => applyScenario(sc)}
+                >
+                  {t(`settings.scenario.${sc.id}.title` as MsgKey)}
+                </button>
+              );
+            })}
+            {scenarioNotice && (
+              <span className="studio-xs" style={{ color: "var(--studio-p2p)", marginLeft: 4 }}>
+                {scenarioNotice}
               </span>
-              {scenarioNotice && (
-                <span className="studio-xs" style={{ color: "var(--studio-p2p)" }}>
-                  {scenarioNotice}
-                </span>
-              )}
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 8 }}>
-              {SETTINGS_SCENARIOS.map((sc) => {
-                const isActive = activeScenario === sc.id;
-                return (
-                  <button
-                    key={sc.id}
-                    type="button"
-                    className="studio-card-subtle studio-col"
-                    style={{
-                      textAlign: "left",
-                      gap: 5,
-                      padding: "10px 12px",
-                      cursor: "pointer",
-                      borderColor: isActive ? "var(--accent)" : undefined,
-                    }}
-                    onClick={() => applyScenario(sc)}
-                  >
-                    <div className="studio-row-b">
-                      <span className="fw-600 studio-sm">{t(`settings.scenario.${sc.id}.title` as MsgKey)}</span>
-                      <span className={`studio-pill ${isActive ? "pill-p2p" : ""}`} style={{ height: 18, fontSize: 10 }}>
-                        {t(isActive ? "settings.scenarioActive" : "settings.scenarioApply")}
-                      </span>
-                    </div>
-                    <span className="studio-xs studio-t3" style={{ lineHeight: 1.45 }}>
-                      {t(`settings.scenario.${sc.id}.desc` as MsgKey)}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
+            )}
+          </div>
+        ) : null}
       </div>
 
       {activeSection === "general" && (
         <div className="st-stack">
-          {update?.enabled && api.updates && (
+          {hasUpdateBadge && update?.enabled && api.updates && (
             <section className="st-section">
               <div className="st-section-title">{t("settings.tab.updates")}</div>
               <UpdateSettingsTab />
             </section>
           )}
           <GeneralSettingsTab onClose={() => store.setNavPage("devices")} />
+          {!hasUpdateBadge && update?.enabled && api.updates && (
+            <section className="st-section">
+              <div className="st-section-title">{t("settings.tab.updates")}</div>
+              <UpdateSettingsTab />
+            </section>
+          )}
         </div>
       )}
-      {activeSection === "host" && <HostSettingsTab />}
+      {activeSection === "host" && <HostSettingsTab defaultExpandAdvanced={expandHostAdv} />}
       {activeSection === "server" && <ServerSettingsTab />}
       {activeSection === "sync" && <SyncSettingsTab />}
     </PageShell>

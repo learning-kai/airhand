@@ -16,6 +16,7 @@ import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
 import { DEFAULT_PRESET, matchPreset, presetName, presetSettings } from "../lib/presets";
+import { useClipboardSense } from "../lib/clipboardSense";
 import { formatHostShareText, parseQuickTarget } from "../lib/quickParse";
 import { formatDeviceInvite } from "../lib/qrInvite";
 import type { RemoteSession } from "../lib/session";
@@ -74,6 +75,7 @@ export function StudioWorkbench() {
   const rawDevices = useStore((s) => s.devices);
 
   const selfCode = tray?.hostCode != null ? String(tray.hostCode).padStart(6, "0") : null;
+  const { suggestion: clipHint, dismiss: dismissClipHint } = useClipboardSense([selfCode, tray?.pairing, tray?.permanentPairing], !draft?.busy, tray?.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []));
   const devices = selfCode ? rawDevices.filter((d) => d.code !== selfCode) : rawDevices;
 
   // Host Access Card state
@@ -96,6 +98,26 @@ export function StudioWorkbench() {
   const [quickNotice, setQuickNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [osFilter, setOsFilter] = useState<OsFilter>("all");
   const [search, setSearch] = useState("");
+  const [pinnedCodes, setPinnedCodes] = useState<string[]>(() => {
+    try {
+      const raw = globalThis.localStorage?.getItem("airhand.pinnedDevices.v1");
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  const togglePin = (code: string) => {
+    setPinnedCodes((prev) => {
+      const next = prev.includes(code) ? prev.filter((c) => c !== code) : [code, ...prev];
+      try {
+        globalThis.localStorage?.setItem("airhand.pinnedDevices.v1", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
 
   // Device Fleet & Inspector state
@@ -376,13 +398,19 @@ export function StudioWorkbench() {
 
   const openMap = new Map(sessions.map((s) => [s.code, s]));
   const lanByName = new Map(lanHosts.map((h) => [h.hostName.toLowerCase(), h]));
-  const filtered = devices.filter((d) => {
-    if (!matchDevice(d, search)) return false;
-    if (osFilter === "all") return true;
-    const k = osKey(d.os);
-    if (osFilter === "mobile") return k === "android" || k === "ios";
-    return k === osFilter;
-  });
+  const filtered = devices
+    .filter((d) => {
+      if (!matchDevice(d, search)) return false;
+      if (osFilter === "all") return true;
+      const k = osKey(d.os);
+      if (osFilter === "mobile") return k === "android" || k === "ios";
+      return k === osFilter;
+    })
+    .sort((a, b) => {
+      const pa = pinnedCodes.includes(a.code) ? 0 : 1;
+      const pb = pinnedCodes.includes(b.code) ? 0 : 1;
+      return pa - pb;
+    });
 
   const selectedDevice = filtered.find((d) => d.code === selectedCode) ?? filtered[0] ?? null;
 
@@ -398,6 +426,43 @@ export function StudioWorkbench() {
 
   return (
     <div className="desk-main">
+      {clipHint && (
+        <div
+          className="studio-card-subtle studio-row-b"
+          style={{ padding: "8px 12px", borderColor: "var(--accent)", gap: 10 }}
+          role="status"
+        >
+          <span className="studio-sm fw-600">
+            {t("clipSense.detected", { target: clipHint.label })}
+            {clipHint.hasPairing && (
+              <span className="studio-xs studio-t2">{t("clipSense.withPairing")}</span>
+            )}
+          </span>
+          <div className="studio-row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="studio-btn studio-btn-primary studio-btn-xs"
+              disabled={busy}
+              onClick={() => {
+                const target = clipHint.target;
+                dismissClipHint();
+                if (target.kind === "direct") {
+                  setPendingRetry({ kind: "direct", addr: target.addr });
+                  void openDirectSession(target.addr, presetSettings(preset, codec), { pairing: target.pairing });
+                } else {
+                  setPendingRetry({ kind: "relay", code: target.code });
+                  void openSession(target.code, presetSettings(preset, codec), { pairing: target.pairing });
+                }
+              }}
+            >
+              {t("clipSense.connectNow")}
+            </button>
+            <button type="button" className="studio-btn studio-btn-xs" onClick={dismissClipHint}>
+              {t("clipSense.dismiss")}
+            </button>
+          </div>
+        </div>
+      )}
       {api.kind === "web" && sessions.length === 0 && lastWebCode && (
         <div className="studio-card studio-row-b" style={{ padding: "10px 14px", borderColor: "var(--accent)" }}>
           <div className="studio-row" style={{ gap: 8 }}>
@@ -747,10 +812,16 @@ export function StudioWorkbench() {
           <input
             className="studio-input"
             style={{ width: 138, height: 28 }}
-            placeholder="搜索设备..."
+            placeholder={t("wb.searchPlaceholder")}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setSearch("")}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setSearch("");
+              else if (e.key === "Enter" && filtered.length > 0 && !busy) {
+                e.preventDefault();
+                openDevice(filtered[0]);
+              }
+            }}
           />
           <div className="studio-seg" role="tablist">
             <button
@@ -961,6 +1032,8 @@ export function StudioWorkbench() {
                     <StudioDeviceCard
                       key={d.code}
                       d={d}
+                      pinned={pinnedCodes.includes(d.code)}
+                      onTogglePin={() => togglePin(d.code)}
                       lanHost={matchedLan}
                       relayOnline={onlineCodes.has(Number(d.code.replace(/\D/g, "")))}
                       session={openMap.get(d.code)}
@@ -999,8 +1072,29 @@ export function StudioWorkbench() {
                           onDoubleClick={() => !off && openDevice(d)}
                         >
                           <td>
-                            <div className="fw-600">{title}</div>
-                            <div className="mono studio-xs studio-t3">{fmtCode(d.code)}</div>
+                            <div className="studio-row" style={{ gap: 6 }}>
+                              <button
+                                type="button"
+                                className="studio-btn studio-btn-xs"
+                                style={{
+                                  padding: "0 4px",
+                                  minWidth: 20,
+                                  height: 20,
+                                  color: pinnedCodes.includes(d.code) ? "var(--accent)" : undefined,
+                                }}
+                                title={t(pinnedCodes.includes(d.code) ? "wb.unpin" : "wb.pin")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  togglePin(d.code);
+                                }}
+                              >
+                                {pinnedCodes.includes(d.code) ? "★" : "☆"}
+                              </button>
+                              <div>
+                                <div className="fw-600">{title}</div>
+                                <div className="mono studio-xs studio-t3">{fmtCode(d.code)}</div>
+                              </div>
+                            </div>
                           </td>
                           <td className="studio-xs studio-t2">{d.os || "—"}</td>
                           <td>
@@ -1120,6 +1214,8 @@ export function StudioWorkbench() {
 
 function StudioDeviceCard({
   d,
+  pinned,
+  onTogglePin,
   lanHost,
   relayOnline,
   session,
@@ -1130,6 +1226,8 @@ function StudioDeviceCard({
   onExplorer,
 }: {
   d: SavedDevice;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   lanHost?: DiscoveredHost;
   relayOnline?: boolean;
   session: RemoteSession | undefined;
@@ -1160,6 +1258,29 @@ function StudioDeviceCard({
       }}
     >
       <div className="studio-hw-plate" style={{ height: 106, overflow: "hidden" }}>
+        {onTogglePin && (
+          <button
+            type="button"
+            className="studio-btn studio-btn-xs"
+            style={{
+              position: "absolute",
+              top: 6,
+              left: 6,
+              zIndex: 2,
+              padding: "0 5px",
+              minWidth: 22,
+              height: 20,
+              color: pinned ? "var(--accent)" : undefined,
+            }}
+            title={t(pinned ? "wb.unpin" : "wb.pin")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePin();
+            }}
+          >
+            {pinned ? "★" : "☆"}
+          </button>
+        )}
         {getDeviceThumbnail(d.code) ? (
           <img
             src={getDeviceThumbnail(d.code)!}

@@ -24,6 +24,32 @@ export interface SettingsSearchEntry {
 
 export const SETTINGS_CATALOG: SettingsSearchEntry[] = [
   {
+    id: "permanent_pairing",
+    section: "host",
+    titleKey: "perm.title",
+    descKey: "perm.hint",
+    keywords: "永久 固定 密码 免密 长期 无人值守 配对码 permanent fixed password pairing unattended",
+    action: "jump",
+    requires: ["desktop", "host"],
+  },
+  {
+    id: "default_drop_dir",
+    section: "general",
+    titleKey: "settings.defaultDropDir",
+    descKey: "settings.defaultDropDirHint",
+    keywords: "拖拽 拖入 文件 保存 目录 桌面 下载 路径 drop drag folder directory desktop download path",
+    action: "jump",
+    requires: ["desktop"],
+  },
+  {
+    id: "remembered_prefs",
+    section: "general",
+    titleKey: "settings.rememberedPrefs",
+    descKey: "settings.rememberedPrefsHint",
+    keywords: "画质 码率 帧率 记忆 沿用 缩放 声音 重置 默认 remember quality bitrate fps scale audio reset",
+    action: "jump",
+  },
+  {
     id: "quality_preset",
     section: "general",
     titleKey: "settings.defaultQuality",

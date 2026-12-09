@@ -83,10 +83,58 @@ function saveLastQuality(q: QualitySettings) {
   }
 }
 
+const DEFAULT_DROP_DIR_KEY = "airhand.dropDirDefault.v1";
+
+/** 剥离首尾空白与 Windows 资源管理器“复制为路径”自带的双引号/单引号 */
+export function normalizeDropDirPath(raw: string): string {
+  return raw.trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
+export function loadDefaultDropDir(): string {
+  try {
+    return normalizeDropDirPath(globalThis.localStorage?.getItem(DEFAULT_DROP_DIR_KEY) ?? "");
+  } catch {
+    return "";
+  }
+}
+
+export function saveDefaultDropDir(raw: string): string {
+  const clean = normalizeDropDirPath(raw);
+  try {
+    if (clean) globalThis.localStorage?.setItem(DEFAULT_DROP_DIR_KEY, clean);
+    else globalThis.localStorage?.removeItem(DEFAULT_DROP_DIR_KEY);
+  } catch {
+    // ignore
+  }
+  return clean;
+}
+
 /** 用户在连接页显式切换画质预设时清除上次记忆的全局画质，确保 Last-Write-Wins */
 export function clearLastQuality() {
   try {
     globalThis.localStorage?.removeItem(LAST_QUALITY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function hasRememberedSessionPrefs(): boolean {
+  try {
+    return !!(
+      globalThis.localStorage?.getItem(LAST_QUALITY_KEY) ||
+      globalThis.localStorage?.getItem("airhand.scaleMode.v1") ||
+      globalThis.localStorage?.getItem("airhand.audioEnabled.v1")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resetRememberedSessionPrefs() {
+  try {
+    globalThis.localStorage?.removeItem(LAST_QUALITY_KEY);
+    globalThis.localStorage?.removeItem("airhand.scaleMode.v1");
+    globalThis.localStorage?.removeItem("airhand.audioEnabled.v1");
   } catch {
     // ignore
   }

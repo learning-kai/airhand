@@ -9,6 +9,7 @@ import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
 import { bestCodec } from "../lib/codec";
 import { CODEC_LABEL, PRESETS, matchPreset, presetDesc, presetName, presetSettings, type PresetId } from "../lib/presets";
+import { useClipboardSense } from "../lib/clipboardSense";
 import { parseAnyInvite } from "../lib/qrInvite";
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useStore, type Draft } from "../lib/store";
@@ -536,6 +537,9 @@ export function ConnectView() {
     if (!busy && error && !PAIRING_PROBLEMS.has(error.kind)) inputs.current[5]?.focus();
   }, [busy, error]);
 
+  const selfHostCode = tray?.hostCode != null ? String(tray.hostCode).padStart(6, "0") : null;
+  const { suggestion: clipHint, dismiss: dismissClipHint } = useClipboardSense([selfHostCode, tray?.pairing, tray?.permanentPairing], Boolean(draft) && !busy, tray?.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []));
+
   if (!draft) return null;
   const { digits, preset, pairing } = draft;
   const codec = bestCodec(decoders);
@@ -786,6 +790,41 @@ export function ConnectView() {
         </div>
 
         <div className="uu-panel-body">
+          {clipHint && (
+            <div
+              className="uu-pairing-box"
+              style={{ marginBottom: 10, borderColor: "var(--accent)" }}
+              role="status"
+            >
+              <div className="uu-pairing-meta">
+                <span className="uu-code-label">
+                  {t("clipSense.detected", { target: clipHint.label })}
+                  {clipHint.hasPairing ? t("clipSense.withPairing") : ""}
+                </span>
+              </div>
+              <div className="uu-pairing-actions">
+                <button
+                  type="button"
+                  className="chip-btn accent"
+                  disabled={busy}
+                  onClick={() => {
+                    const target = clipHint.target;
+                    dismissClipHint();
+                    if (target.kind === "direct") {
+                      void openDirectSession(target.addr, presetSettings(preset, codec), { pairing: target.pairing ?? null });
+                    } else {
+                      void openSession(target.code, presetSettings(preset, codec), { pairing: target.pairing ?? null });
+                    }
+                  }}
+                >
+                  {t("clipSense.connectNow")}
+                </button>
+                <button type="button" className="chip-btn" onClick={dismissClipHint}>
+                  {t("clipSense.dismiss")}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="segmented" style={{ marginBottom: 10 }}>
             <button
               type="button"
@@ -1156,6 +1195,9 @@ function ThisPcPanel({ onShowQr }: { onShowQr: () => void }) {
   const account = useStore((s) => s.account);
   const tray = useStore((s) => s.tray);
   const [revealPairing, setRevealPairing] = useState(false);
+  const [revealPermanent, setRevealPermanent] = useState(false);
+  const [editingPermanent, setEditingPermanent] = useState(false);
+  const [permanentDraft, setPermanentDraft] = useState("");
   const lockSwitchId = useId();
   const autoSwitchId = useId();
   const sleepSwitchId = useId();
@@ -1293,6 +1335,115 @@ function ThisPcPanel({ onShowQr }: { onShowQr: () => void }) {
                   )
                 )}
               </div>
+            </div>
+          )}
+
+          {tray.showsHost && (
+            <div className="uu-pairing-box">
+              <div className="uu-pairing-meta">
+                <span className="uu-code-label">{t("perm.title")}</span>
+                {editingPermanent ? (
+                  <form
+                    style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const digits = permanentDraft.replace(/\D/g, "");
+                      if (digits.length !== 6) return;
+                      void api.tray?.setPermanentPairing?.(digits).then(() => {
+                        setEditingPermanent(false);
+                        setRevealPermanent(true);
+                      });
+                    }}
+                  >
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      className="input mono"
+                      style={{ width: 82, height: 26, fontSize: 13, padding: "2px 6px" }}
+                      placeholder={t("perm.placeholder")}
+                      value={permanentDraft}
+                      onChange={(e) => setPermanentDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      autoFocus
+                    />
+                    <button type="submit" className="chip-btn accent">{t("perm.save")}</button>
+                    <button type="button" className="chip-btn" onClick={() => setEditingPermanent(false)}>
+                      {t("confirm.cancel")}
+                    </button>
+                  </form>
+                ) : tray.permanentPairing ? (
+                  <code className="uu-sub-code">
+                    {revealPermanent ? formatCode6(tray.permanentPairing) : "••• •••"}
+                  </code>
+                ) : (
+                  <span className="muted small">{t("perm.off")}</span>
+                )}
+              </div>
+              {!editingPermanent && (
+                <div className="uu-pairing-actions">
+                  {tray.permanentPairing ? (
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={t(revealPermanent ? "perm.hide" : "perm.show")}
+                        onClick={() => setRevealPermanent((v) => !v)}
+                      >
+                        <IconEye size={14} />
+                      </button>
+                      <CopyButton text={tray.permanentPairing} compact />
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => {
+                          setPermanentDraft(tray.permanentPairing ?? "");
+                          setEditingPermanent(true);
+                        }}
+                      >
+                        {t("perm.edit")}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={t("perm.random")}
+                        onClick={() => void api.tray?.setPermanentPairing?.("random")}
+                      >
+                        <IconRefresh size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => void api.tray?.setPermanentPairing?.(null)}
+                      >
+                        {t("perm.disable")}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="chip-btn accent"
+                        onClick={() => {
+                          setRevealPermanent(true);
+                          void api.tray?.setPermanentPairing?.("random");
+                        }}
+                      >
+                        {t("perm.enable")}
+                      </button>
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => {
+                          setPermanentDraft("");
+                          setEditingPermanent(true);
+                        }}
+                      >
+                        {t("perm.custom")}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
