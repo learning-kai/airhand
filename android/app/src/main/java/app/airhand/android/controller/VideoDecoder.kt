@@ -113,6 +113,9 @@ class VideoDecoder(
     private var released = false
     private var frameReady = false
     private var pendingBytes = 0L
+    private var background = false
+    private val preSurfaceBuf = ArrayDeque<VideoPacket>()
+    private var preSurfaceBytes = 0L
     private var decodeAvgNs = 0L
     private var receiveToDecodeAvgNs = 0L
     private val decodeWindow = PercentileWindow()
@@ -133,6 +136,19 @@ class VideoDecoder(
     /** 开关改变、声音结束：重新计算等待时间，让画面及时恢复低延迟。 */
     fun refreshTiming() {
         handler.post { feed() }
+    }
+
+    /** 标记应用是否处于后台：仅前台启动等 Surface 挂载期间才缓存首段 GOP，后台直接丢弃省内存 */
+    fun setBackground(bg: Boolean) {
+        handler.post {
+            background = bg
+            if (bg) clearPreSurfaceBuf()
+        }
+    }
+
+    private fun clearPreSurfaceBuf() {
+        preSurfaceBuf.clear()
+        preSurfaceBytes = 0L
     }
 
     /** 告诉 Surface 目标帧率，同时绝不把 120/144Hz 高刷屏强行降频锁到 60Hz */
@@ -203,7 +219,19 @@ class VideoDecoder(
         needKey = true
         if (s != null) {
             applySurfaceFrameRate(s, targetFps)
-            askKeyframe(force = true)
+            val now = System.nanoTime()
+            val firstCached = preSurfaceBuf.firstOrNull()
+            if (firstCached != null && firstCached.key && now - firstCached.receivedAtNs <= PRE_SURFACE_MAX_AGE_NS) {
+                val replay = ArrayList<VideoPacket>(preSurfaceBuf.size)
+                while (preSurfaceBuf.isNotEmpty()) replay.add(preSurfaceBuf.removeFirst())
+                preSurfaceBytes = 0L
+                for (pkt in replay) {
+                    onPacket(pkt)
+                }
+            } else {
+                clearPreSurfaceBuf()
+                askKeyframe(force = true)
+            }
         }
     }
 
@@ -225,6 +253,7 @@ class VideoDecoder(
     fun resetStream() {
         handler.post {
             resetFrameReady()
+            clearPreSurfaceBuf()
             pending.forEach { it.recycle() }
             pending.clear()
             releaseCodec()
@@ -236,6 +265,7 @@ class VideoDecoder(
         handler.post {
             released = true
             resetFrameReady()
+            clearPreSurfaceBuf()
             pending.forEach { it.ack(); it.recycle() }
             pending.clear()
             releaseCodec()
@@ -257,8 +287,47 @@ class VideoDecoder(
         }
     }
 
+    private fun cachePreSurfacePacket(p: VideoPacket) {
+        if (p.length <= 0 || p.length > PRE_SURFACE_MAX_BYTES) return
+        if (p.key) {
+            clearPreSurfaceBuf()
+        } else if (preSurfaceBuf.isEmpty() ||
+            preSurfaceBuf.size >= PRE_SURFACE_MAX_FRAMES ||
+            preSurfaceBytes + p.length > PRE_SURFACE_MAX_BYTES
+        ) {
+            return
+        }
+        val (bytes, off, len) = p.payloadBytes()
+        val copy = if (off == 0 && len == bytes.size) bytes else bytes.copyOfRange(off, off + len)
+        preSurfaceBuf.addLast(
+            VideoPacket(
+                seq = p.seq,
+                key = p.key,
+                codec = p.codec,
+                width = p.width,
+                height = p.height,
+                ptsUs = p.ptsUs,
+                data = copy,
+                offset = 0,
+                length = copy.size,
+                ack = {},
+                colorHdr = p.colorHdr,
+                receivedAtNs = p.receivedAtNs,
+            ),
+        )
+        preSurfaceBytes += copy.size
+    }
+
     private fun onPacket(p: VideoPacket) {
-        if (released || surface == null) {
+        if (released) {
+            p.ack()
+            p.recycle()
+            return
+        }
+        if (surface == null) {
+            if (!background && !frameReady) {
+                cachePreSurfacePacket(p)
+            }
             p.ack()
             p.recycle()
             return
@@ -937,6 +1006,10 @@ class VideoDecoder(
         private const val MAX_SYNC_RENDER_INFLIGHT = 3
         /** 若个别机型偶发丢失 OnFrameRendered 回调，超过该时长自动回收在途计数防止假阻塞 */
         private const val PRESENT_STALE_NS = 120_000_000L
+        /** 前台冷启动等 Surface 挂载期间缓存首段 GOP（IDR + 后续增量帧）的上限，挂载后立即回放避免重复要关键帧 */
+        private const val PRE_SURFACE_MAX_FRAMES = 16
+        private const val PRE_SURFACE_MAX_BYTES = 8 * 1024 * 1024L
+        private const val PRE_SURFACE_MAX_AGE_NS = 1_500_000_000L
 
         /** [onStats] 最多多久报一次 */
         private const val STATS_EVERY_MS = 500L

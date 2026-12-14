@@ -104,7 +104,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private val displayHz = mutableFloatStateOf(60f)
     private var autoRotate = true
     private var manualLandscape: Boolean? = null
-    private var currentSurface: Surface? = null
     private var exitingExplicitly = false
     private var suspendingToBackground = false
     private var screenOffReceiverRegistered = false
@@ -402,7 +401,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             }
             displayHz.floatValue = best.hz
             session?.setDisplayMaxHz(best.hz)
-            applySurfaceFrameRate(currentSurface, targetFps)
         }
     }
 
@@ -415,14 +413,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                 lp.preferredRefreshRate = 0f
                 window.attributes = lp
             }
-        }
-    }
-
-    private fun applySurfaceFrameRate(surface: Surface?, targetFps: Int) {
-        if (surface == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        val hz = targetFps.coerceAtLeast(1).toFloat()
-        runCatching {
-            surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         }
     }
 
@@ -442,10 +432,11 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                 dm.widthPixels to dm.heightPixels
             }
         }
-        val refreshHz = runCatching {
+        val rawHz = displayHz.floatValue.takeIf { it > 0f } ?: runCatching {
             val d = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
-            d?.refreshRate?.toInt() ?: 60
-        }.getOrDefault(60)
+            d?.refreshRate ?: 60f
+        }.getOrDefault(60f)
+        val refreshHz = VirtualDisplaySpec.snapHz(rawHz).coerceIn(30, 120)
         session?.updateDisplayPref(w, h, dm.densityDpi, refreshHz)
     }
 
@@ -590,11 +581,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     }
 
     override fun onSurface(surface: Surface?) {
-        currentSurface = surface
         session?.setSurface(surface)
-        if (surface != null) {
-            applySurfaceFrameRate(surface, session?.quality?.value?.fps ?: 60)
-        }
     }
 
     override fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float) {

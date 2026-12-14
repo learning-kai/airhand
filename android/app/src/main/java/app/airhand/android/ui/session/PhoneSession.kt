@@ -75,6 +75,7 @@ import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Mouse
+import androidx.compose.material.icons.outlined.BurstMode
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
@@ -106,7 +107,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -177,6 +177,7 @@ import app.airhand.android.data.Settings
 import app.airhand.android.data.TouchMode
 import app.airhand.android.data.UnlockMethod
 import app.airhand.android.data.WheelMode
+import app.airhand.android.ui.BurstCameraActivity
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.KeyRemapSection
 import app.airhand.android.ui.Messages
@@ -253,7 +254,8 @@ fun PhoneSession(
     val frameReady by session.frameReady.collectAsState()
     val live = phase == RemoteSession.Phase.Live && frameReady
     var controlsStarted by remember { mutableStateOf(false) }
-    LaunchedEffect(live) { if (live) controlsStarted = true }
+    val shouldMountControls = phase == RemoteSession.Phase.Live || controlsStarted
+    LaunchedEffect(phase) { if (phase == RemoteSession.Phase.Live) controlsStarted = true }
     LaunchedEffect(video) { video?.let { view.setVideoSize(it.first, it.second) } }
 
     val navBar = if (!inPip && live && settings.navKeys && !WindowInsets.isImeVisible &&
@@ -261,15 +263,16 @@ fun PhoneSession(
     ) 48.dp else 0.dp
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        // 首帧需要已挂载的 Surface。菜单、提示和游戏控件在首帧之后才挂载。
+        // 首帧需要已挂载的 Surface；进入 Live 后在遮罩背后预挂载控件树，消除揭幕瞬间的 UI 主线程尖刺
         AndroidView(factory = { view }, modifier = Modifier.fillMaxSize().padding(bottom = navBar))
         val covered = SessionStatus(session, big = false, onExit = onExit)
-        if (live || controlsStarted) {
+        if (shouldMountControls) {
             PhoneSessionControls(
                 session, view, kb, keyboardOpen, landscape, inPip, displayHz, live, covered,
                 onRotate, onPinScreen, onSuspend, onExit,
             )
-        } else if (!inPip) {
+        }
+        if (!inPip && (!shouldMountControls || covered)) {
             BackHandler(onBack = onExit)
         }
     }
@@ -453,8 +456,8 @@ private fun PhoneSessionControls(
         }
     }
 
-    BackHandler(enabled = !inPip && drawerOpen && !menu && editor == null) { drawerOpen = false }
-    BackHandler(enabled = !inPip && !menu && !drawerOpen && editor == null) { confirmExit = true }
+    BackHandler(enabled = !inPip && live && !covered && drawerOpen && !menu && editor == null) { drawerOpen = false }
+    BackHandler(enabled = !inPip && live && !covered && !menu && !drawerOpen && editor == null) { confirmExit = true }
 
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val keysBar = if (imeVisible) (if (landscape) 36.dp else 44.dp) else 0.dp
@@ -513,9 +516,11 @@ private fun PhoneSessionControls(
                         }
                     }
                 }
-                messages.forEach { (key, text) ->
-                    Box(Modifier.padding(horizontal = 44.dp)) {
-                        NoticePill(text) { dismissed = dismissed + key }
+                if (!covered) {
+                    messages.forEach { (key, text) ->
+                        Box(Modifier.padding(horizontal = 44.dp)) {
+                            NoticePill(text) { dismissed = dismissed + key }
+                        }
                     }
                 }
                 if (os == OsKind.WINDOWS && hostLocked && live && !covered) {
@@ -3102,8 +3107,6 @@ private fun DropCategoryPage(session: RemoteSession) {
     // 双通道切换：0 = 当前远控直传（免配对），1 = ScanDrop 加密房间
     var channel by remember { mutableIntStateOf(0) }
     var pendingCamUri by remember { mutableStateOf<android.net.Uri?>(null) }
-    var burstMode by remember { mutableStateOf(false) }
-    val burstUris = remember { mutableStateListOf<android.net.Uri>() }
     var textDraft by remember { mutableStateOf("") }
     var sendingText by remember { mutableStateOf<String?>(null) }
     var optionsExpanded by remember { mutableStateOf(false) }
@@ -3184,15 +3187,30 @@ private fun DropCategoryPage(session: RemoteSession) {
         }
     }
 
+    val burstCamera = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val paths = res.data?.getStringArrayListExtra(BurstCameraActivity.EXTRA_BURST_PATHS).orEmpty()
+        val uris = paths.mapNotNull { p ->
+            val file = java.io.File(p)
+            if (file.isFile && file.length() > 0L) {
+                runCatching { ClipFiles.cameraDropUri(ctx, file) }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (uris.isNotEmpty()) {
+            val batch = if (uris.size > 1) {
+                java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
+            } else null
+            sendUris(uris, batch)
+        }
+    }
+
     val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = pendingCamUri
         pendingCamUri = null
         if (ok && uri != null) {
-            if (burstMode) {
-                burstUris.add(uri)
-            } else {
-                sendUris(listOf(uri), null)
-            }
+            sendUris(listOf(uri), null)
         }
     }
 
@@ -3214,37 +3232,36 @@ private fun DropCategoryPage(session: RemoteSession) {
         }
     }
 
-    fun launchCameraNow(isBurst: Boolean) {
-        burstMode = isBurst
+    fun launchSingleShotNow() {
         val file = ClipFiles.newCameraDropFile(ctx)
         val uri = ClipFiles.cameraDropUri(ctx, file)
         pendingCamUri = uri
         runCatching { takePicture.launch(uri) }.onFailure {
             pendingCamUri = null
-            android.widget.Toast.makeText(ctx, R.string.qr_scanner_camera_denied, android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(ctx, R.string.burst_camera_permission_denied, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
-    var pendingBurstAfterPerm by remember { mutableStateOf<Boolean?>(null) }
+    var pendingSingleShotPerm by remember { mutableStateOf(false) }
     val requestCameraPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val burst = pendingBurstAfterPerm
-        pendingBurstAfterPerm = null
-        if (granted && burst != null) {
-            launchCameraNow(burst)
+        val shouldShoot = pendingSingleShotPerm
+        pendingSingleShotPerm = false
+        if (granted && shouldShoot) {
+            launchSingleShotNow()
         } else if (!granted) {
-            android.widget.Toast.makeText(ctx, R.string.qr_scanner_camera_denied, android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(ctx, R.string.burst_camera_permission_denied, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun launchCamera(isBurst: Boolean) {
+    fun launchSingleShot() {
         val granted = androidx.core.content.ContextCompat.checkSelfPermission(
             ctx,
             android.Manifest.permission.CAMERA,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (granted) {
-            launchCameraNow(isBurst)
+            launchSingleShotNow()
         } else {
-            pendingBurstAfterPerm = isBurst
+            pendingSingleShotPerm = true
             requestCameraPerm.launch(android.Manifest.permission.CAMERA)
         }
     }
@@ -3511,7 +3528,7 @@ private fun DropCategoryPage(session: RemoteSession) {
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-                onClick = { launchCamera(false) },
+                onClick = { launchSingleShot() },
                 enabled = canSendCurrent,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f).height(42.dp),
@@ -3521,27 +3538,14 @@ private fun DropCategoryPage(session: RemoteSession) {
                 Text(stringResource(R.string.drop_single_shot), maxLines = 1)
             }
             OutlinedButton(
-                onClick = { launchCamera(true) },
+                onClick = { burstCamera.launch(android.content.Intent(ctx, BurstCameraActivity::class.java)) },
                 enabled = canSendCurrent,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f).height(42.dp),
             ) {
-                Text(stringResource(R.string.drop_burst_shot, burstUris.size), maxLines = 1)
-            }
-        }
-        if (burstUris.isNotEmpty()) {
-            Button(
-                onClick = {
-                    val list = burstUris.toList()
-                    burstUris.clear()
-                    burstMode = false
-                    val batch = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
-                    sendUris(list, batch)
-                },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(stringResource(R.string.drop_burst_finish, burstUris.size))
+                Icon(Icons.Outlined.BurstMode, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(stringResource(R.string.drop_burst_camera), maxLines = 1)
             }
         }
 

@@ -262,6 +262,8 @@ struct VideoCore {
     last: Option<(u64, u32)>,
     /// 最近一次交出的帧是否来自 `VIDEO_FEC`（不推进流加密计数 `next`，因此 `last_c + 1 == c` 不可用于跨路拼接）
     last_from_fec: bool,
+    /// 最近一次交出的帧是否来自直连路径（用于识别中转 → 直连 VIDEO_FEC 首帧跨路反超，避免 12ms 误报 Lost）
+    last_direct: bool,
     /// 从什么时候开始缺着 `next`、手里却有后面的帧
     waiting: Option<Instant>,
     /// 读到一半的帧流里最久没有新数据的那条，最后一次读到数据的时刻（见模块说明的"停住"）；
@@ -293,6 +295,7 @@ impl VideoCore {
             decoded: VecDeque::new(),
             last: None,
             last_from_fec: false,
+            last_direct: false,
             waiting: None,
             progress: None,
             lost_at: None,
@@ -460,9 +463,10 @@ impl VideoCore {
         self.last.map_or(0, |(_, s)| s)
     }
 
-    fn mark_decoded(&mut self, c: u64, seq: u32, from_fec: bool) {
+    fn mark_decoded(&mut self, c: u64, seq: u32, from_fec: bool, direct: bool) {
         self.last = Some((c, seq));
         self.last_from_fec = from_fec;
+        self.last_direct = direct;
         if self.decoded.len() == DECODED {
             self.decoded.pop_front();
         }
@@ -493,7 +497,7 @@ impl VideoCore {
                         arrived,
                     });
                 }
-                self.mark_decoded(c, h.seq, false);
+                self.mark_decoded(c, h.seq, false, h.direct);
                 return Some(Video::Frame(Frame {
                     data: h.data,
                     arrived,
@@ -515,7 +519,7 @@ impl VideoCore {
                     let h = self.take_fec(first_seq).unwrap();
                     let arrived = self.hand_over(&h, now);
                     // 不推进流加密计数 next，保持与中转/直连帧流无缝切换
-                    self.mark_decoded(self.next.wrapping_sub(1), h.seq, true);
+                    self.mark_decoded(self.next.wrapping_sub(1), h.seq, true, h.direct);
                     return Some(Video::Frame(Frame {
                         data: h.data,
                         arrived,
@@ -587,8 +591,8 @@ impl VideoCore {
     }
 
     /// 缺着的帧到这个时候还是停着，就报告（再报）等不到了：从开始缺着（上次报告）、帧流上最后一次有数据的时刻
-    /// 里晚的那个算起。仅在没有活跃读取中的可靠帧流、且确实在等 FEC 缺帧时才使用更短的 [`fec_loss_wait`] 立刻触发恢复，
-    /// 避免“大帧还在帧流上稳定到达 + 后续小 FEC 帧先到”被误判丢包而强行掐断大帧。
+    /// 里晚的那个算起。仅在没有活跃读取中的可靠帧流、非「中转→直连」首帧跨路交接、且确实在等 FEC 缺帧时，
+    /// 才使用更短的 [`fec_loss_wait`] 立刻触发恢复，避免误掐断大帧或中转在途尾帧。
     fn lost_due(&self) -> Option<Instant> {
         let since = self.waiting?;
         let from = match self.lost_at {
@@ -598,7 +602,11 @@ impl VideoCore {
         let stream_active = self
             .progress
             .is_some_and(|p| from.saturating_duration_since(p) < loss_wait(self.rtt_ms));
-        let fec_only = self.held.is_empty() && !self.fec_held.is_empty() && !stream_active;
+        let cross_path_handoff = !self.last_direct && self.fec_held.values().any(|h| h.direct);
+        let fec_only = self.held.is_empty()
+            && !self.fec_held.is_empty()
+            && !stream_active
+            && !cross_path_handoff;
         let wait = match self.lost_at {
             None if fec_only => fec_loss_wait(self.rtt_ms),
             None => loss_wait(self.rtt_ms),
@@ -1686,5 +1694,42 @@ mod tests {
         assert!(drain(&mut m, t2).is_empty());
         let fec_due = t2 + fec_loss_wait(DEFAULT_RTT_MS);
         assert_eq!(drain(&mut m, fec_due), [Got::L(3)]);
+    }
+
+    /// 中转 → 直连 VIDEO_FEC 首帧跨路交接：直连第 3 帧先于中转在途第 2 帧抵达时，不得按 12–80ms fec_loss_wait 误报 Lost
+    #[test]
+    fn relay_to_direct_fec_handoff_does_not_false_lost() {
+        let (mut s, o) = test_lane(false);
+        let mut m = VideoCore::new(o);
+        m.rtt_ms = 30.0;
+        let t0 = Instant::now();
+        // 第 1 帧经中转可靠流到达（direct = false）
+        m.push(false, frame(&mut s, 1, true, None), 1).unwrap();
+        assert_eq!(drain(&mut m, t0), [Got::F(1)]);
+
+        // 主机此时切到直连：第 2 帧仍在中转在途（尚无 progress），第 3 帧走直连 VIDEO_FEC 抢先抵达
+        let fec3 = VideoHeader {
+            seq: 3,
+            stream: 0,
+            key: false,
+            codec: airhand_proto::session::Codec::H264,
+            width: 1920,
+            height: 1080,
+            capture_us: 3,
+            reference: Some(2),
+            color: None,
+            timing: None,
+        }
+        .encode();
+        m.receive_fec(true, fec3.to_vec(), 3).unwrap();
+        assert!(drain(&mut m, t0).is_empty());
+
+        // 超过 fec_loss_wait(30ms)=24ms 后仍等待中转尾帧，绝不提前误报 Lost
+        let t1 = t0 + fec_loss_wait(30.0) + Duration::from_millis(20);
+        assert!(drain(&mut m, t1).is_empty());
+
+        // 中转尾帧第 2 帧在 45ms 后抵达：按序无缝交出 [2, 3]
+        m.push(false, frame(&mut s, 2, false, Some(1)), 2).unwrap();
+        assert_eq!(drain(&mut m, t1), [Got::F(2), Got::F(3)]);
     }
 }

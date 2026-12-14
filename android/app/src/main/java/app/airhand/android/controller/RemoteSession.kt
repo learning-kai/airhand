@@ -739,7 +739,10 @@ class RemoteSession(
 
     private fun evaluateSettleReadyLocked(nowMs: Long): Boolean {
         if (!firstFrameDecoded || sid < 0 || closed || _phase.value != Phase.Live) return false
-        if (firstFrameAtMs > 0L && nowMs - firstFrameAtMs >= MAX_SETTLE_AFTER_FIRST_FRAME_MS) return true
+        val stage = directDiag.value?.stage
+        val p2pHandoffImminent = mediaOnDirect != true && (stage == "disco" || stage == "connected")
+        val hardCapMs = if (p2pHandoffImminent) MAX_SETTLE_WITH_HANDOFF_MS else MAX_SETTLE_AFTER_FIRST_FRAME_MS
+        if (firstFrameAtMs > 0L && nowMs - firstFrameAtMs >= hardCapMs) return true
         if (expectedCodec != null && encoder.value?.codec != expectedCodec && helloAtMs > 0L && nowMs - helloAtMs < CODEC_SETTLE_MAX_MS) {
             return false
         }
@@ -754,12 +757,18 @@ class RemoteSession(
             val audioReady = !audioOn.value || sinceFirst >= MIN_AUDIO_WARMUP_MS
             return directReady && audioReady
         }
-        val stage = directDiag.value?.stage
         return when (stage) {
             "failed" -> sinceFirst >= RELAY_WARMUP_MS
             "connected" -> {
                 val sinceConn = if (directConnectedAtMs > 0L) nowMs - directConnectedAtMs else 0L
                 if (sinceConn < DIRECT_CONNECTED_STATIC_GRACE_MS && sinceHello < DIRECT_CONNECTED_WAIT_MS) {
+                    false
+                } else {
+                    sinceFirst >= RELAY_WARMUP_MS
+                }
+            }
+            "disco" -> {
+                if (sinceHello < DIRECT_HANDOFF_WAIT_MS) {
                     false
                 } else {
                     sinceFirst >= RELAY_WARMUP_MS
@@ -1422,9 +1431,9 @@ class RemoteSession(
         }
         val rawHz = runCatching {
             @Suppress("DEPRECATION")
-            wm?.defaultDisplay?.refreshRate?.toInt() ?: quality.value.fps
-        }.getOrDefault(quality.value.fps)
-        val hz = rawHz.coerceIn(30, 120)
+            wm?.defaultDisplay?.refreshRate ?: quality.value.fps.toFloat()
+        }.getOrDefault(quality.value.fps.toFloat())
+        val hz = VirtualDisplaySpec.snapHz(rawHz).coerceIn(30, 120)
         lastDisplayPref = intArrayOf(w, h, dm.densityDpi, hz)
         return Commands.displaySpec(w, h, dm.densityDpi, hz, matchClient)
     }
@@ -1437,6 +1446,7 @@ class RemoteSession(
         if (prev != null && prev[0] == width && prev[1] == height && prev[2] == dpi && prev[3] == hz) return
         lastDisplayPref = intArrayOf(width, height, dpi, hz)
         if (_phase.value != Phase.Live || sid < 0 || closed) return
+        if (viewOnly || !adaptiveResolution.value) return
         displayPrefJob?.cancel()
         displayPrefJob = scope.launch {
             delay(250)
@@ -1788,6 +1798,7 @@ class RemoteSession(
 
     private fun applyBackground() {
         if (transferOnly) return
+        decoder.setBackground(background)
         decoder.setTargetFps(if (background) 0 else quality.value.fps)
         sendSettings()
         if (background) {
@@ -1835,13 +1846,16 @@ class RemoteSession(
 
         /** 首帧解码后的有界稳态预热窗口（确保直连、编码器/分辨率切换、BBR 与音频同步稳定后再揭幕） */
         private const val MAX_SETTLE_AFTER_FIRST_FRAME_MS = 2_200L
+        /** 当 P2P 打洞已进入 disco / connected 阶段即将切直连时，略放宽揭幕上限避免抢跑在中继→直连切换瞬间揭幕 */
+        private const val MAX_SETTLE_WITH_HANDOFF_MS = 3_500L
         private const val DIRECT_PROBING_WAIT_MS = 1_500L
-        private const val DIRECT_CONNECTED_WAIT_MS = 2_000L
-        private const val DIRECT_CONNECTED_STATIC_GRACE_MS = 450L
-        private const val DIRECT_WARMUP_MS = 280L
-        private const val DIRECT_WARMUP_FRAMES = 3
+        private const val DIRECT_HANDOFF_WAIT_MS = 3_000L
+        private const val DIRECT_CONNECTED_WAIT_MS = 3_200L
+        private const val DIRECT_CONNECTED_STATIC_GRACE_MS = 650L
+        private const val DIRECT_WARMUP_MS = 450L
+        private const val DIRECT_WARMUP_FRAMES = 6
         private const val MIN_AUDIO_WARMUP_MS = 220L
-        private const val RELAY_WARMUP_MS = 350L
+        private const val RELAY_WARMUP_MS = 450L
         private const val CODEC_SETTLE_MAX_MS = 1_200L
         private const val DISPLAY_SETTLE_MS = 350L
         private const val SETTLE_POLL_MS = 60L

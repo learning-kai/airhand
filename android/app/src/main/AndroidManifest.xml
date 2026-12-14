@@ -98,6 +98,13 @@
             android:exported="false"
             android:theme="@style/Theme.Airhand.Session" />
 
+        <!-- 内置真·连拍相机（Camera2 + Compose，支持点按连拍、长按高速连拍、实时缩略图预览与一键批量直传） -->
+        <activity
+            android:name=".ui.BurstCameraActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
+            android:theme="@style/Theme.Airhand.Session" />
+
         <!-- 通知栏快捷传文件（发文件 / 发图片 / 发剪贴板），复用当前远控会话，无需额外配对 -->
         <activity
             android:name=".ui.QuickTransferActivity"

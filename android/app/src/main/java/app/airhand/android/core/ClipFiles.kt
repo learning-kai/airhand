@@ -823,9 +823,12 @@ object ClipFiles {
         }
     }
 
+    private val camFileSeq = java.util.concurrent.atomic.AtomicInteger(0)
+
     fun newCameraDropFile(context: Context): File {
         val dir = dropCacheDir(context)
-        return File(dir, "cam_${System.currentTimeMillis()}.jpg")
+        val seq = camFileSeq.incrementAndGet() and 0xffff
+        return File(dir, "cam_${System.currentTimeMillis()}_$seq.jpg")
     }
 
     fun cameraDropUri(context: Context, file: File): Uri =

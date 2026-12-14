@@ -119,13 +119,22 @@ fn initial_warm_cap(via: Via) -> u32 {
     }
 }
 
+/// 缓启动向硬件编码器下发码率步进的最小间隔与步幅比例：
+/// 避免 60–120fps 下每收到 1 个 ACK 就连续调用 `nvEncReconfigureEncoder` / MF `SetValue(BufferSize)` 触发首 2.5s 逐帧微卡顿。
+const WARM_STEP_INTERVAL: Duration = Duration::from_millis(250);
+const WARM_STEP_PCT: u32 = 15;
+const WARM_STEP_MIN_KBPS: u32 = 500;
+
 /// 拥塞感知、由真实 ACK 驱动的冷启动缓启动状态：
-/// 仅在已收到至少 2 个确认且链路无排队/无明显丢包时推进，避免盲目按墙钟在 0.8s 后直接跳到 50 Mbps 冲爆限速链路。
+/// 仅在已收到至少 2 个确认且链路无排队/无明显丢包时推进，避免盲目按墙钟在 0.8s 后直接跳到 50 Mbps 冲爆限速链路；
+/// 同时对编码器下发码率做离散台阶量化（`applied_kbps`），确保 `window_bytes` 顺滑放宽而硬件编码器全程仅重配 5–7 次。
 #[derive(Debug, Clone, Copy)]
 struct WarmStart {
     start_kbps: u32,
     current_kbps: f64,
+    applied_kbps: u32,
     last_step: Option<Instant>,
+    last_applied: Option<Instant>,
     duration: Duration,
     acks: u8,
 }
@@ -135,7 +144,9 @@ impl WarmStart {
         Self {
             start_kbps,
             current_kbps: start_kbps as f64,
+            applied_kbps: start_kbps,
             last_step: None,
+            last_applied: None,
             duration,
             acks: 0,
         }
@@ -144,6 +155,7 @@ impl WarmStart {
     /// 链路干净时推进缓启动封顶码率；返回 `true` 表示已爬升至目标码率可退出缓启动。
     fn advance(&mut self, target_kbps: u32, now: Instant) -> bool {
         if target_kbps <= self.start_kbps {
+            self.applied_kbps = target_kbps;
             return true;
         }
         if self.acks < 2 {
@@ -157,7 +169,22 @@ impl WarmStart {
         let ratio = (target_kbps as f64 / self.start_kbps.max(1) as f64).max(1.0);
         let frac = (dt / self.duration.as_secs_f64().max(0.05)).clamp(0.0, 1.0);
         self.current_kbps = (self.current_kbps * ratio.powf(frac)).min(target_kbps as f64);
-        self.current_kbps >= target_kbps as f64 * 0.995
+        let done = self.current_kbps >= target_kbps as f64 * 0.995;
+        if done {
+            self.applied_kbps = target_kbps;
+            self.last_applied = Some(now);
+        } else {
+            let rounded = self.current_kbps.round() as u32;
+            let step_floor = (self.applied_kbps / (100 / WARM_STEP_PCT).max(1)).max(WARM_STEP_MIN_KBPS);
+            let due = self
+                .last_applied
+                .is_none_or(|t| now.saturating_duration_since(t) >= WARM_STEP_INTERVAL);
+            if due && rounded >= self.applied_kbps.saturating_add(step_floor) {
+                self.applied_kbps = rounded.min(target_kbps);
+                self.last_applied = Some(now);
+            }
+        }
+        done
     }
 }
 
@@ -517,6 +544,7 @@ impl FlowState {
                 } else if let Some(mut w) = prev_warm {
                     if kbps as f64 > w.current_kbps {
                         w.start_kbps = w.start_kbps.min(kbps);
+                        w.applied_kbps = w.applied_kbps.min(kbps);
                         self.warm_start = Some(w);
                     } else {
                         self.warm_start = None;
@@ -544,7 +572,7 @@ impl FlowState {
     pub fn bitrate_kbps(&self) -> u32 {
         if self.adaptive {
             match self.warm_start {
-                Some(w) => self.rate.applied.min((w.current_kbps.round() as u32).max(300)),
+                Some(w) => self.rate.applied.min(w.applied_kbps.max(300)),
                 None => self.rate.applied,
             }
         } else {
@@ -2260,5 +2288,32 @@ mod tests {
         let kbps = s.f.bitrate_kbps();
         assert!(kbps <= 7_000, "should converge near 6 Mbps bottleneck, got {kbps}");
         assert!(s.worst_queue() < 100.0, "worst queue too high: {}", s.worst_queue());
+    }
+
+    /// 缓启动爬升阶段必须将下发给硬件编码器的码率量化为离散台阶，杜绝 60fps 下连续 150 帧重配 NVENC/MF
+    #[test]
+    fn warm_start_quantizes_encoder_bitrate_steps() {
+        let mut f = FlowState::default();
+        f.set_target(30_000, true);
+        let t0 = Instant::now();
+        let mut last_kbps = f.bitrate_kbps();
+        let mut transitions = 0usize;
+        for i in 1..=200u32 {
+            let sent_at = t0 + Duration::from_millis(i as u64 * 16);
+            let ack_at = sent_at + Duration::from_millis(20);
+            f.on_sent_at(i, 12_000, sent_at);
+            f.on_ack_at(i, Some(ack_at.duration_since(t0).as_micros() as u64), ack_at);
+            let cur = f.bitrate_kbps();
+            if cur != last_kbps {
+                assert!(cur > last_kbps, "warm-start bitrate should be monotonic");
+                transitions += 1;
+                last_kbps = cur;
+            }
+        }
+        assert_eq!(last_kbps, 30_000, "should finish ramp at full target bitrate");
+        assert!(
+            transitions <= 12,
+            "expected <= 12 stepped encoder reconfigures during warm-start, got {transitions}"
+        );
     }
 }
