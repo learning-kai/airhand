@@ -91,9 +91,19 @@ pub fn transport_config() -> TransportConfig {
     // 多会话共享一条连接。限制声音及控制数据报的缓存，满时优先发新包。
     t.datagram_receive_buffer_size(Some(256 * 1024));
     t.datagram_send_buffer_size(256 * 1024);
-    // BBR：在有随机丢包的网络（Wi-Fi/跨境）上比 Cubic 更能维持吞吐，且排队延迟更低
+    // BBR：在有随机丢包的网络（Wi-Fi/跨境）上比 Cubic 更能维持吞吐，且排队延迟更低；
+    // 禁用 WAN 向上 PMTUD 并采用 32 KiB 温和初始窗口，避免 PPPoE/移动网首分钟 MTU 黑洞与突发丢包。
     t.initial_rtt(Duration::from_millis(50));
-    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    t.initial_mtu(1200);
+    t.min_mtu(1200);
+    t.mtu_discovery_config(None);
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq.max_ack_delay(Some(Duration::from_millis(2)));
+    ack_freq.reordering_threshold(VarInt::from_u32(2));
+    t.ack_frequency_config(Some(ack_freq));
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(32 * 1024);
+    t.congestion_controller_factory(Arc::new(bbr));
     t
 }
 

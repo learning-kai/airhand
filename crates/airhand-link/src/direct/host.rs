@@ -73,6 +73,9 @@ pub struct DirectHub {
     /// 主 socket 被代理 TUN 绕行绑定到物理网卡时，额外开启未绑定物理网卡的辅助 socket 专责 Tailscale Mesh 直连
     mesh: Option<(Endpoint, Punch)>,
     cert: Cert,
+    /// 按入站对端 IP 语义选择对应的 QUIC 传输配置（局域网保持 512 KiB IW + 1452B MTU，公网/Tailscale 保守防抖）
+    lan_cfg: Arc<quinn::ServerConfig>,
+    ts_cfg: Arc<quinn::ServerConfig>,
     state: Mutex<HubState>,
     /// 有会话开始等控制端了
     expected: Notify,
@@ -113,6 +116,8 @@ impl DirectHub {
         relay: &Connection,
     ) -> Result<(Arc<Self>, OwnedTask<()>)> {
         let cert = Cert::generate()?;
+        let lan_cfg = Arc::new(tls::server_config_for(&cert, PathKind::Lan)?);
+        let ts_cfg = Arc::new(tls::server_config_for(&cert, PathKind::Tailscale)?);
         endpoint.set_server_config(Some(tls::server_config(&cert)?));
         let bypasses_route = punch.bypasses_system_route()
             || endpoint
@@ -157,6 +162,8 @@ impl DirectHub {
             relay: relay.clone(),
             mesh,
             cert,
+            lan_cfg,
+            ts_cfg,
             state: Mutex::default(),
             expected: Notify::new(),
         });
@@ -255,7 +262,11 @@ impl DirectHub {
 
     /// 控制端连过来：握手，按它证书的指纹交给在等它的会话（会话可能还没收到它的回答：等一会儿）
     async fn arrive(&self, incoming: quinn::Incoming) -> Result<()> {
-        let conn = incoming.accept()?.await?;
+        let conn = match classify_peer(incoming.remote_address()) {
+            PathKind::Lan => incoming.accept_with(self.lan_cfg.clone())?.await?,
+            PathKind::Tailscale => incoming.accept_with(self.ts_cfg.clone())?.await?,
+            PathKind::P2p | PathKind::Relay => incoming.accept()?.await?,
+        };
         let fp = tls::peer_fingerprint(&conn).context("no client certificate")?;
         loop {
             let expected = self.expected.notified();
@@ -692,8 +703,14 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
                 } else {
                     PROBE_EVERY
                 };
-                tick.as_mut().reset(Instant::now() + next_step);
-                sel.decide(Instant::now())
+                let now = Instant::now();
+                tick.as_mut().reset(now + next_step);
+                if let Some(age) = s.paths.direct_rx_age()
+                    && let Some(at) = now.checked_sub(age)
+                {
+                    sel.touch(Via::Direct, at);
+                }
+                sel.decide(now)
             }
             e = s.echoes.recv() => {
                 let Some((via, t)) = e else { break };
@@ -750,11 +767,11 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
 /// 换路：
 /// * 立即切换单一发送路径（控制通道与音频本来就一直双发不断，视频依赖 `Merge` 跨路有序拼接，消除 300ms 2x 带宽双发冲击）；
 /// * 直连异常断开（`sw.lost`）立即切回中转并触发关键帧兜底；
-/// * 同时把新路径已测得的基准 RTT 注入 `Acks`，避免在途窗口瞬时震荡。
+/// * 同时把目标路径类型与已测得的基准 RTT 注入 `Acks`，实现直连/中转分路带宽记忆与保守切入中转保护。
 fn apply(s: &Session, sw: Switch, target_rtt_ms: Option<f64>) {
     s.paths.set_media(sw.to);
     if let Some(acks) = s.acks.get() {
-        acks.path_changed_with_rtt(sw.lost, target_rtt_ms);
+        acks.path_changed_to(sw.to, sw.lost, target_rtt_ms);
     }
     if sw.lost
         && let Some(tx) = s.keyframe.upgrade()

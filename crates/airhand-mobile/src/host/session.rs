@@ -108,6 +108,17 @@ impl Acks for VideoAcks {
         self.shared.video.path_changed(self.id, lost);
     }
 
+    fn path_changed_to(
+        &self,
+        to: airhand_link::lanes::Via,
+        lost: bool,
+        initial_rtt_ms: Option<f64>,
+    ) {
+        self.shared
+            .video
+            .path_changed_to(self.id, to, lost, initial_rtt_ms);
+    }
+
     /// 控制端等不到帧了（帧流）：MediaCodec 不能控制长期参考帧，这个会话从关键帧重新加入（同一处报告第二次才这样做）
     fn lost(&self, stream: u8, decoded: u32) -> bool {
         stream == 0 && self.shared.video.lost(self.id, decoded)

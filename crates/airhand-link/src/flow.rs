@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::session::{QualitySettings, VideoReport};
 
+use crate::lanes::Via;
 use crate::refs::{LtrReport, Plan, Refs};
 
 /// 在途帧数的上限（Android 的画面队列、控制端记到达时刻的环形缓冲都按它定大小）
@@ -91,16 +92,74 @@ pub const LOSS_HIGH: f64 = 0.10;
 pub const LOSS_LOW: f64 = 0.02;
 /// 因为丢包降码率至少隔这么久：报告里的丢包率是最近一秒的，同一段丢包不能降好几次
 pub const LOSS_CUT_EVERY: Duration = Duration::from_secs(1);
-/// 丢包率这么久没更新就不算数了（画面停着时控制端不报告）
+/// 丢包率这么久没更新就不算数了（画面停了时控制端不报告）
 const LOSS_TTL: Duration = Duration::from_secs(3);
 /// 历史拥塞容量上限过期时间：避免短暂拥塞或抖动把恢复速度永久锁死在 8%–12%/s
 const CAPACITY_TTL: Duration = Duration::from_secs(6);
 /// 距离上次真实拥塞/丢包降码率超过此时间且无排队时，启用高恢复斜率以加速偶尔短滚屏回升
 const CLEAN_RECOVERY_AFTER: Duration = Duration::from_secs(5);
-/// 建连 / 换路冷启动缓启动起始封顶码率（kbps）：防止首帧直接以 40-150Mbps 冲爆冷启动 QUIC CWND
-const WARM_START_CAP_KBPS: u32 = 8_000;
-const WARM_START_INIT: Duration = Duration::from_millis(1200);
-const WARM_START_SWITCH: Duration = Duration::from_millis(800);
+/// 建连 / 换路冷启动缓启动起始封顶码率（kbps）与爬升时长：
+/// - 初始中转建连：从 5 Mbps 起步，在无排队 ACK 驱动下用 2.5s 平滑爬升，避免首秒把小带宽中转或冷启动 QUIC 打穿；
+/// - 切入公网 P2P 直连：从 8 Mbps 起步用 2.5s 平滑爬升（局域网 <=5ms RTT 从 20 Mbps 起步 0.8s 极速放开）；
+/// - 直连回退中转：强制隔离直连高码率记忆，从 4 Mbps 起步、初始估计封顶 6 Mbps（高速中转可再自行爬高），杜绝 30+ Mbps 灌爆中转导致断连。
+const WARM_START_RELAY_KBPS: u32 = 5_000;
+const WARM_START_DIRECT_KBPS: u32 = 8_000;
+const WARM_START_LAN_KBPS: u32 = 20_000;
+const RELAY_FALLBACK_START_KBPS: u32 = 4_000;
+const RELAY_FALLBACK_MAX_KBPS: f64 = 6_000.0;
+const WARM_START_INIT: Duration = Duration::from_millis(2500);
+const WARM_START_DIRECT: Duration = Duration::from_millis(2500);
+const WARM_START_LAN: Duration = Duration::from_millis(800);
+const WARM_START_RELAY_FALLBACK: Duration = Duration::from_millis(3500);
+
+fn initial_warm_cap(via: Via) -> u32 {
+    match via {
+        Via::Relay => WARM_START_RELAY_KBPS,
+        Via::Direct => WARM_START_DIRECT_KBPS,
+    }
+}
+
+/// 拥塞感知、由真实 ACK 驱动的冷启动缓启动状态：
+/// 仅在已收到至少 2 个确认且链路无排队/无明显丢包时推进，避免盲目按墙钟在 0.8s 后直接跳到 50 Mbps 冲爆限速链路。
+#[derive(Debug, Clone, Copy)]
+struct WarmStart {
+    start_kbps: u32,
+    current_kbps: f64,
+    last_step: Option<Instant>,
+    duration: Duration,
+    acks: u8,
+}
+
+impl WarmStart {
+    fn new(start_kbps: u32, duration: Duration) -> Self {
+        Self {
+            start_kbps,
+            current_kbps: start_kbps as f64,
+            last_step: None,
+            duration,
+            acks: 0,
+        }
+    }
+
+    /// 链路干净时推进缓启动封顶码率；返回 `true` 表示已爬升至目标码率可退出缓启动。
+    fn advance(&mut self, target_kbps: u32, now: Instant) -> bool {
+        if target_kbps <= self.start_kbps {
+            return true;
+        }
+        if self.acks < 2 {
+            self.last_step = Some(now);
+            return false;
+        }
+        let dt = self
+            .last_step
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.25));
+        self.last_step = Some(now);
+        let ratio = (target_kbps as f64 / self.start_kbps.max(1) as f64).max(1.0);
+        let frac = (dt / self.duration.as_secs_f64().max(0.05)).clamp(0.0, 1.0);
+        self.current_kbps = (self.current_kbps * ratio.powf(frac)).min(target_kbps as f64);
+        self.current_kbps >= target_kbps as f64 * 0.995
+    }
+}
 
 /// `kbps` 的码率、`fps` 的帧率下平均一帧多少字节
 pub fn frame_bytes(kbps: u32, fps: u8) -> usize {
@@ -188,9 +247,11 @@ pub struct FlowState {
     pruned_need_key: bool,
     /// 连续未收到真实 ACK 的起始时刻（独立于单帧租约驱逐，保证 20s 会话级 ack_stalled 兜底有效）
     stalled_since: Option<Instant>,
-    /// 建连 / 换路冷启动缓启动窗口 `(起始时刻, 爬升总时长)` 与已收到确认数
-    warm_start: Option<(Instant, Duration)>,
-    warm_acks: u8,
+    /// 建连 / 换路冷启动缓启动窗口（由真实 ACK 与链路拥塞信号共同驱动）
+    warm_start: Option<WarmStart>,
+    /// 当前媒体发送路径与分路径带宽记忆 `[Relay, Direct]`，防止中转与直连互相污染码率估计
+    current_path: Via,
+    saved_rates: [Option<(f64, Option<f64>)>; 2],
     /// 上一次到达样本的原始单向时延与平滑抖动（毫秒），用于连续自适应排队阈值
     last_owd_ms: Option<f64>,
     owd_jitter_ms: f64,
@@ -222,7 +283,8 @@ impl Default for FlowState {
             pruned_need_key: false,
             stalled_since: None,
             warm_start: None,
-            warm_acks: 0,
+            current_path: Via::Relay,
+            saved_rates: [None, None],
             last_owd_ms: None,
             owd_jitter_ms: 0.0,
             last_standing_ms: 0.0,
@@ -294,12 +356,8 @@ impl FlowState {
             self.old_path = None;
         }
         let rtt = now.saturating_duration_since(f.at).as_secs_f64() * 1000.0;
-        self.warm_acks = self.warm_acks.saturating_add(1);
-        if self
-            .warm_start
-            .is_some_and(|(at, dur)| now.saturating_duration_since(at) >= dur)
-        {
-            self.warm_start = None;
+        if let Some(w) = self.warm_start.as_mut() {
+            w.acks = w.acks.saturating_add(1);
         }
         self.srtt_ms = if self.srtt_ms == 0.0 {
             rtt
@@ -309,6 +367,18 @@ impl FlowState {
         self.min_rtt.push(rtt, now);
         if let Some(arrived) = arrived {
             self.on_arrival(f, arrived, now);
+        } else if let Some(mut w) = self.warm_start {
+            if !self.rate.lossy(now) {
+                let done = w.advance(self.rate.target, now);
+                self.warm_start = if done || self.rate.estimate <= w.current_kbps {
+                    None
+                } else {
+                    Some(w)
+                };
+            } else {
+                w.last_step = Some(now);
+                self.warm_start = Some(w);
+            }
         }
     }
 
@@ -345,6 +415,9 @@ impl FlowState {
         }
         let n = self.samples.len();
         if n < STANDING {
+            if let Some(w) = self.warm_start.as_mut() {
+                w.last_step.get_or_insert(now);
+            }
             return;
         }
         let standing = self
@@ -354,12 +427,13 @@ impl FlowState {
             .fold(f64::INFINITY, f64::min);
         self.last_standing_ms = standing;
         let (queue_low, queue_high, _) = self.queue_thresholds();
+        let was_blocked = std::mem::take(&mut self.blocked);
         let signals = Signals {
             standing,
             busy: self.busy_kbps(),
             used: self.used_kbps(),
             srtt: self.srtt_ms,
-            blocked: std::mem::take(&mut self.blocked),
+            blocked: was_blocked,
             queue_low,
             queue_high,
         };
@@ -370,8 +444,28 @@ impl FlowState {
             self.last_standing_ms = 0.0;
             self.last_owd_ms = Some(owd);
         }
-        if self.rate.estimate <= WARM_START_CAP_KBPS as f64 {
-            self.warm_start = None;
+        if let Some(mut w) = self.warm_start {
+            if standing > queue_high || (was_blocked && standing > queue_low) {
+                // 缓启动爬升期间一旦触碰到真实瓶颈：立刻将常规估测收敛到当前缓启动码率以下并退出缓启动，
+                // 避免缓启动结束后继续冲向 target 引发大幅震荡
+                self.rate.estimate = self
+                    .rate
+                    .estimate
+                    .min(w.current_kbps * 0.9)
+                    .max(self.rate.floor());
+                self.rate.apply();
+                self.warm_start = None;
+            } else if self.rate.lossy(now) {
+                w.last_step = Some(now);
+                self.warm_start = Some(w);
+            } else {
+                let done = w.advance(self.rate.target, now);
+                self.warm_start = if done || self.rate.estimate <= w.current_kbps {
+                    None
+                } else {
+                    Some(w)
+                };
+            }
         }
     }
 
@@ -406,16 +500,39 @@ impl FlowState {
         self.samples.back().map(|s| s.queue)
     }
 
-    /// 画质设置里的码率（上限）、要不要自适应。码率变了就从这个码率重新开始估计
+    /// 画质设置里的码率（上限）、要不要自适应。
+    /// 若建连首秒正处于冷启动缓启动中（如 Android 收到 Hello 后自动协商编码器/帧率发来 `Settings`），
+    /// 保留进行中的缓启动曲线，避免刚发 1 帧就因 `total > 0` 被清空保护直接满速冲爆中转或 P2P。
     pub fn set_target(&mut self, kbps: u32, adaptive: bool) {
+        let init_cap = initial_warm_cap(self.current_path);
         if kbps != self.rate.target {
+            let prev_warm = self.warm_start;
+            let prev_est = self.rate.estimate;
+            let prev_target = self.rate.target;
             self.rate = Rate::new(kbps);
-            if adaptive && kbps > WARM_START_CAP_KBPS && self.total == 0 {
-                self.warm_start = Some((Instant::now(), WARM_START_INIT));
+            if adaptive {
+                if self.total == 0 {
+                    self.warm_start =
+                        (kbps > init_cap).then(|| WarmStart::new(init_cap, WARM_START_INIT));
+                } else if let Some(mut w) = prev_warm {
+                    if kbps as f64 > w.current_kbps {
+                        w.start_kbps = w.start_kbps.min(kbps);
+                        self.warm_start = Some(w);
+                    } else {
+                        self.warm_start = None;
+                    }
+                } else if kbps < prev_target && prev_est < prev_target as f64 * 0.95 {
+                    self.rate.estimate = prev_est.min(kbps as f64).max(self.rate.floor());
+                    self.rate.apply();
+                    self.warm_start = None;
+                } else {
+                    self.warm_start = None;
+                }
             } else {
                 self.warm_start = None;
             }
-            self.warm_acks = 0;
+        } else if adaptive && self.total == 0 && self.warm_start.is_none() && kbps > init_cap {
+            self.warm_start = Some(WarmStart::new(init_cap, WARM_START_INIT));
         }
         if !adaptive {
             self.warm_start = None;
@@ -423,29 +540,11 @@ impl FlowState {
         self.adaptive = adaptive;
     }
 
-    fn warm_cap_kbps(&self, now: Instant) -> Option<u32> {
-        if !self.adaptive || self.rate.target <= WARM_START_CAP_KBPS {
-            return None;
-        }
-        let (at, dur) = self.warm_start?;
-        if self.warm_acks < 2 {
-            return Some(WARM_START_CAP_KBPS);
-        }
-        let p = (now.saturating_duration_since(at).as_secs_f64() / dur.as_secs_f64())
-            .clamp(0.0, 1.0);
-        if p >= 1.0 {
-            return None;
-        }
-        let cap = WARM_START_CAP_KBPS as f64
-            * (self.rate.target as f64 / WARM_START_CAP_KBPS as f64).powf(p);
-        Some(cap.round() as u32)
-    }
-
     /// 编码器当前使用的码率。
     pub fn bitrate_kbps(&self) -> u32 {
         if self.adaptive {
-            match self.warm_cap_kbps(Instant::now()) {
-                Some(cap) => self.rate.applied.min(cap),
+            match self.warm_start {
+                Some(w) => self.rate.applied.min((w.current_kbps.round() as u32).max(300)),
                 None => self.rate.applied,
             }
         } else {
@@ -489,6 +588,13 @@ impl FlowState {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         } {
+            if loss > LOSS_HIGH
+                && let Some(w) = self.warm_start.take()
+            {
+                let cut = w.current_kbps * (1.0 - loss.min(1.0) / 2.0);
+                self.rate.estimate = self.rate.estimate.min(cut).max(self.rate.floor());
+                self.rate.apply();
+            }
             self.rate.on_loss(loss, now);
         }
     }
@@ -543,13 +649,16 @@ impl FlowState {
 
     /// 在途字节的上限：码率 × (基础 RTT + 自适应排队余量)。
     ///
-    /// 关闭自适应时严格以用户设定的 `rate.target` 计算预算，避免短暂抖动或丢包把估测码率压低后
-    /// 通过 `wait_window` 反向限流、拉垮固定码率与帧率。
+    /// 自适应开启且处于冷启动缓启动窗口时同步受 `warm_start` 约束，避免在途窗口比编码码率宽 4–6 倍导致首秒突发堆积；
+    /// 关闭自适应时严格以用户设定的 `rate.target` 计算预算，避免短暂抖动或丢包把估测码率压低后反向限流。
     pub fn window_bytes(&self) -> usize {
         let rtt = self.min_rtt.get().unwrap_or(DEFAULT_RTT_MS);
         let (_, _, allowance) = self.queue_thresholds();
         let budget_kbps = if self.adaptive {
-            self.rate.estimate
+            match self.warm_start {
+                Some(w) => self.rate.estimate.min(w.current_kbps),
+                None => self.rate.estimate,
+            }
         } else {
             self.rate.target as f64
         };
@@ -721,6 +830,33 @@ impl FlowState {
 
     /// 画面换了一条路（见模块说明的"换路"）。`lost`：旧路断了，在途的帧不会确认了
     pub fn path_changed(&mut self, lost: bool) {
+        let target = if lost { Via::Relay } else { self.current_path };
+        self.path_changed_to(target, lost, None);
+    }
+
+    /// 画面换路并注入新路径已测得的基准 RTT（毫秒），避免切换瞬间因无样本退回 `DEFAULT_RTT_MS` 造成在途窗口震荡
+    pub fn path_changed_with_rtt(&mut self, lost: bool, initial_rtt_ms: Option<f64>) {
+        let target = if lost { Via::Relay } else { self.current_path };
+        self.path_changed_to(target, lost, initial_rtt_ms);
+    }
+
+    /// 画面切换到明确的目标路径 `to`（`Via::Relay` / `Via::Direct`）并注入基准 RTT：
+    /// * 分路径保存/恢复已学习的带宽估计，杜绝直连 30+ Mbps 估计在 `relay_fallback` 瞬间灌爆小带宽中转；
+    /// * 清除旧路径残留的 `raw_loss_rate` 与拥塞 episode，防止旧路丢包记忆误伤新路；
+    /// * 按目标路径（局域网 / 公网直连 / 中转回退）启动对应的拥塞感知冷启动缓启动窗口。
+    pub fn path_changed_to(&mut self, to: Via, lost: bool, initial_rtt_ms: Option<f64>) {
+        if self.total > 0 {
+            let cur_eff = self
+                .warm_start
+                .map_or(self.rate.estimate, |w| self.rate.estimate.min(w.current_kbps));
+            let saved_est = if lost {
+                (cur_eff * 0.75).max(self.rate.floor())
+            } else {
+                cur_eff
+            };
+            self.saved_rates[self.current_path as usize] = Some((saved_est, self.rate.capacity));
+        }
+
         self.min_rtt = WindowMin::default();
         self.min_owd = WindowMin::default();
         self.samples.clear();
@@ -731,25 +867,67 @@ impl FlowState {
         self.old_path = Some(self.sent);
         self.last_report = None;
         self.packets_per_frame = 1.0;
-        if self.adaptive && self.rate.target > WARM_START_CAP_KBPS {
-            self.warm_start = Some((Instant::now(), WARM_START_SWITCH));
-            self.warm_acks = 0;
+        self.raw_loss_rate = 0.0;
+        self.current_path = to;
+
+        if self.adaptive {
+            self.rate.reset_transients();
+            match to {
+                Via::Relay => {
+                    let saved = self.saved_rates[Via::Relay as usize];
+                    let base = saved
+                        .map(|(e, _)| e)
+                        .unwrap_or(RELAY_FALLBACK_MAX_KBPS)
+                        .min(self.rate.target as f64)
+                        .max(self.rate.floor());
+                    self.rate.estimate = base;
+                    self.rate.capacity = saved.and_then(|(_, c)| c);
+                    self.rate.applied = self.rate.estimate.round() as u32;
+                    if self.rate.target > RELAY_FALLBACK_START_KBPS
+                        && self.rate.estimate > RELAY_FALLBACK_START_KBPS as f64
+                    {
+                        self.warm_start = Some(WarmStart::new(
+                            RELAY_FALLBACK_START_KBPS,
+                            WARM_START_RELAY_FALLBACK,
+                        ));
+                    } else {
+                        self.warm_start = None;
+                    }
+                }
+                Via::Direct => {
+                    let saved = self.saved_rates[Via::Direct as usize];
+                    let (est, cap) = match saved {
+                        Some((e, c)) => {
+                            (e.min(self.rate.target as f64).max(self.rate.floor()), c)
+                        }
+                        None => (self.rate.target as f64, None),
+                    };
+                    self.rate.estimate = est;
+                    self.rate.capacity = cap;
+                    self.rate.applied = self.rate.estimate.round() as u32;
+                    let (start, dur) = if initial_rtt_ms.is_some_and(|r| r <= 5.0) {
+                        (WARM_START_LAN_KBPS, WARM_START_LAN)
+                    } else {
+                        (WARM_START_DIRECT_KBPS, WARM_START_DIRECT)
+                    };
+                    if self.rate.target > start && self.rate.estimate > start as f64 {
+                        self.warm_start = Some(WarmStart::new(start, dur));
+                    } else {
+                        self.warm_start = None;
+                    }
+                }
+            }
+        }
+        if let Some(rtt) = initial_rtt_ms.filter(|r| r.is_finite() && *r > 0.0) {
+            let clamped = rtt.clamp(1.0, 2000.0);
+            self.min_rtt.push(clamped, Instant::now());
+            self.srtt_ms = clamped;
         }
         if lost {
             self.pending.clear();
             self.pending_bytes = 0;
             self.acked = self.sent;
             self.stalled_since = None;
-        }
-    }
-
-    /// 画面换路并注入新路径已测得的基准 RTT（毫秒），避免切换瞬间因无样本退回 `DEFAULT_RTT_MS` 造成在途窗口震荡
-    pub fn path_changed_with_rtt(&mut self, lost: bool, initial_rtt_ms: Option<f64>) {
-        self.path_changed(lost);
-        if let Some(rtt) = initial_rtt_ms.filter(|r| r.is_finite() && *r > 0.0) {
-            let clamped = rtt.clamp(1.0, 2000.0);
-            self.min_rtt.push(clamped, Instant::now());
-            self.srtt_ms = clamped;
         }
     }
 }
@@ -824,6 +1002,15 @@ impl Rate {
             loss_cut: None,
             last_cut: None,
         }
+    }
+
+    fn reset_transients(&mut self) {
+        self.raised = None;
+        self.hold = None;
+        self.episode = None;
+        self.episode_start = None;
+        self.loss = None;
+        self.loss_cut = None;
     }
 
     /// 报告了最近的丢包率（见模块说明的"丢包"）：太多了就降
@@ -1185,6 +1372,15 @@ impl Flow {
             .lock()
             .unwrap()
             .path_changed_with_rtt(lost, initial_rtt_ms);
+        self.cv.notify_all();
+    }
+
+    /// 见 [`FlowState::path_changed_to`]
+    pub fn path_changed_to(&self, to: Via, lost: bool, initial_rtt_ms: Option<f64>) {
+        self.state
+            .lock()
+            .unwrap()
+            .path_changed_to(to, lost, initial_rtt_ms);
         self.cv.notify_all();
     }
     /// 见 [`FlowState::set_target`]
@@ -2011,5 +2207,58 @@ mod tests {
         assert_eq!(r.update(t0 + Duration::from_millis(400), s), Verdict::Rebase);
         assert_eq!(r.estimate, 20_000.0);
         assert_eq!(r.applied, 20_000);
+    }
+
+    /// 冷启动缓启动必须同时约束编码码率与在途字节窗口，且在收到首帧后因 Hello 协商改画质（total > 0）时绝不能被清空
+    #[test]
+    fn warm_start_caps_bitrate_and_window_and_survives_post_hello_settings() {
+        let mut f = FlowState::default();
+        f.set_target(40_000, true);
+        assert_eq!(f.bitrate_kbps(), WARM_START_RELAY_KBPS);
+        // 无 RTT 样本时 5000 kbps × 150ms / 8 = 93_750 B（绝不能按 40_000 kbps 算出 750_000 B）
+        assert_eq!(f.window_bytes(), 93_750);
+
+        // 首帧已发出（total > 0）后，Android 收到 Hello 触发 Settings 协商调整码率上限（40M -> 28M）
+        f.on_sent(1, 30_000);
+        f.set_target(28_000, true);
+        assert_eq!(f.bitrate_kbps(), WARM_START_RELAY_KBPS);
+        assert_eq!(f.window_bytes(), 93_750);
+    }
+
+    /// 直连高码率回退中转时必须分路径隔离带宽记忆并保守起跑，避免把 35 Mbps 直连估计灌爆小水管中转
+    #[test]
+    fn relay_fallback_isolates_direct_rate_and_clamps_conservatively() {
+        let mut f = FlowState::default();
+        f.set_target(35_000, true);
+        // 切入公网 P2P 直连（16ms RTT）
+        f.path_changed_to(Via::Direct, false, Some(16.0));
+        assert_eq!(f.bitrate_kbps(), WARM_START_DIRECT_KBPS);
+        // 模拟直连稳定跑满 35 Mbps 且有残留丢包率
+        f.warm_start = None;
+        f.rate.estimate = 35_000.0;
+        f.rate.applied = 35_000;
+        f.raw_loss_rate = 0.05;
+        f.on_sent(1, 50_000);
+
+        // 直连掉线回退中转：立即可控起步（4 Mbps）、中转估计不超过 6 Mbps、旧路丢包清零
+        f.path_changed_to(Via::Relay, true, Some(22.0));
+        assert_eq!(f.bitrate_kbps(), RELAY_FALLBACK_START_KBPS);
+        assert!(f.rate.estimate <= RELAY_FALLBACK_MAX_KBPS);
+        assert_eq!(f.raw_loss_rate(), 0.0);
+        assert!(f.window_bytes() < 60_000, "relay fallback window too wide: {}", f.window_bytes());
+
+        // 切回局域网超低延迟直连（<= 5ms RTT）：按 LAN 档位快速起步（20 Mbps）
+        f.path_changed_to(Via::Direct, false, Some(2.0));
+        assert_eq!(f.bitrate_kbps(), WARM_START_LAN_KBPS);
+    }
+
+    /// 缓启动爬升期间遇到真实瓶颈（排队升高）应立刻收敛退出，绝不盲目按墙钟冲向 target
+    #[test]
+    fn warm_start_exits_and_locks_on_congestion() {
+        let mut s = Sim::new(40_000, Link::new(6_000.0, 20.0));
+        s.run(4.0);
+        let kbps = s.f.bitrate_kbps();
+        assert!(kbps <= 7_000, "should converge near 6 Mbps bottleneck, got {kbps}");
+        assert!(s.worst_queue() < 100.0, "worst queue too high: {}", s.worst_queue());
     }
 }

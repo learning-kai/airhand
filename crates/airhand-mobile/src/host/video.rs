@@ -176,6 +176,25 @@ impl VideoHub {
         self.cv.notify_all();
     }
 
+    pub fn path_changed_to(
+        &self,
+        id: u64,
+        to: airhand_link::lanes::Via,
+        lost: bool,
+        initial_rtt_ms: Option<f64>,
+    ) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(o) = st.sessions.get_mut(&id) {
+            o.flow.path_changed_to(to, lost, initial_rtt_ms);
+            if lost {
+                o.need_key = true;
+                st.force_key = true;
+            }
+        }
+        drop(st);
+        self.cv.notify_all();
+    }
+
     pub fn ack_stalled(&self, id: u64) -> bool {
         self.st
             .lock()

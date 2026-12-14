@@ -53,20 +53,23 @@ pub(crate) fn transport_for(kind: PathKind) -> TransportConfig {
     } else {
         Duration::from_millis(2)
     }));
-    ack_freq.reordering_threshold(VarInt::from_u32(1));
+    // 公网 Wi-Fi / 蜂窝 / 运营商 ECMP 常出现单包乱序：非局域网将乱序阈值保持为 2，避免单包乱序误触发快速丢包与 BBR 抖动
+    ack_freq.reordering_threshold(VarInt::from_u32(if kind == PathKind::Lan { 1 } else { 2 }));
     t.ack_frequency_config(Some(ack_freq));
-    if kind == PathKind::Tailscale {
+    // 非局域网（公网 P2P / Tailscale）强制锁定 1200B MTU 并关闭向上 PMTUD 探测：
+    // 消除首分钟 PPPoE(1492) / CGNAT / IPv6(1280) / 隧道路径上的 MTU 黑洞探测丢包与 VIDEO_FEC 尺寸回退震荡。
+    if kind != PathKind::Lan {
         t.initial_mtu(1200);
         t.min_mtu(1200);
         t.mtu_discovery_config(None);
     }
-    // 默认 10*MTU (~12 KiB) 会让首帧 IDR 与切入直连后的前几帧被迫经历 4-6 个 RTT 慢启动；
-    // 局域网提升至 512 KiB、广域网 128 KiB，消除首帧 CWND 饥饿
+    // 局域网保持 512 KiB 初始窗口以压榨内网零卡顿首帧；
+    // 公网采用 48 KiB（避免 128 KiB × BBR Startup 2.885x 在 15ms RTT 上瞬时打爆家宽上行 UDP 令牌桶触发首分钟雪崩）
     let mut bbr = quinn::congestion::BbrConfig::default();
     bbr.initial_window(if kind == PathKind::Lan {
         512 * 1024
     } else {
-        128 * 1024
+        48 * 1024
     });
     t.congestion_controller_factory(Arc::new(bbr));
     t

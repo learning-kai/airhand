@@ -649,7 +649,7 @@ impl HostStreams {
         } else {
             inc.telemetry_tx.as_ref().map(|tx| {
                 let tx = tx.clone();
-                let tel_paths = paths;
+                let tel_paths = paths.clone();
                 OwnedTask(tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_secs(2));
                     let mut last_bytes: u64 = 0;
@@ -684,6 +684,7 @@ impl HostStreams {
             control,
             bulk,
             files: Some(files.clone()),
+            paths: Some(paths),
             datagrams: (inbox.datagrams, secured.datagrams.opener),
             mic: (inbox.audio, secured.audio.opener),
             input: (inbox.input, secured.input.opener),
@@ -777,6 +778,8 @@ struct Readers {
     bulk: Merge,
     /// 剪贴板文件处理端。
     files: Option<Files>,
+    /// 会话路径句柄：用于向直连选路器上报双向活跃信号（`Echo` 与推进序号的直连 `Ack`）
+    paths: Option<Paths>,
     /// 控制数据报（Ping、确认、回声）：从哪条路来、整个数据报，和它们的解密端
     datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
     /// 控制端麦克风的声音数据报（整个数据报，还是密文）和它们的解密端
@@ -803,6 +806,7 @@ async fn read_all(r: Readers) -> Result<()> {
         mut control,
         mut bulk,
         files,
+        paths,
         datagrams: (mut datagrams, mut opener),
         mic: (mut mic_rx, mut mic_opener),
         input: (mut input_rx, mut input_opener),
@@ -816,6 +820,8 @@ async fn read_all(r: Readers) -> Result<()> {
     // Ping 和输入都是"晚到了多久"的样本（见 InputClock）
     let clock = Mutex::new(InputClock::default());
     let dgrams = async {
+        let mut last_ack_seq: [Option<u32>; airhand_proto::MAX_STREAMS as usize] =
+            [None; airhand_proto::MAX_STREAMS as usize];
         while let Some((via, d)) = datagrams.recv().await {
             let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d) else {
                 continue;
@@ -826,9 +832,27 @@ async fn read_all(r: Readers) -> Result<()> {
                 }
                 // 没有直连时没人收（也不会有回声），丢掉就是了
                 ControllerDatagram::Echo { t } => {
+                    if via == Via::Direct
+                        && let Some(p) = &paths
+                    {
+                        p.note_direct_rx();
+                    }
                     let _ = echoes.try_send((via, t));
                 }
-                ControllerDatagram::Ack { stream, .. } => {
+                ControllerDatagram::Ack { stream, seq, .. } => {
+                    let advanced = last_ack_seq.get_mut(stream as usize).is_some_and(|slot| {
+                        let newer = slot.is_none_or(|prev| seq.wrapping_sub(prev) as i32 > 0);
+                        if newer {
+                            *slot = Some(seq);
+                        }
+                        newer
+                    });
+                    if via == Via::Direct
+                        && advanced
+                        && let Some(p) = &paths
+                    {
+                        p.note_direct_rx();
+                    }
                     express.datagram(m);
                     if let Some(f) = &files {
                         f.notify_congestion(express.standing_queue_ms(stream));
@@ -1271,6 +1295,7 @@ mod tests {
             control,
             bulk,
             files: None,
+            paths: None,
             datagrams: (dgram_rx, test_lane(false).1),
             mic: (mic_rx, test_lane(false).1),
             input: (input_rx, test_lane(false).1),
@@ -1364,6 +1389,7 @@ mod tests {
                 control,
                 bulk,
                 files: None,
+                paths: None,
                 datagrams: (dgram_rx, test_lane(false).1),
                 mic: (mic_rx, test_lane(false).1),
                 input: (input_rx, test_lane(false).1),

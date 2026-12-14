@@ -243,14 +243,18 @@ pub fn transport_config() -> TransportConfig {
     t.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     // 国内直连/单跳中转 RTT 通常在 10–60ms；降低默认 333ms 初始 RTT，加快建连初期 BBR 爬坡与首包重传恢复
     t.initial_rtt(Duration::from_millis(50));
-    // 降低对端延迟 ACK 上限（默认 25ms → 2ms），显著压缩按键小包与单帧尾延迟、加快丢包 PTO 探测恢复
+    // 中转始终走公网：锁定 1200B MTU 并关闭向上 PMTUD，避免 PPPoE / 移动网 / 隧道路径首分钟 MTU 探测黑洞
+    t.initial_mtu(1200);
+    t.min_mtu(1200);
+    t.mtu_discovery_config(None);
+    // 降低对端延迟 ACK 上限（默认 25ms → 2ms），公网乱序阈值设为 2 避免单包乱序误判丢包触发 BBR 抖动
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     ack_freq.max_ack_delay(Some(Duration::from_millis(2)));
-    ack_freq.reordering_threshold(VarInt::from_u32(1));
+    ack_freq.reordering_threshold(VarInt::from_u32(2));
     t.ack_frequency_config(Some(ack_freq));
-    // 中转路径提升初始窗口至 64 KiB（默认仅 12 KiB），减少首帧关键帧跨越多个 RTT 的冷启动停顿
+    // 中转路径采用温和的 32 KiB 初始窗口：既避免 12 KiB 慢启动卡顿，又防止 64 KiB × 2.885x 首秒冲爆小带宽 VPS 中转
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(64 * 1024);
+    bbr.initial_window(32 * 1024);
     t.congestion_controller_factory(Arc::new(bbr));
     t
 }
@@ -576,8 +580,22 @@ fn ensure_windows_route_hook() {
     });
 }
 
+/// 仅比较当前中转对端所属地址族的物理路由（如 IPv4 中转忽略无关的临时 IPv6 隐私地址轮换），
+/// 防止 Windows 11 IPv6 租约更新或虚拟网卡变动触发误 rebind、无端打断活跃 P2P 连接。
+fn peer_route_changed(
+    peer: SocketAddr,
+    prev: Option<PhysicalRoutes>,
+    cur: Option<PhysicalRoutes>,
+) -> bool {
+    let pick = |r: Option<PhysicalRoutes>| {
+        r.and_then(|p| if peer.is_ipv6() { p.v6 } else { p.v4 })
+    };
+    pick(prev) != pick(cur)
+}
+
 fn spawn_route_migration_watcher(
     endpoint: Endpoint,
+    punch: Punch,
     conn: Connection,
     server: String,
     peer: SocketAddr,
@@ -613,14 +631,17 @@ fn spawn_route_migration_watcher(
                 v4: p.v4,
                 v6: p.v6,
             });
+            let route_changed = peer_route_changed(peer, last_routes, cur_routes);
             #[cfg(target_os = "android")]
             let cur_android_net = crate::udp::android_physical_network();
             #[cfg(target_os = "android")]
-            let changed = cur_routes != last_routes || cur_android_net != last_android_net;
+            let changed = route_changed
+                || (cur_android_net != last_android_net && cur_android_net != 0);
             #[cfg(not(target_os = "android"))]
-            let changed = cur_routes != last_routes;
+            let changed = route_changed;
 
             if !changed {
+                last_routes = cur_routes;
                 continue;
             }
             last_routes = cur_routes;
@@ -630,9 +651,10 @@ fn spawn_route_migration_watcher(
             }
 
             match crate::direct::bind_relay(peer, masked, cur_routes) {
-                Ok((new_socket, _, _)) => match endpoint.rebind_abstract(new_socket) {
+                Ok((new_socket, new_punch, _)) => match endpoint.rebind_abstract(new_socket) {
                     Ok(()) => {
-                        info!(%peer, ?cur_routes, "physical NIC changed; rebound QUIC endpoint for active connection migration");
+                        punch.replace(new_punch);
+                        info!(%peer, ?cur_routes, "physical NIC changed; rebound QUIC endpoint and Punch socket for active connection migration");
                     }
                     Err(e) => {
                         warn!(%peer, err = %e, "failed to rebind QUIC endpoint after NIC change");
@@ -824,6 +846,7 @@ async fn handshake(
     if !is_tcp && explicit_iface.is_none() {
         spawn_route_migration_watcher(
             endpoint.clone(),
+            punch.clone(),
             conn.clone(),
             cfg.server.clone(),
             conn.remote_address(),
@@ -1107,5 +1130,50 @@ mod tests {
             .with_store(Arc::new(MemoryTrust::with("a:1", Some([3; 32]))));
         assert!(pinned.pinned());
         assert_eq!(pinned.expected(), Some([0xab; 32]));
+    }
+
+    #[test]
+    fn peer_route_changed_ignores_unrelated_family_churn() {
+        use crate::udp::InterfaceRoute;
+        let peer_v4: SocketAddr = "121.43.180.198:4433".parse().unwrap();
+        let peer_v6: SocketAddr = "[2001:db8::1]:4433".parse().unwrap();
+        let r_v4_a = InterfaceRoute {
+            ip: "192.168.1.10".parse().unwrap(),
+            #[cfg(any(windows, target_os = "macos"))]
+            index: 7,
+        };
+        let r_v4_b = InterfaceRoute {
+            ip: "10.0.0.5".parse().unwrap(),
+            #[cfg(any(windows, target_os = "macos"))]
+            index: 9,
+        };
+        let r_v6_a = InterfaceRoute {
+            ip: "2409:8a00::1".parse().unwrap(),
+            #[cfg(any(windows, target_os = "macos"))]
+            index: 7,
+        };
+        let r_v6_b = InterfaceRoute {
+            ip: "2409:8a00::2".parse().unwrap(),
+            #[cfg(any(windows, target_os = "macos"))]
+            index: 7,
+        };
+        let prev = Some(PhysicalRoutes {
+            v4: Some(r_v4_a),
+            v6: Some(r_v6_a),
+        });
+        // IPv4 中转下临时 IPv6 地址变更不得触发 rebind
+        let v6_rotated = Some(PhysicalRoutes {
+            v4: Some(r_v4_a),
+            v6: Some(r_v6_b),
+        });
+        assert!(!peer_route_changed(peer_v4, prev, v6_rotated));
+        // IPv6 中转下临时 IPv6 地址变更会触发 rebind
+        assert!(peer_route_changed(peer_v6, prev, v6_rotated));
+        // IPv4 中转下主 IPv4 物理网卡切换会触发 rebind
+        let v4_switched = Some(PhysicalRoutes {
+            v4: Some(r_v4_b),
+            v6: Some(r_v6_a),
+        });
+        assert!(peer_route_changed(peer_v4, prev, v4_switched));
     }
 }

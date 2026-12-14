@@ -44,11 +44,11 @@ const HOLD_BACKOFF: [Duration; 4] = [
 /// 在直连上连续稳定运行超过这么久，重置连续掉线退避计数
 const STABLE_DIRECT_RESET: Duration = Duration::from_secs(30);
 
-/// 一条路这么久没有回声就算断了：至少 2.5 秒（约 10 轮探测，过滤 Wi-Fi 信道扫描与突发抖动），
-/// 往返时延长的路按 6 个往返算，上限 6 秒保证故障时及时切回中转
+/// 一条路这么久没有回声/双向活跃确认就算断了：至少 3.5 秒（约 14 轮探测，过滤 Wi-Fi 信道扫描与公网瞬时突发），
+/// 往返时延长的路按 8 个往返算，上限 7 秒保证真正黑洞时及时切回中转
 pub fn dead_after(rtt_ms: Option<f64>) -> Duration {
     let rtt = Duration::from_secs_f64(rtt_ms.unwrap_or(0.0) / 1000.0);
-    (rtt * 6).clamp(Duration::from_millis(2500), Duration::from_secs(6))
+    (rtt * 8).clamp(Duration::from_millis(3500), Duration::from_secs(7))
 }
 
 /// 中转要比直连快这么多（毫秒）才换回去：至少 120 ms，或者中转往返时延的 50%
@@ -86,6 +86,13 @@ impl Path {
         }
         self.rtts.push_back(rtt_ms);
         self.last = Some(now);
+    }
+
+    /// 刷新已建基线路径的活跃时刻（如收到推进序号的画面 ACK），不污染 RTT 样本
+    fn touch(&mut self, now: Instant) {
+        if self.last.is_some_and(|prev| now > prev) {
+            self.last = Some(now);
+        }
     }
 
     /// 最近这些次里最小的（毫秒，路本身的时延）；次数还不够时为 `None`
@@ -198,6 +205,14 @@ impl Selector {
         match via {
             Via::Relay => self.relay.sample(rtt_ms, now),
             Via::Direct => self.direct.sample(rtt_ms, now),
+        }
+    }
+
+    /// `via` 上收到了经认证的双向活跃信号（如推进序号的画面确认），刷新活跃度防 Probe 偶发丢包误判断连
+    pub fn touch(&mut self, via: Via, now: Instant) {
+        match via {
+            Via::Relay => self.relay.touch(now),
+            Via::Direct => self.direct.touch(now),
         }
     }
 
@@ -387,17 +402,17 @@ mod tests {
         assert_eq!(later, [to(Via::Direct, false)]);
     }
 
-    /// 直连没有回声了：短暂丢 3 个探针不误切，连续超 dead_after 才换回中转，之后先等 HOLD_AFTER_LOSS
+    /// 直连没有回声了：短暂丢 6 个探针不误切，连续超 dead_after (3.5s) 才换回中转，之后先等 HOLD_AFTER_LOSS
     #[test]
     fn a_dead_direct_path_fails_over_immediately() {
         let mut s = Selector::default();
         let mut now = Instant::now();
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
-        // 偶发丢 4 个探针（1s）不应误杀直连
-        assert!(run(&mut s, &mut now, 4, Some(50.0), None).is_empty());
-        // 持续失联达到 2.5s（共 10 个周期）后立即切回中转
-        let switches = run(&mut s, &mut now, 6, Some(50.0), None);
+        // 偶发丢 6 个探针（1.5s）不应误杀直连
+        assert!(run(&mut s, &mut now, 6, Some(50.0), None).is_empty());
+        // 持续失联达到 3.5s（共 14 个周期）后立即切回中转
+        let switches = run(&mut s, &mut now, 8, Some(50.0), None);
         assert_eq!(switches, [to(Via::Relay, true)]);
         // 很快又通了：先等 HOLD_AFTER_LOSS
         let ticks = (HOLD_AFTER_LOSS.as_millis() / PROBE_EVERY.as_millis()) as usize;
@@ -420,14 +435,48 @@ mod tests {
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
         // 第 1 次掉直连：保持 5s
-        assert_eq!(run(&mut s, &mut now, 10, Some(50.0), None), [to(Via::Relay, true)]);
+        assert_eq!(
+            run(&mut s, &mut now, 14, Some(50.0), None),
+            [to(Via::Relay, true)]
+        );
         let back1 = run(&mut s, &mut now, 36, Some(50.0), Some(20.0));
         assert_eq!(back1, [to(Via::Direct, false)]);
         // 未稳定满 30s 再次掉直连：退避升至 15s（前 14s 绝不切回直连）
-        assert_eq!(run(&mut s, &mut now, 10, Some(50.0), None), [to(Via::Relay, true)]);
+        assert_eq!(
+            run(&mut s, &mut now, 14, Some(50.0), None),
+            [to(Via::Relay, true)]
+        );
         assert!(run(&mut s, &mut now, 56, Some(50.0), Some(20.0)).is_empty());
         let back2 = run(&mut s, &mut now, 20, Some(50.0), Some(20.0));
         assert_eq!(back2, [to(Via::Direct, false)]);
+    }
+
+    /// 直连正在持续交付画面（不断收到推进序号的 ACK 触发 touch）时，即便 Probe/Echo 突发丢包也不得误判掉线
+    #[test]
+    fn touch_keeps_active_direct_path_alive_without_polluting_rtt() {
+        let mut s = Selector::default();
+        let mut now = Instant::now();
+        // 未收到过真实 Echo 前，touch 不能伪造基线或触发切入直连
+        s.touch(Via::Direct, now);
+        assert_eq!(s.rtt(Via::Direct), None);
+        assert_eq!(s.media(), Via::Relay);
+
+        run(&mut s, &mut now, 3, Some(50.0), Some(18.0));
+        assert_eq!(s.media(), Via::Direct);
+        // 连续 24 个周期（6 秒）没有 Echo，但持续有直连推进 ACK 刷新 touch：保持直连且 RTT 基线不变
+        for _ in 0..24 {
+            now += PROBE_EVERY;
+            s.sample(Via::Relay, 50.0, now);
+            s.touch(Via::Direct, now);
+            assert!(s.decide(now).is_none());
+        }
+        assert_eq!(s.media(), Via::Direct);
+        assert_eq!(s.rtt(Via::Direct), Some(18.0));
+        // 一旦连 ACK 也停止（真正黑洞），3.5s 后立即切回中转
+        assert_eq!(
+            run(&mut s, &mut now, 14, Some(50.0), None),
+            [to(Via::Relay, true)]
+        );
     }
 
     /// 中转上的探测没有回声：直连通着就走直连，不会因为量不出中转而一直等
@@ -443,10 +492,10 @@ mod tests {
 
     #[test]
     fn timeouts_scale_with_the_path() {
-        assert_eq!(dead_after(None), Duration::from_millis(2500));
-        assert_eq!(dead_after(Some(20.0)), Duration::from_millis(2500));
-        assert_eq!(dead_after(Some(500.0)), Duration::from_secs(3));
-        assert_eq!(dead_after(Some(2000.0)), Duration::from_secs(6));
+        assert_eq!(dead_after(None), Duration::from_millis(3500));
+        assert_eq!(dead_after(Some(20.0)), Duration::from_millis(3500));
+        assert_eq!(dead_after(Some(500.0)), Duration::from_secs(4));
+        assert_eq!(dead_after(Some(2000.0)), Duration::from_secs(7));
         assert_eq!(back_margin(20.0), 120.0);
         assert_eq!(back_margin(300.0), 150.0);
     }

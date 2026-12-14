@@ -11,6 +11,7 @@
 //! 声音发送时可短暂等发送缓冲。只关心最新值的控制数据报直接入队，满时由 QUIC 优先丢掉旧数据报。
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,9 +57,32 @@ pub(crate) async fn send_datagram_checked(
     }
 }
 
-/// 为高优数据报（`CONTROL` / `INPUT` / `AUDIO`）保留的本地发送缓冲安全余量（32 KB）。
-/// 发送低优 `VIDEO_FEC` 分片前必须确认剩余空间充足，防止视频突发挤丢 `Probe` / `Echo` / `Ping` / `Ack`。
+/// 为高优数据报（`CONTROL` / `INPUT` / `AUDIO`）保留的最小本地发送缓冲安全余量（32 KB）。
 pub(crate) const VIDEO_FEC_HEADROOM: usize = 32 * 1024;
+
+/// 中转跨路径 RS 校验分片允许占用的最大本地数据报排队字节（16 KB），
+/// 防止校验分片在单 FIFO 中排长队拖慢 `Probe` / `Ping` / `Ack` / `Control`。
+pub(crate) const RELAY_PARITY_MAX_QUEUE: usize = 16 * 1024;
+pub(crate) const RELAY_PARITY_HEADROOM: usize =
+    crate::net::DATAGRAM_SEND_BUFFER.saturating_sub(RELAY_PARITY_MAX_QUEUE);
+
+/// 按物理路径特性限制 `VIDEO_FEC` 在 Quinn 单 FIFO `datagram_send_buffer` 中的最大排队字节上限：
+/// Quinn 的 `DATAGRAM` 发送队列是无优先级的单 FIFO 且调度优先于 `STREAM`；若放任 `VIDEO_FEC` 填满 1 MiB 缓冲，
+/// 公网限速下会产生 500–2000ms 本地队列堆积，直接饿死 `Probe`/`Echo`（触发假 `relay_fallback`）与可靠 IDR 帧流。
+pub(crate) fn fec_max_datagram_queue(kind: PathKind) -> usize {
+    match kind {
+        PathKind::Lan => 384 * 1024,
+        PathKind::Tailscale => 192 * 1024,
+        PathKind::P2p | PathKind::Relay => 112 * 1024,
+    }
+}
+
+/// 对应 [`fec_max_datagram_queue`] 的发送前必须保留的剩余缓冲空间（`DATAGRAM_SEND_BUFFER - max_queue`）。
+pub(crate) fn fec_headroom_for(kind: PathKind) -> usize {
+    crate::net::DATAGRAM_SEND_BUFFER
+        .saturating_sub(fec_max_datagram_queue(kind))
+        .max(VIDEO_FEC_HEADROOM)
+}
 
 /// 发一个低优数据报（如 `VIDEO_FEC`），强制为控制面保留 `headroom` 字节余量。
 /// 返回 `Ok(true)` 表示触发了本地发送缓冲拥塞/丢弃（供共享瓶颈熔断器感知）。
@@ -175,6 +199,8 @@ struct Shared {
     sbd: Mutex<SbdFuse>,
     /// 往现在这条直连上写画面失败了几次（[`Paths::report_broken`]）
     broken: watch::Sender<u64>,
+    /// 最近一次在直连上收到经认证的双向活跃信号（`Echo` 或推进序号的 `Ack`）的单调时刻（微秒，0 表示尚无）
+    direct_rx_us: AtomicU64,
 }
 
 /// 媒体（画面、声音）发送路径计划
@@ -211,6 +237,7 @@ impl Paths {
             state: Mutex::default(),
             sbd: Mutex::default(),
             broken: watch::Sender::new(0),
+            direct_rx_us: AtomicU64::new(0),
         }))
     }
 
@@ -229,6 +256,7 @@ impl Paths {
             }),
             sbd: Mutex::default(),
             broken: watch::Sender::new(0),
+            direct_rx_us: AtomicU64::new(0),
         }))
     }
 
@@ -327,6 +355,7 @@ impl Paths {
         mut control: SendStream,
     ) -> impl Future<Output = ()> + Send + 'static {
         let (tx, mut rx) = mpsc::channel::<Bytes>(MIRROR_QUEUE);
+        self.0.direct_rx_us.store(0, Ordering::Relaxed);
         *self.0.state.lock().unwrap() = State {
             direct: Some(Direct {
                 conn,
@@ -349,7 +378,24 @@ impl Paths {
         if self.0.direct_only {
             return;
         }
+        self.0.direct_rx_us.store(0, Ordering::Relaxed);
         *self.0.state.lock().unwrap() = State::default();
+    }
+
+    /// 记录当前直连收到一次经认证的双向活跃信号（`Echo` 或推进序号的 `Ack`），防止 `Probe` 偶发丢包误判断连
+    pub(crate) fn note_direct_rx(&self) {
+        let now = crate::clock::now_us().max(1);
+        self.0.direct_rx_us.store(now, Ordering::Relaxed);
+    }
+
+    /// 距最近一次直连双向活跃信号过去了多久（尚无记录时返回 `None`）
+    pub(crate) fn direct_rx_age(&self) -> Option<Duration> {
+        let last = self.0.direct_rx_us.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let elapsed_us = crate::clock::now_us().saturating_sub(last);
+        Some(Duration::from_micros(elapsed_us))
     }
 
     /// 画面、声音立即换到 `via` 上（直连没通时只能是中转；零中转模式固定直连）
