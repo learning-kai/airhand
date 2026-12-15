@@ -44,11 +44,11 @@ const HOLD_BACKOFF: [Duration; 4] = [
 /// 在直连上连续稳定运行超过这么久，重置连续掉线退避计数
 const STABLE_DIRECT_RESET: Duration = Duration::from_secs(30);
 
-/// 一条路这么久没有回声/双向活跃确认就算断了：至少 3.5 秒（约 14 轮探测，过滤 Wi-Fi 信道扫描与公网瞬时突发），
-/// 往返时延长的路按 8 个往返算，上限 7 秒保证真正黑洞时及时切回中转
+/// 一条路这么久没有回声/双向活跃确认就算断了：至少 5 秒（约 20 轮探测，过滤 Android Wi-Fi 后台扫描与公网瞬时突发），
+/// 往返时延长的路按 10 个往返算，上限 8 秒保证真正黑洞时及时切回中转
 pub fn dead_after(rtt_ms: Option<f64>) -> Duration {
     let rtt = Duration::from_secs_f64(rtt_ms.unwrap_or(0.0) / 1000.0);
-    (rtt * 8).clamp(Duration::from_millis(3500), Duration::from_secs(7))
+    (rtt * 10).clamp(Duration::from_secs(5), Duration::from_secs(8))
 }
 
 /// 中转要比直连快这么多（毫秒）才换回去：至少 120 ms，或者中转往返时延的 50%
@@ -402,16 +402,16 @@ mod tests {
         assert_eq!(later, [to(Via::Direct, false)]);
     }
 
-    /// 直连没有回声了：短暂丢 6 个探针不误切，连续超 dead_after (3.5s) 才换回中转，之后先等 HOLD_AFTER_LOSS
+    /// 直连没有回声了：短暂丢 6 个探针不误切，连续超 dead_after (5s) 才换回中转，之后先等 HOLD_AFTER_LOSS
     #[test]
     fn a_dead_direct_path_fails_over_immediately() {
         let mut s = Selector::default();
         let mut now = Instant::now();
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
-        // 偶发丢 6 个探针（1.5s）不应误杀直连
-        assert!(run(&mut s, &mut now, 6, Some(50.0), None).is_empty());
-        // 持续失联达到 3.5s（共 14 个周期）后立即切回中转
+        // 偶发丢 12 个探针（3.0s）不应误杀直连
+        assert!(run(&mut s, &mut now, 12, Some(50.0), None).is_empty());
+        // 持续失联达到 5.0s（共 20 个周期）后立即切回中转
         let switches = run(&mut s, &mut now, 8, Some(50.0), None);
         assert_eq!(switches, [to(Via::Relay, true)]);
         // 很快又通了：先等 HOLD_AFTER_LOSS
@@ -436,14 +436,14 @@ mod tests {
         assert_eq!(s.media(), Via::Direct);
         // 第 1 次掉直连：保持 5s
         assert_eq!(
-            run(&mut s, &mut now, 14, Some(50.0), None),
+            run(&mut s, &mut now, 20, Some(50.0), None),
             [to(Via::Relay, true)]
         );
         let back1 = run(&mut s, &mut now, 36, Some(50.0), Some(20.0));
         assert_eq!(back1, [to(Via::Direct, false)]);
         // 未稳定满 30s 再次掉直连：退避升至 15s（前 14s 绝不切回直连）
         assert_eq!(
-            run(&mut s, &mut now, 14, Some(50.0), None),
+            run(&mut s, &mut now, 20, Some(50.0), None),
             [to(Via::Relay, true)]
         );
         assert!(run(&mut s, &mut now, 56, Some(50.0), Some(20.0)).is_empty());
@@ -472,9 +472,9 @@ mod tests {
         }
         assert_eq!(s.media(), Via::Direct);
         assert_eq!(s.rtt(Via::Direct), Some(18.0));
-        // 一旦连 ACK 也停止（真正黑洞），3.5s 后立即切回中转
+        // 一旦连 ACK 也停止（真正黑洞），5.0s 后立即切回中转
         assert_eq!(
-            run(&mut s, &mut now, 14, Some(50.0), None),
+            run(&mut s, &mut now, 20, Some(50.0), None),
             [to(Via::Relay, true)]
         );
     }
@@ -492,10 +492,10 @@ mod tests {
 
     #[test]
     fn timeouts_scale_with_the_path() {
-        assert_eq!(dead_after(None), Duration::from_millis(3500));
-        assert_eq!(dead_after(Some(20.0)), Duration::from_millis(3500));
-        assert_eq!(dead_after(Some(500.0)), Duration::from_secs(4));
-        assert_eq!(dead_after(Some(2000.0)), Duration::from_secs(7));
+        assert_eq!(dead_after(None), Duration::from_secs(5));
+        assert_eq!(dead_after(Some(20.0)), Duration::from_secs(5));
+        assert_eq!(dead_after(Some(600.0)), Duration::from_secs(6));
+        assert_eq!(dead_after(Some(2000.0)), Duration::from_secs(8));
         assert_eq!(back_margin(20.0), 120.0);
         assert_eq!(back_margin(300.0), 150.0);
     }

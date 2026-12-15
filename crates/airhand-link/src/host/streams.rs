@@ -826,32 +826,26 @@ async fn read_all(r: Readers) -> Result<()> {
             let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d) else {
                 continue;
             };
+            // 任何在直连上经端到端验签通过的控制数据报（Ping / Echo / Ack / Report / Lost）均证明直连活跃，
+            // 避免静止画面无新帧 ACK 或 Probe 偶发丢包时误触发 relay_fallback
+            if via == Via::Direct
+                && let Some(p) = &paths
+            {
+                p.note_direct_rx();
+            }
             match m {
                 ControllerDatagram::Ping { t } => {
                     clock.lock().unwrap().stale(t, Instant::now());
                 }
                 // 没有直连时没人收（也不会有回声），丢掉就是了
                 ControllerDatagram::Echo { t } => {
-                    if via == Via::Direct
-                        && let Some(p) = &paths
-                    {
-                        p.note_direct_rx();
-                    }
                     let _ = echoes.try_send((via, t));
                 }
                 ControllerDatagram::Ack { stream, seq, .. } => {
-                    let advanced = last_ack_seq.get_mut(stream as usize).is_some_and(|slot| {
-                        let newer = slot.is_none_or(|prev| seq.wrapping_sub(prev) as i32 > 0);
-                        if newer {
-                            *slot = Some(seq);
-                        }
-                        newer
-                    });
-                    if via == Via::Direct
-                        && advanced
-                        && let Some(p) = &paths
+                    if let Some(slot) = last_ack_seq.get_mut(stream as usize)
+                        && slot.is_none_or(|prev| seq.wrapping_sub(prev) as i32 > 0)
                     {
-                        p.note_direct_rx();
+                        *slot = Some(seq);
                     }
                     express.datagram(m);
                     if let Some(f) = &files {

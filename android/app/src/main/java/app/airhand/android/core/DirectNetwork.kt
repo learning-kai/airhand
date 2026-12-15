@@ -29,6 +29,8 @@ import javax.net.SocketFactory
  */
 object DirectNetwork {
     private const val TAG = "airhand"
+    /** 仅当候选物理网络评分严格高出当前活跃网络 >= 20 分时才主动切换，避免双 Wi-Fi 或 VALIDATED 抖动触发误 rebind */
+    private const val SWITCH_HYSTERESIS = 20
 
     @Volatile
     private var cm: ConnectivityManager? = null
@@ -115,18 +117,36 @@ object DirectNetwork {
     }
 
     private fun recompute(manager: ConnectivityManager, onPhysicalChanged: (() -> Unit)?) {
+        val prevNet = bestNetwork
+        var prevScore: Int? = null
+        if (prevNet != null && candidates.containsKey(prevNet)) {
+            val prevCaps = runCatching { manager.getNetworkCapabilities(prevNet) }.getOrNull() ?: candidates[prevNet]
+            if (prevCaps != null && isUsablePhysical(prevCaps)) {
+                prevScore = score(prevCaps)
+            }
+        }
         var chosen: Network? = null
-        var bestScore = -1
+        var bestScore = Int.MIN_VALUE
+        var bestHandle = Long.MAX_VALUE
         for ((net, caps) in candidates.entries) {
             val fresh = runCatching { manager.getNetworkCapabilities(net) }.getOrNull() ?: caps
             if (!isUsablePhysical(fresh)) continue
             val sc = score(fresh)
-            if (sc > bestScore) {
+            val h = net.networkHandle
+            if (sc > bestScore || (sc == bestScore && h < bestHandle)) {
                 bestScore = sc
+                bestHandle = h
                 chosen = net
             }
         }
-        val prevHandle = bestNetwork?.networkHandle ?: 0L
+        // 滞回防抖：当前正在使用的物理网络若仍可用，仅在出现明显更优传输类型（分差 >= 20，如蜂窝→Wi-Fi 或认证门户降权）时才切换，
+        // 防止双 Wi-Fi 或国内网络 VALIDATED 抖动导致句柄反复横跳、触发 QUIC 误 rebind 断连。
+        if (prevNet != null && prevScore != null && chosen != null && chosen != prevNet) {
+            if (bestScore < prevScore + SWITCH_HYSTERESIS) {
+                chosen = prevNet
+            }
+        }
+        val prevHandle = prevNet?.networkHandle ?: 0L
         val nextHandle = chosen?.networkHandle ?: 0L
         bestNetwork = chosen
         runCatching { Native.setPhysicalNetwork(nextHandle) }

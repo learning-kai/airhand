@@ -233,8 +233,8 @@ pub fn transport_config() -> TransportConfig {
     // 画面每帧一条（见 airhand_proto::session 的"帧流"），控制台同时开着好几个会话
     t.max_concurrent_bidi_streams(VarInt::from_u32(0));
     t.max_concurrent_uni_streams(VarInt::from_u32(1024));
-    // 与服务端 20s 空闲超时对齐：每 2 秒保活刷新 NAT 映射，容忍 Wi-Fi 漫游/路由瞬时抖动不断线
-    t.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
+    // 与服务端 30s 空闲超时对齐：每 2 秒保活刷新 NAT 映射，容忍 Wi-Fi 漫游/路由瞬时抖动不断线
+    t.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(2)));
     t.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(64 * 1024 * 1024));
@@ -581,7 +581,8 @@ fn ensure_windows_route_hook() {
 }
 
 /// 仅比较当前中转对端所属地址族的物理路由（如 IPv4 中转忽略无关的临时 IPv6 隐私地址轮换），
-/// 防止 Windows 11 IPv6 租约更新或虚拟网卡变动触发误 rebind、无端打断活跃 P2P 连接。
+/// 且忽略瞬时路由消失（`None`，如 Wi-Fi 漫游/扫描），防止 Windows 11 IPv6 租约更新或虚拟网卡变动触发误 rebind、无端打断活跃连接。
+#[cfg(any(test, not(target_os = "android")))]
 fn peer_route_changed(
     peer: SocketAddr,
     prev: Option<PhysicalRoutes>,
@@ -590,7 +591,10 @@ fn peer_route_changed(
     let pick = |r: Option<PhysicalRoutes>| {
         r.and_then(|p| if peer.is_ipv6() { p.v6 } else { p.v4 })
     };
-    pick(prev) != pick(cur)
+    let Some(cur_route) = pick(cur) else {
+        return false;
+    };
+    pick(prev) != Some(cur_route)
 }
 
 fn spawn_route_migration_watcher(
@@ -601,17 +605,23 @@ fn spawn_route_migration_watcher(
     peer: SocketAddr,
     masked: bool,
 ) {
+    const REBIND_SETTLE: Duration = Duration::from_millis(500);
+    const MIN_REBIND_INTERVAL: Duration = Duration::from_secs(5);
+
     #[cfg(windows)]
     ensure_windows_route_hook();
     tokio::spawn(async move {
         let notify = network_change_notify().clone();
-        let initial_discovery = crate::nic::discover(&server).await;
-        let mut last_routes = initial_discovery.physical.map(|p| PhysicalRoutes {
-            v4: p.v4,
-            v6: p.v6,
-        });
+        #[cfg(not(target_os = "android"))]
+        let mut last_routes = crate::nic::discover(&server)
+            .await
+            .physical
+            .map(|p| PhysicalRoutes { v4: p.v4, v6: p.v6 });
         #[cfg(target_os = "android")]
         let mut last_android_net = crate::udp::android_physical_network();
+        #[cfg(target_os = "android")]
+        let _ = &server;
+        let mut last_rebind: Option<std::time::Instant> = None;
 
         let mut poll = tokio::time::interval(Duration::from_secs(2));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -626,40 +636,94 @@ fn spawn_route_migration_watcher(
             if conn.close_reason().is_some() {
                 break;
             }
-            let discovery = crate::nic::discover(&server).await;
-            let cur_routes = discovery.physical.map(|p| PhysicalRoutes {
-                v4: p.v4,
-                v6: p.v6,
-            });
-            let route_changed = peer_route_changed(peer, last_routes, cur_routes);
-            #[cfg(target_os = "android")]
-            let cur_android_net = crate::udp::android_physical_network();
-            #[cfg(target_os = "android")]
-            let changed = route_changed
-                || (cur_android_net != last_android_net && cur_android_net != 0);
-            #[cfg(not(target_os = "android"))]
-            let changed = route_changed;
-
-            if !changed {
-                last_routes = cur_routes;
+            if last_rebind.is_some_and(|t| t.elapsed() < MIN_REBIND_INTERVAL) {
                 continue;
             }
-            last_routes = cur_routes;
+
             #[cfg(target_os = "android")]
-            {
-                last_android_net = cur_android_net;
+            let changed_routes: Option<Option<PhysicalRoutes>> = {
+                let cur_net = crate::udp::android_physical_network();
+                if cur_net == last_android_net || cur_net == 0 {
+                    None
+                } else {
+                    // 等待 500ms 防抖，确认底层物理网络确实稳定切换后再 rebind
+                    tokio::select! {
+                        _ = conn.closed() => break,
+                        _ = tokio::time::sleep(REBIND_SETTLE) => {}
+                    }
+                    let settled = crate::udp::android_physical_network();
+                    if settled == last_android_net || settled == 0 {
+                        None
+                    } else {
+                        last_android_net = settled;
+                        Some(None)
+                    }
+                }
+            };
+
+            #[cfg(not(target_os = "android"))]
+            let changed_routes: Option<Option<PhysicalRoutes>> = {
+                let cur_routes = crate::nic::discover(&server)
+                    .await
+                    .physical
+                    .map(|p| PhysicalRoutes { v4: p.v4, v6: p.v6 });
+                if !peer_route_changed(peer, last_routes, cur_routes) {
+                    if cur_routes.is_some() {
+                        last_routes = cur_routes;
+                    }
+                    None
+                } else {
+                    tokio::select! {
+                        _ = conn.closed() => break,
+                        _ = tokio::time::sleep(REBIND_SETTLE) => {}
+                    }
+                    let settled = crate::nic::discover(&server)
+                        .await
+                        .physical
+                        .map(|p| PhysicalRoutes { v4: p.v4, v6: p.v6 });
+                    if !peer_route_changed(peer, last_routes, settled) {
+                        None
+                    } else {
+                        last_routes = settled;
+                        Some(settled)
+                    }
+                }
+            };
+
+            let Some(bind_routes) = changed_routes else {
+                continue;
+            };
+            if conn.close_reason().is_some() {
+                break;
             }
 
-            match crate::direct::bind_relay(peer, masked, cur_routes) {
-                Ok((new_socket, new_punch, _)) => match endpoint.rebind_abstract(new_socket) {
-                    Ok(()) => {
-                        punch.replace(new_punch);
-                        info!(%peer, ?cur_routes, "physical NIC changed; rebound QUIC endpoint and Punch socket for active connection migration");
+            match crate::direct::bind_relay(peer, masked, bind_routes) {
+                Ok((new_socket, new_punch, _)) => {
+                    // 严格校验新旧 socket 地址族一致（IPv6 双栈 vs IPv4 单栈），防止跨族 rebind 导致发包永久 EINVAL/EAFNOSUPPORT 断连
+                    let same_family = match (endpoint.local_addr(), new_socket.local_addr()) {
+                        (Ok(old_addr), Ok(new_addr)) => old_addr.is_ipv6() == new_addr.is_ipv6(),
+                        _ => true,
+                    };
+                    if !same_family {
+                        warn!(
+                            %peer,
+                            old = ?endpoint.local_addr().ok(),
+                            new = ?new_socket.local_addr().ok(),
+                            "skipping QUIC endpoint rebind due to socket address-family mismatch"
+                        );
+                        continue;
                     }
-                    Err(e) => {
-                        warn!(%peer, err = %e, "failed to rebind QUIC endpoint after NIC change");
+                    match endpoint.rebind_abstract(new_socket) {
+                        Ok(()) => {
+                            punch.replace(new_punch);
+                            last_rebind = Some(std::time::Instant::now());
+                            info!(%peer, ?bind_routes, "physical NIC changed; rebound QUIC endpoint and Punch socket for active connection migration");
+                        }
+                        Err(e) => {
+                            warn!(%peer, err = %e, "failed to rebind QUIC endpoint after NIC change");
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     warn!(%peer, err = %e, "failed to bind fresh physical UDP socket on NIC change");
                 }
@@ -806,6 +870,16 @@ async fn handshake(
             bail!("{} has no usable IP address", cfg.server);
         }
 
+        // Android 上底层已通过 android_setsocknetwork 将双栈 [::]:0 直接绑定至物理网络，
+        // 无需（也不应）按不含网关表的 if_addrs 枚举做单栈 IPv4 绑定，以免丢失 IPv6 P2P 或触发 rebind 地址族不匹配。
+        #[cfg(target_os = "android")]
+        {
+            if let Some(phys) = discovery.physical {
+                auto_nic = Some(phys.name);
+            }
+            default_route(resolved_addrs)
+        }
+        #[cfg(not(target_os = "android"))]
         // 无论 Clash / Mihomo 是关闭、规则还是全局模式（甚至使用自定义无关键字 TUN 名称），
         // 只要探测到了真实默认网关物理网卡，始终优先双栈绑定物理网卡直连（保留 IPv4 + 公网 IPv6 双栈打洞），
         // 并将系统默认路由置于末尾兜底！
@@ -1175,5 +1249,15 @@ mod tests {
             v6: Some(r_v6_a),
         });
         assert!(peer_route_changed(peer_v4, prev, v4_switched));
+        // 瞬时路由消失（None，例如 Wi-Fi 漫游瞬间）绝不触发向默认路由误 rebind
+        assert!(!peer_route_changed(peer_v4, prev, None));
+        assert!(!peer_route_changed(
+            peer_v4,
+            prev,
+            Some(PhysicalRoutes {
+                v4: None,
+                v6: Some(r_v6_a)
+            })
+        ));
     }
 }

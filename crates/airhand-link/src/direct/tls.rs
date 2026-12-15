@@ -34,7 +34,7 @@ pub(crate) fn transport_for(kind: PathKind) -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(0));
     t.max_concurrent_uni_streams(VarInt::from_u32(256));
-    t.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
+    t.max_idle_timeout(Some(Duration::from_secs(25).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(1)));
     // 局域网采用类似 Sunshine/Moonlight 的极低延迟起步参数：5ms 初始 RTT、1ms 最大 ACK 延迟、512 KiB 初始窗口，
     // 消除内网首帧慢启动卡顿与 ACK 聚合粘滞感；广域网/Tailscale 保持保守参数防丢包抖动。

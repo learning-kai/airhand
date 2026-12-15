@@ -217,6 +217,23 @@ pub fn bind_physical_dual(routes: PhysicalRoutes, peer: SocketAddr) -> io::Resul
             return Ok(sock);
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        // Android 通过 android_setsocknetwork 将双栈 [::]:0 直接绑定到底层物理网络，
+        // 避免按未含网关表的 if_addrs 单栈绑定导致 IPv6 P2P 失效或在 rebind 时触发地址族不匹配。
+        let _ = routes;
+        let any6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
+        if let Ok(sock) = bind(any6, true) {
+            return Ok(sock);
+        }
+        let any: SocketAddr = if peer.is_ipv6() {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+        } else {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+        };
+        return bind(any, false);
+    }
+    #[cfg(not(target_os = "android"))]
     if let Some(primary) = routes.for_peer(peer) {
         bind_interface(primary)
     } else {

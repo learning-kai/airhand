@@ -100,13 +100,16 @@ pub(super) async fn write_all(w: Writers) -> Result<()> {
     Ok(())
 }
 
-/// 直连上一帧画面这么久写不进去，就当它断了（这一帧改从中转发）：
-/// 下限提升至 1.2s（避免公网低 RTT 下单次大 IDR 或 Wi-Fi 抖动在 450ms 误杀健康直连触发中转横跳）。
+/// 连续这么多次直连帧流写入超时（且连接本身未关闭）才判定直连卡死并切回中转，防止单次大 IDR 瞬时抖动误杀直连
+const DIRECT_TIMEOUT_STREAK_TO_BREAK: u8 = 2;
+
+/// 直连上一帧画面这么久写不进去，就当这一帧超时（单帧立即回退中转兜底）：
+/// 下限提升至 2.0s（避免公网低 RTT 下大 IDR 或 Wi-Fi 突发队列被过早掐断）。
 fn direct_write_timeout(srtt_ms: f64) -> Duration {
     if srtt_ms > 0.0 && srtt_ms.is_finite() {
-        Duration::from_secs_f64((srtt_ms * 10.0 / 1000.0).clamp(1.2, 2.5))
+        Duration::from_secs_f64((srtt_ms * 12.0 / 1000.0).clamp(2.0, 3.5))
     } else {
-        Duration::from_millis(1500)
+        Duration::from_millis(2200)
     }
 }
 /// 300ms 重叠期直连已发出时，中转冗余副本的开流/写入上限：中转慢时直接放弃副本，绝不阻塞主循环或杀会话
@@ -411,6 +414,7 @@ async fn write_frames(
         acks,
     } = to;
     let lane = SessionLane::Video(stream);
+    let mut direct_timeout_streak: u8 = 0;
     while let Some(frame) = rx.recv().await {
         let h = frame
             .get(4..)
@@ -460,12 +464,14 @@ async fn write_frames(
                 .await
                 {
                     Ok(true) => {
+                        direct_timeout_streak = 0;
                         streams.record_fec(seq);
                         continue;
                     }
                     Ok(false) => {}
                     Err(e) => {
                         debug!(stream, "writing VIDEO_FEC to the direct path failed: {e:#}");
+                        direct_timeout_streak = 0;
                         paths.report_broken(conn);
                         // 直连已断：直接跳过下方直连帧流写入，避免对同一失效连接二次 report_broken 把退避连跳两级
                         direct = None;
@@ -490,6 +496,7 @@ async fn write_frames(
             };
             match written.await {
                 Ok(s) => {
+                    direct_timeout_streak = 0;
                     streams.add(seq, s);
                     sent_direct = true;
                     if !also_relay {
@@ -498,7 +505,18 @@ async fn write_frames(
                 }
                 Err(e) => {
                     debug!(stream, "writing video to the direct path failed: {e:#}");
-                    paths.report_broken(&conn);
+                    if conn.close_reason().is_some() {
+                        direct_timeout_streak = 0;
+                        paths.report_broken(&conn);
+                    } else {
+                        // 单次大 IDR 突发超时时仅将本帧回退中转兜底，不直接误杀健康的 13–20ms P2P 链路；
+                        // 仅当连续 2 帧写直连超时或连接已关闭时才上报直连故障。
+                        direct_timeout_streak = direct_timeout_streak.saturating_add(1);
+                        if direct_timeout_streak >= DIRECT_TIMEOUT_STREAK_TO_BREAK {
+                            direct_timeout_streak = 0;
+                            paths.report_broken(&conn);
+                        }
+                    }
                 }
             }
         }
@@ -733,7 +751,7 @@ mod tests {
                 break s;
             }
         };
-        // 中转上：完整的一帧
+        // 中转上：完整的一帧（首次直连超时仅单帧回退中转兜底，不直接误杀健康直连）
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             let mut r = relay_peer.accept_uni().await.unwrap();
             assert_eq!(
@@ -746,8 +764,8 @@ mod tests {
         .expect("the frame didn't come through the relay");
         assert_eq!(got.len(), sealed_len);
         assert!(
-            broken.has_changed().unwrap(),
-            "the direct path wasn't reported"
+            !broken.has_changed().unwrap(),
+            "a single isolated direct timeout should not kill P2P immediately"
         );
         // 直连上的那条被放弃了：读下去是 reset，不是正常结束的半帧
         let rest = tokio::time::timeout(Duration::from_secs(5), stalled.read_to_end(usize::MAX))
@@ -760,6 +778,30 @@ mod tests {
             ),
             "{:?}",
             rest.map(|b| b.len())
+        );
+        // 连续第 2 帧直连依然卡死超时：确认直连真实异常，触发 report_broken 切回中转
+        let frame2 = video(2, true, None, 20 << 20);
+        tx.send(frame2).await.unwrap();
+        let _stalled2 = loop {
+            let mut s = direct_peer.accept_uni().await.unwrap();
+            if header(&mut s).await == Some(SessionHeader::new(SID, SessionLane::Video(0))) {
+                break s;
+            }
+        };
+        let got2 = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut r = relay_peer.accept_uni().await.unwrap();
+            assert_eq!(
+                header(&mut r).await,
+                Some(SessionHeader::new(SID, SessionLane::Video(0)))
+            );
+            r.read_to_end(usize::MAX).await.unwrap()
+        })
+        .await
+        .expect("the second stalled frame didn't come through the relay");
+        assert_eq!(got2.len(), sealed_len);
+        assert!(
+            broken.has_changed().unwrap(),
+            "consecutive stalled direct writes must report the direct path broken"
         );
     }
 
@@ -978,10 +1020,10 @@ mod tests {
 
     #[test]
     fn direct_write_timeout_avoids_false_kills_at_low_rtt() {
-        assert_eq!(direct_write_timeout(0.0), Duration::from_millis(1500));
-        assert_eq!(direct_write_timeout(16.0), Duration::from_millis(1200));
-        assert_eq!(direct_write_timeout(180.0), Duration::from_millis(1800));
-        assert_eq!(direct_write_timeout(500.0), Duration::from_millis(2500));
+        assert_eq!(direct_write_timeout(0.0), Duration::from_millis(2200));
+        assert_eq!(direct_write_timeout(16.0), Duration::from_millis(2000));
+        assert_eq!(direct_write_timeout(200.0), Duration::from_millis(2400));
+        assert_eq!(direct_write_timeout(500.0), Duration::from_millis(3500));
     }
 
     #[test]
