@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_link::wire::read_msg;
@@ -21,6 +21,7 @@ use rand::Rng;
 use tracing::{debug, info, warn};
 
 use super::limits::{FAIL_LIMIT, SlotGuard, limiter_key, registration_key};
+use super::presence::Subscription;
 use super::relay::Session;
 use super::tokens::{Secrets, ct_eq};
 use super::{Broker, SignalTx, close};
@@ -34,21 +35,21 @@ pub(super) const MAX_WAITING: usize = 32;
 
 pub(super) struct HostEntry {
     conn_id: u64,
+    account_device: Option<(String, [u8; 32], Instant)>,
     /// 登记完了、告诉过它控制码（[`Broker::announce`]）：之前的连接请求和控制码不存在时答得一样
     pub(super) ready: bool,
-    secrets: Secrets,
+    pub(super) secrets: Secrets,
     /// 被控端发过 [`ClientMsg::Release`]：断开后不再保留这个控制码
     pub(super) released: bool,
-    pub(super) name: String,
-    pub(super) os: String,
+    name: String,
+    os: String,
     tx: SignalTx,
-    pub(super) conn: quinn::Connection,
-    pub(super) sessions: Arc<AtomicUsize>,
-    pub(super) connected_at: Instant,
+    conn: quinn::Connection,
+    sessions: Arc<AtomicUsize>,
 }
 
 pub(super) struct Reserved {
-    secrets: Secrets,
+    pub(super) secrets: Secrets,
     until: Instant,
 }
 
@@ -67,7 +68,6 @@ struct Ctrl<'a> {
     ip: IpAddr,
     peer: SocketAddr,
     name: &'a str,
-    os: &'a str,
     tx: &'a SignalTx,
 }
 
@@ -94,6 +94,8 @@ enum Denied {
     Flooding,
     /// 对方会话数已满
     Busy,
+    /// 本账号未获准通过服务端建立会话，需使用 LAN 或 Tailscale 直连。
+    DirectRequired,
 }
 
 impl Denied {
@@ -114,6 +116,7 @@ impl Denied {
                 "too many sessions requested to this host from this network in the last minute"
             }
             Denied::Busy => "the host already has as many sessions as it allows",
+            Denied::DirectRequired => "relay sessions require an authorized account",
         }
     }
 
@@ -124,6 +127,7 @@ impl Denied {
             Denied::Revoked => ConnectError::Revoked,
             Denied::Limited | Denied::Flooding => ConnectError::RateLimited,
             Denied::Busy => ConnectError::Busy,
+            Denied::DirectRequired => ConnectError::DirectRequired,
         }
     }
 }
@@ -168,6 +172,17 @@ pub(super) struct HostConn<'a> {
     pub(super) tx: &'a SignalTx,
 }
 
+/// Per signal connection. A completed bidirectional exchange is only a
+/// prerequisite for bootstrap, never a substitute for peer authentication.
+struct AssistTicket {
+    request_id: u32,
+    code: u32,
+    account: String,
+    host: u64,
+    started: Instant,
+    exchanged: Arc<AtomicBool>,
+}
+
 impl Broker {
     pub(super) async fn host_loop(
         self: &Arc<Self>,
@@ -179,6 +194,38 @@ impl Broker {
         let peer = host.peer;
         let conn_id = host.conn_id;
         while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
+            match msg {
+                ClientMsg::HostAccount { token, key } => {
+                    let account = self.verify_account(token.to_string()).await;
+                    if let Some(code) = *code {
+                        if let Some(entry) = self
+                            .hosts
+                            .lock()
+                            .get_mut(&code)
+                            .filter(|h| h.conn_id == conn_id)
+                        {
+                            entry.account_device =
+                                account.map(|account| (account.id, key, Instant::now()));
+                        }
+                    }
+                    continue;
+                }
+                ClientMsg::DirectRendezvousHostData {
+                    rendezvous_id,
+                    data,
+                } => {
+                    self.rendezvous_frame(conn_id, rendezvous_id, true, Some(data));
+                    continue;
+                }
+                ClientMsg::DirectRendezvousHostCancel { rendezvous_id } => {
+                    self.rendezvous_frame(conn_id, rendezvous_id, true, None);
+                    continue;
+                }
+                ClientMsg::SessionTelemetry { .. } => {
+                    continue;
+                }
+                _ => {}
+            }
             match (msg, *code) {
                 (
                     ClientMsg::Register {
@@ -239,25 +286,6 @@ impl Broker {
                     let _ = host.tx.send(ServerMsg::Rekeyed { secret });
                     info!(%peer, conn_id, code = c, "host disconnected all its controllers: gave it a new secret, earlier reconnect tokens no longer work");
                 }
-                (
-                    ClientMsg::SessionTelemetry {
-                        session_id,
-                        path_kind,
-                        direct_rtt_ms,
-                        direct_loss_pct_x100,
-                        direct_bytes,
-                    },
-                    Some(_),
-                ) => {
-                    self.record_direct_telemetry(
-                        conn_id,
-                        session_id,
-                        path_kind,
-                        direct_rtt_ms,
-                        direct_loss_pct_x100,
-                        direct_bytes,
-                    );
-                }
                 (other, _) => warn!(%peer, "invalid message from host: {other:?}"),
             }
         }
@@ -309,6 +337,10 @@ impl Broker {
                 Owner::Free | Owner::Other => None,
             };
             if let Some(secrets) = secrets {
+                // 取回时换了密钥：旧凭证马上作废，不等新登记落盘并上线。
+                if secrets.prev.is_some() {
+                    self.presence_changed(r.code, None);
+                }
                 // 旧连接尚未超时（例如网络切换后立即重连）：顶替旧连接
                 if let Some(old) = hosts.remove(&r.code) {
                     old.conn
@@ -363,6 +395,7 @@ impl Broker {
             code,
             HostEntry {
                 conn_id: host.conn_id,
+                account_device: None,
                 ready: false,
                 secrets,
                 released: false,
@@ -371,7 +404,6 @@ impl Broker {
                 tx: host.tx.clone(),
                 conn: host.conn.clone(),
                 sessions: Arc::new(AtomicUsize::new(0)),
-                connected_at: Instant::now(),
             },
         );
         Ok((code, barrier))
@@ -388,6 +420,7 @@ impl Broker {
         // 在通知控制端之前（并且还持有锁）发出：被控端收到的第一条消息必须是 Registered，
         // 控制端收到通知后马上发起的会话（Incoming）只能排在它后面
         let _ = tx.send(ServerMsg::Registered { code, secret });
+        self.presence_changed(code, Some((&secret, true)));
 
         // 叫醒在等这个控制码的控制端（它们的凭证是本服务器为这个控制码发的）。凭证作废了的（被控端换过密钥、
         // 控制码换了主人）重连时会收到 Revoked，而不是一直等下去
@@ -426,6 +459,7 @@ impl Broker {
         if h.released {
             return;
         }
+        self.presence_changed(code, Some((&h.secrets.cur, false)));
         self.reserved.lock().insert(
             code,
             Reserved {
@@ -443,6 +477,7 @@ impl Broker {
         let mut hosts = self.hosts.lock();
         let h = hosts.get_mut(&code).filter(|h| h.conn_id == conn_id)?;
         h.released = true;
+        self.presence_changed(code, None);
         let mut bindings = self.bindings.lock();
         bindings.retire(code);
         Some(bindings.barrier())
@@ -475,6 +510,7 @@ impl Broker {
                 cur: self.issue_secret(code),
                 prev: Some(h.secrets.cur),
             };
+            self.presence_changed(code, None);
         }
         let secrets = h.secrets;
         let mut bindings = self.bindings.lock();
@@ -493,7 +529,6 @@ impl Broker {
         conn_id: u64,
         peer: SocketAddr,
         name: String,
-        os: String,
         tx: SignalTx,
         mut recv: RecvStream,
         buf: &mut Vec<u8>,
@@ -503,38 +538,160 @@ impl Broker {
             ip: limiter_key(peer.ip()),
             peer,
             name: &name,
-            os: &os,
             tx: &tx,
         };
         // 这条连接在等哪些被控端上线（最早的在前面）
         let mut waiting: Vec<u32> = Vec::new();
+        let mut tickets = std::collections::VecDeque::<AssistTicket>::new();
+        let mut subscription = Subscription::new(self, conn_id);
+        let mut next_watch = Instant::now();
         let result = async {
             while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
-                let (req_id, code, resume, init) = match msg {
-                    ClientMsg::Connect {
+                if let ClientMsg::WatchDevices {
+                    generation,
+                    devices,
+                } = msg
+                {
+                    // 换列表要批量验签，限制每条连接的频率；不消耗手动连接或猜码的限额。
+                    if !devices.is_empty() {
+                        if let Some(wait) = next_watch.checked_duration_since(Instant::now()) {
+                            tokio::time::sleep(wait).await;
+                        }
+                        next_watch = Instant::now() + Duration::from_millis(100);
+                    }
+                    subscription.replace(&tx, generation, devices)?;
+                    continue;
+                }
+                match &msg {
+                    ClientMsg::AccountDevice { req_id, token, key } => {
+                        let account = self.verify_account(token.to_string()).await;
+                        let code = account.and_then(|account| {
+                            self.hosts.lock().iter().find_map(|(code, host)| {
+                                let (owner, identity, refreshed) = host.account_device.as_ref()?;
+                                (host.ready
+                                    && !host.released
+                                    && host.conn.close_reason().is_none()
+                                    && *identity == *key
+                                    && *owner == account.id
+                                    && refreshed.elapsed() < Duration::from_secs(100))
+                                .then_some(*code)
+                            })
+                        });
+                        let _ = tx.send(ServerMsg::AccountDevice {
+                            req_id: *req_id,
+                            code,
+                        });
+                        continue;
+                    }
+                    ClientMsg::DirectRendezvousStart {
                         req_id,
                         code,
                         resume,
                         init,
-                    } => (req_id, code, resume, init),
-                    ClientMsg::CheckPresence { req_id, targets } => {
-                        let online_codes = self.check_presence(&ctrl, &targets, &mut waiting);
-                        let _ = tx.send(ServerMsg::PresenceResult {
-                            req_id,
-                            online_codes,
+                        account_token,
+                    } => {
+                        // Check before looking up a code or registering an offline waiter.
+                        // A verified account can rendezvous without a relay grant.
+                        let verified = match account_token {
+                            Some(token) => self.verify_account(token.to_string()).await,
+                            None => None,
+                        };
+                        let Some(account) = verified else {
+                            let _ = tx.send(ServerMsg::DirectRendezvousStarted {
+                                req_id: *req_id,
+                                error: Some(ConnectError::AccountRequired),
+                            });
+                            continue;
+                        };
+                        let result = self.start_direct_lookup(
+                            &ctrl,
+                            *req_id,
+                            *code,
+                            *resume,
+                            init,
+                            &mut waiting,
+                        );
+                        let result = result.map(|mut ticket| {
+                            if account.assist_allowed {
+                                ticket.account = account.id;
+                                tickets.retain(|t| t.request_id != *req_id);
+                                if tickets.len() == super::DIRECT_RENDEZVOUS_MAX_PER_CONTROLLER {
+                                    tickets.pop_front();
+                                }
+                                tickets.push_back(ticket);
+                            }
+                        });
+                        if matches!(result, Err(Denied::Unknown)) {
+                            self.record_failure(ctrl.ip);
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        let _ = tx.send(ServerMsg::DirectRendezvousStarted {
+                            req_id: *req_id,
+                            error: result.err().map(Denied::error),
                         });
                         continue;
                     }
-                    _ => {
-                        warn!(%peer, "invalid message from controller");
+                    ClientMsg::DirectRendezvousData { req_id, data } => {
+                        self.rendezvous_frame(conn_id, *req_id as u64, false, Some(data.clone()));
                         continue;
                     }
+                    ClientMsg::DirectRendezvousCancel { req_id } => {
+                        self.rendezvous_frame(conn_id, *req_id as u64, false, None);
+                        continue;
+                    }
+                    ClientMsg::SessionTelemetry { .. } => {
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let ClientMsg::AccountRoom { token } = msg {
+                    let room = self.account_room(token.to_string()).await;
+                    let _ = tx.send(ServerMsg::AccountRoom { room });
+                    continue;
+                }
+                let ClientMsg::Connect {
+                    req_id,
+                    code,
+                    resume,
+                    init,
+                    relay_token,
+                    assist_lookup,
+                } = msg
+                else {
+                    warn!(%peer, "invalid message from controller");
+                    continue;
                 };
                 // 握手的第一条消息原样交给被控端：太大的话被控端读不了通知（我们的客户端不会发这么大的）
                 if init.len() > MAX_MSG {
                     bail!("an oversized handshake message");
                 }
-                let result = self.connect(&ctrl, code, resume, init, &mut waiting);
+                // Consume once, even on rejection. Revalidate the account on
+                // Connect so revocation during a slow direct dial takes effect.
+                let ticket = assist_lookup.and_then(|id| {
+                    let index = tickets.iter().position(|t| t.request_id == id)?;
+                    tickets.remove(index)
+                });
+                let account = match relay_token {
+                    Some(token) => self.verify_account(token.to_string()).await,
+                    None => None,
+                };
+                let result = match account {
+                    Some(a) if a.relay_allowed => {
+                        self.connect(&ctrl, code, resume, init, &mut waiting, None)
+                    }
+                    Some(a) if a.assist_allowed && !init.is_empty() => match ticket {
+                        Some(t)
+                            if t.code == code
+                                && t.account == a.id
+                                && t.started.elapsed() < Duration::from_secs(15)
+                                && t.exchanged.load(Ordering::Acquire) =>
+                        {
+                            self.connect(&ctrl, code, resume, init, &mut waiting, Some(t.host))
+                        }
+                        _ => Err(Denied::DirectRequired),
+                    },
+                    _ => Err(Denied::DirectRequired),
+                };
                 if let Err(denied) = result {
                     if denied == Denied::Unknown {
                         self.record_failure(ctrl.ip);
@@ -556,43 +713,139 @@ impl Broker {
         result
     }
 
-    /// 批量检查已保存设备的在线状态（基于重连凭证防枚举），并对离线设备自动订阅 `HostOnline` 通知。
-    fn check_presence(
-        &self,
-        ctrl: &Ctrl,
-        targets: &[airhand_proto::signal::PresenceTarget],
-        waiting: &mut Vec<u32>,
-    ) -> Vec<u32> {
-        let hosts = self.hosts.lock();
-        let mut online = Vec::new();
-        for target in targets.iter().take(64) {
-            if !self.vouches(target.code, &target.resume) {
-                continue;
-            }
-            match hosts.get(&target.code) {
-                Some(h) if h.ready && ct_eq(&self.resume_token(target.code, &h.secrets.cur), &target.resume) => {
-                    online.push(target.code);
-                }
-                None => {
-                    self.wait(ctrl, target.code, waiting);
-                }
-                _ => {}
-            }
-        }
-        online
-    }
-
     /// `resume` 是控制端带来的重连凭证（见 [`Broker::resume_token`]）。
     /// `init`：控制端的端到端握手的第一条消息，原样交给被控端
-    fn connect(
+    fn start_direct_lookup(
         &self,
-        ctrl: &Ctrl,
+        ctrl: &Ctrl<'_>,
+        request_id: u32,
         code: u32,
         resume: Option<ResumeToken>,
-        init: Vec<u8>,
+        init: &[u8],
         waiting: &mut Vec<u32>,
-    ) -> Result<SessionGrant, Denied> {
+    ) -> Result<AssistTicket, Denied> {
+        use super::*;
+        if init.is_empty() || init.len() > DIRECT_RENDEZVOUS_MAX_FRAME_BYTES {
+            return Err(Denied::Limited);
+        }
         let hosts = self.hosts.lock();
+        let host = self.checked_host(&hosts, ctrl, code, resume, waiting)?;
+        let mut state = self.direct_rendezvous.lock().unwrap();
+        if state.by_id.len() >= DIRECT_RENDEZVOUS_MAX_ACTIVE
+            || state
+                .by_id
+                .values()
+                .filter(|s| s.host_conn_id == host.conn_id)
+                .count()
+                >= DIRECT_RENDEZVOUS_MAX_PER_HOST
+            || state
+                .by_controller
+                .contains_key(&(ctrl.conn_id, request_id))
+            || state
+                .by_controller
+                .keys()
+                .filter(|(id, _)| *id == ctrl.conn_id)
+                .count()
+                >= DIRECT_RENDEZVOUS_MAX_PER_CONTROLLER
+        {
+            return Err(Denied::Busy);
+        }
+        let id = self.next_direct_rendezvous.fetch_add(1, Ordering::Relaxed);
+        host.tx
+            .send(ServerMsg::DirectRendezvousStart {
+                rendezvous_id: id,
+                code,
+                peer: Peer {
+                    name: ctrl.name.to_owned(),
+                    ip: ctrl.peer.ip(),
+                },
+                init: init.to_vec(),
+            })
+            .map_err(|_| Denied::Unknown)?;
+        let exchanged = Arc::new(AtomicBool::new(false));
+        state.by_id.insert(
+            id,
+            DirectRendezvous {
+                request_id,
+                controller_conn_id: ctrl.conn_id,
+                host_conn_id: host.conn_id,
+                controller: ctrl.tx.clone(),
+                host: host.tx.clone(),
+                started: Instant::now(),
+                total_bytes: init.len(),
+                frames: 1,
+                controller_replied: false,
+                exchanged: exchanged.clone(),
+            },
+        );
+        state.by_controller.insert((ctrl.conn_id, request_id), id);
+        self.connects.hit((ctrl.ip, code));
+        Ok(AssistTicket {
+            request_id,
+            code,
+            account: String::new(),
+            host: host.conn_id,
+            started: Instant::now(),
+            exchanged,
+        })
+    }
+
+    fn rendezvous_frame(&self, conn_id: u64, ref_id: u64, from_host: bool, frame: Option<Vec<u8>>) {
+        use super::*;
+        let mut state = self.direct_rendezvous.lock().unwrap();
+        let id = if from_host {
+            ref_id
+        } else if let Some(id) = state.by_controller.get(&(conn_id, ref_id as u32)) {
+            *id
+        } else {
+            return;
+        };
+        let Some(r) = state.by_id.get_mut(&id) else {
+            return;
+        };
+        if from_host && r.host_conn_id != conn_id {
+            return;
+        }
+        if let Some(data) = frame.filter(|d| {
+            !d.is_empty()
+                && d.len() <= DIRECT_RENDEZVOUS_MAX_FRAME_BYTES
+                && r.started.elapsed() < DIRECT_RENDEZVOUS_TTL
+                && r.frames < DIRECT_RENDEZVOUS_MAX_FRAMES
+                && r.total_bytes + d.len() <= DIRECT_RENDEZVOUS_MAX_TOTAL_BYTES
+        }) {
+            r.frames += 1;
+            r.total_bytes += data.len();
+            let sent = if from_host {
+                r.controller.send(ServerMsg::DirectRendezvousData {
+                    req_id: r.request_id,
+                    data,
+                })
+            } else {
+                r.host.send(ServerMsg::DirectRendezvousHostData {
+                    rendezvous_id: id,
+                    data,
+                })
+            };
+            if sent.is_ok() {
+                if !from_host {
+                    r.controller_replied = true;
+                } else if r.controller_replied && r.frames >= 6 {
+                    r.exchanged.store(true, Ordering::Release);
+                }
+                return;
+            }
+        }
+        state.finish(id);
+    }
+
+    fn checked_host<'a>(
+        &self,
+        hosts: &'a HashMap<u32, HostEntry>,
+        ctrl: &Ctrl<'_>,
+        code: u32,
+        resume: Option<ResumeToken>,
+        waiting: &mut Vec<u32>,
+    ) -> Result<&'a HostEntry, Denied> {
         let host = match resume {
             Some(token) => {
                 // 不是本服务器为这个控制码发的（伪造的、旧版本的、别的服务器的）：回答只取决于凭证本身，
@@ -634,6 +887,26 @@ impl Broker {
         if self.connects.count(source) >= self.cfg.connects_per_minute {
             return Err(Denied::Flooding);
         }
+        Ok(host)
+    }
+
+    fn connect(
+        &self,
+        ctrl: &Ctrl,
+        code: u32,
+        resume: Option<ResumeToken>,
+        init: Vec<u8>,
+        waiting: &mut Vec<u32>,
+        assisted_host: Option<u64>,
+    ) -> Result<SessionGrant, Denied> {
+        let hosts = self.hosts.lock();
+        if let Some(expected) = assisted_host
+            && hosts.get(&code).map(|host| host.conn_id) != Some(expected)
+        {
+            return Err(Denied::DirectRequired);
+        }
+        let host = self.checked_host(&hosts, ctrl, code, resume, waiting)?;
+        let source = (ctrl.ip, code);
         // 预占一个会话槽位（超过上限时随之归还）
         let (slot, before) = SlotGuard::take(&host.sessions);
         if before >= self.cfg.max_sessions_per_host {
@@ -645,11 +918,7 @@ impl Broker {
             (ctrl.conn_id, ctrl.tx.conn.clone()),
             slot,
             label.clone(),
-            code,
-            host.name.clone(),
-            host.os.clone(),
-            ctrl.name.to_string(),
-            ctrl.os.to_string(),
+            assisted_host.is_some(),
         ));
         let incoming = ServerMsg::Incoming {
             session_id,
@@ -674,6 +943,7 @@ impl Broker {
         self.connects.hit(source);
         info!(session_id, "{label}: session created");
         Ok(SessionGrant {
+            assisted: assisted_host.map(|_| true),
             session_id,
             host_name: host.name.clone(),
             host_os: host.os.clone(),

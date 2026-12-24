@@ -8,5 +8,9 @@
 	     缺了它 tccd 会静默拒绝 kTCCServiceMicrophone（Info.plist 里的 NSMicrophoneUsageDescription 不够）。 -->
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
+	<!-- 允许通过 Apple Events 向 System Events 请求睡眠、重启和关机。 -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+	<!-- Screen recording and CGEvent accessibility are granted interactively by TCC. -->
 </dict>
 </plist>

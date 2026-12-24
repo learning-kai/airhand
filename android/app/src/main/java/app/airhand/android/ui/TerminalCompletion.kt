@@ -18,6 +18,7 @@ enum class TermSuggestKind {
     DIR,
     FILE,
     SUBCMD,
+    FLAG,
     CMD,
 }
 
@@ -143,6 +144,24 @@ private val COMMON_COMMANDS = listOf(
     CmdSpec("df -h", "磁盘空间", unixOnly = true),
     CmdSpec("free -h", "内存占用", unixOnly = true),
     CmdSpec("systemctl status ", "服务状态", unixOnly = true),
+    CmdSpec("systemctl restart ", "重启服务", unixOnly = true),
+    CmdSpec("journalctl -u  -f", "实时服务日志", cursorOffsetFromEnd = 3, unixOnly = true),
+    CmdSpec("journalctl -xe --no-pager", "最近系统错误", unixOnly = true),
+    CmdSpec("tmux ls", "Tmux 会话", unixOnly = true),
+    CmdSpec("tmux attach -t ", "恢复 Tmux", unixOnly = true),
+    CmdSpec("tmux new -s ", "新建 Tmux", unixOnly = true),
+    CmdSpec("tailscale status", "Tailscale 节点"),
+    CmdSpec("tailscale ip -4", "Tailscale IP"),
+    CmdSpec("nginx -t", "校验 Nginx", unixOnly = true),
+    CmdSpec("nginx -s reload", "重载 Nginx", unixOnly = true),
+    CmdSpec("apt update && apt upgrade -y", "更新软件包", unixOnly = true),
+    CmdSpec("ufw status verbose", "防火墙状态", unixOnly = true),
+    CmdSpec("tar -xzvf ", "解压 tar.gz", unixOnly = true),
+    CmdSpec("tar -czvf ", "打包 tar.gz", unixOnly = true),
+    CmdSpec("rsync -avz --progress ", "增量同步", unixOnly = true),
+    CmdSpec("du -sh * | sort -hr | head -n 20", "目录体积排行", unixOnly = true),
+    CmdSpec("htop", "实时资源监控", unixOnly = true),
+    CmdSpec("btop", "高级资源监控", unixOnly = true),
     CmdSpec("tail -f ", "追踪日志", unixOnly = true),
     CmdSpec("ping ", "网络连通"),
     CmdSpec("curl -I ", "请求头测试"),
@@ -260,8 +279,158 @@ private val SUBCOMMANDS: Map<String, List<CmdSpec>> = mapOf(
         CmdSpec("restart ", "重启服务", unixOnly = true),
         CmdSpec("start ", "启动服务", unixOnly = true),
         CmdSpec("stop ", "停止服务", unixOnly = true),
+        CmdSpec("reload ", "热重载配置", unixOnly = true),
+        CmdSpec("enable --now ", "开机自启并启动", unixOnly = true),
+        CmdSpec("disable --now ", "取消自启并停止", unixOnly = true),
+        CmdSpec("daemon-reload", "重载 unit 定义", unixOnly = true),
+        CmdSpec("list-units --failed", "失败服务", unixOnly = true),
+    ),
+    "journalctl" to listOf(
+        CmdSpec("-f", "实时滚动日志", unixOnly = true),
+        CmdSpec("-u ", "按服务过滤", unixOnly = true),
+        CmdSpec("-xe --no-pager", "最近报错", unixOnly = true),
+        CmdSpec("-n 100 --no-pager", "最近 100 行", unixOnly = true),
+        CmdSpec("--since \"1 hour ago\"", "近 1 小时日志", unixOnly = true),
+    ),
+    "tmux" to listOf(
+        CmdSpec("ls", "列出会话", unixOnly = true),
+        CmdSpec("new -s ", "新建命名会话", unixOnly = true),
+        CmdSpec("attach -t ", "接入会话", unixOnly = true),
+        CmdSpec("kill-session -t ", "销毁会话", unixOnly = true),
+    ),
+    "tailscale" to listOf(
+        CmdSpec("status", "组网节点"),
+        CmdSpec("ip -4", "本机 Tailscale IP"),
+        CmdSpec("ping ", "测路径延迟"),
+        CmdSpec("up --ssh", "开启 Tailscale SSH"),
+        CmdSpec("netcheck", "NAT/DERP 探测"),
+    ),
+    "kubectl" to listOf(
+        CmdSpec("get pods -A", "所有 Pod"),
+        CmdSpec("get nodes -o wide", "节点详情"),
+        CmdSpec("logs -f ", "实时日志"),
+        CmdSpec("describe pod ", "Pod 诊断"),
+        CmdSpec("exec -it ", "进入容器"),
+        CmdSpec("apply -f ", "应用 YAML"),
+    ),
+    "apt" to listOf(
+        CmdSpec("update", "刷新软件源", unixOnly = true),
+        CmdSpec("upgrade -y", "升级软件包", unixOnly = true),
+        CmdSpec("install -y ", "安装软件", unixOnly = true),
+        CmdSpec("remove ", "卸载软件", unixOnly = true),
+        CmdSpec("search ", "搜索包", unixOnly = true),
+    ),
+    "nginx" to listOf(
+        CmdSpec("-t", "测试配置", unixOnly = true),
+        CmdSpec("-s reload", "平滑重载", unixOnly = true),
+        CmdSpec("-T", "导出完整配置", unixOnly = true),
+    ),
+    "tar" to listOf(
+        CmdSpec("-xzvf ", "解压 .tar.gz", unixOnly = true),
+        CmdSpec("-czvf ", "压缩 .tar.gz", unixOnly = true),
+        CmdSpec("-tf ", "预览归档", unixOnly = true),
+    ),
+    "ssh" to listOf(
+        CmdSpec("-p 22 ", "指定端口"),
+        CmdSpec("-i ~/.ssh/id_ed25519 ", "指定私钥"),
+        CmdSpec("-J ", "经跳板机连接"),
     ),
 )
+
+private val COMMAND_FLAGS: Map<String, List<CmdSpec>> = mapOf(
+    "git" to listOf(
+        CmdSpec("--oneline", "单行摘要"),
+        CmdSpec("--all", "全部分支"),
+        CmdSpec("--force-with-lease", "安全强推"),
+        CmdSpec("--amend", "修正提交"),
+        CmdSpec("--cached", "暂存区"),
+        CmdSpec("--stat", "变更统计"),
+    ),
+    "docker" to listOf(
+        CmdSpec("-a", "含已停止"),
+        CmdSpec("-f", "实时跟踪"),
+        CmdSpec("-d", "后台运行"),
+        CmdSpec("-it", "交互终端"),
+        CmdSpec("--tail 100", "最近 100 行"),
+        CmdSpec("--rm", "退出清理"),
+    ),
+    "journalctl" to listOf(
+        CmdSpec("-f", "实时跟踪"),
+        CmdSpec("-u ", "指定服务"),
+        CmdSpec("-n 100", "最近 100 行"),
+        CmdSpec("-xe", "详细错误"),
+        CmdSpec("--no-pager", "不分页"),
+    ),
+    "curl" to listOf(
+        CmdSpec("-sSL", "静默跟随"),
+        CmdSpec("-I", "仅响应头"),
+        CmdSpec("-v", "详细日志"),
+        CmdSpec("-X POST", "请求方法"),
+        CmdSpec("-k", "忽略证书"),
+    ),
+    "grep" to listOf(
+        CmdSpec("-rn", "递归行号"),
+        CmdSpec("-i", "忽略大小写"),
+        CmdSpec("-E", "扩展正则"),
+        CmdSpec("-C 3", "前后 3 行"),
+    ),
+    "rg" to listOf(
+        CmdSpec("-i", "忽略大小写"),
+        CmdSpec("-n", "显示行号"),
+        CmdSpec("-C 3", "上下文行"),
+        CmdSpec("--hidden", "含隐藏文件"),
+    ),
+    "ls" to listOf(
+        CmdSpec("-la", "全部详情"),
+        CmdSpec("-lh", "易读大小"),
+        CmdSpec("-lt", "按时间倒序"),
+        CmdSpec("-lS", "按大小倒序"),
+    ),
+    "cargo" to listOf(
+        CmdSpec("--release", "发布优化"),
+        CmdSpec("--offline", "离线模式"),
+        CmdSpec("--nocapture", "显示打印"),
+    ),
+)
+
+private fun fuzzyScore(query: String, target: String): Int {
+    val q = query.lowercase()
+    val t = target.lowercase()
+    if (q.isEmpty()) return 10
+    if (t.startsWith(q)) return 1000 - (t.length - q.length)
+    val subIdx = t.indexOf(q)
+    if (subIdx >= 0) return 600 - subIdx * 4 - (t.length - q.length)
+    var qi = 0
+    var score = 200
+    var prev = -2
+    for (ti in t.indices) {
+        if (qi < q.length && t[ti] == q[qi]) {
+            if (ti == prev + 1) score += 18
+            if (ti == 0 || t[ti - 1] == ' ' || t[ti - 1] == '-' || t[ti - 1] == '/') score += 24
+            prev = ti
+            qi++
+        }
+    }
+    return if (qi == q.length) score - (t.length - q.length) else -1
+}
+
+private val CHAIN_REGEX = Regex("""^(.*(?:\|\||&&|[|;])\s*)(.*)$""")
+
+private fun splitActiveSegment(input: String): Pair<String, String> {
+    val m = CHAIN_REGEX.matchEntire(input) ?: return "" to input
+    return m.groupValues[1] to m.groupValues[2]
+}
+
+/** Fish / zsh-autosuggestions 风格行内幽灵预测文本 */
+fun computeInlineGhost(input: String, suggestions: List<TermSuggestion>): String {
+    if (input.isEmpty() || suggestions.isEmpty()) return ""
+    for (s in suggestions) {
+        if (s.insertText.length > input.length && s.insertText.startsWith(input, ignoreCase = true)) {
+            return s.insertText.substring(input.length)
+        }
+    }
+    return ""
+}
 
 private val PATH_TAKING_COMMANDS = setOf(
     "cd", "ls", "dir", "cat", "type", "more", "less", "head", "tail", "rm", "del", "rmdir",
@@ -358,18 +527,29 @@ fun computeTerminalSuggestions(
         if (seen.add(key.lowercase())) out.add(s)
     }
 
-    val raw = input
-    val trimmed = input.trimStart()
+    val (chainPrefix, active) = splitActiveSegment(input)
+    val trimmed = active.trimStart()
 
-    // 1. 输入为空时：展示最近历史 + 高频快捷命令
+    // 1. 输入为空时：展示最近历史 + 高频快捷命令（或管道后置命令）
     if (trimmed.isEmpty()) {
+        if (chainPrefix.isNotEmpty()) {
+            val pipeStarters = if (isWindows) {
+                listOf("Select-String ", "findstr ", "more")
+            } else {
+                listOf("grep -i ", "rg ", "head -n 20", "tail -n 20", "less", "wc -l", "sort -hr")
+            }
+            pipeStarters.forEach { cmd ->
+                addUnique(TermSuggestion(label = cmd.trimEnd(), insertText = "$chainPrefix$cmd", kind = TermSuggestKind.CMD, hint = "管道"))
+            }
+            return out
+        }
         history.take(4).forEach { h ->
             addUnique(TermSuggestion(label = h, insertText = h, kind = TermSuggestKind.HISTORY, hint = "历史"))
         }
         val starters = if (isWindows) {
             listOf("git status", "dir", "ipconfig /all", "netstat -ano", "nvidia-smi", "npm run dev", "cargo test", "cls")
         } else {
-            listOf("git status", "ls -la", "ip a", "ss -tulpn", "nvidia-smi", "docker ps -a", "df -h", "clear")
+            listOf("git status", "ls -la", "ip a", "ss -tulpn", "tailscale status", "docker ps -a", "df -h", "htop")
         }
         starters.forEach { cmd ->
             val spec = COMMON_COMMANDS.firstOrNull { it.cmd == cmd }
@@ -385,24 +565,30 @@ fun computeTerminalSuggestions(
         return out
     }
 
-    // 2. 匹配历史命令（前缀匹配最优先）
-    history.asSequence()
-        .filter { it.startsWith(trimmed, ignoreCase = true) && !it.equals(trimmed, ignoreCase = true) }
-        .take(3)
-        .forEach { h ->
-            addUnique(TermSuggestion(label = h, insertText = h, kind = TermSuggestKind.HISTORY, hint = "历史"))
-        }
+    // 2. 匹配历史命令（前缀 + 模糊子序列，最近优先）
+    if (chainPrefix.isEmpty()) {
+        history.asSequence()
+            .filter { !it.equals(trimmed, ignoreCase = true) }
+            .mapIndexed { idx, h -> h to (fuzzyScore(trimmed, h) - idx * 2) }
+            .filter { it.second > 100 }
+            .sortedByDescending { it.second }
+            .take(3)
+            .forEach { (h, _) ->
+                addUnique(TermSuggestion(label = h, insertText = h, kind = TermSuggestKind.HISTORY, hint = "历史"))
+            }
+    }
 
-    // 3. 远端真实文件 / 文件夹补全
+    // 3. 远端真实文件 / 文件夹补全（支持模糊匹配）
     if (pathQuery != null && remoteEntries.isNotEmpty()) {
         val pfx = pathQuery.prefix
         val matched = remoteEntries.asSequence()
             .filter { !pathQuery.dirsOnly || it.isDir }
-            .filter { pfx.isEmpty() || it.name.startsWith(pfx, ignoreCase = true) }
-            .sortedWith(compareByDescending<RemoteDirEntry> { it.isDir }.thenBy { it.name.lowercase() })
+            .map { e -> e to (if (pfx.isEmpty()) 500 else fuzzyScore(pfx, e.name)) }
+            .filter { it.second >= 0 }
+            .sortedWith(compareByDescending<Pair<RemoteDirEntry, Int>> { it.second }.thenByDescending { it.first.isDir }.thenBy { it.first.name.lowercase() })
             .take(8)
             .toList()
-        for (e in matched) {
+        for ((e, _) in matched) {
             val suffix = if (e.isDir) pathQuery.sep else ""
             val combined = "${pathQuery.rawDirPrefix}${e.name}$suffix"
             val quoted = if (combined.contains(' ')) "\"$combined\"" else combined
@@ -418,20 +604,49 @@ fun computeTerminalSuggestions(
         }
     }
 
-    // 4. 子命令 / 参数补全（如输入 "git " 或 "git st"）
+    // 4. Fig 风格子命令与 `-`/`--` 选项补全
     val firstSpace = trimmed.indexOf(' ')
     if (firstSpace > 0) {
         val baseCmd = trimmed.substring(0, firstSpace).lowercase()
         val rest = trimmed.substring(firstSpace + 1)
+        val leadingSpaces = active.length - trimmed.length
+        val prefixHead = "$chainPrefix${active.substring(0, leadingSpaces + firstSpace + 1)}"
+
+        val lastSpaceInActive = active.lastIndexOf(' ')
+        val curToken = if (lastSpaceInActive >= 0) active.substring(lastSpaceInActive + 1) else ""
+        val flags = COMMAND_FLAGS[baseCmd].orEmpty()
+        if (flags.isNotEmpty() && curToken.startsWith("-")) {
+            val beforeToken = "$chainPrefix${active.substring(0, lastSpaceInActive + 1)}"
+            val used = trimmed.split(Regex("\\s+")).toSet()
+            flags.asSequence()
+                .filter { (!it.winOnly || isWindows) && (!it.unixOnly || !isWindows) }
+                .filter { it.cmd.trim() !in used }
+                .map { it to fuzzyScore(curToken, it.cmd) }
+                .filter { it.second >= 0 }
+                .sortedByDescending { it.second }
+                .forEach { (f, _) ->
+                    val full = "$beforeToken${f.cmd}"
+                    val cursor = if (f.cursorOffsetFromEnd > 0) full.length - f.cursorOffsetFromEnd else null
+                    addUnique(
+                        TermSuggestion(
+                            label = f.cmd.trimEnd(),
+                            insertText = full,
+                            cursorPos = cursor,
+                            kind = TermSuggestKind.FLAG,
+                            hint = f.hint,
+                        ),
+                    )
+                }
+        }
+
         val subs = SUBCOMMANDS[baseCmd].orEmpty()
         if (subs.isNotEmpty()) {
-            val leadingSpaces = raw.length - trimmed.length
-            val prefixHead = raw.substring(0, leadingSpaces + firstSpace + 1)
             subs.asSequence()
                 .filter { (!it.winOnly || isWindows) && (!it.unixOnly || !isWindows) }
-                .filter { rest.isEmpty() || it.cmd.startsWith(rest, ignoreCase = true) || it.cmd.contains(rest, ignoreCase = true) }
-                .sortedByDescending { it.cmd.startsWith(rest, ignoreCase = true) }
-                .forEach { spec ->
+                .map { it to (if (rest.isEmpty()) 500 else fuzzyScore(rest, it.cmd)) }
+                .filter { it.second >= 0 }
+                .sortedByDescending { it.second }
+                .forEach { (spec, _) ->
                     val full = "$prefixHead${spec.cmd}"
                     val cursor = if (spec.cursorOffsetFromEnd > 0) full.length - spec.cursorOffsetFromEnd else null
                     addUnique(
@@ -447,22 +662,22 @@ fun computeTerminalSuggestions(
         }
     }
 
-    // 5. 常用命令全局前缀 / 模糊匹配
+    // 5. 常用命令全局模糊子序列匹配
+    val minScore = if (trimmed.length >= 2) 120 else 500
     val filtered = COMMON_COMMANDS.asSequence()
         .filter { (!it.winOnly || isWindows) && (!it.unixOnly || !isWindows) }
-        .filter {
-            it.cmd.startsWith(trimmed, ignoreCase = true) ||
-                (trimmed.length >= 2 && it.cmd.contains(trimmed, ignoreCase = true))
-        }
-        .sortedByDescending { it.cmd.startsWith(trimmed, ignoreCase = true) }
+        .filter { !it.cmd.equals(trimmed, ignoreCase = true) }
+        .map { it to fuzzyScore(trimmed, it.cmd) }
+        .filter { it.second >= minScore }
+        .sortedByDescending { it.second }
 
-    for (spec in filtered) {
-        if (spec.cmd.equals(trimmed, ignoreCase = true)) continue
-        val cursor = if (spec.cursorOffsetFromEnd > 0) spec.cmd.length - spec.cursorOffsetFromEnd else null
+    for ((spec, _) in filtered) {
+        val full = "$chainPrefix${spec.cmd}"
+        val cursor = if (spec.cursorOffsetFromEnd > 0) full.length - spec.cursorOffsetFromEnd else null
         addUnique(
             TermSuggestion(
                 label = spec.cmd.trimEnd(),
-                insertText = spec.cmd,
+                insertText = full,
                 cursorPos = cursor,
                 kind = TermSuggestKind.CMD,
                 hint = spec.hint,

@@ -34,6 +34,9 @@ export interface ScanDropRoomInvite {
   kind: "scandropRoom";
   url: string;
   roomId: string;
+  baseUrl?: string;
+  keyB64?: string;
+  accountRoom?: boolean;
 }
 
 export interface ServerInviteRaw {
@@ -129,11 +132,14 @@ export function parseAnyInvite(rawInput: string): AnyAirhandInvite | null {
     if (target === "server") {
       const addr = params.get("addr")?.trim() ?? "";
       if (!addr) return null;
+      const fpRaw = (params.get("fp") ?? "").replace(/[:\s]/g, "").toLowerCase();
+      const fp = /^[0-9a-f]{64}$/.test(fpRaw) ? fpRaw : undefined;
+      const name = params.get("name") ? cleanControl(params.get("name")!, 64) || undefined : undefined;
       return {
         kind: "server",
         addr,
-        fp: params.get("fp")?.trim() || undefined,
-        name: params.get("name")?.trim() || undefined,
+        fp,
+        name,
       };
     }
 
@@ -191,9 +197,21 @@ export function parseAnyInvite(rawInput: string): AnyAirhandInvite | null {
   if (/^https?:\/\//i.test(raw)) {
     try {
       const u = new URL(raw);
-      const roomId = u.searchParams.get("room")?.trim();
-      if (roomId && /k=/.test(u.hash)) {
-        return { kind: "scandropRoom", url: raw, roomId };
+      const roomId = u.searchParams.get("room")?.trim().toLowerCase();
+      const hashParams = new URLSearchParams(u.hash.replace(/^#/, ""));
+      const keyB64 = hashParams.get("k")?.trim();
+      if (roomId && keyB64) {
+        const accountRoom = u.searchParams.get("account") === "1";
+        const basePath = `${u.origin}${u.pathname}`;
+        const baseUrl = basePath.endsWith("/") ? basePath : `${basePath}/`;
+        return {
+          kind: "scandropRoom",
+          url: raw,
+          roomId,
+          baseUrl,
+          keyB64,
+          ...(accountRoom ? { accountRoom: true } : {}),
+        };
       }
     } catch {
       return null;

@@ -15,7 +15,7 @@ import { tauriBackend } from "./backend/tauri";
 import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
-import type { Lang } from "./i18n";
+import type { Lang, LanguageChange } from "./i18n";
 
 export type Codec = "h264" | "h265" | "av1";
 
@@ -86,6 +86,8 @@ export type Problem =
   | { kind: "invalidCode" }
   | { kind: "codeNotFound" }
   | { kind: "rateLimited" }
+  | { kind: "directRequired" }
+  | { kind: "accountRequired" }
   | { kind: "hostBusy" }
   | { kind: "serverTimeout" }
   /** 重连时对方不在线（服务器确认过是之前连上的那台）：对方重新上线时会收到 onHostOnline */
@@ -98,6 +100,7 @@ export type Problem =
   | { kind: "pairingFailed" }
   /** 对方暂停了配对（有人多次输错配对码） */
   | { kind: "pairingUnavailable" }
+  | { kind: "connectionRejected" }
   /** 与对方的会话版本不兼容：peer 比 ours 大要更新本机，否则对方更新 */
   | { kind: "peerIncompatible"; peer: number; ours: number }
   // 会话
@@ -134,7 +137,8 @@ export type RemoteNotice =
   /** 对方电脑（Windows）被标记成了 Windows To Go，系统不给用硬件编码器，画面只能软件编码 */
   | { kind: "windowsToGo" }
   /** 锁屏自动解锁连续失败已触发防账户锁定冷却；retryAfterSecs == 0 表示撤下提示 */
-  | { kind: "unlockCooldown"; retryAfterSecs: number };
+  | { kind: "unlockCooldown"; retryAfterSecs: number }
+  | { kind: "actionRejected"; action: SystemAction };
 
 export interface ServerEntry {
   name: string;
@@ -257,6 +261,8 @@ export interface SavedDevice {
   mouse?: MouseMode | null;
   /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
   swapCtrlCommand?: boolean;
+  /** 设备分组名称（空表示未分组，随账号同步） */
+  group?: string | null;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }
@@ -382,14 +388,16 @@ export type FsReq =
   | { op: "write"; path: string; offset: number; data: string; truncate: boolean }
   | { op: "mkdir"; path: string }
   | { op: "delete"; path: string }
-  | { op: "rename"; from: string; to: string };
+  | { op: "rename"; from: string; to: string }
+  | { op: "snapshot"; maxWidth: number; quality: number };
 
 export type FsResp =
   | { kind: "roots"; roots: FsRoot[]; home: string; sep: string }
   | { kind: "listing"; path: string; parent?: string | null; entries: FsEntry[] }
   | { kind: "data"; data: string; offset: number; total: number; eof: boolean }
   | { kind: "ok"; written: number }
-  | { kind: "err"; message: string };
+  | { kind: "err"; message: string }
+  | { kind: "snapshot"; data: string; width: number; height: number; locked?: boolean };
 
 export type TermCtrl =
   | { op: "open"; termId: number; cols: number; rows: number; cwd?: string | null; shell?: string | null; elevated?: boolean }
@@ -420,6 +428,8 @@ export type SessionEvent =
   | {
       type: "hello";
       hostname: string;
+      supportsPower?: boolean;
+      supportsPreview?: boolean;
       os: string;
       version: string;
       displays: DisplayInfo[];
@@ -476,6 +486,21 @@ export type SessionEvent =
       };
     }
   | { type: "path"; direct: boolean; pathKind?: PathKind }
+  | {
+      type: "directDiag";
+      round: number;
+      stage: string;
+      oursV6: number;
+      oursV4: number;
+      theirsV6: number;
+      theirsV4: number;
+      hardNat: boolean;
+      relayMasked: boolean;
+      discoRx: number;
+      birthday: boolean;
+      peer?: string | null;
+      detail?: string | null;
+    }
   /** 第 stream 路画面的编码器 */
   | { type: "encoder"; stream: number; codec: Codec; name: string; hardware: boolean; width: number; height: number }
   | { type: "notice"; notice: RemoteNotice }
@@ -497,6 +522,7 @@ export type SessionEvent =
   | { type: "fs"; reqId: number; resp: FsResp }
   /** 远端交互式终端事件 */
   | { type: "term"; event: TermHost }
+  | { type: "lockState"; locked: boolean }
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -554,6 +580,9 @@ export type Command =
   | { cmd: "fs"; sid: number; reqId: number; req: FsReq }
   /** 远端交互式终端控制 */
   | { cmd: "term"; sid: number; ctrl: TermCtrl }
+  /** 当前处于中转时，主动通知被控端立即重探并升级为 P2P 直连 */
+  | { cmd: "retryDirect"; sid: number }
+  | { cmd: "networkChanged"; sid: number }
   | { cmd: "disconnect"; sid: number };
 
 /** WebDAV 本地连接配置与同步偏好（与 Rust 端 webdav::WebDavConfig 对应） */
@@ -623,6 +652,8 @@ export interface ServerProfile {
 export interface FrontendPrefs {
   shared?: Record<string, unknown> | null;
   desktop?: Record<string, unknown> | null;
+  pendingLocalSettings?: boolean;
+  changedSettings?: string[];
 }
 
 export interface SyncActionResult {
@@ -637,10 +668,14 @@ export interface SyncActionResult {
   appliedDesktop?: Record<string, unknown> | null;
 }
 
+export interface RepoWatchSnapshot {
+  revision: string;
+  profileRevisions: Record<string, string>;
+}
+
 export interface HostShareInfo {
   code: string | null;
   pairing: string | null;
-  permanentPairing?: string | null;
   pairingLocked: boolean;
   pairedCount: number;
   hostname: string;
@@ -658,6 +693,13 @@ export interface AccountState {
   phone: string;
   passwordSet: boolean;
   notice?: string | null;
+  savedAccounts?: SavedAccount[];
+}
+
+export interface SavedAccount {
+  userId: string;
+  phone: string;
+  active: boolean;
 }
 
 export interface SmsSendResult {
@@ -669,7 +711,6 @@ export interface SmsSendResult {
 
 export interface QrCreateResult {
   qrId: string;
-  pollSecret: string;
   qrPayload: string;
   expiresIn: number;
 }
@@ -679,6 +720,14 @@ export interface QrPollResult {
   phoneMasked?: string | null;
   expiresIn?: number | null;
   account?: AccountState | null;
+}
+
+export interface QrScanResult {
+  qrId: string;
+  deviceName: string;
+  platform: string;
+  phone: string;
+  expiresIn: number;
 }
 
 export interface CaptchaChallenge {
@@ -731,11 +780,15 @@ export interface AccountApi {
   resetPassword(phone: string, code: string, password: string, captchaToken: string): Promise<AccountState>;
   setPassword(password: string, currentPassword?: string | null): Promise<AccountState>;
   qrCreate(deviceName?: string | null): Promise<QrCreateResult>;
-  qrPoll(qrId: string, pollSecret: string): Promise<QrPollResult>;
+  qrPoll(qrId: string): Promise<QrPollResult>;
+  qrCancel(qrId: string): Promise<void>;
+  qrScan?(qrId: string): Promise<QrScanResult>;
+  qrConfirm?(qrId: string, approve: boolean): Promise<string>;
   sessions(): Promise<SessionListResult>;
   revokeSession(sessionId: string): Promise<SessionListResult>;
   revokeOtherSessions(): Promise<SessionListResult>;
   logout(): Promise<AccountState>;
+  switchSavedAccount(userId: string): Promise<AccountState>;
 }
 
 export interface ScanDropSettings {
@@ -753,25 +806,19 @@ export interface ScanDropControlApi {
   saveSettings(settings: ScanDropSettings): Promise<void>;
   openWindow(): Promise<void>;
   saveUrl(url: string): Promise<void>;
-  joinRoom?(roomId: string, keyB64: string): Promise<void>;
+  joinRoom?(roomId: string, keyB64: string, accountRoom?: boolean): Promise<void>;
 }
 
 /** 桌面版 WebDAV 云同步 API（由 Rust webdav.rs 实现） */
 export interface WebDavApi {
-  loadConfig(): Promise<WebDavConfig>;
-  saveConfig(config: WebDavConfig): Promise<WebDavConfig>;
-  test(config: WebDavConfig): Promise<WebDavTestResult>;
-  backup(frontend: FrontendPrefs): Promise<SyncActionResult>;
-  restore(selection: SyncSelection, frontend: FrontendPrefs): Promise<SyncActionResult>;
-  sync(selection: SyncSelection, frontend: FrontendPrefs): Promise<SyncActionResult>;
-}
-
-/** 本机被控端已配对的单个控制端记录（与 Rust `airhand_link::host::Paired` 一致） */
-export interface PairedDevice {
-  key: string;
-  name: string;
-  since: number;
-  source?: string;
+  loadConfig(expectedUserId?: string): Promise<WebDavConfig>;
+  saveConfig(config: WebDavConfig, expectedUserId?: string): Promise<WebDavConfig>;
+  test(config: WebDavConfig, expectedUserId?: string): Promise<WebDavTestResult>;
+  backup(frontend: FrontendPrefs, expectedUserId?: string): Promise<SyncActionResult>;
+  restore(selection: SyncSelection, frontend: FrontendPrefs, expectedUserId?: string): Promise<SyncActionResult>;
+  sync(selection: SyncSelection, frontend: FrontendPrefs, expectedUserId?: string): Promise<SyncActionResult>;
+  pullRemote(frontend: FrontendPrefs, expectedUserId: string): Promise<SyncActionResult>;
+  watch(revision: string | null, expectedUserId: string): Promise<RepoWatchSnapshot>;
 }
 
 /** 与系统托盘同源于 Rust StatusHub 的本机状态快照（仅桌面版） */
@@ -781,15 +828,12 @@ export interface TraySnapshot {
   hostServer: ServerState;
   hostCode: number | null;
   pairing: string | null;
-  permanentPairing?: string | null;
   pairingLocked: boolean;
   paired: number;
-  pairedDevices?: PairedDevice[];
   controllerCount: number;
   controllerNames?: string[];
+  pendingApprovals?: { id: string; name: string }[];
   lockOnEnd: boolean | null;
-  allowRemoteFs?: boolean | null;
-  allowRemoteTerm?: boolean | null;
   preventSleep: boolean | null;
   autostart: boolean | null;
   serviceMode: boolean;
@@ -808,8 +852,6 @@ export interface TrayApi {
   state(): Promise<TraySnapshot>;
   onChanged(cb: (s: TraySnapshot) => void): () => void;
   action(id: string): Promise<void>;
-  forgetPairedOne?(key: string): Promise<void>;
-  setPermanentPairing?(code: string | null): Promise<void>;
 }
 
 export interface ShareImportResult {
@@ -832,7 +874,30 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
+export type NativeFileDropEvent =
+  | { type: "enter"; paths: string[]; x: number; y: number }
+  | { type: "over"; x: number; y: number }
+  | { type: "drop"; paths: string[]; x: number; y: number }
+  | { type: "leave" };
+
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
+export interface UnlockOptions {
+  method: "auto" | "pin" | "password";
+  autoUnlock: boolean;
+  submit: boolean;
+}
+
+export interface WatchedDevice {
+  code: number;
+  resume: ResumeToken;
+}
+
+export interface DevicePresence {
+  generation: number;
+  online: number[];
+  offline: number[];
+}
+
 export interface Backend {
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
   readonly kind: "desktop" | "web";
@@ -863,21 +928,30 @@ export interface Backend {
   ): Promise<SessionInfo>;
   /** 主动扫描局域网与 Tailscale 在线被控端 */
   discoverLan(timeoutMs?: number, hints?: string[]): Promise<DiscoveredHost[]>;
-  /** 批量查询已保存设备的跨网在线状态（需携带 resume 凭证防撞库） */
-  checkPresence?(targets: { code: number; resume: ResumeToken }[]): Promise<number[]>;
   /** 在等的被控端（connect 返回过 hostOffline）重新上线了，参数是控制码（数字）。返回取消订阅的函数 */
   onHostOnline(cb: (code: number) => void): () => void;
+  /** 向中转服务器订阅设备列表在线状态（旧服务器静默忽略） */
+  watchDevices(generation: number, devices: WatchedDevice[]): Promise<void>;
+  /** 订阅服务器推送的设备在线状态快照。返回取消订阅的函数 */
+  onDevicePresence(cb: (p: DevicePresence) => void): () => void;
   /** 对会话的操作（画面的确认由 Worker 在收到画面时自己发） */
   command(c: Command): Promise<void>;
+  resumeConsole?(): void;
+  readonly unlockVault?: {
+    configured(sid: number): Promise<UnlockOptions | null>;
+    configure(sid: number, password: string | null, options: UnlockOptions | null): Promise<UnlockOptions | null>;
+    submit(sid: number, manual?: boolean): Promise<boolean>;
+  };
+  readonly savedDeviceUnlock?: (code: string, hostKey: string, change: boolean, expectedUserId?: string, password?: string | null, options?: UnlockOptions | null) => Promise<UnlockOptions | null>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
   /** 切换到被控端（只有桌面版） */
   switchToHost(): Promise<void>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
-  setLanguage(lang: Lang): Promise<void>;
+  setLanguage(lang: Lang): Promise<LanguageChange>;
   /** 语言被切换（包括在托盘菜单里切换） */
-  onLangChanged(cb: (lang: Lang) => void): () => void;
-  /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */
+  onLangChanged(cb: (change: LanguageChange) => void): () => void;
+  /** 让窗口全屏，iOS 在会话期间隐藏状态栏并自动隐藏主屏幕指示条 */
   setWindowFullscreen(on: boolean): Promise<void>;
   /** 窗口退出了全屏（例如按了系统快捷键） */
   onWindowFullscreenExit(cb: () => void): () => void;
@@ -892,14 +966,20 @@ export interface Backend {
    */
   readonly popouts?: PopoutFrames;
   /** 我的设备（桌面版：config.toml 里的）。返回 null 表示不能保存（网页版：只在本页面的内存里） */
-  loadDevices(): Promise<SavedDevice[] | null>;
+  loadDevices(expectedUserId?: string): Promise<SavedDevice[] | null>;
   /** 保存整个列表 */
-  saveDevices(devices: SavedDevice[]): Promise<void>;
+  saveDevices(devices: SavedDevice[], expectedUserId?: string): Promise<void>;
   /**
    * 剪贴板里的文件（见 files.ts）。这里复制的文件（粘贴到画面上、拖到画面上的）公告给被控端，它粘贴时才来取
    * （由 `files` 读）；桌面版的本机剪贴板由 Rust 端自己同步，只有拖放走这里
    */
   offerFiles(sid: number, files: LocalFiles): Promise<void>;
+  /** 将画面拖入的文件直接传到被控端的文件接收目录。 */
+  offerDropFiles(sid: number, files: LocalFiles): Promise<void>;
+  /** Tauri 桌面原生拖放事件与取消订阅函数。 */
+  readonly onNativeFileDrop?: (cb: (event: NativeFileDropEvent) => void) => Promise<() => void>;
+  /** Tauri 桌面原生拖放的本地路径，服务端通过安全文件提供器读取。 */
+  readonly offerDropPaths?: (sid: number, paths: string[]) => Promise<void>;
   /** 被控端复制的文件（clipboardFiles 事件）：列出目录 */
   remoteList(sid: number, clip: number, path: string[], recursive: boolean): Promise<FileEntry[]>;
   /** 被控端复制的文件：从 offset 开始最多读 len 字节（`file` 是这边选的编号，一个文件一个；读完了 remoteClose） */
@@ -950,6 +1030,8 @@ export interface Backend {
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
 export interface WindowFrame {
+  fitAndroidScreen?(ratio: number, viewport: HTMLElement): Promise<void>;
+  restoreAndroidWindow?(): Promise<void>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   isMaximized(): Promise<boolean>;

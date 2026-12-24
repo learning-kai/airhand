@@ -16,7 +16,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -99,7 +98,7 @@ import androidx.compose.material.icons.outlined.Waves
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
@@ -110,7 +109,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import app.airhand.android.ui.YunshuSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.TextButton
@@ -129,10 +128,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -151,7 +152,6 @@ import app.airhand.android.core.UpdateChannel
 import app.airhand.android.core.UpdateProblem
 import app.airhand.android.core.UpdateState
 import app.airhand.android.data.AccountManager
-import app.airhand.android.data.PairedDevice
 import app.airhand.android.data.SessionMenuStyle
 import app.airhand.android.data.Settings
 import app.airhand.android.data.ShareConfig
@@ -170,6 +170,7 @@ import app.airhand.android.ui.QrShareDialog
 import app.airhand.android.ui.cardBorder
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
+import app.airhand.android.ui.AutoKeyboardChoice
 import app.airhand.android.ui.KeyRemapSection
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.PageHeader
@@ -205,29 +206,29 @@ fun SettingsTab(
     val s by app.settings.flow.collectAsState()
     val account by app.account.state.collectAsState()
     val accountMode = BuildConfig.AUTH_URL.isNotBlank()
-    val serverManaged = BuildConfig.LOCK_SERVERS || (account.enabled && account.loggedIn)
     val server by app.controller.server.collectAsState()
     val devices by app.devices.flow.collectAsState()
     val transferHistory by TransferHistory.items.collectAsState()
     val host by HostState.flow.collectAsState()
-    val pairedList = app.pairing.flow.collectAsState().value?.paired.orEmpty()
-    val paired = pairedList.size
+    val paired = app.pairing.flow.collectAsState().value?.paired?.size ?: 0
     val crashes by CrashLog.summary.collectAsState()
     val update by app.updater.state.collectAsState()
     var category by remember { mutableStateOf<SettingsCategory?>(null) }
     var dialog by remember { mutableStateOf<String?>(null) }
-    var webdavBusy by remember { mutableStateOf(false) }
-    var webdavProfiles by remember { mutableStateOf<List<WebDavSync.ProfileSummary>>(emptyList()) }
-    var webdavBackups by remember { mutableStateOf<List<WebDavSync.BackupEntry>>(emptyList()) }
-    var webdavSelectedBackup by remember { mutableStateOf<String?>(null) }
-    var webdavExpanded by remember { mutableStateOf(false) }
+    val syncScope = app.account.syncScope
+    var webdavBusy by remember(syncScope) { mutableStateOf(false) }
+    var webdavProfiles by remember(syncScope) { mutableStateOf<List<WebDavSync.ProfileSummary>>(emptyList()) }
+    var webdavBackups by remember(syncScope) { mutableStateOf<List<WebDavSync.BackupEntry>>(emptyList()) }
+    var webdavSelectedBackup by remember(syncScope) { mutableStateOf<String?>(null) }
+    var webdavExpanded by remember(syncScope) { mutableStateOf(false) }
     var proVideoExpanded by remember { mutableStateOf(false) }
     var proTouchExpanded by remember { mutableStateOf(false) }
-    var showChangePassword by remember { mutableStateOf(false) }
-    var showLogoutConfirm by remember { mutableStateOf(false) }
-    var loggedSessions by remember { mutableStateOf<List<AccountManager.LoggedInSession>>(emptyList()) }
-    var sessionsBusy by remember { mutableStateOf(false) }
-    var kickingSessionId by remember { mutableStateOf<String?>(null) }
+    var showChangePassword by remember(syncScope) { mutableStateOf(false) }
+    var showLogoutConfirm by remember(syncScope) { mutableStateOf(false) }
+    var loggedSessions by remember(syncScope) { mutableStateOf<List<AccountManager.LoggedInSession>>(emptyList()) }
+    var sessionsBusy by remember(syncScope) { mutableStateOf(false) }
+    var kickingSessionId by remember(syncScope) { mutableStateOf<String?>(null) }
+    var switchingAccount by remember { mutableStateOf<String?>(null) }
     val pcQrScanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
         val raw = res.data?.getStringExtra(QrScannerActivity.EXTRA_QR_RESULT)?.trim().orEmpty()
@@ -241,7 +242,7 @@ fun SettingsTab(
         if (err != null) scope.launch { snackbar.showSnackbar(err) }
     }
     BackHandler(enabled = category != null) { category = null }
-    LaunchedEffect(category, webdavExpanded) {
+    LaunchedEffect(category, webdavExpanded, syncScope) {
         if (category == SettingsCategory.TRANSFER_SYNC && accountMode && account.loggedIn) {
             sessionsBusy = true
             withContext(Dispatchers.IO) { app.account.listSessions() }
@@ -285,6 +286,7 @@ fun SettingsTab(
         label = "settingsCategoryTransition",
     ) { current ->
     val pageScroll = rememberScrollState()
+    val settingsMaxWidth = if (LocalConfiguration.current.screenWidthDp >= 720) 880.dp else ContentMaxWidth
     Box(
         Modifier
             .fillMaxSize()
@@ -293,7 +295,7 @@ fun SettingsTab(
     ) {
     Column(
         Modifier
-            .widthIn(max = ContentMaxWidth)
+            .widthIn(max = settingsMaxWidth)
             .fillMaxWidth()
             .padding(bottom = 28.dp),
     ) {
@@ -301,42 +303,79 @@ fun SettingsTab(
             PageHeader(title = stringResource(R.string.tab_settings))
             val onText = stringResource(R.string.on)
             val offText = stringResource(R.string.off)
-            val addressesLocked = serverManaged
-            CategoryRow(
-                Icons.Outlined.Dns,
-                stringResource(R.string.cat_connection),
-                if (addressesLocked) {
-                    "${app.settings.deviceName()} · ${Messages.server(ctx, server)}"
-                } else {
-                    "${s.server.ifBlank { "—" }} · ${Messages.server(ctx, server)}"
-                },
-            ) { category = SettingsCategory.CONNECTION }
-            CategoryRow(
-                Icons.Outlined.HighQuality,
-                stringResource(R.string.cat_display_audio),
-                "${themeModeName(s.themeMode)} · ${presetName(Preset.of(s.preset))} · ${stringResource(R.string.play_audio)} ${if (s.audio) onText else offText}",
-            ) { category = SettingsCategory.DISPLAY_AUDIO }
-            CategoryRow(
-                Icons.Outlined.Mouse,
-                stringResource(R.string.cat_input_keys),
-                "${touchModeName(s.touchMode)} · ${stringResource(R.string.auto_show_keyboard)} ${if (s.autoShowKeyboard) onText else offText}",
-            ) { category = SettingsCategory.INPUT }
-            CategoryRow(
-                Icons.Outlined.CloudSync,
-                stringResource(if (accountMode) R.string.cat_transfer_account else R.string.cat_transfer_sync),
-                if (accountMode) {
-                    buildList {
-                        if (account.phone.isNotBlank()) add(AccountManager.maskPhone(account.phone))
-                        add(stringResource(R.string.account_sync_title))
-                    }.joinToString(" · ")
-                } else {
-                    buildList {
-                        if (!addressesLocked && s.scandropUrl.isNotBlank()) add("ScanDrop")
-                        if (s.webdavUrl.isNotBlank()) add("WebDAV")
-                        if (isEmpty()) add(stringResource(R.string.transfer_float_menu))
-                    }.joinToString(" · ")
-                },
-            ) { category = SettingsCategory.TRANSFER_SYNC }
+            val keyboardLabel = when {
+                !s.autoShowKeyboard -> offText
+                s.autoUseVirtualKeyboard -> stringResource(R.string.vi_keyboard)
+                else -> stringResource(R.string.vi_ime)
+            }
+            val addressesLocked = BuildConfig.LOCK_SERVERS
+            val connSummary = if (addressesLocked) {
+                "${app.settings.deviceName()} · ${Messages.server(ctx, server)}"
+            } else {
+                "${s.server.ifBlank { "—" }} · ${Messages.server(ctx, server)}"
+            }
+            val displaySummary = "${themeModeName(s.themeMode)} · ${presetName(Preset.of(s.preset))} · ${stringResource(R.string.play_audio)} ${if (s.audio) onText else offText}"
+            val inputSummary = "${touchModeName(s.touchMode)} · ${stringResource(R.string.auto_show_keyboard)} $keyboardLabel"
+            val syncSummary = if (accountMode) {
+                buildList {
+                    if (account.phone.isNotBlank()) add(AccountManager.maskPhone(account.phone))
+                    add(stringResource(R.string.account_sync_title))
+                }.joinToString(" · ")
+            } else {
+                buildList {
+                    if (!addressesLocked && s.scandropUrl.isNotBlank()) add("ScanDrop")
+                    if (s.webdavUrl.isNotBlank()) add("WebDAV")
+                    if (isEmpty()) add(stringResource(R.string.transfer_float_menu))
+                }.joinToString(" · ")
+            }
+
+            // 2×2 柔和云雾 Bento 宫格分类卡片，避免单调长竖排
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SettingsBentoTile(
+                        icon = Icons.Outlined.Dns,
+                        title = stringResource(R.string.cat_connection),
+                        summary = connSummary,
+                        accent = Color(0xFF4A78E8),
+                        modifier = Modifier.weight(1f),
+                    ) { category = SettingsCategory.CONNECTION }
+                    SettingsBentoTile(
+                        icon = Icons.Outlined.HighQuality,
+                        title = stringResource(R.string.cat_display_audio),
+                        summary = displaySummary,
+                        accent = Color(0xFF8B6CEC),
+                        modifier = Modifier.weight(1f),
+                    ) { category = SettingsCategory.DISPLAY_AUDIO }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SettingsBentoTile(
+                        icon = Icons.Outlined.Mouse,
+                        title = stringResource(R.string.cat_input_keys),
+                        summary = inputSummary,
+                        accent = Color(0xFF129B73),
+                        modifier = Modifier.weight(1f),
+                    ) { category = SettingsCategory.INPUT }
+                    SettingsBentoTile(
+                        icon = Icons.Outlined.CloudSync,
+                        title = stringResource(if (accountMode) R.string.cat_transfer_account else R.string.cat_transfer_sync),
+                        summary = syncSummary,
+                        accent = Color(0xFF2B91A8),
+                        modifier = Modifier.weight(1f),
+                    ) { category = SettingsCategory.TRANSFER_SYNC }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
             CategoryRow(
                 Icons.Outlined.Info,
                 stringResource(R.string.cat_about_data),
@@ -347,6 +386,7 @@ fun SettingsTab(
                 } else {
                     "${stringResource(R.string.version_value, BuildConfig.VERSION_NAME, Native.protocolVersion())} · ${stringResource(R.string.clear_devices_desc, devices.size)}"
                 },
+                accent = Color(0xFFD98A2B),
             ) { category = SettingsCategory.ABOUT }
         } else {
             val title = stringResource(
@@ -374,6 +414,15 @@ fun SettingsTab(
                     SettingsGroupCard {
                         Item(Icons.Outlined.DarkMode, stringResource(R.string.theme_mode), themeModeName(s.themeMode)) { dialog = "themeMode" }
                         Item(Icons.Outlined.HighQuality, stringResource(R.string.default_quality), presetName(Preset.of(s.preset))) { dialog = "preset" }
+                        Toggle(
+                            Icons.Outlined.PhotoLibrary,
+                            stringResource(R.string.device_preview_setting),
+                            stringResource(R.string.device_preview_setting_desc),
+                            s.devicePreview,
+                        ) { v ->
+                            app.updateSettings { it.copy(devicePreview = v) }
+                            if (!v) app.devicePreviews.clearBitmapsOnly()
+                        }
                         Toggle(Icons.Outlined.ScreenRotation, stringResource(R.string.auto_rotate), stringResource(R.string.auto_rotate_desc), s.autoRotate) { v ->
                             app.updateSettings { it.copy(autoRotate = v) }
                         }
@@ -535,7 +584,7 @@ fun SettingsTab(
                         }
                     }
 
-                    if (!serverManaged) {
+                    if (!BuildConfig.LOCK_SERVERS) {
                         SectionTitle("ScanDrop")
                         SettingsGroupCard {
                             Item(
@@ -583,12 +632,90 @@ fun SettingsTab(
                                     else R.string.account_status_verified,
                                 ),
                             ) {}
+                            if (account.savedAccounts.size > 1) {
+                                Text(
+                                    stringResource(R.string.auth_saved_accounts_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp),
+                                )
+                                account.savedAccounts.forEach { saved ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Text(
+                                            saved.phone.takeIf { it.isNotBlank() }
+                                                ?.let { AccountManager.maskPhone(it) }
+                                                ?: saved.userId.take(16),
+                                            modifier = Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (saved.active) {
+                                            Text(
+                                                stringResource(R.string.account_current),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        } else {
+                                            TextButton(
+                                                enabled = switchingAccount == null,
+                                                onClick = {
+                                                    scope.launch {
+                                                        switchingAccount = saved.userId
+                                                        withContext(Dispatchers.IO) {
+                                                            app.account.switchSavedAccount(saved.userId)
+                                                        }.onSuccess { next ->
+                                                            app.onAccountLoggedIn()
+                                                            snackbar.showSnackbar(
+                                                                ctx.getString(
+                                                                    R.string.account_switched,
+                                                                    AccountManager.maskPhone(next.phone),
+                                                                ),
+                                                            )
+                                                        }.onFailure { e ->
+                                                            snackbar.showSnackbar(
+                                                                AccountManager.formatError(ctx, e.message),
+                                                            )
+                                                        }
+                                                        switchingAccount = null
+                                                    }
+                                                },
+                                            ) {
+                                                Text(
+                                                    if (switchingAccount == saved.userId) {
+                                                        stringResource(R.string.connecting)
+                                                    } else {
+                                                        stringResource(R.string.auth_switch_account)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                }
+                            }
                             Item(
                                 Icons.Outlined.QrCodeScanner,
                                 stringResource(R.string.auth_scan_pc_qr),
                                 stringResource(R.string.auth_scan_pc_qr_desc),
                             ) {
                                 pcQrScanLauncher.launch(Intent(ctx, QrScannerActivity::class.java))
+                            }
+                            Item(
+                                Icons.Outlined.Person,
+                                stringResource(R.string.account_add_account),
+                                stringResource(R.string.account_add_account_desc),
+                            ) {
+                                if (!app.account.prepareAccountAddition()) {
+                                    scope.launch {
+                                        snackbar.showSnackbar(ctx.getString(R.string.account_add_failed))
+                                    }
+                                }
                             }
                             Item(
                                 Icons.Outlined.Lock,
@@ -756,21 +883,6 @@ fun SettingsTab(
                             stringResource(R.string.webdav_never_synced)
                         }
                         SettingsGroupCard {
-                            Toggle(
-                                Icons.Outlined.Sync,
-                                stringResource(R.string.webdav_auto_sync),
-                                stringResource(R.string.account_sync_single_file_desc),
-                                s.webdavAutoSync,
-                            ) { v ->
-                                app.updateSettings(skipAutoSync = true) { it.copy(webdavAutoSync = v) }
-                                if (v) app.scheduleWebDavAutoSync(500L)
-                            }
-                            Item(
-                                Icons.Outlined.Schedule,
-                                stringResource(R.string.webdav_auto_sync_interval),
-                                webdavIntervalLabel(s.webdavAutoSyncIntervalMin),
-                                enabled = s.webdavAutoSync,
-                            ) { dialog = "webdavInterval" }
                             CheckRow(
                                 Icons.Outlined.Devices,
                                 stringResource(R.string.webdav_sync_devices),
@@ -798,7 +910,8 @@ fun SettingsTab(
                                 webdavBusy = true
                                 scope.launch {
                                     val sel = WebDavSync.Selection(WebDavSync.SOURCE_ALL, s.webdavSyncDevices, false, s.webdavSyncSettings)
-                                    val res = withContext(Dispatchers.IO) { WebDavSync.pullOrSync(app, sel, uploadAfterMerge = true) }
+                                    val res = withContext(Dispatchers.IO) { WebDavSync.pullOrSync(app, sel, uploadAfterMerge = true, scope = syncScope) }
+                                    if (app.account.syncScope !== syncScope) return@launch
                                     webdavBusy = false
                                     res.onSuccess { r ->
                                         webdavProfiles = r.profiles
@@ -815,7 +928,8 @@ fun SettingsTab(
                             Item(Icons.Outlined.CloudUpload, stringResource(R.string.account_sync_upload_overwrite), enabled = !webdavBusy) {
                                 webdavBusy = true
                                 scope.launch {
-                                    val res = withContext(Dispatchers.IO) { WebDavSync.backup(app) }
+                                    val res = withContext(Dispatchers.IO) { WebDavSync.backup(app, syncScope) }
+                                    if (app.account.syncScope !== syncScope) return@launch
                                     webdavBusy = false
                                     res.onSuccess { r ->
                                         webdavProfiles = r.profiles
@@ -837,7 +951,8 @@ fun SettingsTab(
                                 webdavBusy = true
                                 scope.launch {
                                     val sel = WebDavSync.Selection(WebDavSync.SOURCE_ALL, s.webdavSyncDevices, false, s.webdavSyncSettings)
-                                    val res = withContext(Dispatchers.IO) { WebDavSync.pullOrSync(app, sel, uploadAfterMerge = false) }
+                                    val res = withContext(Dispatchers.IO) { WebDavSync.pullOrSync(app, sel, uploadAfterMerge = false, scope = syncScope) }
+                                    if (app.account.syncScope !== syncScope) return@launch
                                     webdavBusy = false
                                     res.onSuccess { r ->
                                         webdavProfiles = r.profiles
@@ -1120,6 +1235,7 @@ fun SettingsTab(
                         ) { v ->
                             app.updateSettings { it.copy(autoShowKeyboard = v) }
                         }
+                        AutoKeyboardChoice(s) { update -> app.updateSettings(update) }
                         Toggle(
                             Icons.Outlined.Keyboard,
                             stringResource(R.string.external_keyboard_to_remote),
@@ -1199,7 +1315,7 @@ fun SettingsTab(
                     }
                 }
                 SettingsCategory.CONNECTION -> {
-                    if (!serverManaged) {
+                    if (!BuildConfig.LOCK_SERVERS) {
                         SectionTitle(stringResource(R.string.settings_server))
                         SettingsGroupCard {
                             Item(
@@ -1626,17 +1742,16 @@ fun SettingsTab(
                 }
             },
         )
-        "forgetPaired" -> PairedDevicesDialog(
-            devices = pairedList,
-            onRemoveOne = { key ->
-                app.forgetPairedOne(key)
-                if (pairedList.size <= 1) dialog = null
-            },
-            onForgetAll = {
+        "forgetPaired" -> ConfirmDialog(
+            title = stringResource(R.string.share_forget_paired_title),
+            text = stringResource(R.string.share_forget_paired_text),
+            confirm = stringResource(R.string.forget),
+            destructive = true,
+            onDismiss = { dialog = null },
+            onConfirm = {
                 dialog = null
                 app.forgetPaired()
             },
-            onDismiss = { dialog = null },
         )
         "floatOpacity" -> PercentSliderDialog(
             title = stringResource(R.string.floating_handle_opacity),
@@ -1679,22 +1794,28 @@ fun SettingsTab(
                 app.updateSettings { it.copy(sessionMenuStyle = m) }
             },
         )
-        "preset" -> ChoiceDialog(
-            title = stringResource(R.string.default_quality),
-            options = Preset.entries,
-            selected = Preset.of(s.preset),
-            label = { p ->
-                Column {
-                    Text(presetName(p))
-                    Text(presetDesc(p), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            onDismiss = { dialog = null },
-            onSelect = { p ->
-                dialog = null
-                app.updateSettings { it.copy(preset = p.id, lastQuality = null) }
-            },
-        )
+        "preset" -> {
+            var selected by remember(s.preset) { mutableStateOf(Preset.of(s.preset)) }
+            AlertDialog(
+                onDismissRequest = { dialog = null },
+                title = { Text(stringResource(R.string.default_quality)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        QualityDeck(selected, s.codec) { selected = it }
+                        Text(presetDesc(selected), style = MaterialTheme.typography.bodySmall)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        app.updateSettings { it.copy(preset = selected.id) }
+                        dialog = null
+                    }) { Text(stringResource(R.string.save)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { dialog = null }) { Text(stringResource(R.string.cancel)) }
+                },
+            )
+        }
         "mode" -> ChoiceDialog(
             title = stringResource(R.string.touch_mode),
             options = TouchMode.entries,
@@ -1787,14 +1908,14 @@ fun SettingsTab(
             onDismiss = { dialog = null },
             onCopy = { text ->
                 dialog = null
-                app.clipboard.write(text, "Airhand crash log")
+                app.clipboard.write(text, "AirHand crash log")
                 scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
             },
             onShare = { text ->
                 dialog = null
                 val send = Intent(Intent.ACTION_SEND)
                     .setType("text/plain")
-                    .putExtra(Intent.EXTRA_SUBJECT, "Airhand crash log")
+                    .putExtra(Intent.EXTRA_SUBJECT, "AirHand crash log")
                     .putExtra(Intent.EXTRA_TEXT, text)
                 runCatching { ctx.startActivity(Intent.createChooser(send, null)) }
             },
@@ -1821,7 +1942,7 @@ fun SettingsTab(
             settings = s,
             onDismiss = { dialog = null },
             onCopy = { text ->
-                app.clipboard.write(text, "Airhand config")
+                app.clipboard.write(text, "AirHand config")
                 scope.launch { snackbar.showSnackbar(ctx.getString(R.string.share_cfg_exported)) }
             },
             onImport = { payload ->
@@ -1902,8 +2023,9 @@ private fun ShareConfigDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = { onCopy(ShareConfig.exportFrom(settings)) },
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(stringResource(R.string.share_cfg_export_copy))
@@ -2082,16 +2204,74 @@ fun validServer(v: String): Boolean {
 }
 
 @Composable
-private fun CategoryRow(icon: ImageVector, title: String, summary: String, onClick: () -> Unit) {
-    val accent = MaterialTheme.colorScheme.primary
-    val badgeShape = RoundedCornerShape(12.dp)
+private fun SettingsBentoTile(
+    icon: ImageVector,
+    title: String,
+    summary: String,
+    accent: Color = MaterialTheme.colorScheme.primary,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 114.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shadowElevation = if (MaterialTheme.colorScheme.background.red < 0.5f) 0.dp else 1.dp,
+        border = cardBorder(alpha = 0.34f),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(accent.copy(alpha = 0.13f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, null, tint = accent, modifier = Modifier.size(19.dp))
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryRow(
+    icon: ImageVector,
+    title: String,
+    summary: String,
+    accent: Color = MaterialTheme.colorScheme.primary,
+    onClick: () -> Unit,
+) {
+    val badgeShape = RoundedCornerShape(14.dp)
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(16.dp),
+            .padding(horizontal = 16.dp, vertical = 5.dp),
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        border = cardBorder(),
+        shadowElevation = if (MaterialTheme.colorScheme.background.red < 0.5f) 0.dp else 1.dp,
+        border = cardBorder(alpha = 0.32f),
     ) {
         ListItem(
             headlineContent = { Text(title, style = MaterialTheme.typography.titleSmall) },
@@ -2106,10 +2286,9 @@ private fun CategoryRow(icon: ImageVector, title: String, summary: String, onCli
             leadingContent = {
                 Box(
                     Modifier
-                        .size(38.dp)
+                        .size(40.dp)
                         .clip(badgeShape)
-                        .background(accent.copy(alpha = 0.11f))
-                        .border(1.dp, accent.copy(alpha = 0.22f), badgeShape),
+                        .background(accent.copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(icon, null, tint = accent, modifier = Modifier.size(20.dp))
@@ -2161,7 +2340,7 @@ private fun Toggle(icon: ImageVector, title: String, desc: String, value: Boolea
         headlineContent = { Text(title) },
         supportingContent = { Text(desc) },
         leadingContent = { Icon(icon, null) },
-        trailingContent = { Switch(checked = value, onCheckedChange = onChange) },
+        trailingContent = { YunshuSwitch(checked = value, onCheckedChange = onChange) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier
             .fillMaxWidth()
@@ -2287,79 +2466,5 @@ private fun PercentSliderDialog(
         },
         confirmButton = { TextButton(onClick = { onSave(value) }) { Text(stringResource(R.string.save)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
-    )
-}
-
-
-@Composable
-internal fun PairedDevicesDialog(
-    devices: List<PairedDevice>,
-    onRemoveOne: (String) -> Unit,
-    onForgetAll: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.share_paired_manage_title)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 340.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.share_paired_manage_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                devices.forEachIndexed { idx, dev ->
-                    if (idx > 0) HorizontalDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = dev.name.ifBlank { stringResource(R.string.share_paired_unnamed) },
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = dev.key.take(8),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        TextButton(onClick = { onRemoveOne(dev.key) }) {
-                            Text(
-                                text = stringResource(R.string.share_paired_remove_one),
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        dismissButton = {
-            if (devices.size > 1) {
-                TextButton(onClick = onForgetAll) {
-                    Text(
-                        text = stringResource(R.string.share_paired_forget_all),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(android.R.string.ok))
-            }
-        },
     )
 }

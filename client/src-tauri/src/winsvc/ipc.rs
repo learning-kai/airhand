@@ -7,9 +7,10 @@
 //! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；
 //! * 托盘 → 被控端：[`ToAgent`]。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use airhand_link::account_pairing::{self, AccountLease};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
@@ -31,7 +32,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_NONE, FILE_WRITE_DATA,
     OPEN_EXISTING,
 };
-use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
+use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId};
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::core::HSTRING;
@@ -63,6 +64,19 @@ fn pipe_name(session: u32) -> String {
 pub struct AgentStatus {
     pub host: HostStatus,
     pub autostart: bool,
+    /// 被控端在同账号租约过期/错配时递增，提示托盘立刻刷新一次 `/v1/me` 并回传新租约
+    #[serde(default)]
+    pub lease_refresh_seq: u64,
+}
+
+static LEASE_REFRESH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LEASE_REFRESH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// 供 `--agent` 进程注册给 `account_pairing::register_signal_refresher`：
+/// 非阻塞递增序号并经命名管道唤醒托盘立即拉取新租约，由 `account_pairing::refresh_now` 异步等待回填。
+pub fn request_lease_refresh() {
+    LEASE_REFRESH_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    LEASE_REFRESH_NOTIFY.notify_waiters();
 }
 
 fn default_true() -> bool {
@@ -73,8 +87,13 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ToAgent {
+    AccountLease {
+        lease: Option<AccountLease>,
+    },
     KickAll,
     NewCode,
+    ApprovePairing { id: u64 },
+    RejectPairing { id: u64 },
     SetAutostart {
         on: bool,
     },
@@ -87,16 +106,6 @@ pub enum ToAgent {
     NewPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
-    /// 忘掉指定的单个已配对控制端
-    ForgetPairedOne {
-        key: String,
-    },
-    /// 设置或关闭 6 位永久连接码
-    SetPermanentPairingCode {
-        code: Option<String>,
-    },
-    /// 随机生成新的 6 位永久连接码
-    NewPermanentPairingCode,
     /// 控制台的身份（那个用户的 DPAPI 加密过，见 [`crate::config::controller_identity`]）写进 config.toml
     SaveControllerKey {
         key: String,
@@ -107,12 +116,6 @@ pub enum ToAgent {
     },
     /// 托盘菜单里的"结束远程后锁屏"（见 `crate::host::ending`）：写进 config.toml，马上生效
     SetLockOnEnd {
-        on: bool,
-    },
-    SetAllowRemoteFs {
-        on: bool,
-    },
-    SetAllowRemoteTerm {
         on: bool,
     },
     /// 托盘菜单、控制台里选的更新通道和要不要自动检查更新（见 `crate::update`）：写进 config.toml。
@@ -221,6 +224,7 @@ pub async fn serve(hub: StatusHub, agent: Agent) {
 
 async fn serve_on(name: String, hub: StatusHub, agent: Agent) {
     let session = my_session();
+    let generation = Arc::new(Mutex::new(0_u64));
     let mut server = match create(&name, true) {
         Ok(s) => s,
         Err(e) => {
@@ -247,25 +251,70 @@ async fn serve_on(name: String, hub: StatusHub, agent: Agent) {
         };
         let client = std::mem::replace(&mut server, next);
         let mut client_session = u32::MAX;
+        let mut client_pid = 0;
         unsafe {
             use std::os::windows::io::AsRawHandle;
-            let _ =
-                GetNamedPipeClientSessionId(HANDLE(client.as_raw_handle()), &mut client_session);
+            let handle = HANDLE(client.as_raw_handle());
+            if GetNamedPipeClientSessionId(handle, &mut client_session).is_err()
+                || GetNamedPipeClientProcessId(handle, &mut client_pid).is_err()
+            {
+                continue;
+            }
         }
         if client_session != session {
             warn!(client_session, "rejected a tray from another session");
             continue;
         }
+        if !super::process_path(client_pid)
+            .zip(std::env::current_exe().ok())
+            .is_some_and(|(tray, agent)| super::same_file(&tray, &agent))
+        {
+            warn!("rejected an unrecognized tray executable");
+            continue;
+        }
+        let owner = TrayOwner::new(generation.clone());
         let (hub, agent) = (hub.clone(), agent.clone());
         tokio::spawn(async move {
-            if let Err(e) = serve_tray(client, hub, agent).await {
+            if let Err(e) = serve_tray(client, hub, agent, owner).await {
                 debug!("tray disconnected: {e:#}");
             }
         });
     }
 }
 
-async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Result<()> {
+// A reconnect may reach the agent before the previous pipe reports EOF.
+// Serialize both publication and teardown against the latest accepted tray.
+struct TrayOwner {
+    generation: Arc<Mutex<u64>>,
+    id: u64,
+}
+
+impl TrayOwner {
+    fn new(generation: Arc<Mutex<u64>>) -> Self {
+        let id = {
+            let mut current = generation.lock().unwrap();
+            *current = current.wrapping_add(1);
+            account_pairing::set_active(None);
+            *current
+        };
+        Self { generation, id }
+    }
+
+    fn publish(&self, lease: Option<AccountLease>) {
+        let current = self.generation.lock().unwrap();
+        if self.id == *current {
+            account_pairing::set_active(lease);
+        }
+    }
+}
+
+impl Drop for TrayOwner {
+    fn drop(&mut self) {
+        self.publish(None);
+    }
+}
+
+async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent, owner: TrayOwner) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
     let mut hub_rx = hub.subscribe();
@@ -275,6 +324,7 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
         let status = AgentStatus {
             host: hub_rx.borrow_and_update().host.clone(),
             autostart: *auto_rx.borrow_and_update(),
+            lease_refresh_seq: LEASE_REFRESH_SEQ.load(std::sync::atomic::Ordering::Acquire),
         };
         if last.as_ref() != Some(&status) {
             send_line(&mut w, &status).await?;
@@ -283,25 +333,33 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
         tokio::select! {
             r = hub_rx.changed() => r?,
             r = auto_rx.changed() => r?,
+            _ = LEASE_REFRESH_NOTIFY.notified() => {},
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
                 match serde_json::from_str::<ToAgent>(&line) {
-                    Ok(msg) => handle(msg, &agent, &hub).await,
-                    Err(e) => warn!("invalid message from the tray: {e}"),
+                    Ok(msg) => handle(msg, &agent, &hub, &owner).await,
+                    Err(_) => warn!("invalid message from the tray"),
                 }
             }
         }
     }
 }
 
-async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
+async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub, owner: &TrayOwner) {
     let (cmds, autostart) = (&agent.cmds, &agent.autostart);
     match msg {
+        ToAgent::AccountLease { lease } => owner.publish(lease),
         ToAgent::KickAll => {
             let _ = cmds.send(HostCmd::KickAll);
         }
         ToAgent::NewCode => {
             let _ = cmds.send(HostCmd::NewCode);
+        }
+        ToAgent::ApprovePairing { id } => {
+            agent.gate.decide_pairing(id, true);
+        }
+        ToAgent::RejectPairing { id } => {
+            agent.gate.decide_pairing(id, false);
         }
         ToAgent::NewPairingCode => {
             let gate = agent.gate.clone();
@@ -310,21 +368,6 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
         ToAgent::ForgetPaired => {
             let gate = agent.gate.clone();
             let _ = tokio::task::spawn_blocking(move || gate.forget_paired()).await;
-        }
-        ToAgent::ForgetPairedOne { key } => {
-            let gate = agent.gate.clone();
-            let _ = tokio::task::spawn_blocking(move || gate.forget_paired_one(&key)).await;
-        }
-        ToAgent::SetPermanentPairingCode { code } => {
-            let gate = agent.gate.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = gate.set_permanent_pairing_code(code.as_deref());
-            })
-            .await;
-        }
-        ToAgent::NewPermanentPairingCode => {
-            let gate = agent.gate.clone();
-            let _ = tokio::task::spawn_blocking(move || gate.new_permanent_pairing_code()).await;
         }
         ToAgent::SaveControllerKey { key } => {
             let r =
@@ -348,17 +391,6 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
             let hub = hub.clone();
             let _ =
                 tokio::task::spawn_blocking(move || crate::host::set_lock_on_end(&hub, on)).await;
-        }
-        ToAgent::SetAllowRemoteFs { on } => {
-            let hub = hub.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::host::set_allow_remote_fs(&hub, on))
-                .await;
-        }
-        ToAgent::SetAllowRemoteTerm { on } => {
-            let hub = hub.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || crate::host::set_allow_remote_term(&hub, on))
-                    .await;
         }
         ToAgent::SetUpdate { channel, check } => {
             let r = tokio::task::spawn_blocking(move || crate::config::save_update(channel, check))
@@ -628,14 +660,29 @@ async fn talk(
 ) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
+    let mut leases = account_pairing::subscribe();
+    if account_pairing::required() {
+        let lease = leases.borrow_and_update().clone();
+        send_line(&mut w, &ToAgent::AccountLease { lease }).await?;
+    }
     for msg in first.into_iter().flatten() {
         send_line(&mut w, &msg).await?;
     }
+    let mut last_refresh_seq = 0u64;
     loop {
         tokio::select! {
+            changed = leases.changed(), if account_pairing::required() => {
+                changed?;
+                let lease = leases.borrow_and_update().clone();
+                send_line(&mut w, &ToAgent::AccountLease { lease }).await?;
+            }
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
                 let st: AgentStatus = serde_json::from_str(&line)?;
+                if st.lease_refresh_seq > last_refresh_seq {
+                    last_refresh_seq = st.lease_refresh_seq;
+                    crate::ACCOUNT_VERIFY_NOW.notify_one();
+                }
                 *seen_running = true;
                 hub.send_modify(|s| {
                     s.host = st.host;
@@ -699,13 +746,13 @@ mod tests {
         hub.send_modify(|s| s.host.code = Some(123_456));
         assert_eq!(next().await.host.code, Some(123_456));
 
-        // 托盘菜单里切换"结束远程后锁屏"：被控端记下，托盘里跟着变
-        send_line(&mut w, &ToAgent::SetLockOnEnd { on: true })
+        // 托盘菜单里关掉"结束远程后锁屏"：被控端记下，托盘里跟着变
+        send_line(&mut w, &ToAgent::SetLockOnEnd { on: false })
             .await
             .unwrap();
-        assert_eq!(next().await.host.lock_on_end, Some(true));
-        assert!(crate::host::ending::lock_on_end());
-        crate::host::ending::set_lock_on_end(false);
+        assert_eq!(next().await.host.lock_on_end, Some(false));
+        assert!(!crate::host::ending::lock_on_end());
+        crate::host::ending::set_lock_on_end(true);
 
         send_line(&mut w, &ToAgent::NewCode).await.unwrap();
         let cmd = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())

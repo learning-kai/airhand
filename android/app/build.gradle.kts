@@ -5,7 +5,7 @@ plugins {
 }
 
 // 产品版本与桌面客户端一致（client/src-tauri/tauri.conf.json）；发布时 CI 按 tag 改写（.github/scripts/set-version.mjs）
-val appVersion = "0.5.0"
+val appVersion = "1.1.0"
 
 /**
  * versionCode 由版本号算出：主版本 × 1000000 + 次版本 × 10000 + 修订号 × 100 + 后缀（rc.N → N，正式版 → 99）。
@@ -78,6 +78,21 @@ run {
     require(ok && (digits == 0 || digits == 64)) {
         "AIRHAND_SERVER_FP must be the 64 hex digit fingerprint printed in the server log (`:` and spaces are allowed)"
     }
+    if (lockServers) {
+        require(defaultServer.isNotBlank() && defaultServer.none { it.isWhitespace() || it.code in 0x7f..0x9f }) {
+            "Locked builds require an AIRHAND_SERVER address"
+        }
+        require(digits == 64) {
+            "Locked builds require a 64-digit AIRHAND_SERVER_FP certificate fingerprint"
+        }
+        val authAuthority = defaultAuthUrl.removePrefix("https://").substringBefore('/')
+        require(defaultAuthUrl.startsWith("https://") && authAuthority.isNotBlank()
+            && '@' !in authAuthority
+            && defaultAuthUrl.none { it.isWhitespace() || it.code in 0x7f..0x9f
+                || it == '?' || it == '#' || it == '\\' }) {
+            "Locked builds require an HTTPS AIRHAND_AUTH_URL"
+        }
+    }
 }
 
 // 自动更新默认指向本项目的 GitHub Releases（learning-kai/airhand，或私有定制版仓库，见 core/Update.kt）。
@@ -85,7 +100,10 @@ run {
 val defaultUpdateRepo = editionProps["airhand.edition.updateRepo"]?.takeIf { v -> v.isNotEmpty() }
     ?: "learning-kai/airhand"
 val rawUpdateRepo = setting("airhand.updateRepo", "AIRHAND_UPDATE_REPO")?.trim()
-val updateToken = setting("airhand.updateToken", "AIRHAND_UPDATE_TOKEN", "airhand.edition.updateToken")?.trim() ?: ""
+val updateToken = setting("airhand.updateToken", "AIRHAND_UPDATE_TOKEN", "airhand.edition.updateToken")?.trim().orEmpty()
+require(updateToken.isEmpty()) {
+    "AIRHAND_UPDATE_TOKEN cannot be embedded in an Android client; use a public release repository"
+}
 val updateRepo = when {
     rawUpdateRepo == null -> defaultUpdateRepo
     rawUpdateRepo.equals("none", ignoreCase = true) || rawUpdateRepo.equals("off", ignoreCase = true) -> ""
@@ -119,7 +137,6 @@ android {
         buildConfigField("String", "AUTH_URL", "\"${defaultAuthUrl.replace("\"", "")}\"")
         buildConfigField("boolean", "LOCK_SERVERS", lockServers.toString())
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
-        buildConfigField("String", "UPDATE_TOKEN", "\"${updateToken.replace("\"", "")}\"")
         ndk { abiFilters += rustAbis }
     }
 
@@ -203,11 +220,16 @@ val cargoBuild by tasks.registering(Exec::class) {
     inputs.files(nativeDir.resolve("Cargo.toml"), nativeDir.resolve("Cargo.lock"))
     inputs.dir(rootProject.file("../crates"))
     inputs.property("abis", rustAbis)
+    inputs.property("relayServer", defaultServer)
+    inputs.property("relayFingerprint", defaultFingerprint)
     outputs.dir(outDir)
     doFirst {
         environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
         // CI 的运行环境预先把 ANDROID_NDK_ROOT 设成它自带的 NDK：不一致的话 cargo-ndk 会警告（它用的是 ANDROID_NDK_HOME）
         environment("ANDROID_NDK_ROOT", android.ndkDirectory.absolutePath)
+        // The shared Rust relay-token allowlist must use the same address and pin as BuildConfig.
+        environment("AIRHAND_SERVER", defaultServer)
+        environment("AIRHAND_SERVER_FP", defaultFingerprint)
     }
     val args = mutableListOf("cargo", "ndk")
     rustAbis.forEach { args += listOf("-t", it) }
@@ -228,6 +250,7 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.zxing.core)
     implementation(libs.okhttp)
+    implementation(libs.webrtc)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit)

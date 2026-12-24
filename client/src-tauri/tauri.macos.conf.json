@@ -5,7 +5,9 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "signingIdentity": "-",
-      "entitlements": "Entitlements.plist"
+      "infoPlist": "Info.macos.plist",
+      "entitlements": "Entitlements.plist",
+      "bundleName": "AirHand"
     }
   }
 }

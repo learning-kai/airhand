@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// 剪贴板里的文件（见 `airhand_link::files`）：
 /// * 对方复制的文件：提示一下，点“保存到‘文件’”时才向对方取（复制时只发清单），放在 App 的“文稿/Airhand”里，

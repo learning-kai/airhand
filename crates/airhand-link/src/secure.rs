@@ -11,6 +11,7 @@
 //! `airhand_proto::media::frame`），收到的帧解密之后截掉尾巴，画面包照样原样交给界面，不多拷贝。
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use crate::wire::{read_frame, write_msg};
@@ -30,10 +31,12 @@ use spake2::{Ed25519Group, Identity as PakeId, Password, Spake2};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, info};
 
-use crate::Problem;
+use crate::{Problem, account_pairing};
 
 /// 握手的每一步最多等这么久
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// A local user has this long to approve a cross-account session.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 
 // ───────────────────────────── 身份 ─────────────────────────────
 
@@ -592,13 +595,13 @@ pub struct InitiatorParams<'a> {
 /// 控制端发出了第一条消息、在等被控端回答的握手（见 [`initiate`]）
 pub struct Initiator {
     hs: snow::HandshakeState,
-    hs_perm: Option<snow::HandshakeState>,
     pattern: Pattern,
     pake: Option<Spake2<Ed25519Group>>,
-    pake_perm: Option<Spake2<Ed25519Group>>,
     /// 介绍（CBOR），`Noise_XX` 时放在第 3 条里
     intro: Vec<u8>,
     version: u16,
+    /// A successful rendezvous pins the host for the rest of this dial.
+    expected_peer: Option<PublicKey>,
 }
 
 /// 控制端：开始握手，返回第一条消息（[`HandshakeInit`] 的 CBOR，放进 `ClientMsg::Connect::init`）。
@@ -616,20 +619,19 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
             &PakeId::new(PAKE_HOST),
         )
     });
-    let pake_perm = p.pairing.map(|code| {
-        Spake2::<Ed25519Group>::start_a(
-            &Password::new(handshake::pake_password(p.code, code)),
-            &PakeId::new(PAKE_CONTROLLER),
-            &PakeId::new(PAKE_HOST),
-        )
-    });
     let mut init = HandshakeInit {
         pattern,
         pake: pake.as_ref().map(|(_, msg)| msg.clone()),
         noise: Vec::new(),
-        pake_permanent: pake_perm.as_ref().map(|(_, msg)| msg.clone()),
-        noise_permanent: None,
+        proof: None,
     };
+    // Keep the account identity inside the authenticated Noise introduction.
+    let mut intro = p.intro.clone();
+    let lease = account_pairing::active();
+    intro.account_id = lease
+        .as_ref()
+        .and_then(|lease| lease.account_id().map(str::to_owned));
+    intro.account_proof = None;
     let prologue = handshake::prologue(&init);
     let mut builder = snow::Builder::new(noise(pattern)?)
         .local_private_key(p.me.private())?
@@ -638,48 +640,49 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
         builder = builder.remote_public_key(k)?;
     }
     let mut hs = builder.build_initiator()?;
-    let intro = framing::to_vec(p.intro);
+    let intro_version = intro.version;
     let mut msg = noise_buf();
     // IK：介绍放在第 1 条里（加密、认证过）；XX：第 1 条什么都不能带
-    let first: &[u8] = if pattern == Pattern::Known {
-        &intro
+    let first = if pattern == Pattern::Known {
+        framing::to_vec(&intro)
     } else {
-        &[]
+        Vec::new()
     };
-    let n = hs.write_message(first, &mut msg)?;
+    let n = hs.write_message(&first, &mut msg)?;
     msg.truncate(n);
     init.noise = msg;
-    let hs_perm = if pattern == Pattern::Pairing {
-        let pro_perm = handshake::prologue_permanent(&init);
-        let mut hsp = snow::Builder::new(noise(pattern)?)
-            .local_private_key(p.me.private())?
-            .prologue(&pro_perm)?
-            .build_initiator()?;
-        let mut msg_perm = noise_buf();
-        let np = hsp.write_message(&[], &mut msg_perm)?;
-        msg_perm.truncate(np);
-        init.noise_permanent = Some(msg_perm);
-        Some(hsp)
-    } else {
-        None
-    };
+    if pattern == Pattern::Known {
+        if let Some(host) = p.host_key.as_ref()
+            && let Some(binding) = handshake::account_pairing_binding(&init, p.me.public(), host)
+        {
+            init.proof = lease.as_ref().and_then(|lease| lease.proof(&binding));
+        }
+    } else if let Some(account_id) = intro.account_id.as_deref()
+        && let Some(binding) = handshake::account_intro_binding(&init, p.me.public(), account_id)
+    {
+        intro.account_proof = lease.as_ref().and_then(|lease| lease.proof(&binding));
+    }
+    let intro = framing::to_vec(&intro);
     let init = framing::to_vec(&init);
     anyhow::ensure!(init.len() <= MAX_MSG, "the handshake message is too large");
     Ok((
         Initiator {
             hs,
-            hs_perm,
             pattern,
             pake: pake.map(|(s, _)| s),
-            pake_perm: pake_perm.map(|(s, _)| s),
             intro,
-            version: p.intro.version,
+            version: intro_version,
+            expected_peer: None,
         },
         init,
     ))
 }
 
 impl Initiator {
+    pub(crate) fn pin_rendezvous_host(&mut self, key: PublicKey) {
+        self.expected_peer = Some(key);
+    }
+
     /// 读被控端的回答、做完握手（见 `airhand_proto::handshake`）。`recv` / `send`：控制通道收、发的两半。
     /// 失败时的错误是 [`Problem`]（对方身份变了、要配对码、配对码不对、版本不兼容……）或者普通的网络错误
     pub async fn finish<R, W>(self, recv: &mut R, send: &mut W) -> Result<Initiated>
@@ -689,12 +692,11 @@ impl Initiator {
     {
         let Self {
             mut hs,
-            mut hs_perm,
             pattern,
             pake,
-            pake_perm,
             intro,
             version,
+            expected_peer,
         } = self;
         let mut buf = Vec::new();
         read_step(recv, &mut buf).await?;
@@ -727,44 +729,22 @@ impl Initiator {
                 }
             })?;
 
-        let mut perm_ready = None;
-        if let (Some(mut hsp), Some(spake_p), Some(theirs_p), Some(msg2_p)) = (
-            hs_perm.take(),
-            pake_perm,
-            reply.pake_permanent.as_deref(),
-            reply.noise_permanent.as_deref(),
-        ) {
-            if let Ok(psk_p) = spake_p.finish(theirs_p) {
-                let mut tmp = noise_buf();
-                if hsp.set_psk(3, &psk_p).is_ok() && hsp.read_message(msg2_p, &mut tmp).is_ok() {
-                    perm_ready = Some(hsp);
-                }
-            }
-        }
-
         let verdict = if pattern == Pattern::Known {
             reply.verdict
         } else {
             // First：之前不认识它；Pairing：配对码认的是它，换过身份也没关系
             let n = hs.write_message(&intro, &mut payload)?;
             payload.truncate(n);
-            let noise_permanent = if let Some(ref mut hsp) = perm_ready {
-                let mut payload_p = noise_buf();
-                let np = hsp.write_message(&intro, &mut payload_p)?;
-                payload_p.truncate(np);
-                Some(payload_p)
+            send_step(send, &HandshakeFinish { noise: payload }).await?;
+            let timeout = if pattern == Pattern::Pairing {
+                APPROVAL_TIMEOUT + STEP_TIMEOUT
             } else {
-                None
+                STEP_TIMEOUT
             };
-            send_step(
-                send,
-                &HandshakeFinish {
-                    noise: payload,
-                    noise_permanent,
-                },
-            )
-            .await?;
-            read_step(recv, &mut buf).await?;
+            let got = tokio::time::timeout(timeout, read_frame(recv, MAX_MSG, &mut buf))
+                .await
+                .context("the host did not finish pairing in time")??;
+            anyhow::ensure!(got, "the host closed during pairing");
             let reply: HandshakeReply = framing::decode_known(&buf)?;
             if let Some(e) = reply.error {
                 return Err(handshake_problem(e, pattern).into());
@@ -772,25 +752,18 @@ impl Initiator {
             reply.verdict
         };
         anyhow::ensure!(hs.is_handshake_finished(), "the handshake didn't finish");
-        let raw_verdict = verdict.context("the host sent no verdict")?;
-        let (secured, opener, mut sealer, verdict) = {
-            let (sec, LaneKeys { mut opener, sealer }) =
-                KeyMaterial::new(Role::Controller, &mut hs)?.split();
-            let mut v = raw_verdict.clone();
-            if opener.open(&mut v).is_ok() {
-                (sec, opener, sealer, v)
-            } else if let Some(mut hsp) = perm_ready {
-                anyhow::ensure!(hsp.is_handshake_finished(), "permanent handshake didn't finish");
-                let (sec_p, LaneKeys { mut opener, sealer }) =
-                    KeyMaterial::new(Role::Controller, &mut hsp)?.split();
-                let mut vp = raw_verdict;
-                opener.open(&mut vp)?;
-                (sec_p, opener, sealer, vp)
-            } else {
-                opener.open(&mut v)?;
-                (sec, opener, sealer, v)
-            }
-        };
+        let (
+            secured,
+            LaneKeys {
+                mut opener,
+                mut sealer,
+            },
+        ) = KeyMaterial::new(Role::Controller, &mut hs)?.split();
+        if expected_peer.is_some_and(|key| key != secured.peer) {
+            return Err(Problem::HostKeyChanged.into());
+        }
+        let mut verdict = verdict.context("the host sent no verdict")?;
+        opener.open(&mut verdict)?;
         let verdict: HostVerdict = framing::decode_known(&verdict)?;
         if verdict.version != version {
             return Err(Problem::PeerIncompatible {
@@ -802,7 +775,24 @@ impl Initiator {
         match verdict.refused {
             None => {}
             Some(Refusal::PairingRequired) => return Err(Problem::PairingRequired.into()),
+            Some(Refusal::Rejected) => return Err(Problem::ConnectionRejected.into()),
             Some(r) => bail!("the host refused the connection ({r:?})"),
+        }
+        if pattern != Pattern::Pairing && account_pairing::required() {
+            let mut authenticated = verdict.account_proof.as_deref().is_some_and(|proof| {
+                account_pairing::active()
+                    .is_some_and(|lease| lease.accepts(hs.get_handshake_hash(), proof))
+            });
+            if !authenticated
+                && let Some(proof) = verdict.account_proof.as_deref()
+                && account_pairing::refresh_now(true).await
+                && let Some(lease) = account_pairing::active()
+            {
+                authenticated = lease.accepts(hs.get_handshake_hash(), proof);
+            }
+            if !authenticated {
+                return Err(Problem::PairingRequired.into());
+            }
         }
         // 确认（见 airhand_proto::handshake 的"确认"）：被控端解开它才算本机进来了，重放的握手消息走不到这一步
         let mut confirm = framing::encode_with_spare(&Confirm::default(), SEAL_OVERHEAD);
@@ -828,18 +818,29 @@ fn handshake_problem(e: HandshakeError, pattern: Pattern) -> Problem {
     }
 }
 
-/// 一个已占名额的配对尝试。实现必须把失败和在途尝试一起计入本机预算；
-/// 丢弃（包括超时、取消、格式错误）算一次未成功尝试。换配对码后旧尝试不能提交。
+/// A pairing request from a controller that is not authenticated as the
+/// host account. The host UI must approve it before the pairing is remembered.
+#[derive(Debug, Clone)]
+pub struct PairingApproval {
+    pub id: u64,
+    pub name: String,
+}
+
+/// 一个已占名额的配对尝试，丢弃与失败均计入预算，换码后旧尝试失效。
 pub trait PairingAttempt: Send {
     fn code(&self) -> &str;
-    /// 可选的 6 位永久连接码（启用时与一次性临时码并行校验）
-    fn permanent_code(&self) -> Option<&str> {
-        None
-    }
-    /// 一次性临时密码验证成功：立即轮换新码，不把该控制端写入永久已配对列表。
+    /// 在本机同一把锁下检查代际并记住控制端，成功才返回 true。
     fn complete(self: Box<Self>, key: PublicKey, name: &str) -> bool;
-    /// 永久连接码验证成功：保持永久连接码不变，并将该控制端写入永久已配对列表。
-    fn complete_permanent(self: Box<Self>, key: PublicKey, name: &str) -> bool {
+    /// Account-aware completion. A host can deliberately avoid persisting a
+    /// pairing from another account while still accepting this one attempt.
+    fn complete_for_account(
+        self: Box<Self>,
+        key: PublicKey,
+        name: &str,
+        account_id: Option<&str>,
+        remember: bool,
+    ) -> bool {
+        let _ = (account_id, remember);
         self.complete(key, name)
     }
 }
@@ -856,6 +857,28 @@ pub trait Gate: Send + Sync + 'static {
     }
     /// 这个控制端配对过
     fn is_known(&self, key: &PublicKey) -> bool;
+    /// Account-scoped known-controller check. Legacy gates keep their old
+    /// behavior through the default implementation.
+    fn is_known_for_account(&self, key: &PublicKey, account_id: Option<&str>) -> bool {
+        let _ = account_id;
+        self.is_known(key)
+    }
+    fn account_binding_required(&self) -> bool {
+        account_pairing::required()
+    }
+    /// Ask the local user before accepting a pairing from another account.
+    /// Legacy gates keep the old behavior unless they opt into account binding.
+    fn approve_pairing(
+        &self,
+        _request: PairingApproval,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let approved = !self.account_binding_required();
+        Box::pin(async move { approved })
+    }
+
+    /// Revoke temporary sharing credentials after a confirmed guest session,
+    /// including task cancellation and transport failures.
+    fn guest_session_ended(&self) {}
 }
 
 /// 被控端为什么让这个控制端进来
@@ -871,6 +894,9 @@ pub enum Admission {
 /// [`Confirm`]，在那之前不能显示"谁在连"
 pub struct Responded {
     pub secured: Secured,
+    /// A different-account confirmed session should rotate the host code when
+    /// it ends.
+    pub rotate_control_code_after_session: bool,
     /// 控制通道上被控端 → 控制端的发送端（已经发出了决定，计数接着往下数）
     pub sealer: Sealer,
     /// 控制通道上控制端 → 被控端的接收端（下一帧是确认，计数 0）
@@ -883,6 +909,8 @@ pub struct ResponderParams<'a> {
     /// 本机的控制码（配对时算进 SPAKE2 的密码）
     pub code: u32,
     pub gate: &'a dyn Gate,
+    /// Stable id used by the local approval UI for this connection.
+    pub approval_id: Option<u64>,
 }
 
 /// 被控端：回答控制端的握手（`init` 是 `ServerMsg::Incoming::init`，见 `airhand_proto::handshake`）。
@@ -921,7 +949,6 @@ where
     let me = p.gate.identity();
     let mut reply = HandshakeReply::default();
     let mut psk = None;
-    let mut psk_perm = None;
     let mut pairing = None;
     if pattern == Pattern::Pairing {
         let Some(attempt) = p.gate.begin_pairing() else {
@@ -929,9 +956,6 @@ where
             bail!("a controller tried to pair, but pairing is off");
         };
         let password = handshake::pake_password(p.code, attempt.code());
-        let perm_pw = attempt
-            .permanent_code()
-            .map(|c| handshake::pake_password(p.code, c));
         pairing = Some(attempt);
         let (spake, msg_b) = Spake2::<Ed25519Group>::start_b(
             &Password::new(password),
@@ -947,17 +971,6 @@ where
             }
         }
         reply.pake = Some(msg_b);
-        if let (Some(pw_p), Some(theirs_p)) = (perm_pw, init.pake_permanent.as_deref()) {
-            let (spake_p, msg_bp) = Spake2::<Ed25519Group>::start_b(
-                &Password::new(pw_p),
-                &PakeId::new(PAKE_CONTROLLER),
-                &PakeId::new(PAKE_HOST),
-            );
-            if let Ok(kp) = spake_p.finish(theirs_p) {
-                psk_perm = Some(kp);
-                reply.pake_permanent = Some(msg_bp);
-            }
-        }
     }
     let prologue = handshake::prologue(&init);
     let mut hs = snow::Builder::new(noise(pattern)?)
@@ -986,28 +999,6 @@ where
     msg.truncate(m);
     reply.noise = Some(msg);
 
-    let mut hs_perm = if let (Some(kp), Some(init_np)) = (&psk_perm, init.noise_permanent.as_deref()) {
-        let pro_perm = handshake::prologue_permanent(&init);
-        let mut hsp = snow::Builder::new(noise(pattern)?)
-            .local_private_key(me.private())?
-            .prologue(&pro_perm)?
-            .build_responder()?;
-        hsp.set_psk(3, kp)?;
-        let mut tmp = noise_buf();
-        if hsp.read_message(init_np, &mut tmp).is_ok() {
-            let mut msg_p = noise_buf();
-            let mp = hsp.write_message(&[], &mut msg_p)?;
-            msg_p.truncate(mp);
-            reply.noise_permanent = Some(msg_p);
-            Some(hsp)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let mut matched_permanent = false;
     let (n, stream) = if pattern == Pattern::Known {
         (n, None)
     } else {
@@ -1020,24 +1011,9 @@ where
         match hs.read_message(&finish.noise, &mut payload) {
             Ok(n) => (n, Some(r)),
             Err(_) if pattern == Pattern::Pairing => {
-                if let (Some(mut hsp), Some(fp)) = (hs_perm.take(), finish.noise_permanent.as_deref()) {
-                    match hsp.read_message(fp, &mut payload) {
-                        Ok(np) => {
-                            hs = hsp;
-                            matched_permanent = true;
-                            (np, Some(r))
-                        }
-                        Err(_) => {
-                            drop(pairing.take());
-                            fail(send, HandshakeError::PairingFailed).await;
-                            bail!("a controller entered a wrong pairing code");
-                        }
-                    }
-                } else {
-                    drop(pairing.take());
-                    fail(send, HandshakeError::PairingFailed).await;
-                    bail!("a controller entered a wrong pairing code");
-                }
+                drop(pairing.take());
+                fail(send, HandshakeError::PairingFailed).await;
+                bail!("a controller entered a wrong pairing code");
             }
             Err(_) => {
                 fail(send, HandshakeError::Malformed).await;
@@ -1057,39 +1033,135 @@ where
 
     // 先校验版本，只有同一会话格式才可能被接纳。
     let compatible = intro.version == SESSION_VERSION;
+    let account_required = p.gate.account_binding_required();
+    let binding = if pattern == Pattern::Known {
+        handshake::account_pairing_binding(&init, &secured.peer, me.public())
+    } else {
+        intro
+            .account_id
+            .as_deref()
+            .and_then(|id| handshake::account_intro_binding(&init, &secured.peer, id))
+    };
+    let proof = if pattern == Pattern::Known {
+        init.proof.as_deref()
+    } else {
+        intro.account_proof.as_deref()
+    };
+    let accepts = |lease: &account_pairing::AccountLease| {
+        lease.account_id().is_some()
+            && intro
+                .account_id
+                .as_deref()
+                .is_none_or(|id| lease.account_id() == Some(id))
+            && binding
+                .as_deref()
+                .zip(proof)
+                .is_some_and(|(binding, proof)| lease.accepts(binding, proof))
+    };
+    let mut lease = account_pairing::active();
+    if compatible
+        && account_required
+        && binding.is_some()
+        && proof.is_some()
+        && !lease.as_ref().is_some_and(&accepts)
+        && account_pairing::refresh_now(true).await
+    {
+        lease = account_pairing::active();
+    }
+    let account_epoch = account_pairing::epoch();
+    let same_account = account_required && lease.as_ref().is_some_and(&accepts);
+    let host_account_id = lease
+        .as_ref()
+        .and_then(|l| l.account_id().map(str::to_owned));
+    let account_proof = if same_account {
+        lease
+            .as_ref()
+            .and_then(|lease| lease.proof(hs.get_handshake_hash()))
+    } else {
+        None
+    };
+    let known = if account_required {
+        same_account
+            && p.gate
+                .is_known_for_account(&secured.peer, host_account_id.as_deref())
+    } else {
+        p.gate.is_known(&secured.peer)
+    };
     let admission = if !compatible {
         None
     } else if pattern == Pattern::Pairing {
         Some(Admission::Paired)
-    } else if p.gate.is_known(&secured.peer) {
+    } else if known && (!p.gate.account_binding_required() || account_proof.is_some()) {
         Some(Admission::Known)
     } else {
         None
     };
-    let refused = if !compatible {
+    let mut refused = if !compatible {
         Some(Refusal::Incompatible)
     } else if admission.is_none() {
         Some(Refusal::PairingRequired)
+    } else if account_required && host_account_id.is_none() {
+        Some(Refusal::Rejected)
     } else {
         None
     };
-    // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的。
-    // 一次性码调用 complete（用后换新、不记住）；永久连接码调用 complete_permanent（保留密码并记住设备）。
+    if refused.is_none()
+        && pattern == Pattern::Pairing
+        && p.gate.account_binding_required()
+        && !same_account
+        && let Some(approval_id) = p.approval_id
+    {
+        let approved = p
+            .gate
+            .approve_pairing(PairingApproval {
+                id: approval_id,
+                name: intro
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect(),
+            })
+            .await;
+        if !approved {
+            refused = Some(Refusal::Rejected);
+            pairing.take();
+            info!(controller = %hex(&secured.peer), "local user rejected cross-account pairing");
+        }
+    }
+    if account_required
+        && (account_pairing::epoch() != account_epoch
+            || account_pairing::account_id() != host_account_id)
+    {
+        refused = Some(Refusal::Rejected);
+    }
+    // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的（第 3 条离不开本端这次的临时密钥）：现在就记住它。
+    // 配对码可能在这期间换掉了：本机在自己的锁里检查，换掉了就不认（见 airhand_proto::handshake 的"配对"）
     if let (None, Some(attempt)) = (refused, pairing) {
-        let ok = if matched_permanent {
-            attempt.complete_permanent(secured.peer, &intro.name)
-        } else {
-            attempt.complete(secured.peer, &intro.name)
-        };
-        if !ok {
+        let remember = !p.gate.account_binding_required() || same_account;
+        if !attempt.complete_for_account(
+            secured.peer,
+            &intro.name,
+            if p.gate.account_binding_required() {
+                host_account_id.as_deref()
+            } else {
+                intro.account_id.as_deref()
+            },
+            remember,
+        ) {
             fail(send, HandshakeError::PairingUnavailable).await;
             bail!("pairing was revoked during the handshake");
         }
-        info!(name = %intro.name, key = %hex(&secured.peer), permanent = matched_permanent, "a controller paired with this host");
+        info!(name = %intro.name, key = %hex(&secured.peer), "a controller paired with this host");
     }
     let verdict = HostVerdict {
         version: SESSION_VERSION,
         refused,
+        account_proof: if refused.is_none() {
+            account_proof
+        } else {
+            None
+        },
     };
     reply.verdict = Some(sealer.seal(&framing::to_vec(&verdict))?);
     send_step(send, &reply).await?;
@@ -1099,6 +1171,7 @@ where
     Ok((
         Responded {
             secured,
+            rotate_control_code_after_session: p.gate.account_binding_required() && !same_account,
             sealer,
             opener,
             intro,
@@ -1150,7 +1223,9 @@ pub fn controller_intro_with_display(
     privacy: bool,
     display: Option<airhand_proto::session::ClientDisplayPref>,
 ) -> ControllerIntro {
-    controller_intro_full(name, os, settings, audio, view, privacy, display, false, None)
+    controller_intro_full(
+        name, os, settings, audio, view, privacy, display, false, None,
+    )
 }
 
 /// 同 [`controller_intro_with_display`]，并附带初始静音被控端本机扬声器与扩展虚拟显示器选项
@@ -1178,6 +1253,8 @@ pub fn controller_intro_full(
         display: display.filter(|d| d.is_valid()),
         mute_host_audio,
         extend: extend.map(airhand_proto::session::VirtualDisplaySpec::sanitized),
+        account_id: None,
+        account_proof: None,
     }
 }
 
@@ -1274,6 +1351,7 @@ mod tests {
         ResponderParams {
             code: 123_456,
             gate,
+            approval_id: None,
         }
     }
 
@@ -1508,8 +1586,7 @@ mod tests {
             pattern: Pattern::Unknown(7),
             pake: None,
             noise: vec![1, 2, 3],
-            pake_permanent: None,
-            noise_permanent: None,
+            proof: None,
         });
         let h = respond(&init, &mut hw, async { Ok(hr) }, responder(&gate)).await;
         assert!(h.is_err());
@@ -1715,7 +1792,10 @@ mod replay_window_tests {
         // 模拟直连领先中转 2000 个分片
         assert!(w.fresh(2000));
         w.accept(2000);
-        assert!(w.fresh(1500), "lagging relay shard within 4096 window must be accepted");
+        assert!(
+            w.fresh(1500),
+            "lagging relay shard within 4096 window must be accepted"
+        );
         w.accept(1500);
         assert!(!w.fresh(1500), "duplicate shard must be rejected");
 

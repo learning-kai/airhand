@@ -92,6 +92,8 @@ pub struct SharedPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_show_keyboard: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_use_virtual_keyboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating_handle_auto_hide: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tablet_auto_pip: Option<bool>,

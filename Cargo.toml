@@ -3,12 +3,12 @@
 # 这样 Docker 构建中转服务器时既不需要 GUI 依赖，也不需要网页控制台的代码。
 [workspace]
 resolver = "3"
-members = ["crates/airhand-proto", "crates/airhand-link", "crates/airhand-mobile", "server"]
+members = ["crates/airhand-proto", "crates/airhand-link", "crates/airhand-mobile", "crates/airhand-ssh", "server"]
 
 [workspace.package]
-version = "0.4.1"
+version = "1.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [profile.release]
 opt-level = 3

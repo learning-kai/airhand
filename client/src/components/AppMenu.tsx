@@ -4,6 +4,9 @@
 // * ServerIndicator + ServerPanel：中转服务器状态与快速切换；
 // * SettingsButton + SettingsModal：左侧分类导航 + 右侧卡片式面板，彻底替代拥挤的 340px 下拉菜单。
 import { useCallback, useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { IOS } from "../lib/ios";
+import { writeIosClipboard } from "../lib/download";
+import { PRESETS, presetName, type PresetId } from "../lib/presets";
 import {
   api,
   toProblem,
@@ -17,23 +20,20 @@ import {
 } from "../lib/api";
 import {
   applyWebDavSyncResult,
-  clearLastQuality,
+  captureAccountDataScope,
+  saveNativePreference,
+  toggleHostPreference,
   focusActive,
-  hasRememberedSessionPrefs,
-  loadDefaultDropDir,
   openHostQrModal,
   refreshWebDavPeriodicSync,
   requestToHost,
-  resetRememberedSessionPrefs,
-  saveDefaultDropDir,
 } from "../lib/actions";
-import { getLang, setLang, t, useLang, useT, type Lang } from "../lib/i18n";
-import { DEFAULT_PRESET, presetName, type PresetId } from "../lib/presets";
-import { formatHostShareText } from "../lib/quickParse";
+import { acknowledgeLangChoice, chooseLang, t, useLang, useT, type Lang } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { OS } from "../lib/platform";
 import { formatScanDropServerInvite, formatWebDavInvite, parseAnyInvite } from "../lib/qrInvite";
 import { exportFrontendPrefs, serverStatus, store, useStore, type SettingsTab } from "../lib/store";
+import { clearDevicePreviews } from "../lib/devicePreview";
 import { THEME_MODES, type ThemeMode } from "../lib/theme";
 import { AccountSettingsTab } from "./AccountSettingsTab";
 import {
@@ -46,7 +46,6 @@ import {
   IconCopy,
   IconDrop,
   IconExternal,
-  IconEye,
   IconFileText,
   IconKeyboard,
   IconMonitor,
@@ -60,7 +59,7 @@ import {
 } from "./Icons";
 import { Logo } from "./Logo";
 import { Popover } from "./Popover";
-import { QrMatrixSvg } from "./QrModal";
+import { QrCopyButton, QrMatrixSvg } from "./QrModal";
 
 // ───────────────────────── 通用辅助 ─────────────────────────
 
@@ -126,7 +125,7 @@ export function CopyButton({ text, compact = false }: { text: string; compact?: 
       className={`chip-btn ${done ? "done" : ""}`}
       onClick={(e) => {
         e.stopPropagation();
-        void navigator.clipboard?.writeText(text).then(
+        void writeIosClipboard(text).then(
           () => setDone(true),
           () => {},
         );
@@ -167,14 +166,35 @@ const LANGS: { id: Lang; label: string }[] = [
   { id: "en", label: "EN" },
 ];
 
+let languageSaveQueue: Promise<void> = Promise.resolve();
+
 export function LangSwitch() {
   const lang = useLang();
   const choose = (l: Lang) => {
-    setLang(l);
-    void api.setLanguage(l);
+    const selectionId = chooseLang(l);
+    const save = languageSaveQueue.catch(() => {}).then(async () => {
+      const result = await saveNativePreference(api.setLanguage(l), "language");
+      if (result) acknowledgeLangChoice(selectionId, result);
+    });
+    languageSaveQueue = save.then(() => {}, () => {});
+    void save.catch((error) => {
+      console.warn("Could not save the interface language", error);
+    });
   };
   return (
-    <div className="segmented lang-switch" role="group" aria-label="Language / 语言" title="Language / 语言">
+    <div
+      className="segmented lang-switch sliding"
+      role="group"
+      aria-label="Language / 语言"
+      title="Language / 语言"
+      style={
+        {
+          "--seg-count": LANGS.length,
+          "--seg-idx": Math.max(0, LANGS.findIndex((l) => l.id === lang)),
+        } as React.CSSProperties
+      }
+    >
+      <span className="seg-thumb" aria-hidden="true" />
       {LANGS.map((l) => (
         <button key={l.id} className={lang === l.id ? "active" : ""} aria-pressed={lang === l.id} onClick={() => choose(l.id)}>
           {l.label}
@@ -188,7 +208,18 @@ export function ThemeSwitch() {
   const t = useT();
   const mode = useStore((s) => s.themeMode);
   return (
-    <div className="segmented lang-switch" role="group" aria-label={t("menu.theme")}>
+    <div
+      className="segmented lang-switch sliding"
+      role="group"
+      aria-label={t("menu.theme")}
+      style={
+        {
+          "--seg-count": THEME_MODES.length,
+          "--seg-idx": Math.max(0, THEME_MODES.indexOf(mode)),
+        } as React.CSSProperties
+      }
+    >
+      <span className="seg-thumb" aria-hidden="true" />
       {THEME_MODES.map((m: ThemeMode) => (
         <button
           key={m}
@@ -277,7 +308,6 @@ export function SettingsModal() {
   const t = useT();
   const tab = useStore((s) => s.settingsTab);
   const app = useStore((s) => s.app);
-  const account = useStore((s) => s.account);
   const tray = useStore((s) => s.tray);
   const update = useStore((s) => s.update);
   const web = api.kind === "web";
@@ -302,9 +332,8 @@ export function SettingsModal() {
 
   if (!tab) return null;
 
-  const serverManaged = !!(app?.addressesLocked || (account?.enabled && account.loggedIn));
   const hasHostTab = !web && !!tray;
-  const hasServerTab = !!app && !serverManaged;
+  const hasServerTab = !!app && !app.addressesLocked;
   const hasDropTab = !web && !!api.scandrop;
   const hasSyncTab = !web && !!(api.webdav || (!app?.addressesLocked && api.shareConfig));
   const hasUpdateTab = !web && !!update?.enabled && !!api.updates;
@@ -328,7 +357,7 @@ export function SettingsModal() {
 
   const activeTab: SettingsTab = navItems.some((n) => n.id === tab) ? tab : "general";
 
-  const versionKey = web ? "menu.versionWeb" : OS === "win" ? "menu.versionBoth" : "menu.version";
+  const versionKey = web ? "menu.versionWeb" : api.frame ? "menu.versionBoth" : "menu.version";
 
   return (
     <div
@@ -341,7 +370,7 @@ export function SettingsModal() {
           <div className="st-brand">
             <Logo size={32} />
             <div className="st-brand-text">
-              <div className="am-name">Airhand</div>
+              <div className="am-name">AirHand</div>
               <div className="muted small">{t(versionKey, { version: app?.version ?? "—" })}</div>
             </div>
           </div>
@@ -393,119 +422,62 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
   const app = useStore((s) => s.app);
   const tray = useStore((s) => s.tray);
   const autoClipboardSync = useStore((s) => s.autoClipboardSync);
-  const defaultPreset = useStore((s) => s.draft?.preset ?? DEFAULT_PRESET);
+  const devicePreview = useStore((s) => s.devicePreview);
+  const muteHostAudio = useStore((s) => s.muteHostAudio);
+  const localCursor = useStore((s) => s.localCursor);
+  const autoKeyboard = useStore((s) => s.autoKeyboard);
+  const showStats = useStore((s) => s.showStats);
+  const devices = useStore((s) => s.devices);
+  const draftPreset = useStore((s) => s.draft?.preset ?? "balanced");
+  const [confirmClearDevices, setConfirmClearDevices] = useState(false);
   const web = api.kind === "web";
   const autoStartId = useId();
   const floatId = useId();
   const clipSyncId = useId();
-  const [showMore, setShowMore] = useState(false);
-  const [resetDone, setResetDone] = useState(false);
-  const [defaultDropDir, setDefaultDropDir] = useState(() => loadDefaultDropDir());
-  const [hasSavedPrefs, setHasSavedPrefs] = useState(() => hasRememberedSessionPrefs());
-  const [prefsResetToast, setPrefsResetToast] = useState(false);
+  const devicePreviewId = useId();
+  const muteHostId = useId();
+  const localCursorId = useId();
+  const showStatsId = useId();
 
-  const QUALITY_CHOICES: PresetId[] = ["smooth", "balanced", "hd", "saver"];
-  const restoreRecommendedDefaults = () => {
-    store.setThemeMode("auto");
-    store.setAutoClipboardSync(true);
-    clearLastQuality();
-    resetRememberedSessionPrefs();
-    setHasSavedPrefs(false);
-    store.patchDraft({ preset: DEFAULT_PRESET });
-    if (tray && api.tray && tray.lockOnEnd === true) {
-      void api.tray.action("lock_on_end");
-    }
-    setResetDone(true);
-    window.setTimeout(() => setResetDone(false), 2600);
-  };
-
-  return (
-    <div className="st-stack">
-      {/* 卡片 1：远控与文件（日常最高频的 3 项） */}
-      <section className="st-section">
-        <div className="st-section-title">{t("settings.section.remoteFiles")}</div>
-        <div className="st-card">
-          <div className="st-row">
-            <div className="st-row-main">
-              <span className="st-row-title">{t("settings.defaultQuality")}</span>
-              <span className="st-row-hint">
-                {prefsResetToast
-                  ? t("settings.rememberedPrefsResetDone")
-                  : hasSavedPrefs
-                    ? `${t("settings.rememberedPrefsActive")} · ${t("settings.defaultQualityHint")}`
-                    : t("settings.defaultQualityHint")}
-              </span>
-            </div>
-            <div className="am-code-wrap" style={{ gap: 6 }}>
-              <div className="segmented lang-switch" role="group" aria-label={t("settings.defaultQuality")}>
-                {QUALITY_CHOICES.map((pid) => (
-                  <button
-                    key={pid}
-                    type="button"
-                    className={defaultPreset === pid ? "active" : ""}
-                    aria-pressed={defaultPreset === pid}
-                    onClick={() => {
-                      clearLastQuality();
-                      setHasSavedPrefs(hasRememberedSessionPrefs());
-                      store.patchDraft({ preset: pid });
-                    }}
-                  >
-                    {presetName(pid)}
-                  </button>
-                ))}
-              </div>
-              {hasSavedPrefs && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  title={t("settings.rememberedPrefsHint")}
-                  onClick={() => {
-                    resetRememberedSessionPrefs();
-                    setHasSavedPrefs(false);
-                    setPrefsResetToast(true);
-                    window.setTimeout(() => setPrefsResetToast(false), 2400);
-                  }}
-                >
-                  {t("settings.rememberedPrefsReset")}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {!web && (
-            <div className="st-row st-row-col">
-              <div className="st-row-main">
-                <span className="st-row-title">{t("settings.defaultDropDir")}</span>
-                <span className="st-row-hint">{t("settings.defaultDropDirHint")}</span>
-              </div>
-              <div className="am-code-wrap" style={{ width: "100%", marginTop: 6 }}>
-                <input
-                  type="text"
-                  className="input"
-                  style={{ flex: 1, fontSize: 12, padding: "6px 8px" }}
-                  value={defaultDropDir}
-                  placeholder={t("settings.defaultDropDirPlaceholder")}
-                  onChange={(e) => {
-                    setDefaultDropDir(e.target.value);
-                    saveDefaultDropDir(e.target.value);
-                  }}
-                />
-                {defaultDropDir.trim() && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setDefaultDropDir("");
-                      saveDefaultDropDir("");
-                    }}
-                  >
-                    {t("settings.defaultDropDirReset")}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
+  const appSection = (
+    <section className="st-section">
+      <div className="st-section-title">{t("settings.section.app")}</div>
+      <div className="st-card">
+        <div className="st-row">
+          <span className="st-row-label">
+            <IconMonitor size={15} />
+            <span>{t("menu.name")}</span>
+          </span>
+          <span className="am-value" title={web ? t("menu.nameHintWeb") : (app?.hostname ?? undefined)}>
+            {app?.hostname || t("common.thisComputer")}
+          </span>
+        </div>
+        <div className="st-row">
+          <span className="st-row-label">{t("menu.theme")}</span>
+          <ThemeSwitch />
+        </div>
+        <div className="st-row">
+          <span className="st-row-label">{t("menu.language")}</span>
+          <LangSwitch />
+        </div>
+        <div className="st-row">
+          <label className="st-row-main" htmlFor={devicePreviewId}>
+            <span className="st-row-title">{t("devices.previewSetting")}</span>
+            <span className="st-row-hint">{t("devices.previewSettingHint")}</span>
+          </label>
+          <input
+            id={devicePreviewId}
+            type="checkbox"
+            className="switch"
+            checked={devicePreview}
+            onChange={(e) => {
+              const enabled = e.target.checked;
+              store.setDevicePreview(enabled);
+              if (!enabled) clearDevicePreviews();
+            }}
+          />
+        </div>
+        {!IOS && (
           <div className="st-row">
             <label className="st-row-main" htmlFor={clipSyncId}>
               <span className="st-row-title">{t("session.clipSync")}</span>
@@ -519,186 +491,280 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
               onChange={(e) => store.setAutoClipboardSync(e.target.checked)}
             />
           </div>
-        </div>
-      </section>
+        )}
+      </div>
+    </section>
+  );
 
-      {/* 卡片 2：外观与启动 */}
-      <section className="st-section">
-        <div className="st-section-title">{t("settings.section.appearance")}</div>
-        <div className="st-card">
+  const startupSection = !web && !IOS && (tray?.autostart !== null || api.scandrop) && (
+    <section className="st-section">
+      <div className="st-section-title">{t("settings.section.startup")}</div>
+      <div className="st-card">
+        {tray && tray.autostart !== null && (
           <div className="st-row">
-            <span className="st-row-label">{t("menu.theme")}</span>
-            <ThemeSwitch />
+            <label className="st-row-main" htmlFor={autoStartId}>
+              <span className="st-row-title">{t("tray.autostart")}</span>
+            </label>
+            <input
+              id={autoStartId}
+              type="checkbox"
+              className="switch"
+              checked={tray.autostart}
+              onChange={() => void api.tray?.action("autostart")}
+            />
           </div>
+        )}
+        {api.scandrop && (
           <div className="st-row">
-            <span className="st-row-label">{t("menu.language")}</span>
-            <LangSwitch />
+            <label className="st-row-main" htmlFor={floatId}>
+              <span className="st-row-title">{t("drop.floatToggle")}</span>
+              <span className="st-row-hint">
+                {tray?.scandropHotkey ? `${tray.scandropHotkey} · ` : ""}
+                {t("drop.floatToggleHint")}
+              </span>
+            </label>
+            <input
+              id={floatId}
+              type="checkbox"
+              className="switch"
+              checked={tray?.scandropFloatEnabled !== false}
+              onChange={(e) => void api.scandrop?.setFloatEnabled(e.target.checked)}
+            />
           </div>
-          {!web && tray && tray.autostart !== null && (
-            <div className="st-row">
-              <label className="st-row-main" htmlFor={autoStartId}>
-                <span className="st-row-title">{t("tray.autostart")}</span>
-                <span className="st-row-hint">{t("settings.hint.autostart")}</span>
-              </label>
-              <input
-                id={autoStartId}
-                type="checkbox"
-                className="switch"
-                checked={tray.autostart}
-                onChange={() => void api.tray?.action("autostart")}
-              />
+        )}
+      </div>
+    </section>
+  );
+
+  const advancedSection = !web && !IOS && (
+    <section className="st-section">
+      <div className="st-section-title">{t("settings.section.advanced")}</div>
+      <div className="st-card">
+        {app?.configPath && (
+          <div className="st-row st-row-col">
+            <div className="am-row-line">
+              <span className="st-row-label">
+                <IconFileText size={15} />
+                <span>{t("menu.config")}</span>
+              </span>
+              <CopyButton text={app.configPath} />
             </div>
-          )}
+            <div className="am-path" title={t("menu.configHint")}>
+              {breakablePath(app.configPath)}
+            </div>
+          </div>
+        )}
+        <div className="st-row st-row-col">
+          <div className="st-row-label">
+            <IconKeyboard size={15} />
+            <span>{t("menu.shortcuts")}</span>
+            <span className="muted small">· {t("menu.shortcutsHint")}</span>
+          </div>
+          <div className="am-keys st-keys">
+            <Keys keys={["Ctrl", "T"]}>{t("shortcut.newTab")}</Keys>
+            <Keys keys={["Ctrl", "W"]}>{t("shortcut.closeTab")}</Keys>
+            <Keys keys={["Ctrl", "Tab"]}>{t("shortcut.nextTab")}</Keys>
+            <Keys keys={["Ctrl", "1~9"]}>{t("shortcut.nthTab")}</Keys>
+            <Keys keys={["Ctrl", "Shift", "T"]}>{t("shortcut.reopen")}</Keys>
+          </div>
         </div>
-      </section>
+      </div>
+    </section>
+  );
 
-      {/* 折叠区：更多与系统（低频项全部收起，界面零噪音） */}
-      <section className="st-section">
-        <div className="studio-row-b" style={{ marginBottom: 6 }}>
-          <span className="st-section-title" style={{ margin: 0 }}>{t("settings.section.moreSystem")}</span>
+  const lifecycleSection = api.frame && (
+    <section className="st-section">
+      <div className="st-section-title">{t("settings.section.lifecycle")}</div>
+      <div className="st-card">
+        <div className="st-row">
+          <div className="st-row-main">
+            <span className="st-row-title">{t("menu.closeToTray")}</span>
+            <span className="st-row-hint">{t("menu.closeToTrayHint")}</span>
+          </div>
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => setShowMore((v) => !v)}
-            aria-expanded={showMore}
+            onClick={() => {
+              onClose();
+              requestToHost();
+            }}
           >
-            <span>{t(showMore ? "settings.moreHide" : "settings.moreShow")}</span>
+            <IconSwap size={14} />
+            <span>{t("menu.closeToTray")}</span>
           </button>
         </div>
-        {showMore && (
+        {api.tray && (
+          <div className="st-row">
+            <div className="st-row-main">
+              <span className="st-row-title">{t("tray.quit")}</span>
+              <span className="st-row-hint">{t("tray.quitConfirm")}</span>
+            </div>
+            <ConfirmActionButton
+              label={t("tray.quit")}
+              confirmLabel={t("tray.quitConfirm")}
+              danger
+              onConfirm={() => {
+                onClose();
+                void api.tray?.action("quit");
+              }}
+            />
+          </div>
+        )}
+      </div>
+    </section>
+  );
+
+  if (IOS) {
+    return (
+      <div className="st-stack">
+        {appSection}
+        <section className="st-section">
+          <div className="st-section-title">{t("settings.section.mobileControl")}</div>
           <div className="st-card">
             <div className="st-row">
-              <span className="st-row-label">
-                <IconMonitor size={15} />
-                <span>{t("menu.name")}</span>
-              </span>
-              <span className="am-value" title={web ? t("menu.nameHintWeb") : (app?.hostname ?? undefined)}>
-                {app?.hostname || t("common.thisComputer")}
-              </span>
+              <span className="st-row-label">{t("settings.defaultQuality")}</span>
+              <select
+                className="sp-input"
+                style={{ width: "auto", minWidth: 112, height: 32, padding: "0 10px" }}
+                value={draftPreset}
+                onChange={(e) => store.patchDraft({ preset: e.target.value as PresetId })}
+              >
+                {PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {presetName(p.id)}
+                  </option>
+                ))}
+              </select>
             </div>
-            {!web && api.scandrop && (
-              <div className="st-row">
-                <label className="st-row-main" htmlFor={floatId}>
-                  <span className="st-row-title">{t("drop.floatToggle")}</span>
-                  <span className="st-row-hint">
-                    {tray?.scandropHotkey ? `${tray.scandropHotkey} · ` : ""}
-                    {t("drop.floatToggleHint")}
-                  </span>
-                </label>
-                <input
-                  id={floatId}
-                  type="checkbox"
-                  className="switch"
-                  checked={tray?.scandropFloatEnabled !== false}
-                  onChange={(e) => void api.scandrop?.setFloatEnabled(e.target.checked)}
-                />
-              </div>
-            )}
-            {!web && app?.configPath && (
-              <div className="st-row st-row-col">
-                <div className="am-row-line">
-                  <span className="st-row-label">
-                    <IconFileText size={15} />
-                    <span>{t("menu.config")}</span>
-                  </span>
-                  <CopyButton text={app.configPath} />
-                </div>
-                <div className="am-path" title={t("menu.configHint")}>
-                  {breakablePath(app.configPath)}
-                </div>
-              </div>
-            )}
-            {!web && (
-              <div className="st-row st-row-col">
-                <div className="st-row-label">
-                  <IconKeyboard size={15} />
-                  <span>{t("menu.shortcuts")}</span>
-                  <span className="muted small">· {t("menu.shortcutsHint")}</span>
-                </div>
-                <div className="am-keys st-keys">
-                  <Keys keys={["Ctrl", "T"]}>{t("shortcut.newTab")}</Keys>
-                  <Keys keys={["Ctrl", "W"]}>{t("shortcut.closeTab")}</Keys>
-                  <Keys keys={["Ctrl", "Tab"]}>{t("shortcut.nextTab")}</Keys>
-                  <Keys keys={["Ctrl", "1~9"]}>{t("shortcut.nthTab")}</Keys>
-                  <Keys keys={["Ctrl", "Shift", "T"]}>{t("shortcut.reopen")}</Keys>
-                </div>
-              </div>
-            )}
             <div className="st-row">
-              <div className="st-row-main">
-                <span className="st-row-title">{t("settings.resetDefaults")}</span>
-                <span className="st-row-hint">
-                  {resetDone ? t("settings.resetDefaultsDone") : t("settings.resetDefaultsHint")}
-                </span>
-              </div>
-              <button type="button" className="btn btn-sm" onClick={restoreRecommendedDefaults}>
-                {resetDone ? <IconCheck size={13} /> : <IconRefresh size={13} />}
-                <span>{t("settings.resetDefaults")}</span>
-              </button>
+              <label className="st-row-main" htmlFor={showStatsId}>
+                <span className="st-row-title">{t("session.showStats")}</span>
+                <span className="st-row-hint">{t("session.showStatsHint")}</span>
+              </label>
+              <input
+                id={showStatsId}
+                type="checkbox"
+                className="switch"
+                checked={showStats}
+                onChange={(e) => store.setShowStats(e.target.checked)}
+              />
             </div>
-            {!web && (
-              <div className="st-row">
-                <div className="st-row-main">
-                  <span className="st-row-title">{t(OS === "win" ? "menu.closeToTray" : "menu.toHost")}</span>
-                  <span className="st-row-hint">{t(OS === "win" ? "menu.closeToTrayHint" : "menu.toHostHint")}</span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    onClose();
-                    requestToHost();
-                  }}
-                >
-                  <IconSwap size={14} />
-                  <span>{t(OS === "win" ? "menu.closeToTray" : "menu.toHost")}</span>
-                </button>
+            <div className="st-row">
+              <label className="st-row-main" htmlFor={muteHostId}>
+                <span className="st-row-title">{t("session.muteHostAudio")}</span>
+                <span className="st-row-hint">{t("session.muteHostAudioHint")}</span>
+              </label>
+              <input
+                id={muteHostId}
+                type="checkbox"
+                className="switch"
+                checked={muteHostAudio}
+                onChange={(e) => store.setMuteHostAudio(e.target.checked)}
+              />
+            </div>
+            <div className="st-row">
+              <label className="st-row-main" htmlFor={localCursorId}>
+                <span className="st-row-title">{t("session.localCursor")}</span>
+              </label>
+              <input
+                id={localCursorId}
+                type="checkbox"
+                className="switch"
+                checked={localCursor}
+                onChange={(e) => store.setLocalCursor(e.target.checked)}
+              />
+            </div>
+            <div className="st-row">
+              <span className="st-row-label">{t("virtual.autoKeyboard")}</span>
+              <div className="segmented" style={{ padding: 2 }}>
+                {(["off", "system", "virtual"] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={autoKeyboard === m ? "active" : ""}
+                    style={{ padding: "4px 9px", fontSize: 12 }}
+                    onClick={() => store.setAutoKeyboard(m)}
+                  >
+                    {t(m === "off" ? "virtual.autoOff" : m === "system" ? "virtual.ime" : "virtual.keyboard")}
+                  </button>
+                ))}
               </div>
-            )}
-            {!web && api.tray && (
+            </div>
+          </div>
+        </section>
+
+        <section className="st-section">
+          <div className="st-section-title">{t("settings.section.about")}</div>
+          <div className="st-card">
+            <div className="st-row">
+              <span className="st-row-label">AirHand</span>
+              <span className="am-value mono">v{app?.version ?? "—"}</span>
+            </div>
+            {devices.length > 0 && (
               <div className="st-row">
                 <div className="st-row-main">
-                  <span className="st-row-title">{t("tray.quit")}</span>
-                  <span className="st-row-hint">{t("tray.quitConfirm")}</span>
+                  <span className="st-row-title">{t("settings.clearDevices")}</span>
+                  {confirmClearDevices && (
+                    <span className="st-row-hint" style={{ color: "var(--bad)" }}>
+                      {t("settings.clearDevicesConfirm")}
+                    </span>
+                  )}
                 </div>
-                <ConfirmActionButton
-                  label={t("tray.quit")}
-                  confirmLabel={t("tray.quitConfirm")}
-                  danger
-                  onConfirm={() => {
-                    onClose();
-                    void api.tray?.action("quit");
-                  }}
-                />
+                {confirmClearDevices ? (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button type="button" className="btn btn-sm" onClick={() => setConfirmClearDevices(false)}>
+                      {t("confirm.cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger-soft"
+                      onClick={() => {
+                        setConfirmClearDevices(false);
+                        store.setDevices([]);
+                        const acc = store.get().account;
+                        void api.saveDevices([], acc?.loggedIn ? acc.userId : undefined).catch(() => {});
+                        store.showToast(t("settings.clearDevicesDone"), true);
+                      }}
+                    >
+                      {t("settings.clearDevices")}
+                    </button>
+                  </div>
+                ) : (
+                  <button type="button" className="btn btn-sm" onClick={() => setConfirmClearDevices(true)}>
+                    {t("settings.clearDevices")} ({devices.length})
+                  </button>
+                )}
               </div>
             )}
           </div>
-        )}
-      </section>
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="st-col-split">
+      <div className="st-col">
+        {appSection}
+        {lifecycleSection}
+      </div>
+      <div className="st-col">
+        {startupSection}
+        {advancedSection}
+      </div>
     </div>
   );
 }
 
 // ── Tab 2: 本机被控端 ──
 
-export function HostSettingsTab({ defaultExpandAdvanced = false }: { defaultExpandAdvanced?: boolean } = {}) {
+export function HostSettingsTab() {
   const t = useT();
-  const app = useStore((s) => s.app);
   const tray = useStore((s) => s.tray);
-  const server = useStore((s) => s.server);
   const lockId = useId();
   const sleepId = useId();
   const awdlId = useId();
   const [qrErr, setQrErr] = useState<string | null>(null);
-  const [showDanger, setShowDanger] = useState(defaultExpandAdvanced);
-  const [copiedPermInvite, setCopiedPermInvite] = useState(false);
-  useEffect(() => {
-    if (defaultExpandAdvanced) setShowDanger(true);
-  }, [defaultExpandAdvanced]);
-  const [revealPerm, setRevealPerm] = useState(false);
-  const [editingPerm, setEditingPerm] = useState(false);
-  const [permDraft, setPermDraft] = useState("");
-  const [permErr, setPermErr] = useState<string | null>(null);
 
   if (!tray) return null;
 
@@ -731,407 +797,182 @@ export function HostSettingsTab({ defaultExpandAdvanced = false }: { defaultExpa
         </div>
       )}
 
-      <section className="st-section">
-        <div className="st-section-title">{t("settings.section.hostIdentity")}</div>
-        <div className="st-card">
-          <div className="st-row">
-            <div className="st-row-main">
-              <span className="st-row-title">{t("tray.hostCode")}</span>
-              <span className="st-row-hint">
-                {tray.hostServer.state === "connected"
-                  ? t("hostCard.online")
-                  : tray.hostServer.state === "connecting"
-                    ? t("hostCard.connecting")
-                    : t("hostCard.offline")}
-              </span>
-            </div>
-            {tray.hostCode !== null ? (
-              <div className="am-code-wrap">
-                <code className="am-code am-code-lg">{formatCode6(tray.hostCode)}</code>
-                <CopyButton text={String(tray.hostCode).padStart(6, "0")} />
-                {(() => {
-                  const addrs = tray.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []);
-                  const inviteText = formatHostShareText({
-                    hostCode: tray.hostCode,
-                    directAddr: addrs[0] ?? null,
-                    pairing: !tray.pairingLocked ? tray.pairing : null,
-                    online: server.state === "connected",
-                    lang: getLang(),
-                  });
-                  return inviteText ? <CopyButton text={inviteText} /> : null;
-                })()}
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => void onShowQr()}>
-                  <IconQr size={13} />
-                  <span>{t("qr.shareHostBtn")}</span>
-                </button>
-              </div>
-            ) : (
-              <span className="muted small">—</span>
-            )}
-          </div>
-
-          {qrErr && (
-            <div className="st-inline-err small" role="alert">
-              {qrErr}
-            </div>
-          )}
-
-          {tray.showsHost && (
-            <div className="st-row">
-              <div className="st-row-main">
-                <span className="st-row-title">{t("tray.pairingCode")}</span>
-                {tray.paired > 0 && <span className="st-row-hint">{t("tray.pairedReady", { count: tray.paired })}</span>}
-              </div>
-              {tray.pairingLocked ? (
-                <div className="am-code-wrap">
-                  <span className="badge err">{t("tray.pairingLocked")}</span>
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => runTray("new_pairing")}>
-                    {t("tray.newPairing")}
-                  </button>
-                </div>
-              ) : tray.pairing ? (
-                <div className="am-code-wrap">
-                  <code className="am-code">{formatCode6(tray.pairing)}</code>
-                  <CopyButton text={tray.pairing} />
-                </div>
-              ) : (
-                <span className="muted small">—</span>
-              )}
-            </div>
-          )}
-
-          {tray.showsHost && (
-            <div className="st-row">
-              <div className="st-row-main">
-                <span className="st-row-title">{t("perm.title")}</span>
-                <span className="st-row-hint">{permErr ?? t("perm.hint")}</span>
-              </div>
-              {editingPerm ? (
-                <form
-                  className="am-code-wrap"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const digits = permDraft.replace(/\D/g, "");
-                    if (digits.length !== 6) {
-                      setPermErr(t("perm.invalid"));
-                      return;
-                    }
-                    setPermErr(null);
-                    void api.tray?.setPermanentPairing?.(digits).then(() => {
-                      setEditingPerm(false);
-                      setRevealPerm(true);
-                    });
-                  }}
-                >
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    className="input mono"
-                    style={{ width: 84, fontSize: 13, padding: "4px 8px" }}
-                    placeholder={t("perm.placeholder")}
-                    value={permDraft}
-                    onChange={(e) => {
-                      setPermErr(null);
-                      setPermDraft(e.target.value.replace(/\D/g, "").slice(0, 6));
-                    }}
-                    autoFocus
-                  />
-                  <button type="submit" className="btn btn-sm btn-primary">
-                    {t("perm.save")}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setEditingPerm(false);
-                      setPermErr(null);
-                    }}
-                  >
-                    {t("confirm.cancel")}
-                  </button>
-                </form>
-              ) : tray.permanentPairing ? (
-                <div className="am-code-wrap">
-                  <code className="am-code">
-                    {revealPerm ? formatCode6(tray.permanentPairing) : "••• •••"}
-                  </code>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    title={t(revealPerm ? "perm.hide" : "perm.show")}
-                    onClick={() => setRevealPerm((v) => !v)}
-                  >
-                    <IconEye size={13} />
-                  </button>
-                  <CopyButton text={tray.permanentPairing} />
-                  {tray.hostCode !== null && (() => {
-                    const addrs = tray.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []);
-                    const permInvite = formatHostShareText({
-                      hostCode: tray.hostCode,
-                      directAddr: addrs[0] ?? null,
-                      pairing: tray.permanentPairing,
-                      online: server.state === "connected",
-                      lang: getLang(),
-                    });
-                    return permInvite ? (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        title={t("perm.copyInvite")}
-                        onClick={() => {
-                          void navigator.clipboard.writeText(permInvite).then(() => {
-                            setCopiedPermInvite(true);
-                            window.setTimeout(() => setCopiedPermInvite(false), 1800);
-                          }).catch(() => {});
-                        }}
-                      >
-                        {copiedPermInvite ? <IconCheck size={13} /> : <IconCopy size={13} />}
-                        <span>{copiedPermInvite ? t("menu.copied") : t("perm.copyInvite")}</span>
-                      </button>
-                    ) : null;
-                  })()}
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setPermDraft(tray.permanentPairing ?? "");
-                      setPermErr(null);
-                      setEditingPerm(true);
-                    }}
-                  >
-                    {t("perm.edit")}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    title={t("perm.random")}
-                    onClick={() => void api.tray?.setPermanentPairing?.("random")}
-                  >
-                    <IconRefresh size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void api.tray?.setPermanentPairing?.(null)}
-                  >
-                    {t("perm.disable")}
-                  </button>
-                </div>
-              ) : (
-                <div className="am-code-wrap">
-                  <span className="muted small">{t("perm.off")}</span>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => {
-                      setRevealPerm(true);
-                      void api.tray?.setPermanentPairing?.("random");
-                    }}
-                  >
-                    {t("perm.enable")}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setPermDraft("");
-                      setPermErr(null);
-                      setEditingPerm(true);
-                    }}
-                  >
-                    {t("perm.custom")}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {tray.controllerCount > 0 && (
-            <div className="st-row">
-              <div className="st-row-main">
-                <span className="st-row-title">{t("tray.controllers")}</span>
-                <span className="st-row-hint">
-                  {t("tray.controllersCount", { count: tray.controllerCount })}
-                  {tray.controllerNames?.length ? ` · ${tray.controllerNames.join(", ")}` : ""}
-                </span>
-              </div>
-              <ConfirmActionButton
-                label={t("tray.kickAll", { count: tray.controllerCount })}
-                danger
-                onConfirm={() => runTray("kick_all")}
-              />
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 卡片 2：常用安全开关（只放高频 3 项，一目了然） */}
-      <section className="st-section">
-        <div className="st-section-title">{t("settings.section.hostBehavior")}</div>
-        <div className="st-card">
-          {tray.lockOnEnd !== null && (
-            <div className="st-row">
-              <label className="st-row-main" htmlFor={lockId}>
-                <span className="st-row-title">{t("tray.lockOnEnd")}</span>
-                <span className="st-row-hint">{t("settings.hint.lockOnEnd")}</span>
-              </label>
-              <input
-                id={lockId}
-                type="checkbox"
-                className="switch"
-                checked={tray.lockOnEnd}
-                onChange={() => runTray("lock_on_end")}
-              />
-            </div>
-          )}
-          {tray.preventSleep !== null && (
-            <div className="st-row">
-              <label className="st-row-main" htmlFor={sleepId}>
-                <span className="st-row-title">{t("tray.preventSleep")}</span>
-                <span className="st-row-hint">{t("settings.hint.preventSleep")}</span>
-              </label>
-              <input
-                id={sleepId}
-                type="checkbox"
-                className="switch"
-                checked={tray.preventSleep}
-                onChange={() => runTray("prevent_sleep")}
-              />
-            </div>
-          )}
-          {tray.allowRemoteFs != null && (
-            <div className="st-row">
-              <label className="st-row-main" htmlFor={`${lockId}-fs`}>
-                <span className="st-row-title">{t("tray.allowRemoteFs")}</span>
-                <span className="st-row-desc">{t("tray.allowRemoteFsHint")}</span>
-              </label>
-              <input
-                id={`${lockId}-fs`}
-                type="checkbox"
-                className="switch"
-                checked={tray.allowRemoteFs}
-                onChange={() => runTray("allow_remote_fs")}
-              />
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 折叠区：高级权限、已配对设备管理与危险重置 */}
-      <section className="st-section">
-        <div className="studio-row-b" style={{ marginBottom: 6 }}>
-          <span className="st-section-title" style={{ margin: 0 }}>
-            {t("settings.section.hostMore", { count: tray.pairedDevices?.length ?? tray.paired })}
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setShowDanger((v) => !v)}
-            aria-expanded={showDanger}
-          >
-            <span>{t(showDanger ? "settings.moreHide" : "settings.moreShow")}</span>
-          </button>
-        </div>
-        {showDanger && (
-          <div className="st-card">
-            {tray.allowRemoteTerm != null && (
-              <div className="st-row">
-                <label className="st-row-main" htmlFor={`${lockId}-term`}>
-                  <span className="st-row-title">{t("tray.allowRemoteTerm")}</span>
-                  <span className="st-row-desc">{t("tray.allowRemoteTermHint")}</span>
-                </label>
-                <input
-                  id={`${lockId}-term`}
-                  type="checkbox"
-                  className="switch"
-                  checked={tray.allowRemoteTerm}
-                  onChange={() => runTray("allow_remote_term")}
-                />
-              </div>
-            )}
-            {tray.pauseAwdl !== null && (
-              <div className="st-row">
-                <label className="st-row-main" htmlFor={awdlId}>
-                  <span className="st-row-title">{t("tray.pauseAwdl")}</span>
-                  <span className="st-row-hint">{t("settings.hint.pauseAwdl")}</span>
-                </label>
-                <input
-                  id={awdlId}
-                  type="checkbox"
-                  className="switch"
-                  checked={tray.pauseAwdl}
-                  onChange={() => runTray("pause_awdl")}
-                />
-              </div>
-            )}
-            {OS === "win" && (
+      <div className="st-col-split">
+        <div className="st-col">
+          <section className="st-section">
+            <div className="st-section-title">{t("settings.section.hostIdentity")}</div>
+            <div className="st-card">
               <div className="st-row">
                 <div className="st-row-main">
-                  <span className="st-row-title">{t("settings.windowsSignIn")}</span>
-                  <span className="st-row-hint">{t("settings.windowsSignInHint")}</span>
+                  <span className="st-row-title">{t("tray.hostCode")}</span>
+                  <span className="st-row-hint">
+                    {tray.hostServer.state === "connected"
+                      ? t("hostCard.online")
+                      : tray.hostServer.state === "connecting"
+                        ? t("hostCard.connecting")
+                        : t("hostCard.offline")}
+                  </span>
                 </div>
-                <button type="button" className="btn btn-sm" onClick={() => runTray("windows_sign_in")}>
-                  <IconExternal size={13} />
-                  <span>{t("settings.open")}</span>
-                </button>
+                {tray.hostCode !== null ? (
+                  <div className="am-code-wrap">
+                    <code className="am-code am-code-lg">{formatCode6(tray.hostCode)}</code>
+                    <CopyButton text={String(tray.hostCode).padStart(6, "0")} />
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => void onShowQr()}>
+                      <IconQr size={13} />
+                      <span>{t("qr.shareHostBtn")}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <span className="muted small">—</span>
+                )}
               </div>
-            )}
-            {tray.showsHost && (tray.pairedDevices?.length ?? 0) > 0 && (
-              <>
+
+              {qrErr && (
+                <div className="st-inline-err small" role="alert">
+                  {qrErr}
+                </div>
+              )}
+
+              {tray.showsHost && (
                 <div className="st-row">
-                  <span className="st-row-hint">{t("settings.pairedDevicesHint")}</span>
-                </div>
-                {(tray.pairedDevices ?? []).map((dev) => {
-                  const displayName = dev.name.trim() || t("tray.pairedUnnamed");
-                  const shortKey = dev.key.slice(0, 8);
-                  const pairedAt = dev.since > 0 ? new Date(dev.since).toLocaleString() : "";
-                  return (
-                    <div key={dev.key} className="st-row">
-                      <div className="st-row-main">
-                        <span className="st-row-title">
-                          {displayName}
-                          {dev.source === "account" && (
-                            <span className="badge" style={{ marginLeft: 6 }}>
-                              {t("tray.pairedSourceAccount")}
-                            </span>
-                          )}
-                        </span>
-                        <span className="st-row-hint mono">
-                          {t("tray.pairedKeyPrefix", { key: shortKey })}
-                          {pairedAt ? ` · ${pairedAt}` : ""}
-                        </span>
-                      </div>
-                      <ConfirmActionButton
-                        label={t("tray.forgetOne")}
-                        danger
-                        onConfirm={() => {
-                          void api.tray?.forgetPairedOne?.(dev.key)?.catch(() => {});
-                        }}
-                      />
+                  <div className="st-row-main">
+                    <span className="st-row-title">{t("tray.pairingCode")}</span>
+                    {tray.paired > 0 && <span className="st-row-hint">{t("tray.pairedReady", { count: tray.paired })}</span>}
+                  </div>
+                  {tray.pairingLocked ? (
+                    <div className="am-code-wrap">
+                      <span className="badge err">{t("tray.pairingLocked")}</span>
+                      <button type="button" className="btn btn-sm btn-primary" onClick={() => runTray("new_pairing")}>
+                        {t("tray.newPairing")}
+                      </button>
                     </div>
-                  );
-                })}
-              </>
-            )}
-            {tray.showsHost && (
-              <div className="st-row st-btn-strip">
-                <ConfirmActionButton label={t("tray.newPairing")} onConfirm={() => runTray("new_pairing")} />
-                {tray.paired > 0 && (
+                  ) : tray.pairing ? (
+                    <div className="am-code-wrap">
+                      <code className="am-code">{formatCode6(tray.pairing)}</code>
+                      <CopyButton text={tray.pairing} />
+                    </div>
+                  ) : (
+                    <span className="muted small">—</span>
+                  )}
+                </div>
+              )}
+
+              {tray.pendingApprovals?.map((request) => (
+                <div className="st-row" key={`pairing-${request.id}`}>
+                  <div className="st-row-main">
+                    <span className="st-row-title">{t("tray.pendingApprovals")}</span>
+                    <span className="st-row-hint">{t("tray.pendingApprovalText", { name: request.name || t("tray.controllers") })}</span>
+                  </div>
+                  <div className="st-btn-strip">
+                    <button type="button" className="btn btn-sm" onClick={() => runTray(`reject_pairing:${request.id}`)}>{t("tray.reject")}</button>
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => runTray(`approve_pairing:${request.id}`)}>{t("tray.allow")}</button>
+                  </div>
+                </div>
+              ))}
+
+              {tray.controllerCount > 0 && (
+                <div className="st-row">
+                  <div className="st-row-main">
+                    <span className="st-row-title">{t("tray.controllers")}</span>
+                    <span className="st-row-hint">
+                      {t("tray.controllersCount", { count: tray.controllerCount })}
+                      {tray.controllerNames?.length ? ` · ${tray.controllerNames.join(", ")}` : ""}
+                    </span>
+                  </div>
                   <ConfirmActionButton
-                    label={t("tray.forgetPaired", { count: tray.paired })}
+                    label={t("tray.kickAll", { count: tray.controllerCount })}
                     danger
-                    onConfirm={() => runTray("forget_paired")}
+                    onConfirm={() => runTray("kick_all")}
                   />
-                )}
-                {tray.hostCode !== null && (
-                  <ConfirmActionButton label={t("tray.newCode")} danger onConfirm={() => runTray("new_code")} />
-                )}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {tray.showsHost && (
+            <section className="st-section">
+              <div className="st-section-title">{t("settings.section.hostDanger")}</div>
+              <div className="st-card">
+                <div className="st-row st-btn-strip">
+                  <ConfirmActionButton label={t("tray.newPairing")} onConfirm={() => runTray("new_pairing")} />
+                  {tray.paired > 0 && (
+                    <ConfirmActionButton
+                      label={t("tray.forgetPaired", { count: tray.paired })}
+                      danger
+                      onConfirm={() => runTray("forget_paired")}
+                    />
+                  )}
+                  {tray.hostCode !== null && (
+                    <ConfirmActionButton label={t("tray.newCode")} danger onConfirm={() => runTray("new_code")} />
+                  )}
+                </div>
               </div>
-            )}
-          </div>
-        )}
-      </section>
+            </section>
+          )}
+        </div>
+
+        <div className="st-col">
+          <section className="st-section">
+            <div className="st-section-title">{t("settings.section.hostBehavior")}</div>
+            <div className="st-card">
+              {tray.lockOnEnd !== null && (
+                <div className="st-row">
+                  <label className="st-row-main" htmlFor={lockId}>
+                    <span className="st-row-title">{t("tray.lockOnEnd")}</span>
+                  </label>
+                  <input
+                    id={lockId}
+                    type="checkbox"
+                    className="switch"
+                    checked={tray.lockOnEnd}
+                    onChange={() => void toggleHostPreference("lock_on_end")}
+                  />
+                </div>
+              )}
+              {tray.preventSleep !== null && (
+                <div className="st-row">
+                  <label className="st-row-main" htmlFor={sleepId}>
+                    <span className="st-row-title">{t("tray.preventSleep")}</span>
+                  </label>
+                  <input
+                    id={sleepId}
+                    type="checkbox"
+                    className="switch"
+                    checked={tray.preventSleep}
+                    onChange={() => void toggleHostPreference("prevent_sleep")}
+                  />
+                </div>
+              )}
+              {tray.pauseAwdl !== null && (
+                <div className="st-row">
+                  <label className="st-row-main" htmlFor={awdlId}>
+                    <span className="st-row-title">{t("tray.pauseAwdl")}</span>
+                  </label>
+                  <input
+                    id={awdlId}
+                    type="checkbox"
+                    className="switch"
+                    checked={tray.pauseAwdl}
+                    onChange={() => void toggleHostPreference("pause_awdl")}
+                  />
+                </div>
+              )}
+              {OS === "win" && (
+                <div className="st-row">
+                  <div className="st-row-main">
+                    <span className="st-row-title">{t("settings.windowsSignIn")}</span>
+                    <span className="st-row-hint">{t("settings.windowsSignInHint")}</span>
+                  </div>
+                  <button type="button" className="btn btn-sm" onClick={() => runTray("windows_sign_in")}>
+                    <IconExternal size={13} />
+                    <span>{t("settings.open")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1140,7 +981,7 @@ export function HostSettingsTab({ defaultExpandAdvanced = false }: { defaultExpa
 
 export function ServerSettingsTab() {
   return (
-    <div className="st-stack">
+    <div className="st-stack st-narrow-flow">
       <ServerManager compact={false} />
     </div>
   );
@@ -1207,8 +1048,7 @@ export function DropSettingsTab({ compactHeader = false }: { compactHeader?: boo
   };
 
   const app = useStore((s) => s.app);
-  const account = useStore((s) => s.account);
-  const urlLocked = !!(app?.addressesLocked || form.scandropUrlLocked || (account?.enabled && account.loggedIn));
+  const urlLocked = !!(app?.addressesLocked || form.scandropUrlLocked);
 
   const onShareServerQr = () => {
     try {
@@ -1224,7 +1064,7 @@ export function DropSettingsTab({ compactHeader = false }: { compactHeader?: boo
   };
 
   return (
-    <div className="st-stack">
+    <div className="st-stack st-narrow-flow">
       {!compactHeader && (
         <div className="st-card st-hero-strip">
           <div className="st-row-main">
@@ -1343,10 +1183,10 @@ export function SyncSettingsTab() {
   const account = useStore((s) => s.account);
   const locked = !!app?.addressesLocked;
   if (app?.authRequired || account?.enabled) {
-    return <AccountSettingsTab />;
+    return <AccountSettingsTab key={account?.userId} />;
   }
   return (
-    <div className="st-stack">
+    <div className="st-stack st-narrow-flow">
       {api.webdav && (
         <section className="st-section">
           <div className="st-section-title">{t("webdav.title")}</div>
@@ -1380,7 +1220,7 @@ function ShareConfigPanel() {
     setNotice(null);
     try {
       const text = await sc.exportText();
-      await navigator.clipboard.writeText(text);
+      await writeIosClipboard(text);
       setNotice({ ok: true, text: t("shareCfg.exported") });
     } catch (e) {
       setNotice({ ok: false, text: problemText(toProblem(e)) });
@@ -1515,7 +1355,6 @@ function WebDavPanel() {
   const [qrMode, setQrMode] = useState<"none" | "share" | "import">("none");
   const [qrUri, setQrUri] = useState("");
   const [qrImportText, setQrImportText] = useState("");
-  const [qrCopied, setQrCopied] = useState(false);
   const autoId = useId();
   const srcId = useId();
   const snapId = useId();
@@ -1597,6 +1436,7 @@ function WebDavPanel() {
     }
     setBusy(true);
     setNotice(null);
+    const accountScope = captureAccountDataScope();
     try {
       const saved = await persistCurrent();
       if (kind === "save") {
@@ -1626,14 +1466,14 @@ function WebDavPanel() {
         });
       } else if (kind === "restore") {
         const res = await dav.restore(currentSelection(saved, true), exportFrontendPrefs());
-        await applyWebDavSyncResult(res);
+        await applyWebDavSyncResult(res, accountScope);
         setProfiles(res.profiles);
         setBackups(res.backups);
         setCfg((prev) => ({ ...prev, lastSyncAt: res.syncedAt, lastSyncStatus: "ok" }));
         setNotice({ ok: true, text: t("webdav.restoreOk") });
       } else {
         const res = await dav.sync(currentSelection(saved, false), exportFrontendPrefs());
-        await applyWebDavSyncResult(res);
+        await applyWebDavSyncResult(res, accountScope);
         setProfiles(res.profiles);
         setBackups(res.backups);
         setCfg((prev) => ({ ...prev, lastSyncAt: res.syncedAt, lastSyncStatus: "ok" }));
@@ -1875,7 +1715,6 @@ function WebDavPanel() {
                 remoteFile: cfg.remoteFile,
               });
               setQrUri(uri);
-              setQrCopied(false);
               setQrMode("share");
               setNotice(null);
             } catch {
@@ -1906,16 +1745,7 @@ function WebDavPanel() {
           </div>
           <div className="sp-addr mono qr-modal-uri">{qrUri}</div>
           <div className="qr-modal-warn small">{t("qr.webdavWarning")}</div>
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            onClick={() => {
-              void navigator.clipboard.writeText(qrUri).then(() => setQrCopied(true));
-            }}
-          >
-            {qrCopied ? <IconCheck size={13} /> : <IconCopy size={13} />}
-            <span>{t(qrCopied ? "qr.copied" : "qr.copyUri")}</span>
-          </button>
+          <QrCopyButton uri={qrUri} />
         </div>
       )}
 
@@ -2026,7 +1856,7 @@ export function UpdateSettingsTab() {
                   type="button"
                   className={u.channel === c ? "active" : ""}
                   aria-pressed={u.channel === c}
-                  onClick={() => void updates.setChannel(c)}
+                  onClick={() => void saveNativePreference(updates.setChannel(c), "updateChannel")}
                 >
                   {t(`update.channel.${c}` as const)}
                 </button>
@@ -2046,7 +1876,7 @@ export function UpdateSettingsTab() {
             type="checkbox"
             className="switch"
             checked={u.autoCheck}
-            onChange={(e) => void updates.setAutoCheck(e.target.checked)}
+            onChange={(e) => void saveNativePreference(updates.setAutoCheck(e.target.checked), "checkUpdates")}
           />
         </div>
       </div>
@@ -2287,7 +2117,7 @@ function ServerManager({ compact, onOpenFull }: { compact: boolean; onOpenFull?:
   const copyShareUri = async () => {
     if (!shareUri) return;
     try {
-      await navigator.clipboard.writeText(shareUri);
+      await writeIosClipboard(shareUri);
       setCopied(true);
     } catch {
       setCopied(false);
@@ -2430,7 +2260,15 @@ function ServerManager({ compact, onOpenFull }: { compact: boolean; onOpenFull?:
 
       {mode === "share" && (
         <div className="sp-form">
-          {shareSvg && <div className="sp-qr-box" dangerouslySetInnerHTML={{ __html: shareSvg }} />}
+          {shareSvg && (
+            <div className="sp-qr-box">
+              <img
+                className="sp-qr-image"
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shareSvg)}`}
+                alt={t("server.shareHint")}
+              />
+            </div>
+          )}
           <div className="sp-addr mono">{shareUri}</div>
           <p className="sp-hint">{t("server.shareHint")}</p>
           <div className="sp-actions">

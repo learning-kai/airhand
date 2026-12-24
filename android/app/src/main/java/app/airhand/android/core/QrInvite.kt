@@ -39,6 +39,7 @@ sealed interface AirhandInvite {
         val roomId: String,
         val baseUrl: String = "",
         val keyB64: String = "",
+        val accountRoom: Boolean = false,
     ) : AirhandInvite
 }
 
@@ -182,7 +183,13 @@ object QrInvite {
                 val noFrag = raw.substringBefore('#')
                 val noQuery = noFrag.substringBefore('?')
                 val baseUrl = if (noQuery.endsWith('/')) noQuery else "$noQuery/"
-                return AirhandInvite.ScanDropRoom(raw, room, baseUrl, keyB64)
+                return AirhandInvite.ScanDropRoom(
+                    raw,
+                    room,
+                    baseUrl,
+                    keyB64,
+                    accountRoom = params["account"] == "1",
+                )
             }
         }
         return null

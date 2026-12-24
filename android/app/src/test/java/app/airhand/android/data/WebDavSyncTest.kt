@@ -8,6 +8,78 @@ import org.junit.Test
 
 class WebDavSyncTest {
     @Test
+    fun partialRestoreKeepsPendingFieldsAbsentFromTheBackup() {
+        val before = Settings(themeMode = ThemeMode.LIGHT, enableClipboardSync = false)
+        val changed = WebDavSync.trackSettingsEdits(before, before.copy(themeMode = ThemeMode.DARK, enableClipboardSync = true))
+        val devices = JSONObject("""{"profiles":{"phone":{"devices":[]}}}""")
+        val restored = WebDavSync.applySettingsFromDoc(changed, devices, WebDavSync.Selection(), restore = true)
+        assertEquals(changed.pendingSettings, restored.pendingSettings)
+        devices.put("preferences", JSONObject("""{"shared":{"themeMode":"light"}}"""))
+        val partial = WebDavSync.applySettingsFromDoc(changed, devices, WebDavSync.Selection(), restore = true)
+        assertEquals(ThemeMode.LIGHT, partial.themeMode)
+        assertTrue(partial.enableClipboardSync)
+        assertEquals(setOf("shared.autoClipboardSync", "android.enableClipboardSync"), partial.pendingSettings)
+        assertEquals(changed, WebDavSync.acknowledgeSettings(changed, changed.copy(webdavSyncSettings = false), true))
+    }
+
+    @Test
+    fun pendingEditsSurviveRestartAndAnOlderAcknowledgement() {
+        val before = Settings(themeMode = ThemeMode.LIGHT, enableClipboardSync = true)
+        val edited = WebDavSync.trackSettingsEdits(before, before.copy(enableClipboardSync = false))
+        val restarted = Settings.parse(JSONObject(edited.toJson().toString()))
+        assertEquals(setOf("shared.autoClipboardSync", "android.enableClipboardSync"), restarted.pendingSettings)
+        assertEquals(edited.settingsRevision, restarted.settingsRevision)
+        val remote = JSONObject("""{
+            "profiles": {"phone":{"updatedAt":999999999,"android":{"themeMode":"light"}}},
+            "preferences": {"shared":{"themeMode":"dark","autoClipboardSync":true,"autoKeyboard":"virtual"},
+                "android":{"themeMode":"light","enableClipboardSync":true,"autoShowKeyboard":false}}
+        }""")
+        val merged = WebDavSync.applySettingsFromDoc(restarted, remote, WebDavSync.Selection(), restarted.pendingSettings)
+        assertFalse(merged.enableClipboardSync)
+        assertEquals(ThemeMode.DARK, merged.themeMode)
+        assertTrue(merged.autoShowKeyboard)
+        assertTrue(merged.autoUseVirtualKeyboard)
+        val newer = WebDavSync.trackSettingsEdits(merged, merged.copy(enableClipboardSync = true))
+        assertEquals(newer, WebDavSync.acknowledgeSettings(newer, edited, true))
+        assertEquals(merged, WebDavSync.acknowledgeSettings(merged, edited, false))
+        assertTrue(WebDavSync.acknowledgeSettings(merged, edited, true).pendingSettings.isEmpty())
+    }
+
+    @Test
+    fun disabledScopesPreserveOldDataAndExcludeNewAddresses() {
+        val disabled = Settings(webdavSyncDevices = false, webdavSyncSettings = false)
+        val previous = JSONObject("""{"hostCode":"123456","shared":{"themeMode":"dark"},"directAddrs":["192.0.2.1"]}""")
+        val local = JSONObject("""{"hostCode":"999999","devices":[{}],"shared":{"themeMode":"light"},
+            "sshHosts":[{}],"directAddrs":["192.0.2.2"],"android":{},"tailscalePeers":[{}],"server":{}}""")
+        WebDavSync.prepareAccountUpload(local, previous, disabled, backup = true)
+        assertEquals("123456", local.getString("hostCode"))
+        assertEquals("192.0.2.1", local.getJSONArray("directAddrs").getString(0))
+        assertEquals("dark", local.getJSONObject("shared").getString("themeMode"))
+        assertEquals(0, local.getJSONArray("changedSettings").length())
+        for (key in listOf("devices", "sshHosts", "server", "tailscalePeers", "android")) assertFalse(local.has(key))
+        WebDavSync.prepareAccountUpload(local, null, disabled, backup = false)
+        assertFalse(local.has("directAddrs"))
+        assertFalse(local.has("hostCode"))
+        assertFalse(local.has("shared"))
+    }
+
+    @Test
+    fun legacyDesktopPreferencesOverrideAnOlderAndroidAlias() {
+        val doc = JSONObject("""{
+            "latestProfileId":"pc",
+            "profiles": {
+                "phone":{"android":{"themeMode":"light","enableClipboardSync":true}},
+                "pc":{"desktop":{"themeMode":"dark","autoKeyboard":"system"},"shared":{"autoClipboardSync":false}}
+            }
+        }""")
+        val result = WebDavSync.applySettingsFromDoc(Settings(), doc, WebDavSync.Selection())
+        assertEquals(ThemeMode.DARK, result.themeMode)
+        assertFalse(result.enableClipboardSync)
+        assertTrue(result.autoShowKeyboard)
+        assertFalse(result.autoUseVirtualKeyboard)
+    }
+
+    @Test
     fun remoteFileUrlJoinsBaseAndFilename() {
         assertEquals(
             "https://dav.example.com/dav/Airhand/airhand-sync.json",
@@ -32,7 +104,7 @@ class WebDavSyncTest {
                         profileId = "android-b",
                         deviceName = "Tab-B",
                         hostCode = "222222",
-                        s = Settings(audio = false, muteHostAudio = true, autoShowKeyboard = false),
+                        s = Settings(audio = false, muteHostAudio = true, autoShowKeyboard = false, autoUseVirtualKeyboard = true),
                         localDevices = listOf(
                             SavedDevice(code = "111111", hostName = "PC-A", lastUsed = 2000L),
                             SavedDevice(code = "333333", hostName = "Phone-C", lastUsed = 1900L),
@@ -68,6 +140,7 @@ class WebDavSyncTest {
         assertFalse(updated.audio)
         assertTrue(updated.muteHostAudio)
         assertFalse(updated.autoShowKeyboard)
+        assertTrue(updated.autoUseVirtualKeyboard)
     }
 
     @Test

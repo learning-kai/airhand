@@ -3,12 +3,14 @@
 //! * 都保存在 config.toml 里（`[host]`、`[[paired]]`，见 [`crate::config`]），身份密钥和配对码加密保存；
 //! * 配对的规则（没配对过的都要配对码、连错几次暂停、换码之后旧握手作废）和 Android 共用，在
 //!   [`airhand_link::host::pairing`]；这里只管保存到哪里、托盘里显示什么；
-//! * 更换控制码时配对码也换一个、配对过的控制端全部忘掉（见 [`DesktopGate::reset`]）。
+//! * 更换控制码时配对码也换一个，账号版保留已验证的同账号设备信任（见 [`DesktopGate::reset`]）。
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 use airhand_link::host::{Admitted, Gate, Pairing, PairingState, PairingStore};
-use airhand_link::secure::{Identity, PairingAttempt, hex};
+use airhand_link::secure::{Identity, PairingApproval, PairingAttempt, hex};
 use airhand_proto::handshake::PublicKey;
 use tracing::{info, warn};
 
@@ -19,6 +21,7 @@ pub struct DesktopGate {
     identity: Identity,
     pairing: Pairing,
     hub: StatusHub,
+    commands: OnceLock<tokio::sync::mpsc::UnboundedSender<airhand_link::host::HostCmd>>,
 }
 
 /// 配对状态写进 config.toml，托盘里显示配对码、暂停了没有、配对过几个
@@ -31,24 +34,35 @@ impl PairingStore for ConfigStore {
         }
         publish(&self.0, state);
     }
+
+    fn approvals_changed(&self, pending: &[PairingApproval]) {
+        let next = pending
+            .iter()
+            .map(|r| crate::status::PendingApproval {
+                id: r.id.to_string(),
+                name: r.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.0.send_if_modified(|s| {
+            if s.host.pending_approvals == next {
+                false
+            } else {
+                s.host.pending_approvals = next.clone();
+                true
+            }
+        });
+    }
 }
 
 fn publish(hub: &StatusHub, state: &PairingState) {
     let pairing = Some(state.code.clone());
-    let permanent_pairing = state.permanent_code.clone();
     let (locked, paired) = (state.locked, state.paired.len());
-    let paired_devices = state.paired.clone();
     hub.send_if_modified(|s| {
-        let changed = s.host.pairing != pairing
-            || s.host.permanent_pairing != permanent_pairing
-            || s.host.pairing_locked != locked
-            || s.host.paired != paired
-            || s.host.paired_devices != paired_devices;
+        let changed =
+            s.host.pairing != pairing || s.host.pairing_locked != locked || s.host.paired != paired;
         s.host.pairing = pairing;
-        s.host.permanent_pairing = permanent_pairing;
         s.host.pairing_locked = locked;
         s.host.paired = paired;
-        s.host.paired_devices = paired_devices;
         changed
     });
 }
@@ -78,6 +92,7 @@ impl DesktopGate {
             identity,
             pairing,
             hub,
+            commands: OnceLock::new(),
         })
     }
 
@@ -91,24 +106,21 @@ impl DesktopGate {
         self.pairing.forget();
     }
 
-    /// 忘掉指定的单个已配对控制端：不影响其他已配对设备，也不更换配对码
-    pub fn forget_paired_one(&self, key: &str) -> bool {
-        self.pairing.forget_one(key)
-    }
-
-    /// 设置或关闭 6 位永久连接码
-    pub fn set_permanent_pairing_code(&self, code: Option<&str>) -> Result<(), &'static str> {
-        self.pairing.set_permanent_code(code)
-    }
-
-    /// 随机生成新的 6 位永久连接码
-    pub fn new_permanent_pairing_code(&self) {
-        self.pairing.new_permanent_code();
-    }
-
-    /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉
+    /// 更换控制码和配对码，账号版保留已验证的同账号设备信任
     pub fn reset(&self) {
-        self.pairing.reset();
+        if airhand_link::account_pairing::required() {
+            self.pairing.rotate_shared_code();
+        } else {
+            self.pairing.reset();
+        }
+    }
+
+    pub fn set_commands(&self, commands: tokio::sync::mpsc::UnboundedSender<airhand_link::host::HostCmd>) {
+        let _ = self.commands.set(commands);
+    }
+
+    pub fn decide_pairing(&self, id: u64, approved: bool) {
+        self.pairing.decide_approval(id, approved);
     }
 
     /// 会话已经通过认证并开始：只显示加密握手中确认过的名称。服务器的 Incoming 不发布到列表。
@@ -150,6 +162,28 @@ impl Gate for DesktopGate {
     fn is_known(&self, key: &PublicKey) -> bool {
         self.pairing.is_known(key)
     }
+
+    fn is_known_for_account(&self, key: &PublicKey, account_id: Option<&str>) -> bool {
+        if !airhand_link::account_pairing::required() {
+            return self.pairing.is_known(key);
+        }
+        self.pairing.is_known_for_account(key, account_id)
+    }
+
+    fn approve_pairing(
+        &self,
+        request: PairingApproval,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(self.pairing.approve(request))
+    }
+
+    fn guest_session_ended(&self) {
+        self.pairing.rotate_shared_code();
+        if let Some(commands) = self.commands.get() {
+            let _ = commands.send(airhand_link::host::HostCmd::GuestDisconnected);
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -198,7 +232,8 @@ mod tests {
                 async { Ok(br) },
                 ResponderParams {
                     code: 123456,
-                    gate: &*gate
+                    gate: &*gate,
+                    approval_id: None,
                 }
             ),
         );
@@ -224,11 +259,9 @@ mod tests {
         let hub = crate::status::new_hub();
         let gate = DesktopGate::load(hub.clone());
         let key = *Identity::generate().public();
-        let before = hub.borrow().host.pairing.clone();
         assert!(gate.begin_pairing().unwrap().complete(key, "PC"));
-        assert!(!gate.is_known(&key));
-        assert_eq!(hub.borrow().host.paired, 0);
-        assert_ne!(hub.borrow().host.pairing, before);
+        assert!(gate.is_known(&key));
+        assert_eq!(hub.borrow().host.paired, 1);
         gate.reset();
         assert!(!gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 0);

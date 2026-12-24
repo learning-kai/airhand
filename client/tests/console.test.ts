@@ -45,6 +45,34 @@ function linkHarness() {
 const settings = { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" };
 const opts = { resume: null, hostKey: "ab".repeat(32), pairing: "482913", settings, audio: true };
 
+test("地址直连等本地通道就绪，远端中继离线时也能发起连接", async () => {
+  const h = linkHarness();
+  const view = h.link.view({ transferControlToOffscreen: () => ({}) }, {});
+  const connection = h.link.connectDirect("127.0.0.1:4434", opts, view, () => {}, false);
+  await tick();
+  assert.deepEqual(h.sent(), []);
+  h.fromWorker({ t: "open" });
+  h.text({ type: "server", state: { state: "disconnected", reason: { kind: "serverLost" } } });
+  await tick();
+  const [request] = h.sent();
+  assert.equal(request.cmd, "connectDirect");
+  assert.equal(request.addr, "127.0.0.1:4434");
+  h.text({ type: "reply", id: request.id, ok: { sid: 0 } });
+  assert.equal((await connection).sid, 0);
+});
+
+test("本地通道启动时关闭画面会撤销等待，重新打开通道也不会发出旧请求", async () => {
+  const h = linkHarness();
+  const view = h.link.view({ transferControlToOffscreen: () => ({}) }, {});
+  const pending = h.link.connect("123456", opts, view, () => {}, false);
+  view.dispose();
+  await assert.rejects(pending, (e: any) => e === h.LOST);
+  h.fromWorker({ t: "open" });
+  await tick();
+  assert.deepEqual(h.sent(), []);
+  assert.ok(!h.posted.some(m => m.t === "bind"));
+});
+
 test("连接：先把 ch 绑到画面上再发 connect，回复之后告诉 Worker sid；事件按 ch 交给会话，结束时解绑", async () => {
   const h = linkHarness();
   await tick();
@@ -397,5 +425,19 @@ test("Worker：发不出去的积压太多就断开", () => {
   ws.bufferedAmount = 3 * 1024 * 1024;
   w.toWorker({ t: "send", text: "{}" });
   assert.deepEqual(ws.sent, []);
-  assert.equal(ws.closed[0], 1013);
+  assert.equal(ws.closed[0], 4001);
+});
+
+
+test("foreground health check probes the connected console and accepts its reply", async () => {
+  const h = linkHarness();
+  h.link.resumeConsole();
+  assert.equal(h.sent().length, 0);
+  h.fromWorker({ t: "open" });
+  h.link.resumeConsole();
+  const request = h.sent().at(-1);
+  assert.equal(request.cmd, "ping");
+  h.text({ type: "reply", id: request.id, ok: null });
+  await tick();
+  assert.equal(h.posted.some(m => m.t === "close"), false);
 });

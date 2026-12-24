@@ -1,0 +1,6 @@
+{
+  "identifier": "ios-controller",
+  "platforms": ["iOS"],
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

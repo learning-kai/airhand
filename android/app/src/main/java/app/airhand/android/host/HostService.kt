@@ -6,10 +6,13 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
+import android.media.AudioManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -53,6 +56,7 @@ class HostService : Service() {
     private var capture: ScreenCapture? = null
     private var audio: AudioCapture? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var handle = 0L
@@ -65,6 +69,12 @@ class HostService : Service() {
             ACTION_STOP -> stopSharing(null)
             // 通知里的"全部断开"：共享已经停了（通知留着的时候）就没什么可断的
             ACTION_KICK_ALL -> if (projection == null) stopSelf() else kickAll()
+            ACTION_PAIRING_DECISION -> {
+                val id = intent.getStringExtra("approvalId")
+                if (id != null && HostState.value.pendingApprovals.any { it.id == id }) {
+                    decidePairing(id, intent.getBooleanExtra("approved", false))
+                }
+            }
             else -> if (projection == null) stopSelf()
         }
         return START_NOT_STICKY
@@ -92,6 +102,7 @@ class HostService : Service() {
         }, main)
         instance = this
         HostState.update { HostStatus(running = true) }
+        acquireWifiLock()
         startNative()
         capture = ScreenCapture(this, p) { handle }
         // 无障碍服务开关变化：告诉控制端能不能操作
@@ -133,17 +144,24 @@ class HostService : Service() {
             return
         }
         handle = h
+        InputService.setTextInputFocusListener { active ->
+            if (handle == h) runCatching {
+                Native.hostCall(h, JSONObject().put("op", "textInputFocus").put("active", active).toString())
+            }
+        }
         saved?.let { c -> HostState.update { it.copy(code = c.code.toString()) } }
         thread(name = "airhand-host-events", isDaemon = true) { pump(h) }
     }
 
     private fun stopNative() {
+        InputService.setTextInputFocusListener(null)
         val h = handle
         handle = 0L
         if (h != 0L) Native.hostStop(h)
         audio?.release()
         audio = null
         releaseWakeLock()
+        updatePairingApprovals(emptyList())
         HostState.update { it.copy(viewers = emptyList(), streaming = false, server = ServerState.Connecting) }
     }
 
@@ -158,12 +176,44 @@ class HostService : Service() {
             val text = Native.hostPollEvent(h, 500) ?: continue
             val e = runCatching { JSONObject(text) }.getOrNull() ?: continue
             when (e.optString("type")) {
-                // 输入直接交给注入线程，不经过主线程
-                "input" -> e.optJSONArray("events")?.let { InputService.inject(it) }
+                // 媒体音量由服务处理，其余输入直接交给注入线程。
+                "input" -> e.optJSONArray("events")?.let { events ->
+                    val session = e.optString("session")
+                    val rejected: (String) -> Unit = { action ->
+                        if (session.isNotEmpty() && handle == h) runCatching {
+                            Native.hostCall(h, JSONObject().put("op", "actionRejected")
+                                .put("session", session).put("action", action).toString())
+                        }
+                    }
+                    val inputs = JSONArray()
+                    for (index in 0 until events.length()) {
+                        val input = events.optJSONObject(index) ?: continue
+                        val action = input.optString("action")
+                        when {
+                            input.optString("type") == "system" && action == "volumeUp" ->
+                                main.post { if (handle == h && !stepMediaVolume(1)) rejected(action) }
+                            input.optString("type") == "system" && action == "volumeDown" ->
+                                main.post { if (handle == h && !stepMediaVolume(-1)) rejected(action) }
+                            else -> inputs.put(input)
+                        }
+                    }
+                    if (inputs.length() > 0) InputService.inject(inputs, rejected)
+                }
                 else -> main.post { if (handle == h) onEvent(e) }
             }
         }
     }
+
+    private fun stepMediaVolume(step: Int): Boolean = runCatching {
+        val audio = getSystemService(AudioManager::class.java) ?: return false
+        if (audio.isVolumeFixed) return false
+        val stream = AudioManager.STREAM_MUSIC
+        val current = audio.getStreamVolume(stream)
+        val minimum = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) audio.getStreamMinVolume(stream) else 0
+        val next = (current + step).coerceIn(minimum, audio.getStreamMaxVolume(stream))
+        audio.setStreamVolume(stream, next, AudioManager.FLAG_SHOW_UI)
+        next == current || audio.getStreamVolume(stream) != current
+    }.getOrDefault(false)
 
     private fun onEvent(e: JSONObject) {
         when (e.optString("type")) {
@@ -202,10 +252,21 @@ class HostService : Service() {
                 for (v in viewers) if (v.id !in before) notifyConnected(v)
             }
             "pairing" -> e.optJSONObject("state")?.let { app.pairing.save(Pairing.parse(it)) }
+            "pairingApproval" -> {
+                val list = e.optJSONArray("list") ?: JSONArray()
+                val pending = (0 until list.length()).mapNotNull { index ->
+                    val item = list.optJSONObject(index) ?: return@mapNotNull null
+                    PendingApproval(item.optString("id"), item.optString("name"))
+                }
+                updatePairingApprovals(pending)
+            }
             "video" -> {
                 val active = e.optBoolean("active")
                 capture?.setActive(active)
                 HostState.update { it.copy(streaming = active) }
+            }
+            "snapshotRequest" -> {
+                capture?.requestSnapshot(e.optInt("maxWidth", 480), e.optInt("quality", 68))
             }
             "audio" -> {
                 val p = projection
@@ -243,6 +304,62 @@ class HostService : Service() {
             "serverTrust" -> app.settings.learnTrust(e.optString("server"), e.optString("fp"))
             "identity" -> app.settings.learnIdentity(e.optString("key"))
         }
+    }
+
+    private fun updatePairingApprovals(pending: List<PendingApproval>) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val before = HostState.value.pendingApprovals
+        for (request in before) {
+            if (pending.none { it.id == request.id }) manager.cancel(approvalNotificationId(request.id))
+        }
+        HostState.update { it.copy(pendingApprovals = pending) }
+        for (request in pending) {
+            if (before.none { it.id == request.id }) notifyPairingApproval(request)
+        }
+    }
+
+    private fun approvalNotificationId(id: String) = APPROVAL_NOTIFICATION + (id.hashCode() and 0xffff)
+
+    private fun notifyPairingApproval(request: PendingApproval) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(CONNECTION_CHANNEL, getString(R.string.connections_channel), NotificationManager.IMPORTANCE_HIGH),
+            )
+        }
+        fun decision(approved: Boolean): PendingIntent = PendingIntent.getService(
+            this, 0,
+            Intent(this, HostService::class.java)
+                .setAction(ACTION_PAIRING_DECISION)
+                .setData(Uri.parse("yunshu://pairing/${request.id}/$approved"))
+                .putExtra("approvalId", request.id)
+                .putExtra("approved", approved),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val open = PendingIntent.getActivity(
+            this, 2,
+            Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_TAB, MainActivity.TAB_SHARE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CONNECTION_CHANNEL).setTimeoutAfter(45_000)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this).setPriority(Notification.PRIORITY_HIGH)
+        }
+        val name = request.name.ifBlank { getString(R.string.unknown_device) }
+        val notification = builder.setSmallIcon(R.drawable.ic_stat_airhand)
+            .setContentTitle(getString(R.string.share_approval_title, name))
+            .setContentText(getString(R.string.share_pending_approval_text))
+            .setContentIntent(open)
+            .setDeleteIntent(decision(false))
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .addAction(Notification.Action.Builder(null, getString(R.string.share_reject), decision(false)).build())
+            .addAction(Notification.Action.Builder(null, getString(R.string.share_allow), decision(true)).build())
+            .build()
+        manager.notify(approvalNotificationId(request.id), notification)
     }
 
     private fun kickAll() {
@@ -312,9 +429,33 @@ class HostService : Service() {
         wakeLock = null
     }
 
+    /** 共享期间持有低延迟 Wi-Fi 锁，避免平板/手机息屏节能（DTIM sleep）丢弃 P2P 打洞探测与直连保活包 */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "airhand:host-p2p").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
+    }
+
     private fun stopSharing(reason: String?) {
         if (instance === this) instance = null
         stopNative()
+        releaseWifiLock()
         capture?.release()
         capture = null
         projection?.stop()
@@ -330,6 +471,7 @@ class HostService : Service() {
 
     override fun onDestroy() {
         if (projection != null) stopSharing(null)
+        releaseWifiLock()
         super.onDestroy()
     }
 
@@ -391,6 +533,8 @@ class HostService : Service() {
         private const val ACTION_START = "app.airhand.android.START"
         private const val ACTION_STOP = "app.airhand.android.STOP"
         private const val ACTION_KICK_ALL = "app.airhand.android.KICK_ALL"
+        private const val ACTION_PAIRING_DECISION = "app.airhand.android.PAIRING_DECISION"
+        private const val APPROVAL_NOTIFICATION = 200_000
         private const val CONNECTION_CHANNEL = "connections"
         private const val CONNECTION_NOTIFICATION = 1000
         private const val EXTRA_RESULT_CODE = "resultCode"
@@ -426,37 +570,24 @@ class HostService : Service() {
             if (h != 0L) Native.hostCall(h, JSONObject().put("op", "newPairingCode").toString())
         }
 
+        fun decidePairing(id: String, approved: Boolean) {
+            val h = instance?.handle ?: return
+            if (h != 0L) {
+                Native.hostCall(
+                    h,
+                    JSONObject()
+                        .put("op", if (approved) "approvePairing" else "rejectPairing")
+                        .put("id", id)
+                        .toString(),
+                )
+            }
+        }
+
         /** 忘掉配对过的控制端。没在共享时返回 false：调用方直接改保存的（[AirhandApp.forgetPaired]） */
         fun forgetPaired(): Boolean {
             val h = instance?.handle ?: return false
             if (h == 0L) return false
             Native.hostCall(h, JSONObject().put("op", "forgetPaired").toString())
-            return true
-        }
-
-        /** 忘掉指定的单个已配对控制端。没在共享时返回 false：调用方直接改保存的（[AirhandApp.forgetPairedOne]） */
-        fun forgetPairedOne(key: String): Boolean {
-            val h = instance?.handle ?: return false
-            if (h == 0L) return false
-            Native.hostCall(h, JSONObject().put("op", "forgetPairedOne").put("key", key).toString())
-            return true
-        }
-
-        /** 设置或关闭 6 位永久连接码。没在共享时返回 false：调用方直接改保存的 */
-        fun setPermanentPairingCode(code: String?): Boolean {
-            val h = instance?.handle ?: return false
-            if (h == 0L) return false
-            val payload = JSONObject().put("op", "setPermanentPairingCode")
-            if (code != null) payload.put("code", code) else payload.put("code", JSONObject.NULL)
-            Native.hostCall(h, payload.toString())
-            return true
-        }
-
-        /** 随机生成一个新的 6 位永久连接码。没在共享时返回 false：调用方直接改保存的 */
-        fun newPermanentPairingCode(): Boolean {
-            val h = instance?.handle ?: return false
-            if (h == 0L) return false
-            Native.hostCall(h, JSONObject().put("op", "newPermanentPairingCode").toString())
             return true
         }
 
@@ -467,6 +598,17 @@ class HostService : Service() {
 
         fun restartIfRunning(context: Context) {
             instance?.restartNative()
+        }
+
+        /** 底层物理网卡或 VPN 状态切换时，在无观看者或已断线时重建被控端 socket，避免继续沿用旧 netId */
+        fun onPhysicalNetworkChanged() {
+            val svc = instance ?: return
+            val st = HostState.value
+            if (st.running && (st.viewers.isEmpty() || st.server is ServerState.Disconnected)) {
+                svc.main.post {
+                    if (instance === svc && svc.projection != null) svc.restartNative()
+                }
+            }
         }
 
         /** 现在能不能把手机上的文件放进正在控制本机的设备的剪贴板（在共享、有人连着） */

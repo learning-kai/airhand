@@ -1068,20 +1068,24 @@ final class FloatingMenuButton: UIView {
 
     init() {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.size, height: Self.size))
-        gradient.colors = [UIColor(Theme.c1).cgColor, UIColor(Theme.c2).cgColor, UIColor(Theme.c3).cgColor]
+        gradient.colors = [
+            UIColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 0.90).cgColor,
+            UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 0.90).cgColor,
+        ]
         gradient.startPoint = CGPoint(x: 0, y: 0)
         gradient.endPoint = CGPoint(x: 1, y: 1)
         gradient.cornerRadius = Self.size / 2
-        gradient.opacity = 0.92
+        gradient.borderWidth = 1
+        gradient.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
         layer.addSublayer(gradient)
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.4
-        layer.shadowRadius = 8
+        layer.shadowOpacity = 0.42
+        layer.shadowRadius = 10
         layer.shadowOffset = CGSize(width: 0, height: 3)
-        icon.tintColor = .white
+        icon.tintColor = UIColor(red: 0.95, green: 0.96, blue: 0.97, alpha: 1)
         icon.contentMode = .scaleAspectFit
         addSubview(icon)
-        alpha = 0.85
+        alpha = 0.88
         accessibilityLabel = L.t("menu_more")
         isAccessibilityElement = true
         accessibilityTraits = .button

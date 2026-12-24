@@ -50,25 +50,26 @@ struct ConnectView: View {
     }
 
     private var background: some View {
-        ZStack(alignment: .top) {
-            Theme.bg.ignoresSafeArea()
-            RadialGradient(colors: [Theme.c1.opacity(0.35), .clear], center: .topLeading, startRadius: 0, endRadius: 420)
-                .ignoresSafeArea()
-            RadialGradient(colors: [Theme.c3.opacity(0.16), .clear], center: .topTrailing, startRadius: 0, endRadius: 360)
-                .ignoresSafeArea()
-        }
+        Theme.bg.ignoresSafeArea()
     }
 
     private var header: some View {
         HStack(alignment: .center) {
             HStack(spacing: 10) {
-                Image("Logo").resizable().frame(width: 34, height: 34).clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                Text("Airhand").font(.system(size: 28, weight: .bold, design: .rounded)).foregroundStyle(Theme.text)
+                Image("Logo").resizable().frame(width: 30, height: 30).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("AirHand").font(.system(size: 22, weight: .bold)).tracking(-0.3).foregroundStyle(Theme.text)
             }
             Spacer()
-            ServerPill(app: app)
+            Button {
+                if case .disconnected = app.controller.server {
+                    app.tab = .settings
+                }
+            } label: {
+                ServerPill(app: app)
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.top, 12)
+        .padding(.top, 10)
     }
 
     private var setupCard: some View {
@@ -84,16 +85,20 @@ struct ConnectView: View {
     private func liveCard(_ s: RemoteSession) -> some View {
         Button { app.showingSession = true } label: {
             HStack(spacing: 12) {
-                DeviceIcon(os: s.os, size: 40)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.16))
+                    Image(systemName: s.os.symbol).font(.system(size: 18, weight: .medium)).foregroundStyle(.white)
+                }
+                .frame(width: 40, height: 40)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(s.hostName).font(.headline).foregroundStyle(.white)
-                    Text(L.t("session_live_card")).font(.caption).foregroundStyle(.white.opacity(0.8))
+                    Text(L.t("session_live_card")).font(.caption).foregroundStyle(.white.opacity(0.85))
                 }
                 Spacer()
-                Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(.white)
+                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
             }
             .padding(14)
-            .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Theme.cobalt, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -105,9 +110,23 @@ struct ConnectView: View {
     private var codeCard: some View {
         Card(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L.t("connect_title")).font(.title3.weight(.bold)).foregroundStyle(Theme.text)
-                    Text(L.t("connect_hint")).font(.subheadline).foregroundStyle(Theme.sub)
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L.t("connect_title")).font(.headline.weight(.semibold)).foregroundStyle(Theme.text)
+                        Text(L.t("connect_hint")).font(.caption).foregroundStyle(Theme.sub)
+                    }
+                    Spacer()
+                    if !digits.isEmpty && !connecting {
+                        Button {
+                            digits = ""
+                            app.connectError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(Theme.faint)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 CodeBoxes(digits: digits, focused: focused, error: app.connectError != nil)
                     .contentShape(Rectangle())
@@ -136,12 +155,12 @@ struct ConnectView: View {
                     }
                     .labelStyle(.titleAndIcon)
                     .buttonBorderShape(.roundedRectangle(radius: 12))
-                    .tint(Theme.cardHi)
+                    .tint(Theme.cobalt)
                     Button {
                         if connecting { app.closeSession() } else { submit() }
                     } label: {
                         HStack(spacing: 8) {
-                            if connecting { ProgressView().tint(.white) }
+                            if connecting { ProgressView().tint(Theme.studioAccentFg) }
                             Text(connecting ? L.t("connecting") : L.t("connect"))
                         }
                     }
@@ -170,12 +189,20 @@ struct ConnectView: View {
         app.connect(code: code)
     }
 
+    private var remoteDevices: [SavedDevice] {
+        let currentCode = app.sharing ? app.hostLive?.code.map { String($0) } : nil
+        let localCode = currentCode ?? SavedHostCode.load().map { String($0.code) }
+        return DeviceStore.excludingLocal(app.devices.list, code: localCode, hostKey: IdentityStore.publicKey)
+    }
+
     // ── 我的设备 ──
 
+    @ViewBuilder
     private var devices: some View {
+        let devices = remoteDevices
         VStack(alignment: .leading, spacing: 10) {
             SectionTitle(text: L.t("my_devices"))
-            if app.devices.list.isEmpty {
+            if devices.isEmpty {
                 Card {
                     HStack(spacing: 12) {
                         Image(systemName: "sparkles.tv").font(.title2).foregroundStyle(Theme.faint)
@@ -183,7 +210,7 @@ struct ConnectView: View {
                     }
                 }
             } else {
-                ForEach(app.devices.list) { d in
+                ForEach(devices) { d in
                     DeviceRow(app: app, device: d)
                         .contextMenu {
                             Button { newName = d.title; renaming = d } label: { Label(L.t("rename"), systemImage: "pencil") }
@@ -200,6 +227,7 @@ struct ConnectView: View {
 
     private func delete(_ d: SavedDevice) {
         if app.session?.code == d.code { app.closeSession() }
+        Task { _ = await app.unlockVault.remove(code: d.code) }
         app.devices.remove(d.code)
         app.show(L.t("device_deleted", d.title), action: L.t("undo")) { app.devices.restore(d) }
     }
@@ -217,17 +245,17 @@ struct CodeBoxes: View {
                 let ch = i < digits.count ? String(digits[digits.index(digits.startIndex, offsetBy: i)]) : ""
                 let active = focused && i == min(digits.count, 5)
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Theme.cardHi)
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(error ? Theme.bad.opacity(0.8) : (active ? Theme.c2 : Theme.stroke), lineWidth: active || error ? 2 : 1)
-                    Text(ch).font(.system(size: 26, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(Theme.text)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(error ? Theme.bad : (active ? Theme.cobalt : Theme.stroke), lineWidth: active || error ? 1.5 : 1)
+                    Text(ch).font(.system(size: 24, weight: .semibold, design: .monospaced)).monospacedDigit().foregroundStyle(Theme.text)
                     if active && ch.isEmpty {
-                        RoundedRectangle(cornerRadius: 1).fill(Theme.c3).frame(width: 2, height: 24)
+                        RoundedRectangle(cornerRadius: 1).fill(Theme.cobalt).frame(width: 2, height: 22)
                             .modifier(Blink())
                     }
                 }
-                .frame(height: 58)
+                .frame(height: 54)
                 if i == 2 { Spacer().frame(width: 6) }
             }
         }
@@ -273,32 +301,33 @@ struct DeviceRow: View {
     var body: some View {
         Button {
             if waiting { return }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             app.connect(code: device.code)
         } label: {
-            HStack(spacing: 14) {
-                DeviceIcon(os: device.os)
+            HStack(spacing: 13) {
+                DeviceIcon(os: device.os, size: 42)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(device.title).font(.headline).foregroundStyle(Theme.text).lineLimit(1)
+                    Text(device.title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.text).lineLimit(1)
                     if waiting {
                         Text(L.t("device_waiting")).font(.caption).foregroundStyle(Theme.warn)
                     } else {
                         Text([Code.format(device.code), device.hostOs, relativeTime(device.lastConnected)]
                             .filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(Theme.sub).lineLimit(1)
+                            .font(.caption).monospacedDigit().foregroundStyle(Theme.sub).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
                 if connecting {
-                    ProgressView().tint(Theme.c3)
+                    ProgressView().tint(Theme.cobalt)
                 } else if waiting {
                     Button(L.t("cancel")) { app.closeSession() }.buttonStyle(SecondaryButtonStyle(tint: Theme.sub))
                 } else {
-                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Theme.faint)
                 }
             }
-            .padding(14)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(waiting ? Theme.warn.opacity(0.4) : Theme.stroke))
+            .padding(13)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(waiting ? Theme.warn.opacity(0.5) : Theme.stroke, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }

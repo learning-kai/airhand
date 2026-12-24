@@ -5,6 +5,7 @@ import { ScanDropWindow } from "./components/ScanDropWindow";
 import { store } from "./lib/store";
 import { initThemeSync, loadThemeMode } from "./lib/theme";
 import "./styles.css";
+import "./yunshu-features.css";
 
 const isScanDrop = new URLSearchParams(window.location.search).get("scandrop") === "1";
 

@@ -1,0 +1,421 @@
+/* AirHand Studio — 融合功能增量样式（仅针对新增的 SSH、画质滑轨、解锁/电源弹窗、全局 Toast 与 iOS 共享）
+ * 100% 复用 AirHand Ceramic Daylight White / Carbon Dark 1px Swiss Grid 设计令牌，绝不覆盖主工作台视觉。
+ */
+
+/* ───────── 1. 全局轻量 Toast ───────── */
+.global-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 950;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--ink);
+  border: 1px solid var(--border-hover);
+  box-shadow: var(--shadow-md);
+  font-size: 12.5px;
+  font-weight: 500;
+  pointer-events: none;
+  max-width: min(460px, calc(100vw - 32px));
+  text-align: center;
+}
+
+/* ───────── 2. 设备控制与自动解锁弹窗（DeviceControlDialogs） ───────── */
+.device-control-dialog {
+  width: min(420px, calc(100vw - 32px));
+  padding: 18px 20px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+}
+
+.device-control-dialog.destructive {
+  border-color: var(--studio-alert-bd);
+}
+
+.device-control-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.device-control-heading > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.device-control-heading h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.device-control-heading p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-control-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.device-control-dialog.destructive .device-control-icon {
+  background: var(--studio-alert-bg);
+  border-color: var(--studio-alert-bd);
+  color: var(--studio-alert);
+}
+
+.device-control-help {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.device-control-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  margin-bottom: 12px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-2);
+}
+
+.device-control-status > span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.device-control-status[data-enabled="true"] {
+  background: var(--studio-p2p-bg);
+  border-color: var(--studio-p2p-bd);
+  color: var(--studio-p2p);
+}
+
+.device-control-status[data-enabled="true"] > span {
+  background: var(--studio-p2p);
+}
+
+.device-control-password {
+  margin-bottom: 10px;
+}
+
+.device-unlock-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  font-size: 13px;
+  color: var(--ink);
+  border-top: 1px solid var(--border);
+}
+
+.device-control-error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--studio-alert);
+}
+
+.device-power-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.device-power-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.device-power-action:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hover);
+}
+
+.device-power-action[data-danger="true"] {
+  color: var(--studio-alert);
+}
+
+.device-power-action[data-danger="true"]:hover {
+  background: var(--studio-alert-bg);
+  border-color: var(--studio-alert-bd);
+}
+
+/* ───────── 3. SSH 快速连接与主机分组（SshWorkspace） ───────── */
+.ssh-quick-connect {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ssh-quick-discovery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ssh-quick-peers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.group-hdr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.group-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+/* ───────── 4. 画质连续弹簧滑轨（QualityPicker · 工业精密刻度风） ───────── */
+.uu-liq-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.uu-liq-root.disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.uu-qslider-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.uu-qslider-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--studio-cobalt-soft);
+  color: var(--studio-cobalt);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.uu-quality-spec-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.uu-liq-bar {
+  position: relative;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+}
+
+.uu-liq-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--liq-fill-w, 0%);
+  background: var(--studio-cobalt-soft);
+  border-right: 1px solid var(--studio-cobalt);
+  pointer-events: none;
+}
+
+.uu-liq-droplet {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: var(--liq-left, 3px);
+  width: var(--liq-w, 14%);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hover);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+}
+
+.uu-liq-labels {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  height: 100%;
+  align-items: center;
+}
+
+.uu-liq-label {
+  text-align: center;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-3);
+  transition: color 0.12s ease;
+}
+
+.uu-liq-label.active {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.uu-liq-lens-rim {
+  display: none;
+}
+
+/* ───────── 5. 工作台分组胶囊、一键复制与无黑屏连接过渡 ───────── */
+.studio-group-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.studio-group-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.studio-group-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hover);
+  color: var(--ink);
+}
+
+.studio-group-pill.active {
+  background: var(--studio-accent);
+  border-color: var(--studio-accent);
+  color: var(--studio-accent-fg);
+}
+
+.studio-group-pill > span {
+  font-size: 10.5px;
+  opacity: 0.72;
+}
+
+.studio-group-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 550;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-inline-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 5px;
+  margin: -1px -5px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.studio-inline-copy:hover {
+  background: var(--bg-hover);
+  color: var(--studio-cobalt);
+}
+
+.stage-overlay-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: blur(22px) brightness(0.38) saturate(0.85);
+  transform: scale(1.06);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.stage-overlay > .overlay-card {
+  position: relative;
+  z-index: 1;
+}

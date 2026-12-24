@@ -482,7 +482,7 @@ fn set_run_key(on: bool) -> Result<()> {
 fn install() -> Result<()> {
     let exe = std::env::current_exe()?;
     let bin = HSTRING::from(format!("\"{}\" --service", exe.display()));
-    let display = HSTRING::from("Airhand");
+    let display = HSTRING::from("AirHand");
     crate::config::ensure_file().context("can't create config.toml")?;
     let autostart = crate::config::settings().autostart;
     let start_type: SERVICE_START_TYPE = if autostart {
@@ -913,11 +913,11 @@ fn process_path(pid: u32) -> Option<PathBuf> {
 pub fn show_not_installed() {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
     let text = HSTRING::from(tr!(
-        "Airhand 需要安装后才能使用：请运行 Airhand 安装程序。\n\n为所有用户安装时，Airhand 作为系统服务运行，锁屏、登录界面和 UAC 确认框也能被远程控制（需要管理员权限）。没有管理员权限也可以仅为自己安装，只是这些不能控制。",
-        "Airhand needs to be installed: please run the Airhand installer.\n\nInstalled for all users, Airhand runs as a system service, so the lock screen, the sign-in screen and UAC prompts can be controlled remotely too (needs administrator rights). Without administrator rights you can install it just for yourself, only those can't be controlled."
+        "AirHand 需要安装后才能使用：请运行 AirHand 安装程序。\n\n为所有用户安装时，AirHand 作为系统服务运行，锁屏、登录界面和 UAC 确认框也能被远程控制（需要管理员权限）。没有管理员权限也可以仅为自己安装，只是这些不能控制。",
+        "AirHand needs to be installed: please run the AirHand installer.\n\nInstalled for all users, AirHand runs as a system service, so the lock screen, the sign-in screen and UAC prompts can be controlled remotely too (needs administrator rights). Without administrator rights you can install it just for yourself, only those can't be controlled."
     ));
     unsafe {
-        MessageBoxW(None, &text, w!("Airhand"), MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(None, &text, w!("AirHand"), MB_OK | MB_ICONINFORMATION);
     }
 }
 

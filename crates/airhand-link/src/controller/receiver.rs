@@ -64,6 +64,7 @@ pub struct HostReceiver {
     datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
     /// 弹回探测
     echo: DatagramSender,
+    pub(super) assisted: bool,
     bulk_open: bool,
     audio_open: bool,
     datagrams_open: bool,
@@ -101,6 +102,7 @@ impl HostReceiver {
             audio,
             datagrams,
             echo,
+            assisted: false,
             bulk_open: true,
             audio_open: true,
             datagrams_open: true,
@@ -142,7 +144,10 @@ impl HostReceiver {
                             return Ok(FromHost::InputAck(ack_seq));
                         }
                         Some(HostDatagram::Probe { t }) => {
-                            self.echo.send_on(via, &ControllerDatagram::Echo { t });
+                            // 临时协助打洞的中转窗口会过期。只让被控端测量可持续传输的路径。
+                            if via == Via::Direct || !self.assisted {
+                                self.echo.send_on(via, &ControllerDatagram::Echo { t });
+                            }
                         }
                         None => {}
                     },

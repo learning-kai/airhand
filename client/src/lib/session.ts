@@ -42,6 +42,7 @@ import {
   type VirtualDisplaySpec,
   type StreamView,
   type SystemAction,
+  type UnlockOptions,
   type FileEntry,
   type FileError,
 } from "./api";
@@ -50,7 +51,9 @@ import * as media from "./media";
 import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
 import { ConnectionAttempt } from "./connection-attempt";
+import { isSixDigitCode } from "./devices";
 import { RemoteInput } from "./input";
+import { t } from "./i18n";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
 import type { MediaView } from "./console";
@@ -58,14 +61,14 @@ import { RECOVERS, type SessionNotice } from "./messages";
 import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
 import { fitSize, viewMaxShort } from "./fit";
-import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
+import { renderPlan, type Area } from "./enhance";
 import { hitTest, layoutTiles, placeDisplays, type Rect } from "./screens";
 import { Popout } from "./popout";
 import { ViewScroll } from "./scroll-style";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
 export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | "closed";
-export type ScaleMode = "fit" | "native";
+export type ScaleMode = "fit" | "fill" | "native";
 export const SCALE_MODES: ScaleMode[] = ["fit", "native"];
 /** 本地放大的倍率（原始大小的几倍，显示方式菜单里列的几档）：只放大控制端已收到的画面，不改变被控端的分辨率 */
 export const ZOOM_LEVELS = [1.5, 2, 2.5, 3, 3.5, 4] as const;
@@ -74,7 +77,6 @@ const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
 export interface StageMetric {
   p50: number;
   p95: number;
-  p99?: number;
 }
 
 export interface PipelineStages {
@@ -82,10 +84,6 @@ export interface PipelineStages {
   encodeMs: StageMetric;
   sendMs: StageMetric;
   netMs?: StageMetric;
-  decodeMs?: StageMetric;
-  renderMs?: StageMetric;
-  freezePct?: number;
-  freezeCount?: number;
 }
 
 export interface TunProxyInfo {
@@ -143,8 +141,8 @@ const NO_SERVER_RETRY_MS = 5_000;
  * 端到端握手的问题要用户决定：对方的身份变了（信任新的身份？）、要配对码、版本不兼容
  */
 const GIVE_UP = new Set<Problem["kind"]>([
-  "codeNotFound", "rateLimited", "invalidCode", "kicked",
-  "hostKeyChanged", "pairingRequired", "pairingFailed", "pairingUnavailable", "peerIncompatible",
+  "accountRequired", "directRequired", "codeNotFound", "rateLimited", "invalidCode", "kicked",
+  "hostKeyChanged", "pairingRequired", "pairingFailed", "pairingUnavailable", "connectionRejected", "peerIncompatible",
 ]);
 /** 与服务器（网页版还有控制端服务）的连接断了：等重新连上再试，不计入重试次数 */
 const NO_SERVER = new Set<Problem["kind"]>(["notConnected", "serverLost", "serverUnreachable", "consoleLost"]);
@@ -153,45 +151,9 @@ type TipKind = "awdl" | "windowsToGo";
 
 let nextId = 1;
 
-const SCALE_MODE_KEY = "airhand.scaleMode.v1";
-const AUDIO_ENABLED_KEY = "airhand.audioEnabled.v1";
-
-function loadSavedScaleMode(): ScaleMode {
-  try {
-    return globalThis.localStorage?.getItem(SCALE_MODE_KEY) === "native" ? "native" : "fit";
-  } catch {
-    return "fit";
-  }
-}
-
-function saveScaleMode(m: ScaleMode) {
-  try {
-    globalThis.localStorage?.setItem(SCALE_MODE_KEY, m);
-  } catch {
-    // ignore
-  }
-}
-
-function loadSavedAudioEnabled(): boolean {
-  try {
-    const v = globalThis.localStorage?.getItem(AUDIO_ENABLED_KEY);
-    return v === null ? true : v === "1";
-  } catch {
-    return true;
-  }
-}
-
-function saveAudioEnabled(v: boolean) {
-  try {
-    globalThis.localStorage?.setItem(AUDIO_ENABLED_KEY, v ? "1" : "0");
-  } catch {
-    // ignore
-  }
-}
-
 export class RemoteSession {
   readonly id = `s${nextId++}`;
-  readonly code: string;
+  code: string;
   /** 画面：包着每一路画面的 canvas（只看一个显示器时只有一个）。键盘焦点、鼠标事件、锁定指针都在它上面 */
   readonly screen: HTMLDivElement;
 
@@ -202,6 +164,61 @@ export class RemoteSession {
   hostName = "";
   hostOs = "";
   hostVersion = "";
+  supportsPower = false;
+  supportsPreview = false;
+  hostLocked: boolean | null = null;
+  private unlockAttempted = false;
+  unlockBusy = false;
+  private unlockTimer: number | undefined;
+  private unlockRequest = 0;
+
+  get canConfigureUnlock(): boolean {
+    return !!api.unlockVault && !this.disposed && this.state === "live" && !this.viewOnly &&
+      this.sid !== null && this.hostLocked !== null && (this.hostPlatform === "windows" || this.hostPlatform === "mac");
+  }
+
+  private trySavedUnlock() {
+    if (!this.canConfigureUnlock || this.unlockAttempted) return;
+    // The initial report consumes this opportunity even if the desktop is unlocked.
+    this.unlockAttempted = true;
+    if (this.hostLocked && this.visible) void this.requestUnlock(this.sid!, false).catch(() => {});
+  }
+
+  private finishUnlock() {
+    clearTimeout(this.unlockTimer);
+    this.unlockRequest++;
+    this.unlockBusy = false;
+  }
+
+  async requestUnlock(sid: number, manual = true): Promise<boolean> {
+    if (!this.canConfigureUnlock || !this.hostLocked || !this.visible || this.sid !== sid || this.unlockBusy) return false;
+    const request = ++this.unlockRequest;
+    this.unlockBusy = true;
+    this.emit();
+    let queued = false;
+    try {
+      queued = await api.unlockVault!.submit(sid, manual);
+      return queued;
+    } finally {
+      if (this.unlockRequest === request) {
+        if (queued) {
+          this.unlockTimer = window.setTimeout(() => {
+            if (this.unlockRequest !== request) return;
+            this.finishUnlock();
+            this.emit();
+          }, 12000);
+        } else {
+          this.finishUnlock();
+          this.emit();
+        }
+      }
+    }
+  }
+
+  async configureUnlock(password: string | null, options: UnlockOptions | null, sid = this.sid) {
+    if (!this.canConfigureUnlock || sid === null || this.sid !== sid) throw new Error(t("unlock.unavailable"));
+    await api.unlockVault!.configure(sid, password, options);
+  }
   displays: DisplayInfo[] = [];
   /** 第 0 路画面是哪个显示器 */
   currentDisplay = 0;
@@ -218,6 +235,16 @@ export class RemoteSession {
   hostActions: SystemAction[] = [];
   encoder: EncoderState | null = null;
   stats: Stats = { fps: 0, kbps: 0, rttMs: null, width: 0, height: 0, decodeMs: 0, direct: false, pathKind: "relay", dropCapture: 0, dropNet: 0 };
+  /** 本轮 P2P 穿透实时状态快照 */
+  directDiag: Extract<SessionEvent, { type: "directDiag" }> | null = null;
+  /** 用户或切网事件触发的主动切换 P2P 进行中标记 */
+  directRetryBusy = false;
+  private directRetryTimer = 0;
+  private directResumeTimer = 0;
+  private lastDirectRetryAt = 0;
+  private onNetOnline: (() => void) | null = null;
+  private networkChangedAt = -Infinity;
+  private onDocVisible: (() => void) | null = null;
   /** 画面上方的提示（显示时才变成文字，见 messages.ts） */
   notice: SessionNotice | null = null;
   /** 关掉过的建议（对方 Mac 走 Wi-Fi、对方电脑被标记成 Windows To Go）：这个标签页里不再提示（重连之后对方会再说一遍） */
@@ -225,13 +252,28 @@ export class RemoteSession {
   /** 被控端为什么采集不到声音（英文技术信息）；正常、或者没开声音时为 null */
   audioError: string | null = null;
   settings: QualitySettings;
-  scaleMode: ScaleMode = loadSavedScaleMode();
+  scaleMode: ScaleMode = "fit";
+  followAndroidAspect = true;
+  private lastAndroidRatio = 0;
+  private decodedFirstFrame = false;
+
+  setFollowAndroidAspect(on: boolean) {
+    this.followAndroidAspect = on;
+    if (!on) this.restoreAndroidWindow();
+    this.layout();
+    this.emit();
+  }
+
+  private restoreAndroidWindow() {
+    if (this.lastAndroidRatio) void api.frame?.restoreAndroidWindow?.().catch(() => {});
+    this.lastAndroidRatio = 0;
+  }
   /** 本地放大收到的画面；不改变被控端的编码分辨率 */
   zoom = 1;
   /** 双向同步剪贴板文本 */
   clipboardSync = store.get().autoClipboardSync;
   /** 播放远程声音（用户开关；实际只在当前查看的会话上播放） */
-  audioEnabled = loadSavedAudioEnabled();
+  audioEnabled = true;
   /** 静音被控端本机扬声器（仅在控制端播放声音） */
   muteHostAudio = store.get().muteHostAudio;
   /** 仅观看模式：禁用鼠标、键盘、快捷键、文件拖放等远端输入操作 */
@@ -260,6 +302,8 @@ export class RemoteSession {
   extendDetail: string | null = null;
   /** 当前选中的扩展副屏规格 */
   extendSpec: VirtualDisplaySpec = { width: 1920, height: 1200, hz: 60, hidpi: false };
+  extendSizing: "auto" | "rotate" | "locked" = "auto";
+  extendOpposite = false;
   /** 期望开启的扩展副屏规格：重连时带上 */
   extendWanted: VirtualDisplaySpec | null = null;
   /** 本会话主动开启/调整了扩展副屏，就绪后把 wantName 同步切换到该副屏 */
@@ -317,7 +361,7 @@ export class RemoteSession {
   private disposed = false;
   private retryTimer: number | undefined;
   /** 控制码（数字），用来认出 hostOnline 通知 */
-  private readonly codeNum: number;
+  private codeNum: number;
   /** 重连凭证：连上过就有，重连时带上（对方换了控制码就作废） */
   private resume: ResumeToken | null = null;
   /** 对方的端到端加密公钥：我的设备里记着的，或者第一次连上时记下的；之后只认它（对不上是 hostKeyChanged） */
@@ -347,6 +391,7 @@ export class RemoteSession {
 
   // 布局
   private hostEl: HTMLElement | null = null;
+  private phoneViewport = false;
   private resizeObs: ResizeObserver | null = null;
   private resizing = false;
   private resizeSettleTimer: number | undefined;
@@ -366,6 +411,7 @@ export class RemoteSession {
 
   // 输入
   private interactive = false;
+  private virtualCursorSid: number | null = null;
   private visible = true;
   private readonly input: RemoteInput;
   /** 原始大小显示时画面跟着指针移动（只在主窗口：弹出窗口总是按窗口大小显示） */
@@ -386,7 +432,7 @@ export class RemoteSession {
   private cursorCss = new WeakMap<object, string>();
 
   /** Zero-relay LAN / Tailscale direct target address (when set) */
-  readonly directAddr?: string;
+  directAddr?: string;
 
   /**
    * `saved`：我的设备里记着的这台电脑。带着上次的重连凭证连，对方不在线时等它上线（见 [`open`]），
@@ -399,10 +445,20 @@ export class RemoteSession {
     pairing?: string | null,
     directAddr?: string,
     viewOnly = false,
+    initialExtend?: VirtualDisplaySpec | null,
   ) {
     this.code = code;
     this.directAddr = directAddr;
     this.viewOnly = viewOnly;
+    if (initialExtend) {
+      this.extendSpec = initialExtend;
+      this.extendWanted = initialExtend;
+      this.extendAutoSwitch = true;
+    }
+    if (viewOnly) {
+      this.clipboardSync = false;
+      this.muteHostAudio = false;
+    }
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
     if (saved) {
@@ -421,6 +477,7 @@ export class RemoteSession {
     this.view = api.view(first, {
       size: (stream, w, h) => {
         this.frames[stream] = { w, h };
+        if (stream === 0) this.decodedFirstFrame = true;
         this.layout();
       },
       cursor: (pkt) => this.onCursor(pkt),
@@ -434,6 +491,31 @@ export class RemoteSession {
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
+    if (typeof window !== "undefined") {
+      this.onNetOnline = () => {
+        if (this.disposed) return;
+        this.networkChangedAt = performance.now();
+        if (this.state === "reconnecting") {
+          this.retryNow();
+        } else if (this.state === "live" && this.sid !== null) {
+          this.command({ cmd: "networkChanged", sid: this.sid });
+          this.retryDirect(true);
+        }
+      };
+      window.addEventListener("online", this.onNetOnline);
+    }
+    if (typeof document !== "undefined") {
+      this.onDocVisible = () => {
+        if (document.visibilityState === "visible") {
+          // 返回前台后留出 2s 给仍在存活的直连探针自动回切，若仍停留中转再触发主动重探升级 P2P
+          clearTimeout(this.directResumeTimer);
+          this.directResumeTimer = window.setTimeout(() => {
+            if (!this.disposed && document.visibilityState === "visible") this.retryDirect(true);
+          }, 2_000);
+        }
+      };
+      document.addEventListener("visibilitychange", this.onDocVisible);
+    }
     this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
@@ -455,7 +537,12 @@ export class RemoteSession {
       screen,
       () => this.sid !== null && !this.disposed,
       (events) => {
-        if (this.sid !== null) this.command({ cmd: "input", sid: this.sid, events });
+        if (this.sid === null || this.disposed) return;
+        // A queued move or paste may predate a switch to view-only mode.
+        const allowed = this.viewOnly || !input.interactive
+          ? events.filter(event => event.type === "releaseAll")
+          : events;
+        if (allowed.length) this.command({ cmd: "input", sid: this.sid, events: allowed });
       },
       locate,
     );
@@ -497,7 +584,7 @@ export class RemoteSession {
 
   private emit() {
     // 弹出窗口里的画面：连着的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
-    const live = this.state === "live" && !this.disposed;
+    const live = this.state === "live" && !this.disposed && !this.viewOnly;
     for (const d of this.popouts.values()) if (d.input.interactive !== live) d.input.interactive = live;
     this.version++;
     for (const l of this.listeners) l();
@@ -513,6 +600,9 @@ export class RemoteSession {
       if (this.attempt.accepts(gen)) this.onEvent(ev);
     };
     this.hostPlatform = null;
+    this.hostLocked = null;
+    this.finishUnlock();
+    this.unlockAttempted = false;
     // 光标的槽位是被控端为一个会话分配的：新的会话从头开始
     this.cursorSlots.clear();
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到
@@ -584,6 +674,7 @@ export class RemoteSession {
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
+    this.trySavedUnlock();
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
     // 收到对方的 hello 才算开始；
@@ -656,6 +747,19 @@ export class RemoteSession {
     this.closedReason = reason;
     clearTimeout(this.retryTimer);
     const kind = reason?.kind;
+    const handoff = kind === "hostUnresponsive" || performance.now() - this.networkChangedAt < 5000;
+    if (handoff && this.connectedOnce && this.directAddr && this.hostKey && !this.pairing && kind && !GIVE_UP.has(kind)) {
+      const key = this.hostKey.toLowerCase();
+      const saved = store.get().devices.find((d) =>
+        isSixDigitCode(d.code) && d.hostKey?.toLowerCase() === key,
+      );
+      if (saved) {
+        this.code = saved.code;
+        this.codeNum = Number(saved.code);
+        this.directAddr = undefined;
+        this.resume = saved.resume;
+      }
+    }
     let delay: number;
     if (kind === "hostOffline") {
       this.state = "waiting";
@@ -676,7 +780,9 @@ export class RemoteSession {
         return;
       }
       this.state = "reconnecting";
-      delay = Math.min(1000 * 2 ** Math.min(this.retries, 3), 8000);
+      delay = handoff && this.retries === 0
+        ? 0
+        : Math.min(1000 * 2 ** Math.min(this.retries, 3), 8000);
       this.retries++;
     }
     this.emit();
@@ -723,9 +829,21 @@ export class RemoteSession {
   }
 
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
+    this.finishUnlock();
     this.attempt.invalidate();
     clearTimeout(this.retryTimer);
+    clearTimeout(this.directRetryTimer);
+    clearTimeout(this.directResumeTimer);
+    if (this.onNetOnline && typeof window !== "undefined") {
+      window.removeEventListener("online", this.onNetOnline);
+      this.onNetOnline = null;
+    }
+    if (this.onDocVisible && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.onDocVisible);
+      this.onDocVisible = null;
+    }
     this.input.dispose();
     this.view.dispose();
     clearTimeout(this.viewTimer);
@@ -753,12 +871,16 @@ export class RemoteSession {
         this.hostName = ev.hostname;
         this.hostOs = ev.os;
         this.hostPlatform = ev.platform;
+        this.trySavedUnlock();
         // 手机点的是触屏，没有鼠标模式（工具栏也不显示）：一律按自动
         if ((ev.platform === "android" || ev.platform === "ios") && this.input.mode !== "auto") {
           for (const input of this.inputs) input.setMode("auto", false);
           this.pushSettings();
         }
         this.hostActions = ev.actions;
+        this.supportsPower = (ev.platform === "windows" || ev.platform === "mac") &&
+          (ev.supportsPower ?? ev.platform === "windows");
+        this.supportsPreview = ev.supportsPreview === true;
         // iPhone / iPad 只能看（iOS 不允许别的应用注入触摸）：说一声，免得以为是出了问题
         if (ev.platform === "ios") this.notice = { kind: "iosViewOnly" };
         this.hostVersion = ev.version;
@@ -768,6 +890,11 @@ export class RemoteSession {
         this.fitCodec();
         this.layout();
         this.updateView(true);
+        break;
+      case "lockState":
+        this.hostLocked = ev.locked;
+        if (!ev.locked) this.finishUnlock();
+        this.trySavedUnlock();
         break;
       case "displays":
         // 对方补上了显示器（虚拟显示器）、插回了显示器：撤下"没有显示器"
@@ -799,6 +926,13 @@ export class RemoteSession {
           tunProxy: ev.tunProxy,
         };
         this.syncStats = this.videoSync;
+        if (ev.direct) {
+          clearTimeout(this.directResumeTimer);
+          if (this.directRetryBusy) {
+            this.directRetryBusy = false;
+            clearTimeout(this.directRetryTimer);
+          }
+        }
         break;
       case "path":
         this.stats = {
@@ -806,6 +940,20 @@ export class RemoteSession {
           direct: ev.direct,
           pathKind: ev.pathKind ?? (ev.direct ? "p2p" : "relay"),
         };
+        if (ev.direct) {
+          clearTimeout(this.directResumeTimer);
+          if (this.directRetryBusy) {
+            this.directRetryBusy = false;
+            clearTimeout(this.directRetryTimer);
+          }
+        }
+        break;
+      case "directDiag":
+        this.directDiag = ev;
+        if (ev.stage === "connected" || ev.stage === "failed") {
+          this.directRetryBusy = false;
+          clearTimeout(this.directRetryTimer);
+        }
         break;
       case "encoder":
         // 工具栏、画质面板显示的是第 0 路画面的编码器（各路的画质设置一样）
@@ -840,6 +988,11 @@ export class RemoteSession {
       case "clipboardFiles":
         this.remoteFiles = { clip: ev.clip, items: ev.items };
         break;
+      case "clipboard":
+        if (this.clipboardSync && ev.text) {
+          void navigator.clipboard?.writeText(ev.text).catch(() => {});
+        }
+        break;
       case "fileError":
         this.notice = { kind: "fileError", name: ev.name, error: ev.error };
         break;
@@ -866,6 +1019,7 @@ export class RemoteSession {
           // 同上：只是建议（改对方的注册表、重启），不盖住别的提示，关掉过就不再提示
           if (!this.notice && !this.dismissedTips.has(n.kind)) this.notice = n;
         } else if (n.kind === "unlockCooldown") {
+          this.finishUnlock();
           if (n.retryAfterSecs <= 0) {
             if (this.notice?.kind === "unlockCooldown") this.notice = null;
           } else {
@@ -883,7 +1037,9 @@ export class RemoteSession {
       case "closed":
         if (this.disposed) return;
         this.attempt.invalidate();
+        this.finishUnlock();
         clearTimeout(this.retryTimer);
+        this.virtualCursorSid = null;
         for (const input of this.inputs) input.reset();
         if (ev.retry) {
           this.scheduleRetry(ev.reason);
@@ -909,6 +1065,28 @@ export class RemoteSession {
   /** 对会话的操作（失败了也没关系：会话断了会另外收到 closed） */
   private command(c: Command) {
     void api.command(c).catch(() => {});
+  }
+
+  /** 当前处于中转时主动通知被控端立即重探并切换为 P2P 直连（条件允许时无缝升级） */
+  retryDirect(auto = false) {
+    const sid = this.sid;
+    if (this.disposed || sid === null || this.state !== "live" || this.stats.direct || this.directAddr) {
+      return;
+    }
+    const now = Date.now();
+    const minGap = auto ? 5_000 : 1_500;
+    if (now - this.lastDirectRetryAt < minGap) return;
+    this.lastDirectRetryAt = now;
+    this.directRetryBusy = true;
+    clearTimeout(this.directRetryTimer);
+    this.directRetryTimer = window.setTimeout(() => {
+      if (this.directRetryBusy) {
+        this.directRetryBusy = false;
+        this.emit();
+      }
+    }, 4_500);
+    this.command({ cmd: "retryDirect", sid });
+    this.emit();
   }
 
   /** 音画同步当前是否生效（开关打开且正在播放声音） */
@@ -1031,8 +1209,9 @@ export class RemoteSession {
 
   // ───────────────────────── 布局 ─────────────────────────
 
-  attach(host: HTMLElement) {
+  attach(host: HTMLElement, phoneViewport = false) {
     this.detach();
+    this.phoneViewport = phoneViewport;
     this.hostEl = host;
     host.appendChild(this.screen);
     this.scroller.attach(host);
@@ -1058,6 +1237,7 @@ export class RemoteSession {
   }
 
   detach() {
+    this.restoreAndroidWindow();
     this.resizeObs?.disconnect();
     this.resizeObs = null;
     this.resizing = false;
@@ -1068,6 +1248,7 @@ export class RemoteSession {
     this.scroller.detach();
     if (this.hostEl && this.screen.parentElement === this.hostEl) this.hostEl.removeChild(this.screen);
     this.hostEl = null;
+    this.phoneViewport = false;
   }
 
   setScaleMode(m: ScaleMode, zoom = 1) {
@@ -1086,7 +1267,6 @@ export class RemoteSession {
       : null;
     this.scaleMode = m;
     this.zoom = nextZoom;
-    saveScaleMode(m);
     host?.classList.toggle("native", this.nativeScale);
     this.layout();
     this.updateView(true);
@@ -1108,11 +1288,6 @@ export class RemoteSession {
   /** 本地光标的设置（store 的 localCursor）变了 */
   refreshCursor() {
     this.applyCursor();
-  }
-
-  /** 画面增强的强度：全局设置，只用在正在操作的会话上（多屏总览的缩略图不增强） */
-  private get enhanceLevel(): EnhanceLevel {
-    return this.interactive ? store.get().enhance : "off";
   }
 
   /**
@@ -1141,7 +1316,6 @@ export class RemoteSession {
     // 画面的显示区域（设备像素；原始大小和本地放大时不按窗口缩小）
     const area = this.nativeScale ? null : this.viewport;
     const zoom = this.nativeScale ? this.zoom : 1;
-    const enhance = this.enhanceLevel;
     // 在主窗口里的是第几路；每一路占的那一块（设备像素，相对整个画面的左上角）、整个画面的大小，以及要不要对齐到设备像素
     const main = this.mainStreams;
     let tiles: Rect[] = [];
@@ -1151,14 +1325,22 @@ export class RemoteSession {
     if (main.length === 1) {
       const m = main[0];
       const { w: fw, h: fh } = this.frameSize(m);
-      const size = area ? fitSize(fw, fh, area.w, area.h) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom), exact: zoom === 1 };
+      if (this.followAndroidAspect && this.hostPlatform === "android" && this.interactive && this.decodedFirstFrame && this.scaleMode === "fit" && api.frame?.fitAndroidScreen) {
+        const ratio = fw / fh;
+        if (!this.lastAndroidRatio || Math.abs(ratio / this.lastAndroidRatio - 1) > 0.01) {
+          this.lastAndroidRatio = ratio;
+          void api.frame.fitAndroidScreen(ratio, host).catch(() => {});
+        }
+      }
+      const mode = this.phoneViewport && this.scaleMode !== "native" ? this.scaleMode : "snap";
+      const size = area ? fitSize(fw, fh, area.w, area.h, mode) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom) };
       tiles = [{ x: 0, y: 0, w: size.w, h: size.h }];
       box = size;
-      // 1:1 显示，或者画面增强时 canvas 就是显示的大小（Worker 按同样的算法放大好了）：不能再让浏览器插值
-      snap = size.exact || renderPlan(fw, fh, area, enhance).enhance;
-      this.sendLayout(m, area, enhance);
+      // 固定缩小按解码尺寸乘倍率，不能再按窗口拟合；放大倍率仍由浏览器处理避免超大纹理。
+      const target: Area | null = zoom < 1 ? { w: size.w, h: size.h, fixed: true } : area;
+      snap = this.sendLayout(m, target, size);
     } else if (main.length > 1) {
-      const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, zoom);
+      const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, zoom, this.fillScreen);
       tiles = placed.tiles;
       box = placed;
     }
@@ -1180,8 +1362,8 @@ export class RemoteSession {
       if (main.length > 1) {
         // 这一路的画面还没到：先按它的显示器的宽高比
         const { w: fw, h: fh } = this.frameSize(i);
-        size = fitSize(fw, fh, tile.w, tile.h);
-        this.sendLayout(i, area ? { w: tile.w, h: tile.h } : null, enhance);
+        size = fitSize(fw, fh, tile.w, tile.h, this.phoneViewport ? "fit" : "snap");
+        this.sendLayout(i, area || zoom < 1 ? { w: tile.w, h: tile.h } : null, size);
       }
       st.left = `${(tile.x + Math.floor((tile.w - size.w) / 2)) / dpr}px`;
       st.top = `${(tile.y + Math.floor((tile.h - size.h) / 2)) / dpr}px`;
@@ -1189,8 +1371,8 @@ export class RemoteSession {
       st.height = `${size.h / dpr}px`;
     });
     ss.left = ss.top = "";
-    if (snap && !this.nativeScale) {
-      // 1:1 显示时左上角要落在整数设备像素上：差半个像素浏览器也会插值，文字又糊了
+    if (snap && (!this.nativeScale || zoom < 1)) {
+      // 画布已经是显示大小时左上角要落在整数设备像素上，否则浏览器还会再插值。
       const c = this.screen.getBoundingClientRect();
       const align = (v: number) => (Math.round(v * dpr) - v * dpr) / dpr;
       ss.left = `${align(c.left)}px`;
@@ -1210,11 +1392,10 @@ export class RemoteSession {
     const area = p.viewport;
     if (!c || !area) return;
     const dpr = p.dpr;
-    const enhance = store.get().enhance;
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const size = fitSize(fw, fh, area.w, area.h);
-    this.sendLayout(i, area, enhance);
+    const snap = this.sendLayout(i, area, size);
     const ss = p.screen.style;
     ss.width = `${size.w / dpr}px`;
     ss.height = `${size.h / dpr}px`;
@@ -1224,7 +1405,7 @@ export class RemoteSession {
     st.width = ss.width;
     st.height = ss.height;
     ss.left = ss.top = "";
-    if (size.exact || renderPlan(fw, fh, area, enhance).enhance) {
+    if (snap) {
       const r = p.screen.getBoundingClientRect();
       const align = (v: number) => (Math.round(v * dpr) - v * dpr) / dpr;
       ss.left = `${align(r.left)}px`;
@@ -1240,26 +1421,72 @@ export class RemoteSession {
     return d ? { w: d.width, h: d.height } : { w: 16, h: 9 };
   }
 
-  /** 告诉 Worker 第 stream 路画面怎么显示（变了才发）。不增强时显示区域用不上，不发；开启增强且正在连续缩放窗口时节流防抖避免 OffscreenCanvas 每像素重建 */
-  private sendLayout(stream: number, area: Area | null, enhance: EnhanceLevel) {
-    const shown = enhance === "off" ? null : area;
-    const key = `${shown ? `${shown.w}x${shown.h}` : "-"}/${enhance}`;
-    if (key === this.sentLayouts[stream]) return;
-    if (this.resizing && shown !== null) {
-      clearTimeout(this.enhanceLayoutTimer);
-      this.enhanceLayoutTimer = window.setTimeout(() => {
-        this.enhanceLayoutTimer = undefined;
-        if (!this.disposed) this.layout();
-      }, 80);
-      return;
+  /** 安全截取当前主画布的轻量 JPEG 缩略图，供设备列表实时写回预览（绝不抛异常、自动跳过黑帧） */
+  capturePreviewThumbnail(maxWidth = 360): { dataUrl: string; width: number; height: number } | null {
+    if (this.state !== "live" || this.hostLocked) return null;
+    const f = this.frames[0];
+    const src = this.canvases[0];
+    if (!f || f.w <= 0 || f.h <= 0 || !src) return null;
+    try {
+      const scale = Math.min(1, maxWidth / f.w);
+      const w = Math.max(2, Math.round(f.w * scale));
+      const h = Math.max(2, Math.round(f.h * scale));
+      const tmp = document.createElement("canvas");
+      tmp.width = w;
+      tmp.height = h;
+      const ctx = tmp.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(src, 0, 0, w, h);
+      const sample = ctx.getImageData(0, 0, w, h).data;
+      let bright = 0;
+      const step = Math.max(4, Math.floor(sample.length / 400) * 4);
+      let checked = 0;
+      for (let i = 0; i < sample.length; i += step) {
+        checked++;
+        if (sample[i] > 14 || sample[i + 1] > 14 || sample[i + 2] > 14) bright++;
+      }
+      if (checked > 0 && bright / checked < 0.03) return null;
+      const dataUrl = tmp.toDataURL("image/jpeg", 0.72);
+      if (!dataUrl || dataUrl.length < 128) return null;
+      return { dataUrl, width: w, height: h };
+    } catch {
+      return null;
     }
-    this.sentLayouts[stream] = key;
-    this.view.setLayout(stream, shown, enhance);
+  }
+
+  /** area 是传给 Worker 的可用区域，size 是实际显示大小。返回画布是否与显示像素一一对应。 */
+  private sendLayout(stream: number, area: Area | null, size: Area): boolean {
+    const { w, h } = this.frameSize(stream);
+    // 总览缩略图不处理；独立窗口即使主窗口在后台也按自己的尺寸绘制。
+    const active = this.interactive || !!this.canvasHome[stream];
+    const enhance = active ? store.get().enhance : "off";
+    const plan = renderPlan(w, h, active ? area : null, enhance);
+    const shown = plan.enhance ? area : null;
+    const key = shown ? `${shown.w}x${shown.h}/${shown.fixed ? "fixed" : "fit"}/${enhance}` : `-/${enhance}`;
+    if (key !== this.sentLayouts[stream]) {
+      if (this.resizing && shown !== null) {
+        clearTimeout(this.enhanceLayoutTimer);
+        this.enhanceLayoutTimer = window.setTimeout(() => {
+          this.enhanceLayoutTimer = undefined;
+          if (!this.disposed) this.layout();
+        }, 80);
+      } else {
+        this.sentLayouts[stream] = key;
+        this.view.setLayout(stream, shown, enhance);
+      }
+    }
+    const exact = active && plan.w === size.w && plan.h === size.h;
+    this.canvases[stream].style.imageRendering = exact ? "pixelated" : "";
+    return exact;
   }
 
   /** 原始大小（可滚动）显示 */
   private get nativeScale() {
-    return this.scaleMode === "native" && this.interactive;
+    return this.scaleMode === "native" && (this.interactive || this.phoneViewport);
+  }
+
+  private get fillScreen() {
+    return this.phoneViewport && this.scaleMode === "fill";
   }
 
   /** 现在显示几路画面：对方说的（显示器的序号都对得上、都有 canvas 时），至少一路 */
@@ -1375,9 +1602,9 @@ export class RemoteSession {
     const main = ds.map((_, k) => k).filter((k) => !this.homeOf(ds[k]));
     const infos = main.map((k) => this.displays[ds[k]]);
     if (vp && !this.nativeScale && infos.length === 1) {
-      limits[main[0]] = viewMaxShort(infos[0].width, infos[0].height, vp.w, vp.h);
+      limits[main[0]] = viewMaxShort(infos[0].width, infos[0].height, vp.w, vp.h, this.fillScreen);
     } else if (vp && !this.nativeScale && infos.length > 1) {
-      const { tiles } = layoutTiles(placeDisplays(infos), vp);
+      const { tiles } = layoutTiles(placeDisplays(infos), vp, 1, this.fillScreen);
       infos.forEach((d, j) => (limits[main[j]] = viewMaxShort(d.width, d.height, tiles[j].w, tiles[j].h)));
     }
     ds.forEach((display, k) => {
@@ -1427,6 +1654,13 @@ export class RemoteSession {
     if (v) this.view.requestKeyframe();
   }
 
+  // iOS can suspend WebKit timers and close the local socket while another app is open.
+  // Expedite pending retries only. Explicit disconnects and pairing failures stay terminal.
+  resumeFromBackground() {
+    if (this.disposed || this.attempt.attempting || this.sid !== null) return;
+    if (this.state === "waiting" || this.state === "reconnecting") this.retryNow();
+  }
+
   /** 是否为当前正在查看的会话（只有它播放声音、只有它收本机的麦克风） */
   setForeground(v: boolean) {
     if (this.foreground === v) return;
@@ -1459,11 +1693,28 @@ export class RemoteSession {
 
   /** 更新当前选中的扩展副屏规格（开启中则立即发给对方切换分辨率，未开启时仅更新界面选择） */
   setExtendSpec(spec: VirtualDisplaySpec) {
+    const prev = this.extendSpec;
+    if (prev.width === spec.width && prev.height === spec.height && prev.hz === spec.hz && prev.hidpi === spec.hidpi) {
+      this.emit();
+      return;
+    }
     this.extendSpec = spec;
     if (this.extendState === "on" || this.extendState === "starting") {
       this.setExtend(spec);
     } else {
       this.emit();
+    }
+  }
+
+  /** 旋转时只重配本会话发起的副屏，沿用手动选定的刷新率、缩放和长短边。 */
+  adaptExtendedDisplay(width: number, height: number) {
+    if (this.disposed || this.state !== "live" || !this.extendWanted || this.extendState !== "on") return;
+    const spec = this.extendSpec;
+    if (this.extendSizing === "rotate") {
+      if (width === height || ((width > height) !== this.extendOpposite) === (spec.width > spec.height)) return;
+      this.setExtendSpec({ ...spec, width: spec.height, height: spec.width });
+    } else if (this.extendSizing === "auto" && (width !== spec.width || height !== spec.height)) {
+      this.setExtendSpec({ ...spec, width, height });
     }
   }
 
@@ -1520,7 +1771,6 @@ export class RemoteSession {
 
   setAudioEnabled(v: boolean) {
     this.audioEnabled = v;
-    saveAudioEnabled(v);
     this.syncAudio();
     this.emit();
   }
@@ -1583,12 +1833,18 @@ export class RemoteSession {
     const allow = this.interactive && !this.viewOnly;
     this.input.interactive = allow;
     for (const d of this.popouts.values()) d.input.interactive = allow;
-    if (on) this.releaseAll();
+    if (on) {
+      this.finishUnlock();
+      this.releaseAll();
+      if (this.virtualCursorSid !== null) this.setVirtualCursor(this.virtualCursorSid, false);
+    }
+    this.applyAutoClipboardSync(store.get().autoClipboardSync);
     this.emit();
   }
 
   /** 向远端被控端发送电源控制命令（锁屏 / 睡眠 / 重启 / 关机） */
   async sendPower(action: PowerAction): Promise<void> {
+    if (this.viewOnly || !this.supportsPower) throw new Error(t("power.unavailable"));
     if (this.sid === null || this.state !== "live") {
       throw new Error("session not live");
     }
@@ -1621,7 +1877,7 @@ export class RemoteSession {
     // 游戏模式：让对方把光标画进画面里（本机指针锁定着、不显示，看到的就是对方真实的光标）。它跟着鼠标模式走，
     // 不算画质：保存的画质里就算带着也不用
     delete s.drawCursor;
-    if (this.input.mode === "game") s.drawCursor = true;
+    if (this.input.mode === "game" || (this.sid !== null && this.virtualCursorSid === this.sid)) s.drawCursor = true;
     if (!this.visible && !this.popouts.size) s.fps = Math.min(s.fps, BACKGROUND_FPS);
     return s;
   }
@@ -1780,6 +2036,7 @@ export class RemoteSession {
   }
 
   applyAutoClipboardSync(v: boolean) {
+    v = v && !this.viewOnly;
     if (this.clipboardSync === v && this.sid === null) return;
     this.clipboardSync = v;
     if (this.sid !== null) {
@@ -1848,6 +2105,43 @@ export class RemoteSession {
 
   // ───────────────────────── 输入 ─────────────────────────
 
+  private acceptsVirtualInput(sid: number) {
+    return sid === this.sid && this.state === "live" && this.interactive && !this.disposed &&
+      !this.viewOnly && this.hostPlatform !== "ios";
+  }
+
+  /** Keep the remote pointer visible only while this session's trackpad is open. */
+  setVirtualCursor(sid: number, enabled: boolean) {
+    if (enabled ? !this.acceptsVirtualInput(sid) : this.virtualCursorSid !== sid) return;
+    const next = enabled ? sid : null;
+    if (this.virtualCursorSid === next) return;
+    this.virtualCursorSid = next;
+    if (sid === this.sid && this.state === "live" && !this.disposed && this.input.mode !== "game") this.pushSettings();
+  }
+
+  /** A gap between displays maps to the nearest real pixel, both locally and remotely. */
+  virtualTarget(x: number, y: number, frame = this.screen.getBoundingClientRect()) {
+    const main = this.mainStreams;
+    if (!frame.width || !frame.height || !main.length) return null;
+    if (main.length === 1) return { point: { x, y, stream: main[0] }, hotspot: { x, y } };
+    const rects = main.map(i => this.canvases[i].getBoundingClientRect());
+    const hit = hitTest(rects, frame.left + x * frame.width, frame.top + y * frame.height);
+    if (!hit) return null;
+    const rect = rects[hit.index];
+    return {
+      point: { x: hit.x, y: hit.y, stream: main[hit.index] },
+      hotspot: {
+        x: (rect.left - frame.left + hit.x * rect.width) / frame.width,
+        y: (rect.top - frame.top + hit.y * rect.height) / frame.height,
+      },
+    };
+  }
+
+  sendVirtualPointer(sid: number, events: Extract<InputEvent, { type: "mouseMove" | "mouseDelta" | "mouseButton" | "wheel" }>[]) {
+    if (!this.acceptsVirtualInput(sid)) return;
+    this.enqueue(events, events.some(event => event.type === "mouseButton" || event.type === "wheel"));
+  }
+
   /** 发送一组按键（例如 Win、Alt+Tab 等无法在本地直接按下的组合键） */
   sendCombo(codes: string[]) {
     if (this.viewOnly) return;
@@ -1860,7 +2154,14 @@ export class RemoteSession {
   /** 系统操作（对方是手机时的返回、主页……；只发对方在 hello 里列出的） */
   sendSystem(action: SystemAction) {
     if (this.viewOnly) return;
-    if (this.hostActions.includes(action)) this.enqueue([{ type: "system", action }], true);
+    const sid = this.sid;
+    if (sid !== null && this.state === "live" && this.hostActions.includes(action)) {
+      if (this.notice?.kind === "actionRejected") {
+        this.notice = null;
+        this.emit();
+      }
+      this.command({ cmd: "input", sid, events: [{ type: "system", action }] });
+    }
   }
 
   sendText(text: string) {
@@ -1900,7 +2201,7 @@ export class RemoteSession {
   }
 
   focus() { this.input.focus(); }
-  private releaseAll() { this.input.releaseAll(); }
+  private releaseAll() { for (const input of this.inputs) input.releaseAll(); }
   private enqueue(events: InputEvent[], urgent: boolean) { this.input.enqueue(events, urgent); }
 }
 

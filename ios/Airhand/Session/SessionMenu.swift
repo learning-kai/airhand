@@ -21,6 +21,7 @@ struct SessionMenu: View {
     let ui: SessionUIState
     let actions: SessionMenuActions
     @Environment(\.dismiss) private var dismiss
+    @State private var unlockSettingsOpen = false
 
     private var computer: Bool { !session.os.isPhone }
 
@@ -39,16 +40,30 @@ struct SessionMenu: View {
             .toolbar(.hidden, for: .navigationBar)
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $unlockSettingsOpen) {
+            RemoteUnlockSheet(session: session)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     // ── 顶部 ──
 
     private var header: some View {
         HStack(spacing: 14) {
-            DeviceIcon(os: session.os, size: 48)
+            DeviceIcon(os: session.os, size: 46)
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.hostName).font(.title3.weight(.bold)).foregroundStyle(Theme.text).lineLimit(1)
-                Text(statsLine).font(.caption).foregroundStyle(Theme.sub).lineLimit(2)
+                HStack(spacing: 8) {
+                    Text(session.hostName).font(.headline.weight(.bold)).foregroundStyle(Theme.text).lineLimit(1)
+                    if let st = session.stats {
+                        Text(st.direct ? L.t("path_direct") : L.t("path_relayed"))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(st.direct ? Theme.goodBg : Theme.warnBg, in: Capsule())
+                            .foregroundStyle(st.direct ? Theme.good : Theme.warn)
+                    }
+                }
+                Text(statsLine).font(.caption).monospacedDigit().foregroundStyle(Theme.sub).lineLimit(2)
                 if let s = session.safety {
                     Label(L.t("session_safety", s), systemImage: "checkmark.shield").font(.caption2).foregroundStyle(Theme.faint)
                 }
@@ -87,6 +102,21 @@ struct SessionMenu: View {
                 }
             }
             if computer {
+                if session.canConfigureUnlock && session.hostLocked == true {
+                    tile("lock.open", session.unlockBusy ? L.t("unlock_sending") : L.t(session.hasSavedUnlock ? "unlock_now" : "unlock_setup"),
+                         dim: session.unlockBusy) {
+                        guard !session.unlockBusy else { return }
+                        if session.hasSavedUnlock {
+                            Task { if !(await session.unlockNow()) { unlockSettingsOpen = true } }
+                        } else {
+                            unlockSettingsOpen = true
+                        }
+                    }
+                    .disabled(session.unlockBusy)
+                }
+                if session.canConfigureUnlock && (session.hasSavedUnlock || session.hostLocked == false) {
+                    tile("gearshape", L.t("unlock_settings")) { unlockSettingsOpen = true }
+                }
                 tile(ui.effectiveMode == "touch" ? "hand.point.up.left" : "rectangle.and.hand.point.up.left",
                      ui.effectiveMode == "touch" ? L.t("mode_touch") : L.t("mode_trackpad")) {
                     actions.mode(ui.effectiveMode == "touch" ? "trackpad" : "touch")
@@ -117,12 +147,12 @@ struct SessionMenu: View {
                     .foregroundStyle(on ? .white : tint)
                 Text(title).font(.caption.weight(.medium)).foregroundStyle(on ? .white : Theme.sub).lineLimit(1).minimumScaleFactor(0.7)
             }
-            .frame(maxWidth: .infinity, minHeight: 74)
+            .frame(maxWidth: .infinity, minHeight: 72)
             .background {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(on ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(on ? AnyShapeStyle(Theme.cobalt) : AnyShapeStyle(Theme.card))
             }
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.stroke))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(on ? Theme.cobalt : Theme.stroke, lineWidth: 1))
             .opacity(dim ? 0.5 : 1)
         }
         .buttonStyle(.plain)
@@ -163,8 +193,8 @@ struct SessionMenu: View {
                 }
             }
         }
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.stroke))
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.stroke, lineWidth: 1))
     }
 
     private func row(_ icon: String, _ title: String, value: String? = nil) -> some View {
@@ -684,6 +714,131 @@ private struct PhotoLibraryPicker: UIViewControllerRepresentable {
             group.notify(queue: .main) {
                 self.onPicked(images)
             }
+        }
+    }
+}
+
+private struct RemoteUnlockSheet: View {
+    @Bindable var session: RemoteSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var secret = ""
+    @State private var method: UnlockMethod = .automatic
+    @State private var autoUnlock = false
+    @State private var submit = true
+    @State private var hasCredential = false
+    @State private var error: String?
+    @State private var saving = false
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField(L.t("unlock_secret_placeholder"), text: $secret)
+                        .textContentType(.password)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if hasCredential {
+                        Label(L.t("unlock_saved"), systemImage: "checkmark.shield.fill")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.c3)
+                    }
+                } header: {
+                    Text(L.t("unlock_secret"))
+                } footer: {
+                    Text(L.t("unlock_storage_note"))
+                }
+
+                if session.os == .windows {
+                    Section(L.t("unlock_method")) {
+                        Picker(L.t("unlock_method"), selection: $method) {
+                            Text(L.t("unlock_method_auto")).tag(UnlockMethod.automatic)
+                            Text(L.t("unlock_method_pin")).tag(UnlockMethod.pin)
+                            Text(L.t("unlock_method_password")).tag(UnlockMethod.password)
+                        }
+                    }
+                }
+
+                Section {
+                    Toggle(L.t("unlock_auto"), isOn: $autoUnlock)
+                    Toggle(L.t("unlock_submit"), isOn: $submit)
+                }
+
+                if let error {
+                    Section { Text(error).foregroundStyle(Theme.bad) }
+                }
+
+                Section {
+                    Button(L.t("unlock_save_settings")) { save(unlock: false) }
+                        .disabled(saving || (secret.isEmpty && !hasCredential))
+                    if session.hostLocked == true {
+                        Button(L.t(secret.isEmpty ? "unlock_now" : "unlock_save_and_unlock")) { save(unlock: true) }
+                            .disabled(saving || session.unlockBusy || (secret.isEmpty && !hasCredential))
+                    }
+                    if hasCredential {
+                        Button(L.t("unlock_forget"), role: .destructive, action: forget)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.bg)
+            .navigationTitle(L.t("unlock_title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L.t("close")) { dismiss() }
+                }
+            }
+            .disabled(loading || saving || !session.canConfigureUnlock)
+            .onChange(of: session.unlockPeer) { _, _ in dismiss() }
+            .task {
+                let preferences = await session.loadUnlockPreferences()
+                hasCredential = preferences != nil
+                method = session.os == .mac ? .password : preferences?.method ?? .automatic
+                autoUnlock = preferences?.autoUnlock ?? false
+                submit = preferences?.submit ?? true
+                loading = false
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func save(unlock: Bool) {
+        guard !saving else { return }
+        saving = true
+        error = nil
+        let peer = session.unlockPeer
+        Task {
+            defer { saving = false }
+            guard await session.saveUnlock(secret: secret, method: method, autoUnlock: autoUnlock, submit: submit) else {
+                error = L.t("unlock_save_failed")
+                return
+            }
+            hasCredential = true
+            secret = ""
+            guard peer == session.unlockPeer else { return }
+            if unlock, !(await session.unlockNow()) {
+                error = L.t("unlock_unavailable")
+                return
+            }
+            dismiss()
+        }
+    }
+
+    private func forget() {
+        guard !saving else { return }
+        saving = true
+        Task {
+            guard await session.removeUnlock() else {
+                error = L.t("unlock_save_failed")
+                saving = false
+                return
+            }
+            hasCredential = false
+            secret = ""
+            autoUnlock = false
+            method = session.os == .mac ? .password : .automatic
+            saving = false
         }
     }
 }

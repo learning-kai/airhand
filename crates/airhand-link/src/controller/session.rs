@@ -38,9 +38,21 @@ use crate::files::{Files, LocalFs, RemoteOffer};
 use crate::tasks::OwnedTask;
 use airhand_proto::files::{FileEntry, FileError};
 
+fn desktop_power_available(platform: airhand_proto::session::Platform, caps: u32) -> bool {
+    use airhand_proto::session::{CAP_POWER_ACTIONS, Platform};
+    match platform {
+        Platform::Windows => true,
+        Platform::Mac => caps & CAP_POWER_ACTIONS != 0,
+        _ => false,
+    }
+}
+
 /// 这么久没有收到被控端的任何消息（它每秒回 Pong），或者控制流这么久写不进去，才算失联。
 /// 网络卡一下不断开：卡住期间排着的输入由命令队列丢掉（见 [`super::queue`]）
 const HOST_TIMEOUT: Duration = Duration::from_secs(25);
+/// 已经出过画面的纯局域网会话没有备用路，完全收不到数据时提早重新发现。
+const LAN_SILENCE: Duration = Duration::from_secs(5);
+const HANDOFF_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// 没有新的画面确认时，最近的一个隔这么久重发一次、一共重发这么多次（见 [`Feedback`]）
 const ACK_REPEAT: Duration = Duration::from_millis(30);
 const ACK_REPEATS: u8 = 3;
@@ -53,6 +65,7 @@ pub(super) struct Feedback {
     acks: std::sync::Mutex<Vec<AckState>>,
     /// 发了新的确认：补发的定时器闲着的话叫醒它（见 [`Feedback::run_repeats`]）
     acked: tokio::sync::Notify,
+    pub(super) network_changed: tokio::sync::Notify,
 }
 
 impl Feedback {
@@ -65,6 +78,7 @@ impl Feedback {
                     .collect(),
             ),
             acked: tokio::sync::Notify::new(),
+            network_changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -135,6 +149,21 @@ impl Feedback {
             .collect();
         for m in last {
             self.out.send(&m);
+        }
+    }
+
+    /// 网卡切换后验证原会话。画面、声音、控制消息和 Pong 都能确认它仍可用。
+    async fn wait_for_failed_handoff(&self, stats: &std::sync::Mutex<Stats>) {
+        loop {
+            self.network_changed.notified().await;
+            let started = Instant::now();
+            for _ in 0..3 {
+                self.ping();
+                tokio::time::sleep(HANDOFF_PROBE_INTERVAL).await;
+            }
+            if stats.lock().unwrap().last_msg <= started {
+                return;
+            }
         }
     }
 }
@@ -253,6 +282,12 @@ pub enum SessionEvent {
         platform: Platform,
         touch: bool,
         actions: Vec<SystemAction>,
+        /// Host explicitly advertises support for remote power actions. Older peers default to false.
+        #[serde(default)]
+        supports_power: bool,
+        /// Host supports encrypted low-res desktop preview snapshots (`FsReq::Snapshot`).
+        #[serde(default)]
+        supports_preview: bool,
     },
     /// 第 `stream` 路画面的编码器（重新）建好了
     Encoder {
@@ -348,13 +383,9 @@ pub enum SessionEvent {
         detail: Option<String>,
     },
     /// 被控端当前是否处于锁屏状态（Windows `WTS_SESSIONSTATE_LOCK`）
-    LockState {
-        locked: bool,
-    },
+    LockState { locked: bool },
     /// 被控端文本输入框焦点状态（供手机/平板端自动弹出软键盘）
-    TextInputFocus {
-        active: bool,
-    },
+    TextInputFocus { active: bool },
     /// 被控端的扩展虚拟显示器（无线副屏）状态：会话开始时一次，之后有变化再来
     Extend {
         state: ExtendState,
@@ -433,6 +464,9 @@ pub enum NoticeView {
         #[serde(rename = "retryAfterSecs")]
         retry_after_secs: u64,
     },
+    ActionRejected {
+        action: SystemAction,
+    },
 }
 
 impl From<Notice> for NoticeView {
@@ -452,6 +486,7 @@ impl From<Notice> for NoticeView {
             Notice::UnlockCooldown { retry_after_secs } => {
                 NoticeView::UnlockCooldown { retry_after_secs }
             }
+            Notice::ActionRejected { action } => NoticeView::ActionRejected { action },
         }
     }
 }
@@ -595,6 +630,8 @@ impl Arrivals {
 }
 
 pub(super) struct SessionIo {
+    pub assisted: bool,
+    pub power_available: Arc<AtomicBool>,
     /// 控制通道：发送的一半、加密（已经发过确认，计数接着往下数）
     pub control: (SendStream, Sealer),
     /// 大块通道（剪贴板）：发送的一半、排着队的消息（编码好的）、加密
@@ -650,6 +687,8 @@ pub(super) async fn run(
     rx: super::queue::Receiver,
 ) {
     let SessionIo {
+        assisted,
+        power_available,
         control: (send, sealer),
         bulk: (bulk_send, bulk_rx, bulk_sealer),
         bulk_tx,
@@ -683,6 +722,24 @@ pub(super) async fn run(
     };
     let files_in = files.clone();
     let files_out = files.clone();
+    // Do not leave a frozen, apparently live UI when the media window ends.
+    recv.assisted = assisted;
+    let assist_paths = paths.clone();
+    let assist_expired = async move {
+        if !assisted {
+            return std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        loop {
+            if assist_paths.direct().is_none() {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                if assist_paths.direct().is_none() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
     let mic_paths = paths.clone();
     let paths_reader = paths.clone();
     let paths_ticker = paths.clone();
@@ -715,6 +772,8 @@ pub(super) async fn run(
         tun_proxy,
         ..Stats::default()
     }));
+    let handoff_stats = stats.clone();
+    let handoff_feedback = feedback.clone();
     // 会话建立后立即发一次 Ping，尽快完成 RTT 与 RTT/2 时钟偏移校准（不等 1 秒）
     feedback.ping();
 
@@ -761,7 +820,8 @@ pub(super) async fn run(
                             s.h = h.height;
                             if let Some(timing) = h.timing {
                                 let off = s.clock_sync.offset_us();
-                                s.pipeline.record(h.capture_us, timing, recv_complete_us, off);
+                                s.pipeline
+                                    .record(h.capture_us, timing, recv_complete_us, off);
                             }
                         }
                         let mut path_event = None;
@@ -869,6 +929,9 @@ pub(super) async fn run(
             match msg {
                 HostMsg::Hello(h) => {
                     input_dgram.set_enabled(h.caps & CAP_INPUT_DATAGRAM != 0);
+                    let supports_power = desktop_power_available(h.platform, h.caps);
+                    let supports_preview = h.caps & airhand_proto::session::CAP_SCREEN_PREVIEW != 0;
+                    power_available.store(supports_power, Ordering::Release);
                     let max_streams = h.max_streams();
                     let shown = shown_or_current(h.shown, h.current_display);
                     // 对方版本新增的编码格式、系统操作这里用不了；新的平台当作一台普通的电脑
@@ -884,6 +947,8 @@ pub(super) async fn run(
                         platform: h.platform.or_linux(),
                         touch: h.touch,
                         actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
+                        supports_power,
+                        supports_preview,
                     });
                 }
                 HostMsg::Displays {
@@ -1054,7 +1119,15 @@ pub(super) async fn run(
             last = Instant::now();
             let event = {
                 let mut s = stats.lock().unwrap();
-                if s.last_msg.elapsed() > HOST_TIMEOUT {
+                let lan_only = paths_ticker.is_direct_only()
+                    && paths_ticker.direct_path_kind() == crate::direct::PathKind::Lan;
+                // 后台挂起后先让读取任务处理积压的回声，避免刚回到前台就误断。
+                let timeout = if lan_only && s.total > 0 && dt < 2.0 {
+                    LAN_SILENCE
+                } else {
+                    HOST_TIMEOUT
+                };
+                if s.last_msg.elapsed() > timeout {
                     return Err(Problem::HostUnresponsive.into());
                 }
                 s.stall_pct = stall_share(s.stall_pct, s.reported, s.stalled + s.skipped);
@@ -1201,6 +1274,8 @@ pub(super) async fn run(
         std::future::pending::<()>().await
     };
     let result: Result<()> = tokio::select! {
+        () = handoff_feedback.wait_for_failed_handoff(&handoff_stats) => Err(Problem::HostUnresponsive.into()),
+        () = assist_expired => Err(Problem::DirectRequired.into()),
         r = reader => r,
         r = ticker => r,
         _ = repeater => Ok(()),
@@ -1243,6 +1318,17 @@ fn shown_or_current(shown: Vec<u8>, current: u8) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_supported_desktops_receive_power_commands() {
+        use airhand_proto::session::{CAP_POWER_ACTIONS, Platform::*};
+        assert!(super::desktop_power_available(Windows, 0));
+        assert!(!super::desktop_power_available(Mac, 0));
+        assert!(super::desktop_power_available(Mac, CAP_POWER_ACTIONS));
+        for platform in [Linux, Android, Ios, Unknown(255)] {
+            assert!(!super::desktop_power_available(platform, u32::MAX));
+        }
+    }
+
     use super::*;
 
     fn ack(seq: u32) -> Option<ControllerDatagram> {
@@ -1312,6 +1398,31 @@ mod tests {
         let mut a = AckState::default();
         assert_eq!(a.ack(u32::MAX, 0, t0), ack(u32::MAX));
         assert_eq!(a.ack(0, 0, t0), ack(0));
+    }
+
+    #[tokio::test]
+    async fn changing_network_retries_a_silent_direct_session() {
+        let (client, peer) = crate::tests::quic_pair().await;
+        let (sealer, _) = crate::secure::test_lane(false);
+        let feedback = Feedback::new(DatagramSender::new(
+            1,
+            Paths::new_direct_only(client),
+            sealer,
+        ));
+        let stats = std::sync::Mutex::new(Stats::default());
+        feedback.network_changed.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            feedback.wait_for_failed_handoff(&stats),
+        )
+        .await
+        .expect("a silent peer must not wait for the 25-second host timeout");
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(1), peer.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     /// 补完了就闲下来（不再定时醒）；闲下来之后再来确认，照样补发 ACK_REPEATS 次
@@ -1435,10 +1546,14 @@ mod tests {
             platform: Platform::Android,
             touch: true,
             actions: vec![SystemAction::Back, SystemAction::QuickSettings],
+            supports_power: true,
+            supports_preview: true,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["platform"], json!("android"));
         assert_eq!(v["touch"], json!(true));
+        assert_eq!(v["supportsPower"], json!(true));
+        assert_eq!(v["supportsPreview"], json!(true));
         assert_eq!(v["actions"], json!(["back", "quickSettings"]));
         assert_eq!(v["codecs"], json!(["h265"]));
         assert_eq!((&v["shown"], &v["maxStreams"]), (&json!([0]), &json!(1)));

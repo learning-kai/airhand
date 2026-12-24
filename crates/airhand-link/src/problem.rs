@@ -23,15 +23,25 @@ use serde::{Deserialize, Serialize};
     rename_all_fields = "camelCase"
 )]
 pub enum Problem {
+    /// This account can use a direct connection only.
+    DirectRequired,
+    AccountRequired,
     // ── 与中转服务器的连接 ──
     /// 连不上服务器（解析地址失败、网络不通、超时……）
-    ServerUnreachable { detail: String },
+    ServerUnreachable {
+        detail: String,
+    },
     /// 服务器证书与编译进程序的指纹不一致（可能是中间人攻击，或者服务器换了证书）
     CertMismatch,
     /// 与服务器的协议版本不一致（由双方版本号判断该更新哪一方）
-    Incompatible { server: u16, client: u16 },
+    Incompatible {
+        server: u16,
+        client: u16,
+    },
     /// 与服务器的连接断开了，或者连上之后出错
-    ServerLost { detail: String },
+    ServerLost {
+        detail: String,
+    },
 
     // ── 连接被控端 ──
     /// 还没有连上服务器
@@ -59,9 +69,14 @@ pub enum Problem {
     PairingFailed,
     /// 对方现在不接受配对（有人多次输错了配对码，要对方的用户换一个配对码）
     PairingUnavailable,
+    /// The local user rejected or did not approve this assistance session.
+    ConnectionRejected,
     /// 和对方的协议不兼容（会话版本，或者对方不会本机用的端到端握手模式）。`peer` 比 `ours` 大：要更新本机的 Airhand；
     /// 否则要对方更新。数字只用来比较（会话版本或者握手模式的编号）
-    PeerIncompatible { peer: u16, ours: u16 },
+    PeerIncompatible {
+        peer: u16,
+        ours: u16,
+    },
 
     // ── 会话 ──
     /// 被控端结束了会话（会话流关闭）
@@ -82,7 +97,9 @@ pub enum Problem {
     /// 本机剪贴板没有文本
     NoClipboardText,
     /// 其它错误
-    Failed { detail: String },
+    Failed {
+        detail: String,
+    },
 }
 
 impl Problem {
@@ -111,13 +128,16 @@ impl Problem {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Problem::Kicked
+            Problem::DirectRequired
+                | Problem::AccountRequired
+                | Problem::Kicked
                 | Problem::CodeChanged
                 | Problem::RateLimited
                 | Problem::HostKeyChanged
                 | Problem::PairingRequired
                 | Problem::PairingFailed
                 | Problem::PairingUnavailable
+                | Problem::ConnectionRejected
                 | Problem::PeerIncompatible { .. }
         )
     }
@@ -126,6 +146,10 @@ impl Problem {
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Problem::DirectRequired => {
+                f.write_str("relay access requires an approved account; use a direct connection")
+            }
+            Problem::AccountRequired => f.write_str("direct lookup requires a verified account"),
             Problem::ServerUnreachable { detail } => {
                 write!(f, "can't connect to the server: {detail}")
             }
@@ -150,6 +174,7 @@ impl fmt::Display for Problem {
                 "the host's identity changed (it was reinstalled, or someone is impersonating it)",
             ),
             Problem::PairingRequired => f.write_str("the host requires a pairing code"),
+            Problem::ConnectionRejected => f.write_str("the host did not approve the connection"),
             Problem::PairingFailed => f.write_str("wrong pairing code"),
             Problem::PairingUnavailable => {
                 f.write_str("the host doesn't accept pairing right now (too many wrong codes)")
@@ -180,6 +205,8 @@ impl From<ConnectError> for Problem {
             ConnectError::Busy => Problem::HostBusy,
             ConnectError::Offline => Problem::HostOffline,
             ConnectError::Revoked => Problem::Kicked,
+            ConnectError::DirectRequired => Problem::DirectRequired,
+            ConnectError::AccountRequired => Problem::AccountRequired,
             // 服务器的版本更新，拒绝的原因这边不认识
             ConnectError::Unknown(n) => {
                 Problem::failed(format!("the server refused the connection (reason {n})"))

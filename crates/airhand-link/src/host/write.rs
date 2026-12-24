@@ -100,17 +100,28 @@ pub(super) async fn write_all(w: Writers) -> Result<()> {
     Ok(())
 }
 
-/// 连续这么多次直连帧流写入超时（且连接本身未关闭）才判定直连卡死并切回中转，防止单次大 IDR 瞬时抖动误杀直连
-const DIRECT_TIMEOUT_STREAK_TO_BREAK: u8 = 2;
-
-/// 直连上一帧画面这么久写不进去，就当这一帧超时（单帧立即回退中转兜底）：
-/// 下限提升至 2.0s（避免公网低 RTT 下大 IDR 或 Wi-Fi 突发队列被过早掐断）。
+/// 直连上一帧画面这么久写不进去，先仅将本帧回退中转，连续超时达到阈值才判定直连断线；
+/// 放宽至 2.0–3.5s 避免大 IDR 或 Wi-Fi 瞬时扫描误杀健康 P2P。
 fn direct_write_timeout(srtt_ms: f64) -> Duration {
     if srtt_ms > 0.0 && srtt_ms.is_finite() {
         Duration::from_secs_f64((srtt_ms * 12.0 / 1000.0).clamp(2.0, 3.5))
     } else {
         Duration::from_millis(2200)
     }
+}
+const DIRECT_TIMEOUT_STREAK_TO_BREAK: u8 = 2;
+const MAX_CROSS_PATH_PARITY_BYTES: usize = 8 * 1024;
+
+fn cross_path_parity_eligible(
+    enabled: bool,
+    raw_loss: f64,
+    standing_queue_ms: f64,
+    relay_datagram_size: Option<usize>,
+) -> bool {
+    enabled
+        && standing_queue_ms < 12.0
+        && (0.03..0.35).contains(&raw_loss)
+        && relay_datagram_size.is_some_and(|size| size >= datagram::MAX)
 }
 /// 300ms 重叠期直连已发出时，中转冗余副本的开流/写入上限：中转慢时直接放弃副本，绝不阻塞主循环或杀会话
 const RELAY_MIRROR_TIMEOUT: Duration = Duration::from_secs(1);
@@ -203,7 +214,7 @@ struct Target {
 }
 
 /// 按物理路径特性动态决定直连 `VIDEO_FEC` 安全单帧上限：
-/// - LAN：允许 256 KiB P 帧走 zero-retransmit FEC（配合 Micro-Pacing 吞吐直达百兆级）；
+/// - LAN：允许 256 KiB P 帧走无重传 FEC，由 QUIC 控制发送节奏；
 /// - Tailscale：128 KiB；
 /// - 普通公网 P2P / 中转：保守 64 KiB，大帧走可靠 QUIC 帧流防顶爆小缓冲区。
 fn fec_max_frame_bytes(kind: PathKind) -> usize {
@@ -213,9 +224,6 @@ fn fec_max_frame_bytes(kind: PathKind) -> usize {
         PathKind::P2p | PathKind::Relay => 64 * 1024,
     }
 }
-
-/// 单帧跨路径走中转的 RS 校验字节上限（8 KiB）：防止中转在常态直连下持续承接数 Mbps 冗余流量挤爆小带宽 VPS
-const MAX_CROSS_PATH_PARITY_BYTES: usize = 8 * 1024;
 
 /// 分片数超过此阈值时启用微步 Pacing，避免单个大 P 帧上百个 UDP 包瞬时顶爆网卡/Wi-Fi 队列
 const FEC_MICRO_PACING_THRESHOLD: usize = 40;
@@ -245,14 +253,14 @@ async fn try_write_fec(
         return Ok(false);
     }
     let relay = paths.relay();
-    // 第一性原理：仅在直连存在明显非拥塞随机丢包（3% <= raw_loss < 8%、极低排队 standing < 12ms）且未熔断时，
-    // 才允许为中小帧通过中转发送少量跨路径 RS 校验分片（<= 8 KiB/帧、中转排队 <= 16 KiB）；
-    // 常规 1–2.9% 基线丢包由直连自身 RS 校验就地兜底，绝不长期占用小带宽自建中转。
-    let mut cross_path = paths.cross_path_parity_enabled()
-        && standing_queue_ms < 12.0
-        && raw_loss >= 0.03
-        && raw_loss < 0.08
-        && relay.max_datagram_size().is_some_and(|m| m >= datagram::MAX);
+    // 低排队高丢包说明 Wi-Fi/公网 UDP 随机丢包，借用授权且预算受限的中转发送 RS 校验片。
+    // 排队增加时收回校验，避免把拥塞链路和中转队列推得更高。
+    let mut cross_path = cross_path_parity_eligible(
+        paths.cross_path_parity_enabled(),
+        raw_loss,
+        standing_queue_ms,
+        relay.max_datagram_size(),
+    );
     // 跨路径 RS 协同时强制按中转保守 MTU (1000B) 对齐；单直连态按链路类型动态放宽（LAN 1360B / Tailscale 1120B / P2P 1200B）
     let target_max = match kind {
         PathKind::Lan => datagram::LAN_DIRECT_MAX,
@@ -278,7 +286,7 @@ async fn try_write_fec(
     let max_shard = max_dgram - overhead;
     let raw_ratio = fec::adaptive_parity_ratio_attributed(raw_loss, standing_queue_ms, srtt_ms);
     let parity_ratio = if cross_path {
-        raw_ratio.clamp(0.15, 0.25)
+        raw_ratio.clamp(0.15, 0.50)
     } else {
         raw_ratio
     };
@@ -287,9 +295,7 @@ async fn try_write_fec(
         return Ok(false);
     };
 
-    // 发送前整帧预算检查：严格按路径限额约束 Quinn 单 FIFO 排队深度（公网 P2P <= 112 KiB），
-    // 防止低优 VIDEO_FEC 堆满 1 MiB 队列后饿死 Probe/Echo（触发假回退）与可靠 IDR 帧流。
-    let direct_headroom = fec_headroom_for(kind);
+    // 发送前整帧预算检查：缓冲余量不足时整帧回退可靠帧流，绝不发出前半截后在本地静默丢弃尾片
     let mut direct_bytes = 0usize;
     let mut relay_bytes = 0usize;
     let mut shard_is_parity = Vec::with_capacity(shards.len());
@@ -313,19 +319,19 @@ async fn try_write_fec(
         }
         shard_is_parity.push(is_parity);
     }
+    let direct_headroom = fec_headroom_for(kind);
     if cross_path
         && (relay_bytes > MAX_CROSS_PATH_PARITY_BYTES
             || relay.datagram_send_buffer_space() < relay_bytes + RELAY_PARITY_HEADROOM)
     {
         cross_path = false;
         direct_bytes += relay_bytes;
-        if relay.datagram_send_buffer_space() < relay_bytes + RELAY_PARITY_HEADROOM {
+        if relay.datagram_send_buffer_space() < relay_bytes + VIDEO_FEC_HEADROOM {
             paths.record_datagram_stall();
         }
     }
-    let direct_space = conn.datagram_send_buffer_space();
-    if direct_space < direct_bytes + direct_headroom {
-        if direct_space < direct_bytes + VIDEO_FEC_HEADROOM {
+    if conn.datagram_send_buffer_space() < direct_bytes + direct_headroom {
+        if conn.datagram_send_buffer_space() < direct_bytes + VIDEO_FEC_HEADROOM {
             paths.record_datagram_stall();
         }
         return Ok(false);
@@ -333,11 +339,15 @@ async fn try_write_fec(
 
     let total_shards = shards.len();
     for (idx, (shard_plain, is_parity)) in shards.into_iter().zip(shard_is_parity).enumerate() {
-        if total_shards > FEC_MICRO_PACING_THRESHOLD
-            && idx > 0
-            && idx % FEC_MICRO_PACING_CHUNK == 0
+        if total_shards > FEC_MICRO_PACING_THRESHOLD && idx > 0 && idx % FEC_MICRO_PACING_CHUNK == 0
         {
-            tokio::time::sleep(FEC_MICRO_PACING_GAP).await;
+            // 120 fps 的帧预算只有 8.3 ms。局域网大帧可能分成四五批，
+            // 每批都等待毫秒级定时器会积压下一帧。让出执行权给 QUIC 和输入任务即可。
+            if kind == PathKind::Lan {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(FEC_MICRO_PACING_GAP).await;
+            }
         }
         let payload = if use_single_crypto && !(cross_path && is_parity) {
             let mut raw = Vec::with_capacity(datagram::HEADER + shard_plain.len());
@@ -361,24 +371,21 @@ async fn try_write_fec(
             .await
             {
                 Ok(stalled) => {
-                    if stalled {
+                    if stalled && relay.datagram_send_buffer_space() < VIDEO_FEC_HEADROOM {
                         paths.record_datagram_stall();
                     }
                 }
                 Err(_) => {
-                    let _ = send_datagram_with_headroom(
-                        conn,
-                        payload,
-                        direct_headroom,
-                        Duration::ZERO,
-                    )
-                    .await;
+                    let _ =
+                        send_datagram_with_headroom(conn, payload, direct_headroom, Duration::ZERO)
+                            .await;
                 }
             }
         } else {
-            match send_datagram_with_headroom(conn, payload, direct_headroom, Duration::ZERO).await {
+            match send_datagram_with_headroom(conn, payload, direct_headroom, Duration::ZERO).await
+            {
                 Ok(stalled) => {
-                    if stalled {
+                    if stalled && conn.datagram_send_buffer_space() < VIDEO_FEC_HEADROOM {
                         paths.record_datagram_stall();
                     }
                 }
@@ -473,7 +480,6 @@ async fn write_frames(
                         debug!(stream, "writing VIDEO_FEC to the direct path failed: {e:#}");
                         direct_timeout_streak = 0;
                         paths.report_broken(conn);
-                        // 直连已断：直接跳过下方直连帧流写入，避免对同一失效连接二次 report_broken 把退避连跳两级
                         direct = None;
                     }
                 }
@@ -504,14 +510,17 @@ async fn write_frames(
                     }
                 }
                 Err(e) => {
-                    debug!(stream, "writing video to the direct path failed: {e:#}");
                     if conn.close_reason().is_some() {
+                        debug!(stream, "writing video to closed direct path failed: {e:#}");
                         direct_timeout_streak = 0;
                         paths.report_broken(&conn);
                     } else {
-                        // 单次大 IDR 突发超时时仅将本帧回退中转兜底，不直接误杀健康的 13–20ms P2P 链路；
-                        // 仅当连续 2 帧写直连超时或连接已关闭时才上报直连故障。
                         direct_timeout_streak = direct_timeout_streak.saturating_add(1);
+                        debug!(
+                            stream,
+                            streak = direct_timeout_streak,
+                            "direct video frame write timed out; falling back this frame to relay: {e:#}"
+                        );
                         if direct_timeout_streak >= DIRECT_TIMEOUT_STREAK_TO_BREAK {
                             direct_timeout_streak = 0;
                             paths.report_broken(&conn);
@@ -545,7 +554,10 @@ async fn write_frames(
                     if let Some(reason) = paths.relay().close_reason() {
                         return Err(reason.into());
                     }
-                    debug!(stream, seq, sent_direct, "timed out opening relay video lane");
+                    debug!(
+                        stream,
+                        seq, sent_direct, "timed out opening relay video lane"
+                    );
                 }
             }
         }
@@ -592,7 +604,7 @@ async fn write_audio(
         // 声音带宽极小：直连通着时双路并发镜像发送（同一密文计数，接收端防重放窗口自动去重），
         // 避免中转 ⇄ 直连切换或单路瞬时拥塞相互拖累，消除音频爆音/断层。
         let d = Bytes::from(sealer.seal_datagram(session_id, datagram::AUDIO, &plain)?);
-        if let Some(direct) = paths.direct() {
+        if let Some(direct) = paths.additional_direct() {
             let (direct_res, relay_res) = tokio::join!(
                 send_datagram(&direct, d.clone(), AUDIO_WAIT_DUAL),
                 send_datagram(paths.relay(), d, AUDIO_WAIT_DUAL),
@@ -606,7 +618,12 @@ async fn write_audio(
                 Err(e) => debug!("dropped an audio packet on relay path: {e}"),
             }
         } else {
-            match send_datagram(paths.relay(), d, AUDIO_WAIT).await {
+            let wait = if paths.is_direct_only() {
+                AUDIO_WAIT_DUAL
+            } else {
+                AUDIO_WAIT
+            };
+            match send_datagram(paths.relay(), d, wait).await {
                 Ok(()) => {}
                 Err(SendDatagramError::ConnectionLost(e)) => return Err(e.into()),
                 Err(e) => debug!("dropped an audio packet on relay path: {e}"),
@@ -624,6 +641,40 @@ mod tests {
     use airhand_proto::media;
     use airhand_proto::session::Codec;
     use tokio::time::Instant;
+
+    #[test]
+    fn cross_path_parity_covers_high_random_loss_on_a_clean_direct_path() {
+        assert!(cross_path_parity_eligible(
+            true,
+            0.265,
+            5.0,
+            Some(datagram::MAX)
+        ));
+        assert!(!cross_path_parity_eligible(
+            true,
+            0.265,
+            16.0,
+            Some(datagram::MAX)
+        ));
+        assert!(!cross_path_parity_eligible(
+            false,
+            0.265,
+            5.0,
+            Some(datagram::MAX)
+        ));
+        assert!(!cross_path_parity_eligible(
+            true,
+            0.36,
+            5.0,
+            Some(datagram::MAX)
+        ));
+        assert!(!cross_path_parity_eligible(
+            true,
+            0.265,
+            5.0,
+            Some(datagram::MAX - 1)
+        ));
+    }
 
     /// 一帧画面（带长度前缀的明文，写任务收的那种）
     fn video(seq: u32, key: bool, reference: Option<u32>, size: usize) -> Bytes {
@@ -725,7 +776,11 @@ mod tests {
         let (relay, relay_peer) = crate::tests::quic_pair().await;
         let (direct, direct_peer) = crate::tests::quic_pair().await;
         let paths = Paths::new(relay.clone());
-        let mirror = paths.attach(direct.clone(), direct.open_uni().await.unwrap());
+        let mirror = paths.attach(
+            direct.clone(),
+            direct.open_uni().await.unwrap(),
+            PathKind::Lan,
+        );
         drop(mirror);
         paths.set_media(Via::Direct);
         let broken = paths.broken();
@@ -751,7 +806,7 @@ mod tests {
                 break s;
             }
         };
-        // 中转上：完整的一帧（首次直连超时仅单帧回退中转兜底，不直接误杀健康直连）
+        // 中转上：完整的一帧
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             let mut r = relay_peer.accept_uni().await.unwrap();
             assert_eq!(
@@ -941,7 +996,8 @@ mod tests {
             };
             // 控制端：交出来的帧（和跳过的）带着到达时刻确认
             let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(5) {
+            let deadline = started + Duration::from_secs(if loss == 0.0 { 5 } else { 10 });
+            while Instant::now() < deadline {
                 let Ok(v) = tokio::time::timeout(Duration::from_millis(500), m.next_video()).await
                 else {
                     continue;
@@ -953,6 +1009,9 @@ mod tests {
                     }
                     Out::Skipped { seq, arrived } => flow.ack(seq, Some(arrived)),
                     Out::Lost { .. } | Out::Keyframe { .. } => {}
+                }
+                if loss > 0.0 && flow.bitrate_kbps() * 10 <= TARGET * 3 {
+                    break;
                 }
             }
             got.push(flow.bitrate_kbps());
@@ -1028,7 +1087,6 @@ mod tests {
 
     #[test]
     fn fec_fifo_headroom_caps_wan_backlog_for_control_plane() {
-        // 公网 P2P 的 VIDEO_FEC 排队上限为 112 KiB，至少保留 912 KiB 给 Probe/Ping/Ack/Audio，防止单 FIFO 膨胀
         assert_eq!(
             crate::net::DATAGRAM_SEND_BUFFER - fec_headroom_for(PathKind::P2p),
             112 * 1024

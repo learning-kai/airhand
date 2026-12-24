@@ -1,13 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { Codec, QualitySettings } from "../lib/api";
 import { useT } from "../lib/i18n";
+import { IOS } from "../lib/ios";
 import { CODEC_PRIORITY, codecUsable } from "../lib/codec";
 import { ENHANCE_LEVELS } from "../lib/enhance";
-import { CODEC_LABEL, PRESETS, codecHint, matchPreset, presetDesc, presetName, presetSettings } from "../lib/presets";
+import { CODEC_LABEL, codecHint, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useStore } from "../lib/store";
-import { IconInfo } from "./Icons";
+import { IconClose, IconInfo } from "./Icons";
 import { Popover } from "./Popover";
+import { QualityPicker } from "./QualityPicker";
 
 const FPS = [15, 24, 30, 60, 90, 120];
 /** 没有 label 的是"原始分辨率"（文字随界面语言） */
@@ -22,7 +24,13 @@ const RES: { v: number; label?: string }[] = [
 // 码率滑块使用对数刻度：0.5 ~ 200 Mbps（与协议里 QualitySettings 的上限 200_000 kbps 一致）
 const MIN_KBPS = 500;
 const MAX_KBPS = 200000;
-const toSlider = (kbps: number) => (Math.log(kbps / MIN_KBPS) / Math.log(MAX_KBPS / MIN_KBPS)) * 100;
+const toSlider = (kbps: number) =>
+  (Math.log(Math.max(MIN_KBPS, Math.min(MAX_KBPS, kbps)) / MIN_KBPS) / Math.log(MAX_KBPS / MIN_KBPS)) * 100;
+function pointerPosition(event: React.PointerEvent<HTMLInputElement>): number {
+  const rect = event.currentTarget.getBoundingClientRect();
+  // 16px 滑钮的中心在两端各留 8px。
+  return Math.max(0, Math.min(100, (event.clientX - rect.left - 8) * 100 / Math.max(1, rect.width - 16)));
+}
 const fromSlider = (v: number) => {
   const k = MIN_KBPS * Math.pow(MAX_KBPS / MIN_KBPS, v / 100);
   return k >= 10000 ? Math.round(k / 1000) * 1000 : Math.round(k / 100) * 100;
@@ -44,188 +52,39 @@ function Label({ text, hint, htmlFor }: { text: string; hint?: string; htmlFor?:
 }
 
 /**
- * 右侧控制抽屉内的核心画质区：预设分段条 + 对数码率滑块
- */
-export function QualityDrawerPrimary({ s }: { s: RemoteSession }) {
-  const t = useT();
-  useSession(s);
-  const [draftKbps, setDraftKbps] = useState(s.settings.bitrateKbps);
-  const timer = useRef<number | undefined>(undefined);
-  const cur = s.settings;
-  const preset = matchPreset(cur);
-
-  useEffect(() => setDraftKbps(cur.bitrateKbps), [cur.bitrateKbps]);
-  useEffect(() => () => clearTimeout(timer.current), []);
-
-  const apply = (patch: Partial<QualitySettings>) => s.updateSettings({ ...s.settings, ...patch });
-  const pct = Math.max(0, Math.min(100, toSlider(draftKbps)));
-
-  return (
-    <div className="hud-section">
-      <div className="hud-section-head">
-        <span>{t("quality.preset")}</span>
-        {preset === null && <span className="hud-custom-badge">{t("quality.custom")}</span>}
-      </div>
-      <div className="hud-seg" role="group" aria-label={t("quality.preset")}>
-        {PRESETS.map((p) => (
-          <button
-            key={p.id}
-            className={preset === p.id ? "active" : ""}
-            title={presetDesc(p.id)}
-            onClick={() => {
-              s.updateSettings(presetSettings(p.id, cur.codec));
-              s.focus();
-            }}
-          >
-            {presetName(p.id)}
-          </button>
-        ))}
-      </div>
-
-      <div className="hud-slider-row">
-        <div className="hud-slider-meta">
-          <span title={`0.5 ~ 200 Mbps · ${t("quality.idleHint")}`}>{t("quality.bitrate")}</span>
-          <span className="hud-slider-val">{fmtKbps(draftKbps)}</span>
-        </div>
-        <input
-          type="range"
-          className="hud-range"
-          min={0}
-          max={100}
-          step={0.5}
-          value={pct}
-          style={{ ["--pct" as string]: `${pct}%` }}
-          aria-label={t("quality.bitrate")}
-          onChange={(e) => {
-            const k = fromSlider(Number(e.target.value));
-            setDraftKbps(k);
-            clearTimeout(timer.current);
-            timer.current = window.setTimeout(() => apply({ bitrateKbps: k }), 250);
-          }}
-        />
-      </div>
-    </div>
-  );
-}
-
-/**
- * 右侧控制抽屉「专业设置」折叠区内的编码与画质细项
- */
-export function QualityDrawerPro({ s }: { s: RemoteSession }) {
-  const t = useT();
-  useSession(s);
-  const decoders = useStore((st) => st.decoders);
-  const enhance = useStore((st) => st.enhance);
-  const adaptiveId = useId();
-  const cur = s.settings;
-
-  const apply = (patch: Partial<QualitySettings>) => s.updateSettings({ ...s.settings, ...patch });
-  const codecOk = (c: Codec) => codecUsable(c, decoders, s.hostCodecs);
-  const activeCodec = s.encoder?.codec ?? cur.codec;
-  const encoderLine =
-    s.encoder &&
-    t("quality.encoder", {
-      name: s.encoder.name,
-      kind: s.encoder.hardware ? t("quality.hardware") : t("quality.software"),
-      size: `${s.encoder.width}×${s.encoder.height}`,
-    });
-
-  return (
-    <div className="hud-pro-block">
-      <div className="hud-pro-item">
-        <div className="hud-pro-label">{t("quality.resolution")}</div>
-        <div className="hud-seg compact">
-          {RES.map((r) => (
-            <button key={r.v} className={cur.maxShort === r.v ? "active" : ""} onClick={() => apply({ maxShort: r.v })}>
-              {r.label ?? t("quality.native")}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="hud-pro-item">
-        <div className="hud-pro-label">{t("quality.fps")}</div>
-        <div className="hud-seg compact">
-          {FPS.map((f) => (
-            <button key={f} className={cur.fps === f ? "active" : ""} onClick={() => apply({ fps: f })}>
-              {f}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="hud-pro-item">
-        <div className="hud-pro-label">{t("quality.codec")}</div>
-        <div className="hud-seg compact">
-          {CODEC_PRIORITY.map((c) => {
-            const ok = codecOk(c);
-            const why = !decoders.includes(c) ? t("quality.noDecoder") : t("quality.noEncoder");
-            return (
-              <button
-                key={c}
-                className={activeCodec === c ? "active" : ""}
-                disabled={!ok}
-                onClick={() => apply({ codec: c })}
-                title={ok ? codecHint(c) : why}
-              >
-                {CODEC_LABEL[c]}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <label className="hud-toggle-row compact" htmlFor={adaptiveId} title={t("quality.adaptiveHint")}>
-        <span className="hud-toggle-text">{t("quality.adaptive")}</span>
-        <input
-          id={adaptiveId}
-          type="checkbox"
-          className="switch"
-          checked={cur.adaptive}
-          onChange={(e) => apply({ adaptive: e.target.checked })}
-        />
-      </label>
-
-      <div className="hud-pro-item">
-        <div className="hud-pro-label" title={t("quality.enhance.hint")}>
-          {t("quality.enhance")}
-        </div>
-        <div className="hud-seg compact">
-          {ENHANCE_LEVELS.map((l) => (
-            <button key={l} className={enhance === l ? "active" : ""} onClick={() => store.setEnhance(l)}>
-              {t(`quality.enhance.${l}`)}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {encoderLine && (
-        <div className="hud-encoder-foot" title={encoderLine}>
-          {encoderLine}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
- * 画质面板：保留独立 Popover 版本以兼容外部调用
+ * 画质面板：预设一行，下面是发给对方的各项设置（左名称 / 右控件，一项一行），最后是只影响本机显示的画面增强
+ * （光标怎么显示在工具栏的鼠标菜单里，见 SessionView）。
+ * 标题与底部的编码器信息固定，中间放不下时滚动（高度上限见 Popover 的 --pop-max-h）
  */
 export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   const t = useT();
   useSession(s);
   const decoders = useStore((st) => st.decoders);
   const enhance = useStore((st) => st.enhance);
-  const [draftKbps, setDraftKbps] = useState(s.settings.bitrateKbps);
-  const timer = useRef<number | undefined>(undefined);
   const adaptiveId = useId();
   const cur = s.settings;
-  const preset = matchPreset(cur);
+  const [sliderPos, setSliderPos] = useState<number | null>(null);
+  const drag = useRef<{ pointer: number; base: QualitySettings } | null>(null);
+  const draftKbps = sliderPos === null ? cur.bitrateKbps : fromSlider(sliderPos);
+  const position = sliderPos ?? toSlider(cur.bitrateKbps);
+  const preview = draftKbps === cur.bitrateKbps ? cur : { ...cur, bitrateKbps: draftKbps };
 
-  useEffect(() => setDraftKbps(cur.bitrateKbps), [cur.bitrateKbps]);
-
-  const apply = (patch: Partial<QualitySettings>) => s.updateSettings({ ...s.settings, ...patch });
+  // 只在松手时请求切换码率，避免延时回调覆盖新档位。
+  const resetSlider = () => {
+    drag.current = null;
+    setSliderPos(null);
+  };
+  useEffect(resetSlider, [s, s.sid, cur]);
+  const apply = (patch: Partial<QualitySettings>) => {
+    resetSlider();
+    s.updateSettings({ ...s.settings, ...patch });
+  };
+  const setBitrate = (position: number) => {
+    const bitrateKbps = fromSlider(position);
+    if (bitrateKbps !== s.settings.bitrateKbps) apply({ bitrateKbps });
+  };
   const codecOk = (c: Codec) => codecUsable(c, decoders, s.hostCodecs);
+  // 高亮对方实际在用的格式（与工具栏一致）：请求的格式对方建不起来时会回退到 H.264
   const activeCodec = s.encoder?.codec ?? cur.codec;
   const encoderLine =
     s.encoder &&
@@ -235,26 +94,17 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
       size: `${s.encoder.width}×${s.encoder.height}`,
     });
 
-  return (
-    <Popover className="quality-panel" onClose={onClose}>
-      <div className="qp-head pop-title">{t("quality.title")}</div>
-
+  const controls = (
+    <>
       <div className="qp-body">
-        <div className="segmented wrap" role="group" aria-label={t("quality.preset")}>
-          {PRESETS.map((p) => (
-            <button
-              key={p.id}
-              className={preset === p.id ? "active" : ""}
-              title={presetDesc(p.id)}
-              onClick={() => s.updateSettings(presetSettings(p.id, cur.codec))}
-            >
-              {presetName(p.id)}
-            </button>
-          ))}
-          <button className={preset === null ? "active" : ""} disabled>
-            {t("quality.custom")}
-          </button>
-        </div>
+        <QualityPicker
+          key={s.sid}
+          label={t("quality.preset")}
+          preset={preview}
+          codec={cur.codec}
+          disabled={false}
+          onChange={(id) => apply(presetSettings(id, s.settings.codec))}
+        />
 
         <div className="qp-grid">
           <Label text={t("quality.resolution")} />
@@ -282,13 +132,34 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               min={0}
               max={100}
               step={0.5}
-              value={toSlider(draftKbps)}
+              value={position}
+              style={{ "--bitrate-pos": `${position}%` } as React.CSSProperties}
               aria-label={t("quality.bitrate")}
+              aria-valuetext={fmtKbps(draftKbps)}
+              onPointerDown={(e) => {
+                if (e.button !== 0 || !e.isPrimary || drag.current) return;
+                e.preventDefault();
+                e.currentTarget.focus({ preventScroll: true });
+                drag.current = { pointer: e.pointerId, base: cur };
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setSliderPos(pointerPosition(e));
+              }}
+              onPointerMove={(e) => {
+                if (drag.current?.pointer === e.pointerId) setSliderPos(pointerPosition(e));
+              }}
+              onPointerUp={(e) => {
+                const pending = drag.current;
+                if (pending?.pointer !== e.pointerId) return;
+                resetSlider();
+                if (s.settings === pending.base) setBitrate(pointerPosition(e));
+              }}
+              onPointerCancel={resetSlider}
+              onLostPointerCapture={resetSlider}
               onChange={(e) => {
-                const k = fromSlider(Number(e.target.value));
-                setDraftKbps(k);
-                clearTimeout(timer.current);
-                timer.current = window.setTimeout(() => apply({ bitrateKbps: k }), 250);
+                if (drag.current) return;
+                const next = Number(e.target.value);
+                setSliderPos(next);
+                setBitrate(next);
               }}
             />
             <span className="qp-value">{fmtKbps(draftKbps)}</span>
@@ -322,6 +193,7 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
             })}
           </div>
 
+          {/* 本机显示的偏好，不发给对方；所有连接通用（见 store.ts） */}
           <div className="qp-section">{t("quality.local")}</div>
           <Label text={t("quality.enhance")} hint={t("quality.enhance.hint")} />
           <div className="segmented">
@@ -339,6 +211,19 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
           {encoderLine}
         </div>
       )}
+    </>
+  );
+
+  if (IOS) return <div className="quality-panel">{controls}</div>;
+  return (
+    <Popover className="quality-panel" onClose={onClose}>
+      <div className="qp-head pop-title">
+        {t("quality.title")}
+        <button type="button" className="qp-close" onClick={onClose} aria-label={t("common.close")}>
+          <IconClose size={16} />
+        </button>
+      </div>
+      {controls}
     </Popover>
   );
 }

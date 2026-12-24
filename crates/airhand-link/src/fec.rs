@@ -292,7 +292,12 @@ pub fn adaptive_parity_ratio_attributed(
         return if rtt > 0.0 && rtt <= 12.0 { 0.05 } else { 0.08 };
     }
     let base = adaptive_parity_ratio(loss);
-    let low_queue_target = if loss > crate::flow::LOSS_HIGH {
+    let low_queue_target = if loss >= 0.15 {
+        // On a clean-queue Wi-Fi path, this is random radio loss rather
+        // than congestion. 35% parity can repair at most 25.9% of shards,
+        // so at the 26.5% loss seen in the field every frame fails.
+        0.50
+    } else if loss > crate::flow::LOSS_HIGH {
         base.min(0.25)
     } else {
         base
@@ -337,7 +342,7 @@ pub fn split_frame(
     let eff_ratio = if is_key {
         parity_ratio.max(0.25).min(0.40)
     } else {
-        parity_ratio.clamp(0.04, 0.35)
+        parity_ratio.clamp(0.04, 0.50)
     };
     let block_bytes = frame.len().div_ceil(total_blocks);
     let mut per_block: Vec<Vec<Vec<u8>>> = Vec::with_capacity(total_blocks);
@@ -736,6 +741,33 @@ mod tests {
         assert!(adaptive_parity_ratio_attributed(0.03, 38.0, 40.0) <= 0.10);
         // 极端高丢包 + 高排队：直接封顶到最低 5%
         assert!((adaptive_parity_ratio_attributed(0.15, 40.0, 40.0) - 0.05).abs() < 1e-6);
+        // High random loss on a clean queue needs enough parity to exceed
+        // the observed loss ratio. The crowded-queue case remains conservative.
+        assert!((adaptive_parity_ratio_attributed(0.265, 5.0, 40.0) - 0.50).abs() < 1e-6);
+        assert!(adaptive_parity_ratio_attributed(0.265, 34.0, 40.0) <= 0.05);
+    }
+
+    #[test]
+    fn high_random_wifi_loss_recovers_frames_with_half_parity() {
+        let frame: Vec<u8> = (0..90_000).map(|i| ((i * 43 + 7) & 0xff) as u8).collect();
+        let pkts = split_frame(0, 129, &frame, 1100, 0.50, false).unwrap();
+        let mut rx = FecReassembler::default();
+        let now = Instant::now();
+        let mut recovered = None;
+        for (index, packet) in pkts.iter().enumerate() {
+            let (header, _) = FecShardHeader::decode(packet).unwrap();
+            if header.shard_idx % 3 == 0 {
+                continue;
+            }
+            if let Some(frame) = rx.push(packet, 3000 + index as u64, now, true) {
+                recovered = Some(frame);
+                break;
+            }
+        }
+        let recovered = recovered.expect("a 33% distributed shard loss fits 50% parity");
+        assert_eq!(recovered.seq, 129);
+        assert_eq!(recovered.data, frame);
+        assert!(recovered.recovered_by_fec);
     }
 
     #[test]

@@ -175,6 +175,11 @@ private fun TvHome(onSettings: () -> Unit) {
             app.startSession(target, viewOnly = true, pairing = c)
             return
         }
+        if (':' in c && app.devices.get(c) != null) {
+            error = null
+            app.startSession(c, viewOnly = true)
+            return
+        }
         val parsed = Code.parse(c) ?: run {
             error = ctx.getString(R.string.problem_invalid_code)
             return
@@ -394,7 +399,7 @@ private fun TvDeviceCard(
             .scale(if (focused) 1.03f else 1f)
             .clip(RoundedCornerShape(18.dp))
             .background(if (focused) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainer)
-            .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(18.dp))
+            .border(2.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(18.dp))
             .onFocusChanged { focused = it.isFocused }
             .onPreviewKeyEvent { e ->
                 val k = e.key.nativeKeyCode
@@ -426,7 +431,7 @@ private fun TvDeviceCard(
         Column(Modifier.weight(1f)) {
             Text(d.title().ifBlank { Code.format(d.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                listOf(Code.format(d.code), d.hostOs, Messages.ago(ctx, d.lastUsed)).filter { it.isNotBlank() }.joinToString(" · "),
+                listOf(d.hostOs, Messages.ago(ctx, d.lastUsed), Code.format(d.code)).filter { it.isNotBlank() }.joinToString(" · "),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
@@ -577,6 +582,9 @@ private fun TvSettings(onBack: () -> Unit) {
             )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                TvKey(stringResource(R.string.account_add_account), wide = true) {
+                    if (app.account.prepareAccountAddition()) onBack()
+                }
                 TvKey(stringResource(R.string.account_logout_btn), wide = true) {
                     app.account.logout()
                     onBack()

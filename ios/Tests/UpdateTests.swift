@@ -7,13 +7,14 @@ final class UpdateTests: XCTestCase {
 
     private func v(_ s: String) -> AppVersion { AppVersion(s)! }
 
-    private func release(_ tag: String, prerelease: Bool, ipa: Bool = true, draft: Bool = false) -> JSON {
+    private func release(_ tag: String, prerelease: Bool, ipa: Bool = true, draft: Bool = false, legacyAsset: Bool = false) -> JSON {
         let ver = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        let prefix = legacyAsset ? "Yunshu" : "Airhand"
         var assets: [JSON] = [["name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/\(repo)/releases/download/\(tag)/SHA256SUMS.txt"]]
         if ipa {
             assets.append([
-                "name": "Airhand_\(ver)_ios-unsigned.ipa",
-                "browser_download_url": "https://github.com/\(repo)/releases/download/\(tag)/Airhand_\(ver)_ios-unsigned.ipa",
+                "name": "\(prefix)_\(ver)_ios-unsigned.ipa",
+                "browser_download_url": "https://github.com/\(repo)/releases/download/\(tag)/\(prefix)_\(ver)_ios-unsigned.ipa",
             ])
         }
         return ["tag_name": tag, "draft": draft, "prerelease": prerelease,
@@ -67,6 +68,10 @@ final class UpdateTests: XCTestCase {
             release("v0.4.1", prerelease: false),
         ]
         XCTAssertEqual(picked(l, .stable, "0.4.0"), "0.4.1")
+    }
+
+    func testFindsLegacyNamedIpas() {
+        XCTAssertEqual(picked([release("v0.4.1", prerelease: false, legacyAsset: true)], .stable, "0.4.0"), "0.4.1")
     }
 
     func testIpaMustComeFromTheRepo() {

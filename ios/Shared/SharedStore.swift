@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// App 和屏幕广播扩展共用的存储：都在 App Group 的共享目录里（没有 App Group 时退回 App 自己的目录，
@@ -9,14 +10,27 @@ enum SharedStore {
 
     static let dir: URL = {
         let fm = FileManager.default
-        let base = fm.containerURL(forSecurityApplicationGroupIdentifier: group)
-            ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let local = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let base = fm.containerURL(forSecurityApplicationGroupIdentifier: group) ?? local
         let d = base.appendingPathComponent("Airhand", isDirectory: true)
         try? fm.createDirectory(at: d, withIntermediateDirectories: true)
         var u = d
         var v = URLResourceValues()
         v.isExcludedFromBackup = true
         try? u.setResourceValues(v)
+        #if YUNSHU_FOREGROUND
+        // Retain the hosting identity when upgrading from an app-only build.
+        if base != local {
+            let legacy = local.appendingPathComponent("Airhand", isDirectory: true)
+            for name in [identityFile, hostCodeFile, pairingFile] {
+                let old = legacy.appendingPathComponent(name)
+                let destination = d.appendingPathComponent(name)
+                if fm.fileExists(atPath: old.path), !fm.fileExists(atPath: destination.path) {
+                    try? fm.copyItem(at: old, to: destination)
+                }
+            }
+        }
+        #endif
         return d
     }()
 
@@ -133,6 +147,20 @@ enum IdentityStore {
 
     static func load() -> String? { SharedStore.read(SharedStore.identityFile, as: File.self)?.key }
 
+    static var publicKey: String? {
+        guard let saved = load(), saved.utf8.count == 64 else { return nil }
+        var bytes = Data(capacity: 32)
+        var index = saved.startIndex
+        while index < saved.endIndex {
+            guard let end = saved.index(index, offsetBy: 2, limitedBy: saved.endIndex),
+                  let byte = UInt8(saved[index..<end], radix: 16) else { return nil }
+            bytes.append(byte)
+            index = end
+        }
+        guard let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes) else { return nil }
+        return key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+    }
+
     static func save(_ key: String) {
         guard key.count == 64, load() == nil else { return }
         SharedStore.write(SharedStore.identityFile, File(key: key))
@@ -151,6 +179,10 @@ struct SavedHostCode: Codable, Equatable {
 
 /// 广播扩展的实时状态（扩展每隔一会儿、有变化时写）
 struct HostLive: Codable, Equatable {
+    struct PendingApproval: Codable, Equatable, Identifiable {
+        var id: String
+        var name: String
+    }
     struct Viewer: Codable, Equatable, Identifiable {
         var id: String
         var key: String
@@ -161,6 +193,7 @@ struct HostLive: Codable, Equatable {
     }
 
     var running = false
+    var broadcastID: String?
     /// 写入的时间（秒）：扩展被系统停掉时来不及写，太旧的状态当作没在共享
     var updated: Double = 0
     /// connecting / connected / disconnected
@@ -171,6 +204,7 @@ struct HostLive: Codable, Equatable {
     var pairingLocked = false
     var pairedCount = 0
     var viewers: [Viewer] = []
+    var pendingApprovals: [PendingApproval]?
     var watching = false
     var audioActive = false
     var audioFailure: String? = nil
@@ -186,9 +220,10 @@ struct HostCommand: Codable {
     var id: String
     /// kickAll / newCode / newPairingCode / forgetPaired / stop
     var op: String
+    var approvalID: String?
 
-    static func send(_ op: String) {
-        SharedStore.write(SharedStore.hostCommandFile, HostCommand(id: UUID().uuidString, op: op))
+    static func send(_ op: String, approvalID: String? = nil) {
+        SharedStore.write(SharedStore.hostCommandFile, HostCommand(id: UUID().uuidString, op: op, approvalID: approvalID))
         IPC.post(IPC.hostCommand)
     }
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { encodeQrMatrix } from "../src/lib/qr.ts";
 import {
   formatDeviceInvite,
   formatScanDropServerInvite,
@@ -8,6 +9,18 @@ import {
 } from "../src/lib/qrInvite.ts";
 
 const FP = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+test("QR matrix grows beyond version 12 and rejects oversized UTF-8 payloads", () => {
+  for (const [bytes, version] of [[17, 1], [367, 12], [368, 13], [710, 18], [2953, 40]]) {
+    const matrix = encodeQrMatrix("x".repeat(bytes));
+    assert.equal(matrix.length, 17 + 4 * version);
+    assert.ok(matrix.every((row) => row.length === matrix.length));
+  }
+  assert.equal(encodeQrMatrix("云".repeat(123)).length, 69);
+  assert.deepEqual(encodeQrMatrix(""), []);
+  assert.deepEqual(encodeQrMatrix("x".repeat(2954)), []);
+  assert.deepEqual(encodeQrMatrix("云".repeat(985)), []);
+});
 
 test("round-trips device invite with pairing and server", () => {
   const uri = formatDeviceInvite({
@@ -58,7 +71,16 @@ test("round-trips scandrop server and parses scandrop room URL", () => {
     kind: "scandropRoom",
     url: "https://drop.example.com/?room=abcd1234#k=secretkey",
     roomId: "abcd1234",
+    baseUrl: "https://drop.example.com/",
+    keyB64: "secretkey",
   });
+
+  const hexRoom = parseAnyInvite("https://drop.example.com/?room=0123456789abcdef0123456789abcdef#k=secretkey");
+  assert.equal(hexRoom?.kind, "scandropRoom");
+  assert.equal(hexRoom?.kind === "scandropRoom" ? hexRoom.accountRoom : true, undefined);
+
+  const accountRoom = parseAnyInvite("https://drop.example.com/?room=0123456789abcdef0123456789abcdef&account=1#k=secretkey");
+  assert.equal(accountRoom?.kind === "scandropRoom" ? accountRoom.accountRoom : false, true);
 });
 
 test("parses server invite", () => {

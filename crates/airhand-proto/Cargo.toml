@@ -3,7 +3,7 @@ name = "airhand-proto"
 description = "Airhand protocol: server signaling and end-to-end session messages"
 version = "0.4.1"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 
 [dependencies]
 # 界面 JSON 用到的类型（画质设置、输入事件、开放枚举……）

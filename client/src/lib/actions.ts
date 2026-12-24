@@ -1,17 +1,164 @@
 // 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭控制台 / 切换为被控端（先确认）、全屏。
-import { api, toProblem, type HostShareInfo, type PowerAction, type QualitySettings, type SavedDevice, type SyncActionResult, type WebDavConfig } from "./api";
+import { api, toProblem, type AccountState, type HostShareInfo, type PowerAction, type QualitySettings, type SavedDevice, type SessionEvent, type SyncActionResult, type VirtualDisplaySpec, type WebDavApi, type WebDavConfig } from "./api";
 import * as devices from "./devices";
-import { setLang, t } from "./i18n";
+import { invoke } from "@tauri-apps/api/core";
+import { IOS } from "./ios";
+import { getLangRevision, setLangIfUnchanged, t } from "./i18n";
 import { OS } from "./platform";
 import { presetSettings } from "./presets";
+import { monitorSize } from "./fit";
 import { formatDeviceInvite } from "./qrInvite";
 import { RemoteSession } from "./session";
-import { applyFrontendPrefs, emptyDraft, exportFrontendPrefs, store } from "./store";
+import { sshStore } from "./sshClient";
+import { acknowledgePreferences, applyFrontendPrefs, emptyDraft, exportFrontendPrefs, notePreferenceChange, preferenceSnapshot, store } from "./store";
 
 export { fmtCode } from "./devices";
 
+/** Apply an account transition and invalidate any work scoped to the previous identity. */
+export function updateAccountState(
+  next: AccountState | null,
+  options: { endSessions?: boolean; hydrate?: boolean } = {},
+): boolean {
+  const previous = store.get().account;
+  const previousUserId = previous?.loggedIn ? previous.userId : null;
+  const nextUserId = next?.loggedIn ? next.userId : null;
+  const identityChanged = previousUserId !== nextUserId;
+
+  if (identityChanged) resetAccountScopedData();
+
+  const endSessions = options.endSessions ?? (identityChanged || !!(next?.enabled && !next.loggedIn));
+  if (endSessions) {
+    cancelConnection();
+    for (const session of [...store.get().sessions]) store.remove(session.id);
+  }
+
+  store.setAccount(next);
+  if (identityChanged) sshStore.setAccountScope(nextUserId);
+  if (identityChanged && next?.loggedIn && options.hydrate !== false) hydrateAuthorized();
+  return identityChanged;
+}
+
+export type IosShareViewer = {
+  id: string;
+  name: string;
+  ip: string;
+  safety: string;
+};
+
+export type IosShareState = {
+  broadcastAvailable: boolean;
+  awaitingBroadcast: boolean;
+  localCode: string | null;
+  localHostKey: string | null;
+  running: boolean;
+  capturing: boolean;
+  server: string;
+  serverProblem: string | null;
+  code: string | null;
+  pairingCode: string | null;
+  pairingLocked: boolean;
+  pairedCount: number;
+  viewerCount: number;
+  viewers?: IosShareViewer[];
+  pendingApprovals?: { id: string; name: string }[];
+  error: string | null;
+};
+
+let shareRequest = 0;
+let identityRetry: number | undefined;
+let identityRetryDelay = 500;
+
+export async function readIosShareState(): Promise<IosShareState | null> {
+  if (!IOS) return null;
+  const scope = captureAccountDataScope();
+  clearTimeout(identityRetry);
+  const request = ++shareRequest;
+  const current = () => isCurrentAccountDataScope(scope) && request === shareRequest;
+  let next: IosShareState;
+  try {
+    next = await invoke<IosShareState>("ios_share_state");
+  } catch (error) {
+    if (!current()) return null;
+    if (store.get().iosHost === undefined && !document.hidden) {
+      identityRetry = window.setTimeout(() => {
+        if (current()) void readIosShareState().catch(() => {});
+      }, identityRetryDelay);
+      identityRetryDelay = Math.min(15000, identityRetryDelay * 2);
+    }
+    throw error;
+  }
+  if (!current()) return null;
+  identityRetryDelay = 500;
+  const previous = store.get().iosHost;
+  const code = next.code || next.localCode;
+  const hostKey = next.localHostKey;
+  if (code || hostKey) {
+    store.setIosHost({ code: code || previous?.code, hostKey: hostKey || previous?.hostKey });
+  } else if (previous === undefined) {
+    // A fresh install has never hosted a session. Its remote devices are ready to show.
+    store.setIosHost(null);
+  }
+  store.setIosShareActive(!!(next.running || next.capturing));
+  return next;
+}
+
+/** Load account-authorized application state after login or an account switch. */
+export function hydrateAuthorized() {
+  const scope = captureAccountDataScope();
+  const langRevision = getLangRevision();
+  void readIosShareState().catch(() => {});
+  store.onPreferencesChanged(() => scheduleWebDavAutoSync(600));
+  void api.appInfo().then((info) => {
+    if (!isCurrentAccountDataScope(scope)) return;
+    store.setApp(info);
+    setLangIfUnchanged(info.lang, langRevision);
+  }).catch(() => {});
+  void api.serverStatus().then((status) => {
+    if (isCurrentAccountDataScope(scope)) store.setServer(status);
+  }).catch(() => {});
+  void api.tray?.state().then((tray) => {
+    if (isCurrentAccountDataScope(scope)) store.setTray(tray);
+  }).catch(() => {});
+  void loadDevices().then(() => {
+    if (isCurrentAccountDataScope(scope)) void runWebDavAutoSync(true);
+  });
+}
+
 /** 新建连接标签里正在连的会话（关掉这个标签就放弃） */
 let pending: RemoteSession | null = null;
+
+export interface AccountDataScope {
+  revision: number;
+  userId: string | null;
+}
+
+let accountDataRevision = 0;
+
+function activeAccountUserId(): string | null {
+  const account = store.get().account;
+  return account?.loggedIn && account.userId ? account.userId : null;
+}
+
+export function captureAccountDataScope(): AccountDataScope {
+  return { revision: accountDataRevision, userId: activeAccountUserId() };
+}
+
+export async function saveNativePreference<T>(operation: Promise<T> | undefined, field: string): Promise<T | undefined> {
+  if (!operation) return undefined;
+  const scope = captureAccountDataScope();
+  const result = await operation;
+  if (isCurrentAccountDataScope(scope)) notePreferenceChange("desktop." + field);
+  return result;
+}
+
+export function toggleHostPreference(action: "lock_on_end" | "prevent_sleep" | "pause_awdl") {
+  const fields = { lock_on_end: "lockOnEnd", prevent_sleep: "preventSleep", pause_awdl: "pauseAwdl" };
+  return saveNativePreference(api.tray?.action(action), fields[action]);
+}
+
+export function isCurrentAccountDataScope(scope: AccountDataScope): boolean {
+  return scope.revision === accountDataRevision && scope.userId === activeAccountUserId();
+}
 
 /**
  * 怎么连：配对码（对方要求配对时；对方的身份变了、用户确认是重装之后也是重新配对，
@@ -21,135 +168,27 @@ export interface OpenOptions {
   pairing?: string | null;
   hostKey?: string | null;
   viewOnly?: boolean;
+  extend?: VirtualDisplaySpec | null;
 }
 
-function sameOpenSession(
-  s: RemoteSession,
-  target: { code?: string; directAddr?: string; hostKey?: string | null },
-): boolean {
-  if (target.code && (s.code === target.code || s.directAddr === target.code)) return true;
-  if (target.directAddr && (s.directAddr === target.directAddr || s.code === target.directAddr)) return true;
-  const k = target.hostKey?.trim().toLowerCase();
-  if (k && s.hostKey?.trim().toLowerCase() === k) return true;
-  return false;
+/** 初次连接和会话内旋转都使用当前显示方向，宽高等比缩放。 */
+export function nativeMonitorSpec(): VirtualDisplaySpec {
+  const dpr = window.devicePixelRatio || 1;
+  const w = IOS ? window.innerWidth : window.screen.width;
+  const h = IOS ? window.innerHeight : window.screen.height;
+  return { ...monitorSize(w * dpr, h * dpr), hz: 60, hidpi: dpr >= 1.75 };
 }
 
-/**
- * 连接控制码为 `code` 的电脑，在新建连接标签里显示进度和错误，连上后这个标签变成会话标签。
- * 已经有这台电脑的标签（含局域网/Tailscale 同 hostKey 会话）：切过去（断开了就重新连接）。
- */
-const LAST_QUALITY_KEY = "airhand.lastQuality.v1";
-
-function loadLastQuality(): QualitySettings | null {
-  try {
-    const raw = globalThis.localStorage?.getItem(LAST_QUALITY_KEY);
-    if (!raw) return null;
-    const q = JSON.parse(raw) as Partial<QualitySettings>;
-    if (
-      typeof q.fps === "number" &&
-      typeof q.bitrateKbps === "number" &&
-      typeof q.maxShort === "number" &&
-      typeof q.adaptive === "boolean" &&
-      (q.codec === "h264" || q.codec === "h265" || q.codec === "av1")
-    ) {
-      return {
-        fps: q.fps,
-        bitrateKbps: q.bitrateKbps,
-        maxShort: q.maxShort,
-        adaptive: q.adaptive,
-        codec: q.codec,
-      };
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function saveLastQuality(q: QualitySettings) {
-  try {
-    globalThis.localStorage?.setItem(
-      LAST_QUALITY_KEY,
-      JSON.stringify({
-        fps: q.fps,
-        bitrateKbps: q.bitrateKbps,
-        maxShort: q.maxShort,
-        adaptive: q.adaptive,
-        codec: q.codec,
-      }),
-    );
-  } catch {
-    // ignore
-  }
-}
-
-const DEFAULT_DROP_DIR_KEY = "airhand.dropDirDefault.v1";
-
-/** 剥离首尾空白与 Windows 资源管理器“复制为路径”自带的双引号/单引号 */
-export function normalizeDropDirPath(raw: string): string {
-  return raw.trim().replace(/^["']+|["']+$/g, "").trim();
-}
-
-export function loadDefaultDropDir(): string {
-  try {
-    return normalizeDropDirPath(globalThis.localStorage?.getItem(DEFAULT_DROP_DIR_KEY) ?? "");
-  } catch {
-    return "";
-  }
-}
-
-export function saveDefaultDropDir(raw: string): string {
-  const clean = normalizeDropDirPath(raw);
-  try {
-    if (clean) globalThis.localStorage?.setItem(DEFAULT_DROP_DIR_KEY, clean);
-    else globalThis.localStorage?.removeItem(DEFAULT_DROP_DIR_KEY);
-  } catch {
-    // ignore
-  }
-  return clean;
-}
-
-/** 用户在连接页显式切换画质预设时清除上次记忆的全局画质，确保 Last-Write-Wins */
-export function clearLastQuality() {
-  try {
-    globalThis.localStorage?.removeItem(LAST_QUALITY_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-export function hasRememberedSessionPrefs(): boolean {
-  try {
-    return !!(
-      globalThis.localStorage?.getItem(LAST_QUALITY_KEY) ||
-      globalThis.localStorage?.getItem("airhand.scaleMode.v1") ||
-      globalThis.localStorage?.getItem("airhand.audioEnabled.v1")
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function resetRememberedSessionPrefs() {
-  try {
-    globalThis.localStorage?.removeItem(LAST_QUALITY_KEY);
-    globalThis.localStorage?.removeItem("airhand.scaleMode.v1");
-    globalThis.localStorage?.removeItem("airhand.audioEnabled.v1");
-  } catch {
-    // ignore
-  }
-}
-
-function resolveInitialQuality(saved: SavedDevice | undefined, fallback: QualitySettings): QualitySettings {
-  return saved?.quality ?? loadLastQuality() ?? fallback;
-}
-
+/** Address entries, recent tabs and typed codes use the same connection lifecycle. */
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
+  const target = code.trim();
   const st = store.get();
-  const saved = st.devices.find((d) => d.code === code || (opts.hostKey && devices.isSameDevice(d, { code, hostKey: opts.hostKey })));
-  const effectiveSettings = resolveInitialQuality(saved, settings);
-  const targetKey = opts.hostKey ?? saved?.hostKey ?? null;
-  const dup = st.sessions.find((s) => sameOpenSession(s, { code, hostKey: targetKey }));
+  if (!target || st.draft?.busy) return;
+  const direct = target.includes(":");
+  // A key from discovery is a lookup hint. Only a saved, verified key may pin a peer.
+  const saved = st.devices.find((d) => d.code === target)
+    ?? st.devices.find((d) => devices.isSameDevice(d, { code: target, hostKey: opts.hostKey }));
+  const dup = st.sessions.find((s) => devices.isSameDevice(s, { code: target, hostKey: saved?.hostKey }));
   if (dup) {
     if (opts.viewOnly !== undefined) dup.setViewOnly(opts.viewOnly);
     if (st.view === "new") store.closeDraft();
@@ -160,126 +199,54 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     }
     return;
   }
-  if (!st.draft) store.newTab();
-  if (store.get().draft?.busy) return;
-  store.patchDraft({ digits: code.split(""), busy: true, error: null });
-  // 局域网优先透明直连（参考 Moonlight）：若目标设备已在同局域网被自动发现，先直接尝试 1 跳局域网直连，
-  // 不绕中转服务器；若防火墙阻断或已离开局域网，静默无缝回退到中转 / P2P，用户零感知。
-  if (api.kind === "desktop" && targetKey) {
-    const normKey = targetKey.trim().toLowerCase();
-    const lanHit = store
-      .get()
-      .lanHosts.find((h) => h.pathKind === "lan" && h.hostKey.trim().toLowerCase() === normKey && h.addrs.length > 0);
-    if (lanHit) {
-      const rawAddr = lanHit.addrs[0].trim();
-      const lanEndpoint = rawAddr.includes(":") && !rawAddr.startsWith("[") && rawAddr.split(":").length === 2
-        ? rawAddr
-        : rawAddr.startsWith("[")
-          ? (rawAddr.includes("]:") ? rawAddr : `${rawAddr}:${lanHit.directPort || 4434}`)
-          : rawAddr.includes(":")
-            ? `[${rawAddr}]:${lanHit.directPort || 4434}`
-            : `${rawAddr}:${lanHit.directPort || 4434}`;
-      const lanSession = new RemoteSession(lanEndpoint, effectiveSettings, saved, opts.pairing, lanEndpoint, !!opts.viewOnly);
-      pending = lanSession;
-      try {
-        await lanSession.open();
-        if (pending !== lanSession) {
-          lanSession.dispose();
-          return;
-        }
-        store.add(lanSession);
-        if (lanSession.sid !== null) rememberSession(lanSession);
-        lanSession.onConnected = rememberSession;
-        lanSession.onSettingsChange = rememberQuality;
-        lanSession.onInputSettingsChange = rememberInputSettings;
-        if (pending === lanSession) pending = null;
-        return;
-      } catch {
-        lanSession.dispose();
-        if (pending !== lanSession) return;
-        pending = null;
-        // 局域网直连失败：静默回退到常规中转 / P2P 连接
-      }
-    }
-  }
-
-  // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
-  // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
-  const s = new RemoteSession(code, effectiveSettings, saved, opts.pairing, undefined, !!opts.viewOnly);
-  pending = s;
+  store.setNavPage("remote");
+  store.patchDraft({
+    mode: direct ? "direct" : "relay",
+    ...(direct ? { directAddr: target, directHostKey: opts.hostKey ?? undefined } : { digits: target.split("") }),
+    pairing: opts.pairing ?? "",
+    viewOnly: !!opts.viewOnly,
+    busy: true,
+    error: null,
+  });
+  let session: RemoteSession | null = null;
   try {
-    await s.open();
-    if (pending !== s) {
-      // 等待期间关掉了新建连接标签
-      s.dispose();
-      return;
-    }
-    store.add(s);
-    // 连上了就记进我的设备（在等对方上线的，等连上时再记）；之后每次重连、改画质也更新
-    if (s.sid !== null) rememberSession(s);
-    s.onConnected = rememberSession;
-    s.onSettingsChange = rememberQuality;
-    s.onInputSettingsChange = rememberInputSettings;
-  } catch (e) {
-    s.dispose();
-    if (pending === s) store.patchDraft({ busy: false, error: toProblem(e) });
+    session = new RemoteSession(
+      target,
+      settings,
+      saved,
+      opts.pairing,
+      direct ? target : undefined,
+      !!opts.viewOnly,
+      opts.extend ?? null,
+    );
+    pending = session;
+    await session.open();
+    if (pending !== session) return;
+    store.add(session);
+    if (session.sid !== null) rememberSession(session);
+    session.onConnected = rememberSession;
+    session.onSettingsChange = rememberQuality;
+    session.onInputSettingsChange = rememberInputSettings;
+  } catch (error) {
+    session?.dispose();
+    if (pending === session) store.patchDraft({ busy: false, error: toProblem(error) });
   } finally {
-    if (pending === s) pending = null;
+    if (pending === session) pending = null;
   }
 }
 
-/** 通过局域网 IP / Tailscale / MagicDNS 直接发起零中转远程会话（与已连同 hostKey 设备自动去重） */
-export async function openDirectSession(
-  addr: string,
-  settings: QualitySettings,
-  opts: OpenOptions = {},
-): Promise<void> {
-  const cleanAddr = addr.trim();
-  if (!cleanAddr) return;
-  const st = store.get();
-  const saved = st.devices.find((d) => devices.isSameDevice(d, { code: cleanAddr, hostKey: opts.hostKey }));
-  const effectiveSettings = resolveInitialQuality(saved, settings);
-  const targetKey = opts.hostKey ?? saved?.hostKey ?? null;
-  const dup = st.sessions.find((s) => sameOpenSession(s, { code: cleanAddr, directAddr: cleanAddr, hostKey: targetKey }));
-  if (dup) {
-    if (opts.viewOnly !== undefined) dup.setViewOnly(opts.viewOnly);
-    if (st.view === "new") store.closeDraft();
-    store.setView(dup.id);
-    if (dup.state === "closed") {
-      if (opts.pairing) dup.pairWith(opts.pairing);
-      else dup.reconnect();
-    }
-    return;
-  }
-  if (!st.draft) store.newTab();
-  if (store.get().draft?.busy) return;
-  store.patchDraft({ busy: true, error: null });
-  const s = new RemoteSession(cleanAddr, effectiveSettings, saved, opts.pairing, cleanAddr, !!opts.viewOnly);
-  pending = s;
-  try {
-    await s.open();
-    if (pending !== s) {
-      s.dispose();
-      return;
-    }
-    store.add(s);
-    if (s.sid !== null) rememberSession(s);
-    s.onConnected = rememberSession;
-    s.onSettingsChange = rememberQuality;
-    s.onInputSettingsChange = rememberInputSettings;
-  } catch (e) {
-    s.dispose();
-    if (pending === s) store.patchDraft({ busy: false, error: toProblem(e) });
-  } finally {
-    if (pending === s) pending = null;
-  }
+export function cancelConnection() {
+  const session = pending;
+  pending = null;
+  session?.dispose();
+  store.patchDraft({ busy: false, error: null, pairing: "" });
 }
 
 /** 关闭新建连接标签（正在连接就放弃） */
 export function closeDraft() {
   const st = store.get();
   if (!st.draft || st.sessions.length === 0) return;
-  pending = null;
+  cancelConnection();
   store.closeDraft();
 }
 
@@ -305,7 +272,7 @@ export function reopenLast() {
 export async function sendDevicePower(d: SavedDevice, action: PowerAction): Promise<void> {
   const dup = store
     .get()
-    .sessions.find((s) => s.state === "live" && sameOpenSession(s, { code: d.code, hostKey: d.hostKey }));
+    .sessions.find((s) => s.state === "live" && devices.isSameDevice(s, d));
   if (dup) {
     await dup.sendPower(action);
     return;
@@ -321,6 +288,13 @@ export async function sendDevicePower(d: SavedDevice, action: PowerAction): Prom
     stats: () => {},
   });
   let sid: number | null = null;
+  let supported: boolean | null = null;
+  const onEvent = (event: SessionEvent) => {
+    if (event.type === "hello") {
+      supported = (event.platform === "windows" || event.platform === "mac") &&
+        (event.supportsPower ?? event.platform === "windows");
+    }
+  };
   try {
     const opts = {
       resume: d.resume,
@@ -332,9 +306,13 @@ export async function sendDevicePower(d: SavedDevice, action: PowerAction): Prom
     };
     const isDirect = d.code.includes(":");
     const info = isDirect
-      ? await api.connectDirect(d.code, opts, view, () => {}, false)
-      : await api.connect(d.code, opts, view, () => {}, false);
+      ? await api.connectDirect(d.code, opts, view, onEvent, false)
+      : await api.connect(d.code, opts, view, onEvent, false);
     sid = info.sid;
+    for (let wait = 0; supported === null && wait < 100; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (!supported) throw new Error(t("power.unavailable"));
     await api.command({ cmd: "power", sid, action });
     await new Promise((r) => setTimeout(r, 380));
   } finally {
@@ -349,10 +327,14 @@ export async function sendDevicePower(d: SavedDevice, action: PowerAction): Prom
 
 /** 读出保存的设备（打开控制台时） */
 export async function loadDevices() {
-  const list = await api.loadDevices().catch((e) => {
+  const scope = captureAccountDataScope();
+  sshStore.setOnHostsChanged(() => scheduleWebDavAutoSync(1200));
+  const list = await api.loadDevices(scope.userId ?? undefined).catch((e) => {
     console.warn("can't load the saved devices", e);
     return null;
   });
+  if (!isCurrentAccountDataScope(scope)) return;
+  void sshStore.syncFromBackend();
   // 读的时候控制台里可能已经记下了新连上的（很少见）：按 code / hostKey 自动去重合并
   const now = store.get().devices;
   const merged = list ? devices.dedupDevices([...now, ...list]) : devices.dedupDevices(now);
@@ -368,14 +350,25 @@ let unsaved = 0;
 
 function saveDevices() {
   if (!store.get().devicesSaved) return;
+  const scope = captureAccountDataScope();
   dirty = true;
   unsaved++;
   saving = saving.then(async () => {
     try {
+      if (!isCurrentAccountDataScope(scope)) return;
       if (!dirty) return;
       dirty = false;
-      await api.saveDevices(store.get().devices).catch((e) => console.warn("can't save the devices", e));
-      scheduleWebDavAutoSync();
+      await api.saveDevices(store.get().devices, scope.userId ?? undefined);
+      if (isCurrentAccountDataScope(scope)) scheduleWebDavAutoSync();
+    } catch (error) {
+      console.warn("can't save the devices", error);
+      if (isCurrentAccountDataScope(scope)) {
+        dirty = true;
+        clearTimeout(saveRetry);
+        saveRetry = window.setTimeout(() => {
+          if (dirty && isCurrentAccountDataScope(scope)) saveDevices();
+        }, 3000);
+      }
     } finally {
       unsaved--;
     }
@@ -384,93 +377,251 @@ function saveDevices() {
 
 // ── WebDAV 自动同步与结果应用 ──
 
-let suppressAutoSync = false;
+let saveRetry: number | undefined;
 let autoSyncTimer: number | undefined;
 let periodicSyncTimer: number | undefined;
-let autoSyncInFlight = false;
+let retryDelay = 3000;
+let syncQueue: Promise<unknown> = Promise.resolve();
+let queuedAuto: Promise<boolean> | undefined;
 
-/** 把 WebDAV 恢复/同步返回的设备、服务器与前端偏好立即反映到界面与状态里 */
-export async function applyWebDavSyncResult(res: SyncActionResult): Promise<void> {
-  suppressAutoSync = true;
-  try {
-    if (res.appliedDevices) {
-      store.setDevices(devices.dedupDevices(res.appliedDevices), store.get().devicesSaved);
-    }
-    if (res.appliedShared || res.appliedDesktop) {
-      applyFrontendPrefs(res.appliedShared, res.appliedDesktop);
-    }
-    if (res.appliedServer || res.appliedDesktop) {
-      const info = await api.appInfo().catch(() => null);
-      if (info) {
-        store.setApp(info);
-        setLang(info.lang);
-      }
-    }
-  } finally {
-    suppressAutoSync = false;
+export function resetAccountScopedData() {
+  accountDataRevision++;
+  dirty = false;
+  clearTimeout(saveRetry);
+  clearTimeout(autoSyncTimer);
+  clearInterval(periodicSyncTimer);
+  saveRetry = autoSyncTimer = periodicSyncTimer = undefined;
+  retryDelay = 3000;
+  syncQueue = Promise.resolve();
+  queuedAuto = undefined;
+  store.setDevices([], false);
+  if (IOS) {
+    clearTimeout(identityRetry);
+    identityRetryDelay = 500;
+    store.setIosHost(undefined);
   }
 }
 
-/** 按当前配置刷新周期定时同步定时器（分钟数 <= 0 或关闭自动同步时停用） */
+/** A late response must not undo an edit made while the request was in flight. */
+export async function applyWebDavSyncResult(
+  res: SyncActionResult,
+  scope: AccountDataScope = captureAccountDataScope(),
+  prefsRevision = preferenceSnapshot().revision,
+  localDevices = store.get().devices,
+): Promise<void> {
+  if (!isCurrentAccountDataScope(scope)) return;
+  if (res.appliedDevices && localDevices === store.get().devices && !dirty) {
+    store.setDevices(devices.dedupDevices(res.appliedDevices), store.get().devicesSaved);
+    void sshStore.syncFromBackend();
+  }
+  if (preferenceSnapshot().revision === prefsRevision && (res.appliedShared || res.appliedDesktop)) {
+    applyFrontendPrefs(res.appliedShared, res.appliedDesktop);
+  }
+  if (scope.userId) {
+    store.setAccountSync({ syncedAt: res.syncedAt, profiles: res.profiles ?? [], retrying: false });
+  }
+  if (res.appliedServer || res.appliedDesktop) {
+    const info = await api.appInfo().catch(() => null);
+    if (info && isCurrentAccountDataScope(scope)) {
+      store.setApp(info);
+    }
+  }
+}
+
 export async function refreshWebDavPeriodicSync(cfg?: WebDavConfig): Promise<void> {
   clearInterval(periodicSyncTimer);
   periodicSyncTimer = undefined;
   const dav = api.webdav;
   if (!dav) return;
+  const scope = captureAccountDataScope();
   try {
     const st = store.get();
     const accountMode = !!(st.app?.authRequired || st.account?.enabled);
-    if (accountMode && !st.account?.loggedIn) return;
-    const c = cfg ?? (await dav.loadConfig());
-    if (!c.autoSync || (!accountMode && !c.url.trim()) || c.autoSyncIntervalMin <= 0) return;
-    const effMin = accountMode ? Math.min(c.autoSyncIntervalMin, 2) : c.autoSyncIntervalMin;
-    const ms = Math.max(60_000, effMin * 60_000);
+    if (accountMode && !scope.userId) return;
+    const c = cfg ?? (await dav.loadConfig(scope.userId ?? undefined));
+    if (!isCurrentAccountDataScope(scope)) return;
+    if ((!accountMode && (!c.autoSync || !c.url.trim())) || c.autoSyncIntervalMin <= 0) return;
+    const ms = Math.max(60_000, c.autoSyncIntervalMin * 60_000);
+    clearInterval(periodicSyncTimer);
     periodicSyncTimer = window.setInterval(() => {
-      void runWebDavAutoSync();
+      if (isCurrentAccountDataScope(scope)) void runWebDavAutoSync();
     }, ms);
   } catch {
-    // 读配置失败时不启动定时器
+    // A later successful sync also starts the periodic fallback.
   }
 }
 
-/** 延迟触发一次云同步 */
-export function scheduleWebDavAutoSync(delayMs = 2500) {
-  if (!api.webdav || suppressAutoSync) return;
+export function scheduleWebDavAutoSync(delayMs = activeAccountUserId() ? 600 : 2500) {
+  if (!api.webdav) return;
+  const scope = captureAccountDataScope();
   clearTimeout(autoSyncTimer);
   autoSyncTimer = window.setTimeout(() => {
     autoSyncTimer = undefined;
-    void runWebDavAutoSync();
+    if (isCurrentAccountDataScope(scope)) void runWebDavAutoSync();
   }, delayMs);
 }
 
-/** 启动时或定时/变更防抖后执行一次静默云同步 */
+type SyncOperation = "auto" | "sync" | "backup" | "restore" | "pull";
+
+/** Serialize manual, automatic and watch operations. Only finished pulls advance the watch. */
+export function runCloudSync(kind: SyncOperation, scope: AccountDataScope): Promise<boolean> {
+  if (!isCurrentAccountDataScope(scope)) return Promise.resolve(false);
+  // Only merge pending automatic uploads. Once a request begins, later
+  // edits need a fresh snapshot. A manual operation is an ordering barrier.
+  if (kind === "auto" && queuedAuto) return queuedAuto;
+  if (kind !== "auto") queuedAuto = undefined;
+  const run: Promise<boolean> = syncQueue.then(async () => {
+    if (queuedAuto === run) queuedAuto = undefined;
+    const dav = api.webdav;
+    if (!dav || !isCurrentAccountDataScope(scope)) return false;
+    const userId = scope.userId ?? undefined;
+    const state = store.get();
+    const accountMode = !!(state.app?.authRequired || state.account?.enabled);
+    if ((accountMode || kind === "pull") && !userId) return false;
+    await saving;
+    if (!isCurrentAccountDataScope(scope)) return false;
+    if (dirty) throw new Error("Failed to save local devices");
+    const cfg = await dav.loadConfig(userId);
+    if (!isCurrentAccountDataScope(scope)) return false;
+    if (kind === "auto" && !accountMode && (!cfg.autoSync || !cfg.url.trim())) return false;
+    if (kind === "auto" && periodicSyncTimer === undefined) void refreshWebDavPeriodicSync(cfg);
+    if (accountMode && !cfg.syncDevices && !cfg.syncSettings) return true;
+
+    const selection = {
+      sourceProfile: accountMode ? "__all__" : cfg.sourceProfile || "__all__",
+      syncDevices: cfg.syncDevices,
+      syncServer: !accountMode && !store.get().app?.addressesLocked && cfg.syncServer,
+      syncSettings: cfg.syncSettings,
+    };
+    const prefsRevision = preferenceSnapshot().revision;
+    const localDevices = store.get().devices;
+    const prefs = exportFrontendPrefs();
+    let result: SyncActionResult;
+    if (kind === "backup") result = await dav.backup(prefs, userId);
+    else if (kind === "restore") result = await dav.restore(selection, prefs, userId);
+    else if (kind === "pull") {
+      if (!userId) return false;
+      result = await dav.pullRemote(prefs, userId);
+    } else result = await dav.sync(selection, prefs, userId);
+    if (!isCurrentAccountDataScope(scope)) return false;
+    if (!result.ok) throw new Error(result.message);
+    await applyWebDavSyncResult(result, scope, prefsRevision, localDevices);
+    const uploaded = kind !== "pull" || result.message === "sync_ok" || result.message === "backup_ok";
+    if (cfg.syncSettings && isCurrentAccountDataScope(scope) && uploaded) {
+      acknowledgePreferences(prefsRevision, kind === "restore" ? result : undefined);
+    }
+    return isCurrentAccountDataScope(scope);
+  });
+  if (kind === "auto") queuedAuto = run;
+  syncQueue = run.catch(() => false);
+  return run;
+}
+
 export async function runWebDavAutoSync(initPeriodic = false): Promise<void> {
-  const dav = api.webdav;
-  if (!dav || suppressAutoSync || autoSyncInFlight) return;
-  const st = store.get();
-  const accountMode = !!(st.app?.authRequired || st.account?.enabled);
-  if (accountMode && !st.account?.loggedIn) return;
-  autoSyncInFlight = true;
+  const scope = captureAccountDataScope();
+  if (initPeriodic) void refreshWebDavPeriodicSync();
   try {
-    const cfg = await dav.loadConfig();
-    if (initPeriodic) void refreshWebDavPeriodicSync(cfg);
-    if (!cfg.autoSync || (!accountMode && !cfg.url.trim())) return;
-    const locked = !!store.get().app?.addressesLocked || accountMode;
-    const res = await dav.sync(
-      {
-        sourceProfile: accountMode ? "__all__" : cfg.sourceProfile || "__all__",
-        syncDevices: cfg.syncDevices,
-        syncServer: locked ? false : cfg.syncServer,
-        syncSettings: cfg.syncSettings,
-      },
-      exportFrontendPrefs(),
-    );
-    await applyWebDavSyncResult(res);
-  } catch (e) {
-    console.warn("Cloud auto-sync failed", e);
-  } finally {
-    autoSyncInFlight = false;
+    if (await runCloudSync("auto", scope)) retryDelay = 3000;
+  } catch (error) {
+    if (!isCurrentAccountDataScope(scope)) return;
+    console.warn("Cloud auto-sync failed", error);
+    if (!scope.userId) return;
+    const sync = store.get().accountSync;
+    store.setAccountSync({ syncedAt: sync?.syncedAt ?? 0, profiles: sync?.profiles ?? [], retrying: true });
+    if (autoSyncTimer === undefined) {
+      scheduleWebDavAutoSync(retryDelay);
+      retryDelay = Math.min(60_000, retryDelay * 2);
+    }
   }
+}
+
+async function runWebDavRemotePull(scope: AccountDataScope): Promise<boolean> {
+  try {
+    return await runCloudSync("pull", scope);
+  } catch (error) {
+    if (isCurrentAccountDataScope(scope)) console.warn("Cloud realtime pull failed", error);
+    return false;
+  }
+}
+
+function remoteProfilesChanged(
+  previous: Record<string, string>,
+  next: Record<string, string>,
+  localId: string,
+): boolean {
+  return [...Object.keys(previous), ...Object.keys(next)].some(
+    (id) => id !== localId && previous[id] !== next[id],
+  );
+}
+
+export function watchAccountSync(dav: WebDavApi, userId: string) {
+  let active = true;
+  const scope = captureAccountDataScope();
+  const current = () => active && isCurrentAccountDataScope(scope);
+  let retryDelay = 2500;
+  let revision: string | null = null;
+  let profileRevisions: Record<string, string> = {};
+  let wakeRetry: (() => void) | undefined;
+  const pause = (milliseconds: number) => new Promise<void>((resolve) => {
+    const resume = () => {
+      clearTimeout(timer);
+      wakeRetry = undefined;
+      resolve();
+    };
+    const timer = window.setTimeout(resume, milliseconds);
+    wakeRetry = resume;
+  });
+  const resumeRetry = () => {
+    if (current() && !document.hidden) wakeRetry?.();
+  };
+  window.addEventListener("online", resumeRetry);
+  document.addEventListener("visibilitychange", resumeRetry);
+
+  const watchAccount = async () => {
+    while (current()) {
+      try {
+        const started = Date.now();
+        const snapshot = await dav.watch(revision, userId);
+        if (!current()) return;
+        if (revision === snapshot.revision) {
+          // A proxy returning the same snapshot immediately must not spin.
+          retryDelay = 2500;
+          if (Date.now() - started < 1000) await pause(1000);
+          continue;
+        }
+        const config = await dav.loadConfig(userId);
+        if (!current()) return;
+
+        const remoteProfileChanged = remoteProfilesChanged(profileRevisions, snapshot.profileRevisions, config.profileId);
+        if (snapshot.revision !== '"missing"' && remoteProfileChanged && (config.syncDevices || config.syncSettings)) {
+          if (!(await runWebDavRemotePull(scope))) {
+            if (!current()) return;
+            await pause(retryDelay);
+            retryDelay = Math.min(retryDelay * 2, 60000);
+            continue;
+          }
+        }
+
+        if (!current()) return;
+        retryDelay = 2500;
+        revision = snapshot.revision;
+        profileRevisions = snapshot.profileRevisions;
+      } catch (error) {
+        if (!current()) return;
+        console.warn("Account sync watch failed", error);
+        await pause(retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 60000);
+      }
+    }
+  };
+
+  void watchAccount();
+  return () => {
+    active = false;
+    window.removeEventListener("online", resumeRetry);
+    document.removeEventListener("visibilitychange", resumeRetry);
+    wakeRetry?.();
+  };
 }
 
 function setDevices(list: SavedDevice[]) {
@@ -496,7 +647,6 @@ export function rememberSession(s: RemoteSession) {
 
 /** 画质改了：下次用同样的画质连（只更新已经记下的） */
 function rememberQuality(s: RemoteSession) {
-  saveLastQuality(s.settings);
   setDevices(devices.patchDevice(store.get().devices, s.code, { quality: s.settings }, s.hostKey));
 }
 
@@ -507,6 +657,10 @@ function rememberInputSettings(s: RemoteSession) {
 
 export const renameDevice = (code: string, name: string) =>
   setDevices(devices.renameDevice(store.get().devices, code, name));
+export const setDeviceGroup = (code: string, group: string | null) =>
+  setDevices(devices.setDeviceGroup(store.get().devices, code, group));
+export const renameDeviceGroup = (oldGroup: string, newGroup: string) =>
+  setDevices(devices.renameDeviceGroup(store.get().devices, oldGroup, newGroup));
 export const forgetDevice = (code: string) => setDevices(devices.forgetDevice(store.get().devices, code));
 export const restoreDevice = (d: SavedDevice) => setDevices(devices.restoreDevice(store.get().devices, d));
 
@@ -516,9 +670,10 @@ const devicesSaved = () => Promise.race([saving, new Promise((r) => setTimeout(r
 /** 弹出本机一码双联配对二维码（自动附带 ScanDrop 房间与密钥，手机端扫一次同时配对远控并连入文件快传） */
 export async function openHostQrModal(): Promise<boolean> {
   if (!api.hostShareInfo) return false;
+  const scope = captureAccountDataScope();
   try {
     const info: HostShareInfo = await api.hostShareInfo();
-    if (!info.code) return false;
+    if (!info.code || !isCurrentAccountDataScope(scope)) return false;
     const locked = !!store.get().app?.addressesLocked;
     const hasDrop = !!(info.sdRoom && info.sdKey);
     const uri = formatDeviceInvite({
@@ -555,7 +710,7 @@ export function focusActive() {
 
 /** 新建连接标签：清空输入 */
 export function resetDraft() {
-  store.patchDraft(emptyDraft());
+  store.patchDraft({ digits: emptyDraft().digits, pairing: "", error: null });
 }
 
 // ── 关闭控制台 / 切换为被控端 ──
@@ -608,9 +763,6 @@ const WEB_FULLSCREEN = !(api.frame && OS === "mac");
 
 /** 进入 / 退出全屏（网页全屏 + 键盘锁定 + 窗口全屏）。可以重复调用 */
 export async function applyFullscreen(on: boolean) {
-  if (!on && document.pointerLockElement) {
-    document.exitPointerLock?.();
-  }
   if (WEB_FULLSCREEN && on) {
     // 先进入网页全屏（Keyboard Lock 的前提），再让窗口全屏
     if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.().catch(() => {});

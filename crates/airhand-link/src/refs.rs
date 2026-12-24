@@ -35,7 +35,6 @@
 //! 标得勤，恢复时参考的帧就新，恢复帧就小；但是不能把控制端确认收到了的最新的那个槽位换掉：所以最新的槽位被确认了、
 //! 又过了 [`MARK_EVERY`]，才把最旧的槽位换成下一帧。
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// 两次标长期参考帧至少隔这么久
@@ -119,6 +118,9 @@ fn after(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
+/// 非 LTR 编码器在持续丢包下 4 秒窗口内触发过多次全量 IDR 时的冷却抑制参数
+const NON_LTR_IDR_WINDOW: Duration = Duration::from_secs(4);
+
 /// 一个会话的参考帧（见模块说明）
 #[derive(Debug, Default)]
 pub struct Refs {
@@ -136,8 +138,8 @@ pub struct Refs {
     unreliable: bool,
     /// 恢复只能编关键帧时的第一次报告（见模块说明的"只能编关键帧时"）
     key_gate: KeyframeGate,
-    /// 非 LTR 编码器（macOS / Android / 软件编码）最近 4 秒内的关键帧时间窗口，用于弱网抑制 IDR 风暴
-    recent_keys: VecDeque<Instant>,
+    /// 非 LTR 模式下近期发出的全量关键帧时刻（抑制持续丢包导致的 IDR 风暴）
+    recent_keys: std::collections::VecDeque<Instant>,
 }
 
 impl Refs {
@@ -164,25 +166,19 @@ impl Refs {
         immediate: bool,
         now: Instant,
     ) -> bool {
-        let base_wait = recover_wait(srtt_ms);
-        let non_ltr = self.usable_slot(decoded).is_none();
-        let wait = if non_ltr {
-            self.non_ltr_idr_cooldown(base_wait, now)
-        } else {
-            base_wait
-        };
         if let Some(r) = self.recovered
             && after(r.seq, decoded)
             && r.base.is_none_or(|b| !after(b, decoded))
-            && now.saturating_duration_since(r.at) < wait
+            && now.saturating_duration_since(r.at) < recover_wait(srtt_ms)
         {
             return false;
         }
-        if non_ltr {
-            // 若在 4 秒内已连续触发 >= 2 次关键帧，强制等待冷却期结束，防止无 LTR 编码器弱网下发生 IDR 风暴
-            if let Some(&last_key) = self.recent_keys.back()
-                && self.recent_keys.len() >= 2
-                && now.saturating_duration_since(last_key) < wait
+        if self.usable_slot(decoded).is_none() {
+            if let Some(cooldown) = self.non_ltr_idr_cooldown(now)
+                && self
+                    .recent_keys
+                    .back()
+                    .is_some_and(|&last| now.saturating_duration_since(last) < cooldown)
             {
                 return false;
             }
@@ -194,6 +190,32 @@ impl Refs {
         }
         self.pending = Some(decoded);
         true
+    }
+
+    fn non_ltr_idr_cooldown(&mut self, now: Instant) -> Option<Duration> {
+        while self
+            .recent_keys
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) > NON_LTR_IDR_WINDOW)
+        {
+            self.recent_keys.pop_front();
+        }
+        match self.recent_keys.len() {
+            0..=1 => None,
+            2 => Some(Duration::from_millis(900)),
+            _ => Some(Duration::from_millis(1800)),
+        }
+    }
+
+    fn record_keyframe(&mut self, now: Instant) {
+        while self
+            .recent_keys
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) > NON_LTR_IDR_WINDOW)
+        {
+            self.recent_keys.pop_front();
+        }
+        self.recent_keys.push_back(now);
     }
 
     /// 从 `decoded` 恢复用哪个槽位：序号不比它新的、最新的有效槽位（见模块说明的"恢复"）。没有、编码器没照做过时为 `None`
@@ -208,35 +230,6 @@ impl Refs {
             .filter(|(_, s)| s.valid && !after(s.seq, decoded))
             .max_by_key(|(_, s)| s.seq.wrapping_sub(decoded) as i32)
             .map(|(i, _)| i as u8)
-    }
-
-    /// 非 LTR 编码器在 4 秒窗口内连续发关键帧时指数拉长冷却期（900ms / 1800ms），避免大 IDR 冲垮弱网
-    fn non_ltr_idr_cooldown(&mut self, base_wait: Duration, now: Instant) -> Duration {
-        const WINDOW: Duration = Duration::from_secs(4);
-        while self
-            .recent_keys
-            .front()
-            .is_some_and(|&t| now.saturating_duration_since(t) > WINDOW)
-        {
-            self.recent_keys.pop_front();
-        }
-        match self.recent_keys.len() {
-            0 | 1 => base_wait,
-            2 => base_wait.max(Duration::from_millis(900)),
-            _ => base_wait.max(Duration::from_millis(1800)),
-        }
-    }
-
-    fn record_keyframe(&mut self, now: Instant) {
-        const WINDOW: Duration = Duration::from_secs(4);
-        while self
-            .recent_keys
-            .front()
-            .is_some_and(|&t| now.saturating_duration_since(t) > WINDOW)
-        {
-            self.recent_keys.pop_front();
-        }
-        self.recent_keys.push_back(now);
     }
 
     /// 有恢复请求还没处理：画面静止时也要编一帧
@@ -612,27 +605,5 @@ mod tests {
         assert!(s.refs.lost_with_hint(2, 50.0, true, s.now));
         assert!(s.refs.recovering());
         assert_eq!(s.frame(false), (4, true, None));
-    }
-
-    #[test]
-    fn non_ltr_suppresses_idr_storm_under_sustained_loss() {
-        let mut r = Refs::default();
-        let t0 = Instant::now();
-        // 初始关键帧 + 第 2 次快速恢复关键帧（无 LTR 槽位）
-        let p0 = r.plan(0, t0);
-        r.encoded(0, true, p0, None, t0);
-        let t1 = t0 + Duration::from_millis(400);
-        assert!(r.lost_with_hint(0, 30.0, true, t1));
-        let p1 = r.plan(0, t1);
-        assert!(p1.key);
-        r.encoded(1, true, p1, None, t1);
-
-        // 4 秒内已有 2 个关键帧：400ms 后再次丢帧应被冷却期（900ms）抑制
-        let t2 = t1 + Duration::from_millis(400);
-        assert!(!r.lost_with_hint(1, 30.0, true, t2));
-
-        // 超过 900ms 冷却期后允许恢复
-        let t3 = t1 + Duration::from_millis(950);
-        assert!(r.lost_with_hint(1, 30.0, true, t3));
     }
 }

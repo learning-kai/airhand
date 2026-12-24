@@ -71,8 +71,6 @@ pub struct HostStreams {
     reader: OwnedTask<Result<()>>,
     /// 直连任务（有直连时才有，见 [`crate::direct::host`]）：会话开始之后（[`HostStreams::started`]）才开始
     direct: Option<OwnedTask<()>>,
-    /// 定时向中继服务器上报本会话真实直连（P2P/LAN/Tailscale）状态的任务
-    _telemetry: Option<OwnedTask<()>>,
     /// 剪贴板文件处理端和收文件流的任务（见 [`crate::files`]）。
     pub files: Option<Files>,
     _files_task: Option<OwnedTask<()>>,
@@ -130,6 +128,10 @@ impl ControllerReceiver {
 
     /// 控制端的确认（控制通道上的第一帧，见 `airhand_proto::handshake` 的"确认"）：解开了就到，这时才算它真的在连；
     /// 读任务没等到确认就结束了（解不开：多半是重放的握手消息）就是 `Err`。只能取一次（再取的马上是 `Err`）
+    pub(super) fn confirmation_flag(&self) -> Arc<AtomicBool> {
+        self.express.confirmed.clone()
+    }
+
     pub fn confirmation(&mut self) -> oneshot::Receiver<()> {
         std::mem::replace(&mut self.confirm, oneshot::channel().1)
     }
@@ -173,6 +175,7 @@ pub(crate) struct Express {
     input_sink: Arc<OnceLock<Arc<dyn InputSink>>>,
     /// 上次收到控制端消息的时刻（tokio 的时钟：测试里可以拨）
     heard: Arc<Mutex<tokio::time::Instant>>,
+    confirmed: Arc<AtomicBool>,
     /// 每一路在途的帧流
     frames: Vec<Arc<FrameStreams>>,
     /// 每一路 FEC 原始分片丢包率（`f32::to_bits()`）
@@ -189,6 +192,7 @@ impl Express {
             mic: Arc::default(),
             input_sink: Arc::default(),
             heard: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            confirmed: Arc::new(AtomicBool::new(false)),
             frames: Vec::new(),
             raw_loss: Vec::new(),
         }
@@ -236,13 +240,6 @@ impl Express {
         *self.heard.lock().unwrap() = tokio::time::Instant::now();
     }
 
-    /// 查询第 `stream` 路当前单向排队时延（ms），用于驱动文件流拥塞让路
-    pub(crate) fn standing_queue_ms(&self, stream: u8) -> f64 {
-        self.acks
-            .get()
-            .map_or(0.0, |a| a.standing_queue_ms(stream))
-    }
-
     /// 一个控制数据报
     pub(crate) fn datagram(&self, m: ControllerDatagram) {
         self.heard();
@@ -269,7 +266,9 @@ impl Express {
                 if let Some(acks) = self.acks.get() {
                     acks.feedback(stream, report);
                 }
-                let raw_total = report.raw_shards_recv.saturating_add(report.raw_shards_lost);
+                let raw_total = report
+                    .raw_shards_recv
+                    .saturating_add(report.raw_shards_lost);
                 if raw_total > 0
                     && let Some(slot) = self.raw_loss.get(stream as usize)
                 {
@@ -412,6 +411,10 @@ pub struct Admitted {
     pub os: String,
     /// 安全码：控制端显示的是同一个，两边的人可以对一下（见 `airhand_proto::handshake`）
     pub safety: String,
+    /// Account identity authenticated inside the Noise introduction.
+    pub account_id: Option<String>,
+    /// Rotate the control code after a confirmed session from another account.
+    pub rotate_control_code_after_session: bool,
     /// 为什么让它进来（刚配对的还是配对过的）
     pub admission: Admission,
     /// 开始时的画质（已经做过范围校验）：编码管线一开始就按它建
@@ -454,6 +457,7 @@ impl HostStreams {
             ResponderParams {
                 code: inc.code,
                 gate,
+                approval_id: Some(rand::random()),
             },
         )
         .await?;
@@ -462,6 +466,8 @@ impl HostStreams {
             name: r.intro.name.chars().take(64).collect(),
             os: r.intro.os.chars().take(64).collect(),
             safety: r.secured.safety.clone(),
+            account_id: r.intro.account_id.clone(),
+            rotate_control_code_after_session: r.rotate_control_code_after_session,
             admission: r.admission,
             settings: r.intro.settings.sanitized(),
             audio: r.intro.audio,
@@ -489,8 +495,9 @@ impl HostStreams {
         let bulk_send = open_lane(conn, session_id, SessionLane::Bulk).await?;
         let frames: Vec<Arc<FrameStreams>> =
             (0..secured.video.len()).map(|_| Arc::default()).collect();
-        let raw_loss: Vec<Arc<AtomicU32>> =
-            (0..secured.video.len()).map(|_| Arc::new(AtomicU32::new(0))).collect();
+        let raw_loss: Vec<Arc<AtomicU32>> = (0..secured.video.len())
+            .map(|_| Arc::new(AtomicU32::new(0)))
+            .collect();
         let (out, ctl_rx, bulk_rx) = queue::channel();
         let (video_tx, video): (Vec<_>, Vec<_>) = std::mem::take(&mut secured.video)
             .into_iter()
@@ -516,9 +523,9 @@ impl HostStreams {
                 host_us: crate::clock::now_us(),
             })
         })
-            .with_input_ack(move |ack_seq| input_ack.send(&HostDatagram::InputAck { ack_seq }))
-            .with_frames(frames)
-            .with_raw_loss(raw_loss.clone());
+        .with_input_ack(move |ack_seq| input_ack.send(&HostDatagram::InputAck { ack_seq }))
+        .with_frames(frames)
+        .with_raw_loss(raw_loss.clone());
         let single_crypto = Arc::new(AtomicBool::new(
             !inc.direct_only && admitted.caps & CAP_DIRECT_SINGLE_CRYPTO != 0,
         ));
@@ -570,16 +577,22 @@ impl HostStreams {
         );
         let direct = if inc.direct_only {
             let cert_binding = inc.direct_cert_binding;
+            let direct_acks = express.acks.clone();
             let allow_single = admitted.caps & CAP_DIRECT_SINGLE_CRYPTO != 0;
             let out_bind = out.clone();
             let started_bind = started.clone();
             let single_flag = single_crypto.clone();
             let conn_bind = conn.clone();
             Some(OwnedTask(tokio::spawn(async move {
+                started_bind.notified().await;
+                // 零中转会话没有后续换路事件，平台启动后主动交付直连的 RTT 基线。
+                if let Some(acks) = direct_acks.get() {
+                    let rtt_ms = conn_bind.rtt().as_secs_f64() * 1000.0;
+                    acks.path_changed_to(Via::Direct, false, Some(rtt_ms));
+                }
                 let Some((host_fp, peer_fp)) = cert_binding else {
                     return;
                 };
-                started_bind.notified().await;
                 if out_bind
                     .send(&HostMsg::Direct(DirectOffer {
                         round: 0,
@@ -644,47 +657,12 @@ impl HostStreams {
                 })))
             })
         };
-        let telemetry_task = if inc.direct_only {
-            None
-        } else {
-            inc.telemetry_tx.as_ref().map(|tx| {
-                let tx = tx.clone();
-                let tel_paths = paths.clone();
-                OwnedTask(tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(2));
-                    let mut last_bytes: u64 = 0;
-                    loop {
-                        tick.tick().await;
-                        let (kind, rtt_ms, loss_x100, bytes) = tel_paths.direct_telemetry();
-                        let path_kind: u8 = match kind {
-                            crate::direct::PathKind::Relay => 0,
-                            crate::direct::PathKind::P2p => 1,
-                            crate::direct::PathKind::Lan => 2,
-                            crate::direct::PathKind::Tailscale => 3,
-                        };
-                        if bytes >= last_bytes {
-                            last_bytes = bytes;
-                        }
-                        let msg = airhand_proto::signal::ClientMsg::SessionTelemetry {
-                            session_id,
-                            path_kind,
-                            direct_rtt_ms: rtt_ms,
-                            direct_loss_pct_x100: loss_x100,
-                            direct_bytes: if path_kind == 0 { last_bytes } else { bytes },
-                        };
-                        if tx.try_send(msg).is_err() && tx.is_closed() {
-                            break;
-                        }
-                    }
-                }))
-            })
-        };
         let reader = OwnedTask(tokio::spawn(read_all(Readers {
             session_id,
+            paths: Some(paths.clone()),
             control,
             bulk,
             files: Some(files.clone()),
-            paths: Some(paths),
             datagrams: (inbox.datagrams, secured.datagrams.opener),
             mic: (inbox.audio, secured.audio.opener),
             input: (inbox.input, secured.input.opener),
@@ -704,7 +682,6 @@ impl HostStreams {
                 writer: Writer(writer),
                 reader,
                 direct,
-                _telemetry: telemetry_task,
                 files: Some(files),
                 _files_task: Some(files_task),
                 started,
@@ -731,7 +708,6 @@ impl HostStreams {
             mut writer,
             mut reader,
             direct,
-            _telemetry,
             files,
             _files_task,
             started: _,
@@ -774,12 +750,11 @@ const ECHO_QUEUE: usize = 8;
 /// 读任务要的东西
 struct Readers {
     session_id: u64,
+    paths: Option<Paths>,
     control: Merge,
     bulk: Merge,
     /// 剪贴板文件处理端。
     files: Option<Files>,
-    /// 会话路径句柄：用于向直连选路器上报双向活跃信号（`Echo` 与推进序号的直连 `Ack`）
-    paths: Option<Paths>,
     /// 控制数据报（Ping、确认、回声）：从哪条路来、整个数据报，和它们的解密端
     datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
     /// 控制端麦克风的声音数据报（整个数据报，还是密文）和它们的解密端
@@ -803,10 +778,10 @@ struct Readers {
 async fn read_all(r: Readers) -> Result<()> {
     let Readers {
         session_id,
+        paths,
         mut control,
         mut bulk,
         files,
-        paths,
         datagrams: (mut datagrams, mut opener),
         mic: (mut mic_rx, mut mic_opener),
         input: (mut input_rx, mut input_opener),
@@ -826,35 +801,34 @@ async fn read_all(r: Readers) -> Result<()> {
             let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d) else {
                 continue;
             };
-            // 任何在直连上经端到端验签通过的控制数据报（Ping / Echo / Ack / Report / Lost）均证明直连活跃，
-            // 避免静止画面无新帧 ACK 或 Probe 偶发丢包时误触发 relay_fallback
-            if via == Via::Direct
-                && let Some(p) = &paths
-            {
-                p.note_direct_rx();
-            }
             match m {
                 ControllerDatagram::Ping { t } => {
                     clock.lock().unwrap().stale(t, Instant::now());
                 }
                 // 没有直连时没人收（也不会有回声），丢掉就是了
                 ControllerDatagram::Echo { t } => {
+                    if via == Via::Direct
+                        && let Some(p) = &paths
+                    {
+                        p.note_direct_rx();
+                    }
                     let _ = echoes.try_send((via, t));
                 }
                 ControllerDatagram::Ack { stream, seq, .. } => {
+                    // 仅当直连上收到推进序号的真实帧 ACK 时才刷新直连活跃时间，
+                    // 既防高码率下探针丢包误回退，又不破坏单向黑洞（host -> controller 断流）的故障切换。
                     if let Some(slot) = last_ack_seq.get_mut(stream as usize)
                         && slot.is_none_or(|prev| seq.wrapping_sub(prev) as i32 > 0)
                     {
                         *slot = Some(seq);
+                        if via == Via::Direct
+                            && let Some(p) = &paths
+                        {
+                            p.note_direct_rx();
+                        }
                     }
-                    express.datagram(m);
-                    if let Some(f) = &files {
-                        f.notify_congestion(express.standing_queue_ms(stream));
-                    }
-                    continue;
                 }
-                ControllerDatagram::Lost { .. }
-                | ControllerDatagram::Report { .. } => {}
+                ControllerDatagram::Lost { .. } | ControllerDatagram::Report { .. } => {}
             }
             express.datagram(m);
         }
@@ -915,11 +889,11 @@ async fn read_all(r: Readers) -> Result<()> {
             if events.is_empty() {
                 continue;
             }
-            if let Some(f) = &files {
-                f.notify_input_activity();
-            }
             if let Some(fallback) = express.inject_input(events)
-                && input_control_tx.send(Request::Input(fallback)).await.is_err()
+                && input_control_tx
+                    .send(Request::Input(fallback))
+                    .await
+                    .is_err()
             {
                 break;
             }
@@ -968,6 +942,7 @@ async fn read_all(r: Readers) -> Result<()> {
         let _: Confirm = framing::decode_known(&first.data)
             .context("the controller's first frame isn't a handshake confirmation")?;
         express.heard();
+        express.confirmed.store(true, Ordering::Release);
         let _ = confirm.send(());
         // 这一串过时的输入已经换成了一个"释放所有按键"
         let mut released = false;
@@ -980,9 +955,6 @@ async fn read_all(r: Readers) -> Result<()> {
                     continue;
                 }
                 ControllerMsg::Input { t, events } => {
-                    if let Some(f) = &files {
-                        f.notify_input_activity();
-                    }
                     let stale = clock.lock().unwrap().stale(t, Instant::now());
                     if !stale {
                         released = false;
@@ -1286,10 +1258,10 @@ mod tests {
         let express = Express::new(|_| {});
         let reader = tokio::spawn(read_all(Readers {
             session_id: 1,
+            paths: None,
             control,
             bulk,
             files: None,
-            paths: None,
             datagrams: (dgram_rx, test_lane(false).1),
             mic: (mic_rx, test_lane(false).1),
             input: (input_rx, test_lane(false).1),
@@ -1380,10 +1352,10 @@ mod tests {
             let (_input_tx, input_rx) = mpsc::channel(1);
             let reader = tokio::spawn(read_all(Readers {
                 session_id: 1,
+                paths: None,
                 control,
                 bulk,
                 files: None,
-                paths: None,
                 datagrams: (dgram_rx, test_lane(false).1),
                 mic: (mic_rx, test_lane(false).1),
                 input: (input_rx, test_lane(false).1),

@@ -78,7 +78,7 @@
 //!   预算用完之后暂停配对（[`HandshakeError::PairingUnavailable`]），要本机用户换一个配对码才恢复。
 //!   解开第 3 条就说明配对码对了、这次握手是新鲜的：这时（发出决定之前）记住对端，换码或清除配对会使旧尝试失效，
 //!   所以记住之前要原子地检查代际，失效了回答 [`HandshakeError::PairingUnavailable`]；
-//! * 成功之后被控端记下这个控制端的公钥，控制端记下被控端的公钥，以后不用再输配对码。
+//! * 成功之后双方记下对端公钥。后续免输码还需验证本次握手的同账号证明。
 //!
 //! # 安全码
 //!
@@ -154,18 +154,67 @@ pub struct HandshakeInit {
     /// 握手的模式。被控端不认识（[`Pattern::Unknown`]）就回答 [`HandshakeError::Unsupported`]
     #[n(0)]
     pub pattern: Pattern,
-    /// SPAKE2 的第一条消息（一次性临时密码通道）
+    /// SPAKE2 的第一条消息（配对时）
     #[cbor(n(1), with = "minicbor::bytes")]
     pub pake: Option<Vec<u8>>,
-    /// Noise 的第 1 条消息（一次性临时密码通道）
+    /// Noise 的第 1 条消息
     #[cbor(n(2), with = "minicbor::bytes")]
     pub noise: Vec<u8>,
-    /// SPAKE2 的第一条消息（永久连接码并行候选通道，旧版被控端自动忽略）
+    /// 绑定本次 Noise 首包和双方已知公钥的同账号证明。
     #[cbor(n(3), with = "minicbor::bytes")]
-    pub pake_permanent: Option<Vec<u8>>,
-    /// Noise 的第 1 条消息（永久连接码并行候选通道，旧版被控端自动忽略）
-    #[cbor(n(4), with = "minicbor::bytes")]
-    pub noise_permanent: Option<Vec<u8>>,
+    pub proof: Option<Vec<u8>>,
+}
+
+/// Authenticated bytes shared by both endpoints when proving that they hold a
+/// short-lived credential for the same account.
+pub fn account_pairing_binding(
+    init: &HandshakeInit,
+    controller: &PublicKey,
+    host: &PublicKey,
+) -> Option<Vec<u8>> {
+    if init.pattern != Pattern::Known
+        || init.noise.is_empty()
+        || init.noise.len() > MAX_MSG
+        || init.pake.is_some()
+    {
+        return None;
+    }
+    let mut binding = b"yunshu account pairing v1".to_vec();
+    binding.extend_from_slice(&init.pattern.code().to_le_bytes());
+    binding.extend_from_slice(controller);
+    binding.extend_from_slice(host);
+    binding.extend_from_slice(&init.noise);
+    Some(binding)
+}
+
+/// Binding for a lease proof carried in the encrypted controller introduction.
+pub fn account_intro_binding(
+    init: &HandshakeInit,
+    controller: &PublicKey,
+    account_id: &str,
+) -> Option<Vec<u8>> {
+    if !init.pattern.is_known()
+        || init.noise.is_empty()
+        || init.noise.len() > MAX_MSG
+        || account_id.is_empty()
+        || account_id.len() > 256
+        || account_id.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut binding = b"yunshu account intro v1".to_vec();
+    binding.extend_from_slice(&init.pattern.code().to_le_bytes());
+    if let Some(pake) = &init.pake {
+        binding.extend_from_slice(&(pake.len() as u32).to_le_bytes());
+        binding.extend_from_slice(pake);
+    } else {
+        binding.extend_from_slice(&0u32.to_le_bytes());
+    }
+    binding.extend_from_slice(controller);
+    binding.extend_from_slice(&init.noise);
+    binding.extend_from_slice(&(account_id.len() as u32).to_le_bytes());
+    binding.extend_from_slice(account_id.as_bytes());
+    Some(binding)
 }
 
 /// 被控端 → 控制端（握手期间的每一条）
@@ -184,12 +233,6 @@ pub struct HandshakeReply {
     /// 加密的 [`HostVerdict`]：控制通道上被控端 → 控制端的第一个密封单元（计数 0，不带长度前缀）
     #[cbor(n(3), with = "minicbor::bytes")]
     pub verdict: Option<Vec<u8>>,
-    /// SPAKE2 的第二条消息（永久连接码并行候选通道，仅被控端启用永久连接码时返回）
-    #[cbor(n(4), with = "minicbor::bytes")]
-    pub pake_permanent: Option<Vec<u8>>,
-    /// Noise 的第 2 条消息（永久连接码并行候选通道）
-    #[cbor(n(5), with = "minicbor::bytes")]
-    pub noise_permanent: Option<Vec<u8>>,
 }
 
 /// 控制端 → 被控端：Noise 的第 3 条消息（[`Pattern::First`] / [`Pattern::Pairing`]）
@@ -197,9 +240,6 @@ pub struct HandshakeReply {
 pub struct HandshakeFinish {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub noise: Vec<u8>,
-    /// 永久连接码并行候选通道的 Noise 第 3 条消息
-    #[cbor(n(1), with = "minicbor::bytes")]
-    pub noise_permanent: Option<Vec<u8>>,
 }
 
 open_enum! {
@@ -242,6 +282,12 @@ pub struct ControllerIntro {
     pub mute_host_audio: bool,
     /// 开始时要不要扩展虚拟显示器（无线副屏，之后的变化是 `ControllerMsg::Extend`）；None 时保持旧版编码长度。
     pub extend: Option<crate::session::VirtualDisplaySpec>,
+    /// Authenticated account identity carried inside the encrypted Noise
+    /// introduction. It is used to isolate pairings between accounts.
+    pub account_id: Option<String>,
+    /// Lease proof for first-contact and pairing handshakes. Known handshakes
+    /// carry their proof in `HandshakeInit` so the responder can reject early.
+    pub account_proof: Option<Vec<u8>>,
 }
 
 impl<C> Encode<C> for ControllerIntro {
@@ -250,7 +296,11 @@ impl<C> Encode<C> for ControllerIntro {
         e: &mut minicbor::Encoder<W>,
         ctx: &mut C,
     ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        let len = if self.extend.is_some() {
+        let len = if self.account_proof.is_some() {
+            13
+        } else if self.account_id.is_some() {
+            12
+        } else if self.extend.is_some() {
             11
         } else if self.mute_host_audio {
             10
@@ -285,6 +335,12 @@ impl<C> Encode<C> for ControllerIntro {
         if len >= 11 {
             self.extend.encode(e, ctx)?;
         }
+        if len >= 12 {
+            self.account_id.encode(e, ctx)?;
+        }
+        if len >= 13 {
+            self.account_proof.encode(e, ctx)?;
+        }
         Ok(())
     }
 }
@@ -293,12 +349,13 @@ impl<'b, C> Decode<'b, C> for ControllerIntro {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
         let len = d.array()?;
         let mut idx = 0u64;
-        let more = |d: &mut minicbor::Decoder<'b>, idx: u64| -> Result<bool, minicbor::decode::Error> {
-            match len {
-                Some(n) => Ok(idx < n),
-                None => Ok(d.datatype()? != minicbor::data::Type::Break),
-            }
-        };
+        let more =
+            |d: &mut minicbor::Decoder<'b>, idx: u64| -> Result<bool, minicbor::decode::Error> {
+                match len {
+                    Some(n) => Ok(idx < n),
+                    None => Ok(d.datatype()? != minicbor::data::Type::Break),
+                }
+            };
         let version = u16::decode(d, ctx)?;
         idx += 1;
         let name = String::decode(d, ctx)?;
@@ -366,6 +423,28 @@ impl<'b, C> Decode<'b, C> for ControllerIntro {
         } else {
             None
         };
+        let account_id = if more(d, idx)? {
+            idx += 1;
+            if d.datatype()? == minicbor::data::Type::Null {
+                d.null()?;
+                None
+            } else {
+                Some(String::decode(d, ctx)?)
+            }
+        } else {
+            None
+        };
+        let account_proof = if more(d, idx)? {
+            idx += 1;
+            if d.datatype()? == minicbor::data::Type::Null {
+                d.null()?;
+                None
+            } else {
+                Some(Vec::<u8>::decode(d, ctx)?)
+            }
+        } else {
+            None
+        };
         while more(d, idx)? {
             d.skip()?;
             idx += 1;
@@ -385,6 +464,8 @@ impl<'b, C> Decode<'b, C> for ControllerIntro {
             display,
             mute_host_audio,
             extend,
+            account_id,
+            account_proof,
         })
     }
 }
@@ -398,6 +479,9 @@ pub struct HostVerdict {
     /// `None` 表示接受；拒绝时给出原因。
     #[n(1)]
     pub refused: Option<Refusal>,
+    /// 同账号免输码时，被控端对本次完整握手的证明。
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub account_proof: Option<Vec<u8>>,
 }
 
 open_enum! {
@@ -407,6 +491,8 @@ open_enum! {
         Incompatible = 0 => "incompatible",
         /// 这个控制端没配对过，被控端要求配对码
         PairingRequired = 1 => "pairingRequired",
+        /// Local approval was rejected, cancelled or expired.
+        Rejected = 2 => "rejected",
     }
 }
 
@@ -416,22 +502,11 @@ open_enum! {
 #[cbor(map)]
 pub struct Confirm {}
 
-/// Noise 的 prologue：把握手绑定到这条 [`HandshakeInit`]（除了 Noise 消息本身）
+/// Noise 的 prologue 绑定模式与 SPAKE2 消息。proof 另行认证生成后的 Noise 首包。
 pub fn prologue(init: &HandshakeInit) -> Vec<u8> {
     let mut p = b"airhand e2e 9".to_vec();
     p.extend_from_slice(&init.pattern.code().to_le_bytes());
     if let Some(pake) = &init.pake {
-        p.extend_from_slice(&(pake.len() as u32).to_le_bytes());
-        p.extend_from_slice(pake);
-    }
-    p
-}
-
-/// 永久连接码并行候选通道的 prologue（绑定 `init.pake_permanent`）
-pub fn prologue_permanent(init: &HandshakeInit) -> Vec<u8> {
-    let mut p = b"airhand e2e perm 9".to_vec();
-    p.extend_from_slice(&init.pattern.code().to_le_bytes());
-    if let Some(pake) = &init.pake_permanent {
         p.extend_from_slice(&(pake.len() as u32).to_le_bytes());
         p.extend_from_slice(pake);
     }
@@ -462,6 +537,7 @@ mod tests {
             pattern: Pattern::Pairing,
             pake: Some(vec![1, 2, 3]),
             noise: vec![9; 32],
+            proof: None,
         };
         let p = prologue(&init);
         let other_noise = HandshakeInit {

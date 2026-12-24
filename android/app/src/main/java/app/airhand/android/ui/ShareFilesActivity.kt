@@ -47,7 +47,7 @@ class ShareFilesActivity : Activity() {
         val session = app.session.value?.takeIf { it.canOfferFiles() }
         if (uris.isEmpty() && sharedText != null) {
             when {
-                session != null -> {
+                session != null && !app.scandrop.canSend() -> {
                     session.sendClipboard(sharedText)
                     TransferHistory.record(
                         kind = TransferHistory.Kind.TEXT,
@@ -118,7 +118,7 @@ class ShareFilesActivity : Activity() {
             HostService.canOfferFiles() -> { files -> HostService.offerFiles(files) }
             else -> null
         }
-        if (send == null && uris.isNotEmpty() && app.scandrop.canSend()) {
+        if (uris.isNotEmpty() && app.scandrop.canSend()) {
             app.scandrop.sendUris(applicationContext, uris)
             Toast.makeText(this, R.string.drop_sent, Toast.LENGTH_LONG).show()
             finish()

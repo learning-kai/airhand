@@ -9,6 +9,11 @@ import kotlinx.coroutines.flow.asStateFlow
  * 连到本机的设备：`id` 是会话 id，`key` 是它在端到端握手里的公钥（同一台设备重连也一样），
  * `safety` 是端到端加密的安全码（对方显示的是同一个），`justPaired`：这次刚用配对码配对
  */
+data class PendingApproval(
+    val id: String,
+    val name: String,
+)
+
 data class Viewer(
     val id: String,
     val key: String,
@@ -26,6 +31,8 @@ data class HostStatus(
     val code: String? = null,
     val server: ServerState = ServerState.Connecting,
     val viewers: List<Viewer> = emptyList(),
+    /** Cross-account pairing requests waiting for the phone owner. */
+    val pendingApprovals: List<PendingApproval> = emptyList(),
     /** 有人在看画面 */
     val streaming: Boolean = false,
     /** 共享停止的原因（例如在系统里停止了录屏），显示一次 */

@@ -23,18 +23,20 @@ use airhand_link::host::{
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
     CAP_CONTENT_ADAPTIVE, CAP_DIRECT_SINGLE_CRYPTO, CAP_HDR10, CAP_HIGH_RES_WHEEL,
-    CAP_INPUT_DATAGRAM, CAP_TRANSFER_ONLY, CAP_VIDEO_FEC, DisplayInfo, ExtendState, HostHello,
-    HostMsg, MicState, Notice, PrivacyState, QualitySettings, StreamView, VirtualDisplaySpec,
-    stricter_short,
+    CAP_INPUT_DATAGRAM, CAP_POWER_ACTIONS, CAP_SCREEN_PREVIEW, CAP_TRANSFER_ONLY, CAP_VIDEO_FEC,
+    DisplayInfo, ExtendState, HostHello, HostMsg, MicState, Notice, PrivacyState, QualitySettings,
+    StreamView, VirtualDisplaySpec, stricter_short,
 };
 
 const HOST_CAPS: u32 = CAP_INPUT_DATAGRAM
     | CAP_VIDEO_FEC
-    | CAP_HDR10
+    | if cfg!(windows) { CAP_HDR10 } else { 0 }
     | CAP_CONTENT_ADAPTIVE
     | CAP_HIGH_RES_WHEEL
     | CAP_DIRECT_SINGLE_CRYPTO
-    | CAP_TRANSFER_ONLY;
+    | CAP_TRANSFER_ONLY
+    | if cfg!(any(windows, target_os = "macos")) { CAP_POWER_ACTIONS } else { 0 }
+    | CAP_SCREEN_PREVIEW;
 use anyhow::Result;
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
@@ -77,7 +79,7 @@ const WAKE_WAIT: Duration = Duration::from_secs(3);
 /// macOS：多久看一次是不是走 Wi-Fi、AWDL 开着（第一次在会话开始这么久之后：打开了暂停的话，先等它暂停上）
 const AWDL_CHECK: Duration = Duration::from_secs(5);
 /// Windows：轮询会话是否处于锁屏状态（`WTS_SESSIONSTATE_LOCK`）的间隔
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const LOCK_CHECK: Duration = Duration::from_millis(500);
 /// 首帧前等待防窥虚拟显示器隔离并稳定目标分辨率的最长时限
 const PRIVACY_STABILIZE_WAIT: Duration = Duration::from_secs(6);
@@ -319,16 +321,16 @@ struct Desktop {
     /// 首帧前等待防窥虚拟显示器稳定的超时截止时刻
     privacy_defer_deadline: Option<tokio::time::Instant>,
     /// Windows：定时轮询锁屏状态（与上次同步一致时不重复发）
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     lock_tick: Interval,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     lock_sent: Option<bool>,
-    /// Windows：监听控制端点击事件并在短暂延迟后探测文本输入焦点（供手机/平板端自动弹出软键盘）
-    #[cfg(windows)]
+    /// 监听控制端点击事件并在短暂延迟后探测文本输入焦点（供手机/平板端自动弹出软键盘）
+    #[cfg(any(windows, target_os = "macos"))]
     click_rx: watch::Receiver<u64>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     focus_probe_at: Option<tokio::time::Instant>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     text_focus_sent: Option<bool>,
 }
 
@@ -391,14 +393,14 @@ enum Tick {
     PrivacyDeferTimeout,
     /// 该看看是不是走 Wi-Fi、AWDL 开着了（macOS）
     Awdl,
-    /// Windows：检查会话是否锁屏
-    #[cfg(windows)]
+    /// 检查会话是否锁屏
+    #[cfg(any(windows, target_os = "macos"))]
     LockState,
-    /// Windows：控制端完成一次点击，安排延迟探测输入焦点
-    #[cfg(windows)]
+    /// 控制端完成一次点击，安排延迟探测输入焦点
+    #[cfg(any(windows, target_os = "macos"))]
     ClickObserved,
-    /// Windows：执行点击后的文本输入焦点探测
-    #[cfg(windows)]
+    /// 执行点击后的文本输入焦点探测
+    #[cfg(any(windows, target_os = "macos"))]
     FocusProbe,
 }
 
@@ -409,8 +411,8 @@ impl Desktop {
         presence: ending::Slot,
         nic: Option<String>,
     ) -> Self {
-        let injector = InjectorThread::new();
-        #[cfg(windows)]
+        let injector = InjectorThread::for_session(session_id);
+        #[cfg(any(windows, target_os = "macos"))]
         let click_rx = injector.click_receiver();
         Self {
             session_id,
@@ -473,20 +475,20 @@ impl Desktop {
             nic,
             pending_privacy_view: None,
             privacy_defer_deadline: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             lock_tick: ticker(LOCK_CHECK),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             lock_sent: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             click_rx,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             focus_probe_at: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             text_focus_sent: None,
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn send_lock_state(&mut self, locked: bool) -> Result<()> {
         if self.lock_sent == Some(locked) {
             return Ok(());
@@ -497,7 +499,10 @@ impl Desktop {
         if unlocked_now {
             // 人工或自动解锁成功后立即重置防爆破失败计数、通知控制端撤下冷却提示，
             // 并立即强制补发一帧关键帧，避免高延迟/丢包下桌面从 Winlogon 切回 Default 后画面短暂定格在锁屏界面。
+            #[cfg(windows)]
             super::unlock::reset_failures();
+            #[cfg(target_os="macos")]
+            super::unlock_mac::reset_failures();
             let _ = self
                 .out
                 .send(&notice(Notice::UnlockCooldown { retry_after_secs: 0 }));
@@ -666,7 +671,58 @@ impl Desktop {
         Ok(())
     }
 
-    /// 告诉控制端麦克风现在怎么样（和上次说的一样就不说了）
+    /// 处理远端文件浏览与主屏低分辨率加密预览快照（正常会话与 `transfer_only` 静默轻量会话共用）
+    fn spawn_fs_request(out: &Outbox, req_id: u32, req: airhand_proto::remote::FsReq) {
+    let out = out.clone();
+    match req {
+        airhand_proto::remote::FsReq::Snapshot { max_width, quality } => {
+            tokio::task::spawn_blocking(move || {
+                let resp = if virtual_display::is_privacy_active() {
+                    airhand_proto::remote::FsResp::Snapshot {
+                        data: Vec::new(),
+                        width: 0,
+                        height: 0,
+                        locked: false,
+                    }
+                } else {
+                    #[cfg(windows)]
+                    let locked = super::desktop::is_session_locked();
+                    #[cfg(target_os = "macos")]
+                    let locked = super::macos::screen_locked() == Some(true);
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let locked = false;
+                    // 无论是否处于锁屏状态，只要显示器亮屏（且未开启防窥幕布）都尝试抓取最新缩略图，
+                    // 让控制端卡片既能看到真实锁屏画面，又保留「在线 · 锁屏」状态胶囊。
+                    match capture::snapshot_primary_jpeg(max_width, quality, locked) {
+                        Ok(Some((data, width, height))) => {
+                            airhand_proto::remote::FsResp::Snapshot {
+                                data,
+                                width,
+                                height,
+                                locked,
+                            }
+                        }
+                        _ => airhand_proto::remote::FsResp::Snapshot {
+                            data: Vec::new(),
+                            width: 0,
+                            height: 0,
+                            locked,
+                        },
+                    }
+                };
+                let _ = out.send(&HostMsg::Fs { req_id, resp });
+            });
+        }
+        other => {
+            tokio::task::spawn_blocking(move || {
+                let resp = fs::handle_fs(other);
+                let _ = out.send(&HostMsg::Fs { req_id, resp });
+            });
+        }
+    }
+}
+
+/// 告诉控制端麦克风现在怎么样（和上次说的一样就不说了）
     fn send_mic(&mut self, status: mic::Status) -> Result<()> {
         if self.mic.sent.as_ref() == Some(&status) {
             return Ok(());
@@ -1029,13 +1085,8 @@ impl Platform for Desktop {
         self.send_mic(status)?;
         self.send_privacy()?;
         self.send_extend()?;
-        #[cfg(windows)]
-        {
-            let locked = tokio::task::spawn_blocking(super::desktop::is_session_locked)
-                .await
-                .unwrap_or(false);
-            self.send_lock_state(locked)?;
-        }
+        #[cfg(any(windows,target_os="macos"))]
+        if let Some(locked) = current_screen_lock().await { self.send_lock_state(locked)?; }
         Ok(())
     }
 
@@ -1085,10 +1136,10 @@ impl Platform for Desktop {
                         if crate::winsvc::is_agent() {
                             crate::winsvc::clip::place_drop(offer, hint);
                         } else {
-                            crate::drop_sink::ingest_remote_offer(offer, hint);
+                            crate::scandrop::queue_remote_drop(offer, hint);
                         }
                         #[cfg(not(windows))]
-                        crate::drop_sink::ingest_remote_offer(offer, hint);
+                        crate::scandrop::queue_remote_drop(offer, hint);
                     } else {
                         self.clip.apply_files(offer);
                     }
@@ -1112,36 +1163,10 @@ impl Platform for Desktop {
                     power::execute_action(action);
                 }
                 Request::Fs { req_id, req } => {
-                    if !super::allow_remote_fs() {
-                        let _ = self.out.send(&HostMsg::Fs {
-                            req_id,
-                            resp: airhand_proto::remote::FsResp::Err {
-                                message: "remote file explorer is disabled in host settings".into(),
-                            },
-                        });
-                    } else {
-                        let out = self.out.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let resp = fs::handle_fs(req);
-                            let _ = out.send(&HostMsg::Fs { req_id, resp });
-                        });
-                    }
+                    Self::spawn_fs_request(&self.out, req_id, req);
                 }
                 Request::Term(ctrl) => {
-                    if !super::allow_remote_term() {
-                        let term_id = match &ctrl {
-                            airhand_proto::remote::TermCtrl::Open { term_id, .. }
-                            | airhand_proto::remote::TermCtrl::Input { term_id, .. }
-                            | airhand_proto::remote::TermCtrl::Resize { term_id, .. }
-                            | airhand_proto::remote::TermCtrl::Close { term_id } => *term_id,
-                        };
-                        let _ = self.out.send(&HostMsg::Term(airhand_proto::remote::TermHost::Error {
-                            term_id,
-                            message: "remote terminal is disabled in host settings".into(),
-                        }));
-                    } else {
-                        self.terms.handle(ctrl, &self.out);
-                    }
+                    self.terms.handle(ctrl, &self.out);
                 }
                 _ => {}
             }
@@ -1190,10 +1215,10 @@ impl Platform for Desktop {
                     if crate::winsvc::is_agent() {
                         crate::winsvc::clip::place_drop(offer, hint);
                     } else {
-                        crate::drop_sink::ingest_remote_offer(offer, hint);
+                        crate::scandrop::queue_remote_drop(offer, hint);
                     }
                     #[cfg(not(windows))]
-                    crate::drop_sink::ingest_remote_offer(offer, hint);
+                    crate::scandrop::queue_remote_drop(offer, hint);
                 } else {
                     self.clip.apply_files(offer);
                 }
@@ -1298,7 +1323,29 @@ impl Platform for Desktop {
                             }
                         });
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os="macos")]
+                {
+                    let out = self.out.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if method == airhand_proto::session::UnlockMethod::Pin {
+                            let _ = out.send(&notice(Notice::UnlockCooldown { retry_after_secs: 0 }));
+                            return;
+                        }
+                        let retry_after_secs = super::unlock_mac::submit_password(&secret, submit);
+                        if retry_after_secs == 0 && submit {
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                            while std::time::Instant::now() < deadline {
+                                if super::macos::screen_locked() == Some(false) {
+                                    let _ = out.send(&HostMsg::LockState { locked: false });
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                            }
+                        }
+                        let _ = out.send(&notice(Notice::UnlockCooldown { retry_after_secs }));
+                    });
+                }
+                #[cfg(not(any(windows,target_os="macos")))]
                 {
                     let _ = (secret, submit, method);
                 }
@@ -1319,36 +1366,10 @@ impl Platform for Desktop {
                 power::execute_action(action);
             }
             Request::Fs { req_id, req } => {
-                if !super::allow_remote_fs() {
-                    let _ = self.out.send(&HostMsg::Fs {
-                        req_id,
-                        resp: airhand_proto::remote::FsResp::Err {
-                            message: "remote file explorer is disabled in host settings".into(),
-                        },
-                    });
-                } else {
-                    let out = self.out.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let resp = fs::handle_fs(req);
-                        let _ = out.send(&HostMsg::Fs { req_id, resp });
-                    });
-                }
+                Self::spawn_fs_request(&self.out, req_id, req);
             }
             Request::Term(ctrl) => {
-                if !super::allow_remote_term() {
-                    let term_id = match &ctrl {
-                        airhand_proto::remote::TermCtrl::Open { term_id, .. }
-                        | airhand_proto::remote::TermCtrl::Input { term_id, .. }
-                        | airhand_proto::remote::TermCtrl::Resize { term_id, .. }
-                        | airhand_proto::remote::TermCtrl::Close { term_id } => *term_id,
-                    };
-                    let _ = self.out.send(&HostMsg::Term(airhand_proto::remote::TermHost::Error {
-                        term_id,
-                        message: "remote terminal is disabled in host settings".into(),
-                    }));
-                } else {
-                    self.terms.handle(ctrl, &self.out);
-                }
+                self.terms.handle(ctrl, &self.out);
             }
         }
         Ok(())
@@ -1359,17 +1380,17 @@ impl Platform for Desktop {
             return Tick::HostPush(recv_host_push(&mut self.push_rx).await);
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let lock_fut = self.lock_tick.tick();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows,target_os="macos")))]
         let lock_fut = std::future::pending::<tokio::time::Instant>();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let click_fut = self.click_rx.changed();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let click_fut = std::future::pending::<Result<(), watch::error::RecvError>>();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let focus_deadline = self.focus_probe_at;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let focus_deadline: Option<tokio::time::Instant> = None;
 
         tokio::select! {
@@ -1390,17 +1411,17 @@ impl Platform for Desktop {
             _ = watch_changed(&mut self.display_changes) => Tick::Displays,
             () = awdl_due(&mut self.awdl_tick) => Tick::Awdl,
             _ = lock_fut => {
-                #[cfg(windows)]
+                #[cfg(any(windows,target_os="macos"))]
                 {
                     Tick::LockState
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows,target_os="macos")))]
                 {
                     unreachable!()
                 }
             }
             res = click_fut => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     if res.is_ok() {
                         Tick::ClickObserved
@@ -1408,18 +1429,18 @@ impl Platform for Desktop {
                         std::future::pending().await
                     }
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     let _ = res;
                     unreachable!()
                 }
             }
             () = deadline_due(focus_deadline) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     Tick::FocusProbe
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     unreachable!()
                 }
@@ -1594,20 +1615,17 @@ impl Platform for Desktop {
                     self.send_mic(status)?;
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Tick::LockState => {
-                let locked = tokio::task::spawn_blocking(super::desktop::is_session_locked)
-                    .await
-                    .unwrap_or(false);
-                self.send_lock_state(locked)?;
+                if let Some(locked) = current_screen_lock().await { self.send_lock_state(locked)?; }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Tick::ClickObserved => {
                 // 等待 90ms 让目标窗口完成焦点切换与光标创建，再异步探测是否点进了可编辑输入框
                 self.focus_probe_at =
                     Some(tokio::time::Instant::now() + Duration::from_millis(90));
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Tick::FocusProbe => {
                 self.focus_probe_at = None;
                 let active = tokio::task::spawn_blocking(super::input_focus::is_text_input_focused)
@@ -1763,4 +1781,12 @@ mod tests {
             view(&[0])
         );
     }
+}
+
+#[cfg(any(windows,target_os="macos"))]
+async fn current_screen_lock() -> Option<bool> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(windows)] { Some(super::desktop::is_session_locked()) }
+        #[cfg(target_os="macos")] { super::macos::screen_locked() }
+    }).await.ok().flatten()
 }

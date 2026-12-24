@@ -1,6 +1,7 @@
-// 远端终端智能命令 / 子命令 / 历史 / 远端真实文件目录补全引擎。
+// 远端终端智能命令 / 子命令 / 选项参数 / 管道链 / 历史 / 远端真实文件目录补全引擎
+// 参照 Fish / zsh-autosuggestions（行内幽灵预测）+ Fig / Inshellisense（结构化命令与选项规格 + 模糊子序列匹配）。
 
-export type TermSuggestKind = "history" | "dir" | "file" | "subcmd" | "cmd";
+export type TermSuggestKind = "history" | "dir" | "file" | "subcmd" | "flag" | "cmd";
 
 export interface TermSuggestion {
   label: string;
@@ -115,6 +116,24 @@ const COMMON_COMMANDS: CmdSpec[] = [
   { cmd: "df -h", hint: "磁盘空间", unixOnly: true },
   { cmd: "free -h", hint: "内存占用", unixOnly: true },
   { cmd: "systemctl status ", hint: "服务状态", unixOnly: true },
+  { cmd: "systemctl restart ", hint: "重启服务", unixOnly: true },
+  { cmd: "journalctl -u  -f", hint: "实时服务日志", cursorOffsetFromEnd: 3, unixOnly: true },
+  { cmd: "journalctl -xe --no-pager", hint: "最近系统错误", unixOnly: true },
+  { cmd: "tmux ls", hint: "Tmux 会话", unixOnly: true },
+  { cmd: "tmux attach -t ", hint: "恢复 Tmux", unixOnly: true },
+  { cmd: "tmux new -s ", hint: "新建 Tmux", unixOnly: true },
+  { cmd: "tailscale status", hint: "Tailscale 节点" },
+  { cmd: "tailscale ip -4", hint: "Tailscale IP" },
+  { cmd: "nginx -t", hint: "校验 Nginx 配置", unixOnly: true },
+  { cmd: "nginx -s reload", hint: "重载 Nginx", unixOnly: true },
+  { cmd: "apt update && apt upgrade -y", hint: "更新软件包", unixOnly: true },
+  { cmd: "ufw status verbose", hint: "防火墙状态", unixOnly: true },
+  { cmd: "tar -xzvf ", hint: "解压 tar.gz", unixOnly: true },
+  { cmd: "tar -czvf ", hint: "打包 tar.gz", unixOnly: true },
+  { cmd: "rsync -avz --progress ", hint: "增量同步", unixOnly: true },
+  { cmd: "du -sh * | sort -hr | head -n 20", hint: "目录体积排行", unixOnly: true },
+  { cmd: "htop", hint: "实时资源监控", unixOnly: true },
+  { cmd: "btop", hint: "高级资源监控", unixOnly: true },
   { cmd: "tail -f ", hint: "追踪日志", unixOnly: true },
   { cmd: "ping ", hint: "网络连通" },
   { cmd: "curl -I ", hint: "请求头测试" },
@@ -232,8 +251,197 @@ const SUBCOMMANDS: Record<string, CmdSpec[]> = {
     { cmd: "restart ", hint: "重启服务", unixOnly: true },
     { cmd: "start ", hint: "启动服务", unixOnly: true },
     { cmd: "stop ", hint: "停止服务", unixOnly: true },
+    { cmd: "reload ", hint: "热重载配置", unixOnly: true },
+    { cmd: "enable --now ", hint: "开机自启并启动", unixOnly: true },
+    { cmd: "disable --now ", hint: "取消自启并停止", unixOnly: true },
+    { cmd: "daemon-reload", hint: "重载 unit 定义", unixOnly: true },
+    { cmd: "list-units --type=service --state=running", hint: "运行中服务", unixOnly: true },
+    { cmd: "list-units --failed", hint: "失败服务", unixOnly: true },
+  ],
+  journalctl: [
+    { cmd: "-f", hint: "实时滚动日志", unixOnly: true },
+    { cmd: "-u ", hint: "按服务过滤", unixOnly: true },
+    { cmd: "-xe --no-pager", hint: "查看最近报错", unixOnly: true },
+    { cmd: "-n 100 --no-pager", hint: "最近 100 行", unixOnly: true },
+    { cmd: '--since "1 hour ago"', hint: "近 1 小时日志", unixOnly: true },
+  ],
+  tmux: [
+    { cmd: "ls", hint: "列出会话", unixOnly: true },
+    { cmd: "new -s ", hint: "新建命名会话", unixOnly: true },
+    { cmd: "attach -t ", hint: "接入已有会话", unixOnly: true },
+    { cmd: "kill-session -t ", hint: "销毁会话", unixOnly: true },
+  ],
+  tailscale: [
+    { cmd: "status", hint: "查看组网节点" },
+    { cmd: "ip -4", hint: "本机 Tailscale IP" },
+    { cmd: "ping ", hint: "测试 P2P/DERP 路径" },
+    { cmd: "up --ssh", hint: "开启 Tailscale SSH" },
+    { cmd: "netcheck", hint: "NAT 与 DERP 探测" },
+  ],
+  kubectl: [
+    { cmd: "get pods -A", hint: "所有命名空间 Pod" },
+    { cmd: "get nodes -o wide", hint: "节点详情" },
+    { cmd: "get svc", hint: "服务列表" },
+    { cmd: "logs -f ", hint: "实时容器日志" },
+    { cmd: "describe pod ", hint: "Pod 诊断" },
+    { cmd: "exec -it ", hint: "进入 Pod 容器" },
+    { cmd: "apply -f ", hint: "应用 YAML" },
+  ],
+  apt: [
+    { cmd: "update", hint: "刷新软件源", unixOnly: true },
+    { cmd: "upgrade -y", hint: "升级已安装包", unixOnly: true },
+    { cmd: "install -y ", hint: "安装软件", unixOnly: true },
+    { cmd: "remove ", hint: "卸载软件", unixOnly: true },
+    { cmd: "search ", hint: "搜索包", unixOnly: true },
+    { cmd: "autoremove -y", hint: "清理无用依赖", unixOnly: true },
+  ],
+  nginx: [
+    { cmd: "-t", hint: "测试配置语法", unixOnly: true },
+    { cmd: "-s reload", hint: "平滑重载", unixOnly: true },
+    { cmd: "-T", hint: "输出完整配置", unixOnly: true },
+  ],
+  ufw: [
+    { cmd: "status verbose", hint: "防火墙规则", unixOnly: true },
+    { cmd: "allow 22/tcp", hint: "放行 SSH", unixOnly: true },
+    { cmd: "allow ", hint: "放行端口", unixOnly: true },
+    { cmd: "delete allow ", hint: "删除规则", unixOnly: true },
+  ],
+  tar: [
+    { cmd: "-xzvf ", hint: "解压 .tar.gz", unixOnly: true },
+    { cmd: "-czvf ", hint: "压缩 .tar.gz", unixOnly: true },
+    { cmd: "-xvf ", hint: "解压 .tar", unixOnly: true },
+    { cmd: "-tf ", hint: "预览归档内容", unixOnly: true },
+  ],
+  rsync: [
+    { cmd: "-avz --progress ", hint: "压缩增量同步", unixOnly: true },
+    { cmd: "-avz --delete ", hint: "镜像同步（含删除）", unixOnly: true },
+  ],
+  ssh: [
+    { cmd: "-p 22 ", hint: "指定端口" },
+    { cmd: "-i ~/.ssh/id_ed25519 ", hint: "指定私钥" },
+    { cmd: "-L 8080:127.0.0.1:80 ", hint: "本地端口转发" },
+    { cmd: "-J ", hint: "经跳板机连接" },
+  ],
+  pm2: [
+    { cmd: "ls", hint: "进程列表" },
+    { cmd: "logs --lines 100", hint: "查看日志" },
+    { cmd: "restart all", hint: "全部重启" },
+    { cmd: "monit", hint: "实时监控" },
   ],
 };
+
+/** Fig 风格命令选项规格：输入 `-` / `--` 时自动推荐尚未输入过的参数及中文说明 */
+const COMMAND_FLAGS: Record<string, CmdSpec[]> = {
+  git: [
+    { cmd: "--oneline", hint: "单行摘要" },
+    { cmd: "--all", hint: "全部分支/标签" },
+    { cmd: "--force-with-lease", hint: "安全强推" },
+    { cmd: "--amend", hint: "修正上次提交" },
+    { cmd: "--no-ff", hint: "保留合并提交" },
+    { cmd: "--cached", hint: "仅看暂存区" },
+    { cmd: "--stat", hint: "显示变更统计" },
+  ],
+  docker: [
+    { cmd: "-a", hint: "包含已停止" },
+    { cmd: "-f", hint: "持续跟踪" },
+    { cmd: "-d", hint: "后台运行" },
+    { cmd: "-it", hint: "交互式终端" },
+    { cmd: "--tail 100", hint: "最近 100 行" },
+    { cmd: "--rm", hint: "退出自动清理" },
+    { cmd: "--no-cache", hint: "跳过构建缓存" },
+  ],
+  journalctl: [
+    { cmd: "-f", hint: "实时跟踪" },
+    { cmd: "-u ", hint: "指定服务" },
+    { cmd: "-n 100", hint: "最近 100 行" },
+    { cmd: "-xe", hint: "详细错误尾部" },
+    { cmd: "--no-pager", hint: "直接输出不分页" },
+    { cmd: '--since "30 min ago"', hint: "时间范围" },
+  ],
+  curl: [
+    { cmd: "-sSL", hint: "静默并跟随跳转" },
+    { cmd: "-I", hint: "仅响应头" },
+    { cmd: "-v", hint: "详细调试输出" },
+    { cmd: "-X POST", hint: "指定请求方法" },
+    { cmd: '-H "Content-Type: application/json"', hint: "添加请求头" },
+    { cmd: "-k", hint: "忽略 TLS 校验" },
+    { cmd: "-o ", hint: "保存到文件" },
+  ],
+  grep: [
+    { cmd: "-rn", hint: "递归并显行号" },
+    { cmd: "-i", hint: "忽略大小写" },
+    { cmd: "-E", hint: "扩展正则" },
+    { cmd: "-C 3", hint: "前后 3 行上下文" },
+    { cmd: "--color=auto", hint: "高亮匹配" },
+  ],
+  rg: [
+    { cmd: "-i", hint: "忽略大小写" },
+    { cmd: "-n", hint: "显示行号" },
+    { cmd: "-g ", hint: "文件名通配过滤" },
+    { cmd: "-C 3", hint: "上下文行数" },
+    { cmd: "--hidden", hint: "含隐藏文件" },
+  ],
+  ls: [
+    { cmd: "-la", hint: "全部文件详情" },
+    { cmd: "-lh", hint: "易读大小" },
+    { cmd: "-lt", hint: "按时间倒序" },
+    { cmd: "-lS", hint: "按大小倒序" },
+  ],
+  ss: [
+    { cmd: "-tulpn", hint: "TCP/UDP 监听与进程" },
+    { cmd: "-s", hint: "Socket 汇总统计" },
+  ],
+  cargo: [
+    { cmd: "--release", hint: "发布优化构建" },
+    { cmd: "--offline", hint: "离线模式" },
+    { cmd: "--nocapture", hint: "显示测试打印" },
+    { cmd: "-p ", hint: "指定子包" },
+  ],
+};
+
+/** 模糊子序列匹配打分（参考 fzf/Fig：前缀最高，词首/连续次之，非子序列返回 -1） */
+function fuzzyScore(query: string, target: string): number {
+  const q = query.toLowerCase();
+  const t = target.toLowerCase();
+  if (!q) return 10;
+  if (t.startsWith(q)) return 1000 - (t.length - q.length);
+  const subIdx = t.indexOf(q);
+  if (subIdx >= 0) return 600 - subIdx * 4 - (t.length - q.length);
+  let qi = 0;
+  let score = 200;
+  let prev = -2;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      if (ti === prev + 1) score += 18;
+      if (ti === 0 || t[ti - 1] === " " || t[ti - 1] === "-" || t[ti - 1] === "/") score += 24;
+      prev = ti;
+      qi++;
+    }
+  }
+  return qi === q.length ? score - (t.length - q.length) : -1;
+}
+
+/** 切分管道/串联命令（`|`, `&&`, `||`, `;`），只对当前正在输入的那一段做补全 */
+function splitActiveSegment(input: string): { chainPrefix: string; active: string } {
+  const m = /^(.*(?:\|\||&&|[|;])\s*)(.*)$/.exec(input);
+  if (!m) return { chainPrefix: "", active: input };
+  return { chainPrefix: m[1], active: m[2] };
+}
+
+/**
+ * Fish / zsh-autosuggestions 风格行内幽灵补全文本：
+ * 返回紧跟在当前输入末尾的预测后缀（仅当首条最佳建议严格以当前输入为前缀时返回）。
+ */
+export function computeInlineGhost(input: string, suggestions: TermSuggestion[]): string {
+  if (!input || suggestions.length === 0) return "";
+  const low = input.toLowerCase();
+  for (const s of suggestions) {
+    if (s.insertText.length > input.length && s.insertText.toLowerCase().startsWith(low)) {
+      return s.insertText.slice(input.length);
+    }
+  }
+  return "";
+}
 
 const PATH_TAKING_COMMANDS = new Set([
   "cd", "ls", "dir", "cat", "type", "more", "less", "head", "tail", "rm", "del", "rmdir",
@@ -320,16 +528,26 @@ export function computeTerminalSuggestions(
     }
   };
 
-  const trimmed = input.trimStart();
+  const { chainPrefix, active } = splitActiveSegment(input);
+  const trimmed = active.trimStart();
   const low = trimmed.toLowerCase();
 
   if (!trimmed) {
+    if (chainPrefix) {
+      const pipeStarters = isWindows
+        ? ["Select-String ", "findstr ", "more"]
+        : ["grep -i ", "rg ", "head -n 20", "tail -n 20", "less", "wc -l", "sort -hr"];
+      for (const cmd of pipeStarters) {
+        addUnique({ label: cmd.trimEnd(), insertText: `${chainPrefix}${cmd}`, kind: "cmd", hint: "管道命令" });
+      }
+      return out;
+    }
     for (const h of history.slice(0, 4)) {
       addUnique({ label: h, insertText: h, kind: "history", hint: "历史" });
     }
     const starters = isWindows
       ? ["git status", "dir", "ipconfig /all", "netstat -ano", "nvidia-smi", "npm run dev", "cargo test", "cls"]
-      : ["git status", "ls -la", "ip a", "ss -tulpn", "nvidia-smi", "docker ps -a", "df -h", "clear"];
+      : ["git status", "ls -la", "ip a", "ss -tulpn", "tailscale status", "docker ps -a", "df -h", "htop"];
     for (const cmd of starters) {
       const spec = COMMON_COMMANDS.find((c) => c.cmd === cmd);
       addUnique({ label: cmd, insertText: cmd, kind: "cmd", hint: spec?.hint ?? "" });
@@ -337,21 +555,29 @@ export function computeTerminalSuggestions(
     return out;
   }
 
-  for (const h of history) {
-    if (h.toLowerCase().startsWith(low) && h.toLowerCase() !== low) {
+  // 1. 历史命令（支持前缀 + 模糊匹配，最近且匹配度最高优先）
+  if (!chainPrefix) {
+    const scoredHistory = history
+      .filter((h) => h.toLowerCase() !== low)
+      .map((h, idx) => ({ h, score: fuzzyScore(trimmed, h) - idx * 2 }))
+      .filter((x) => x.score > 100)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3);
+    for (const { h } of scoredHistory) {
       addUnique({ label: h, insertText: h, kind: "history", hint: "历史" });
-      if (out.length >= 3) break;
     }
   }
 
+  // 2. 远端真实文件 / 目录（模糊匹配支持）
   if (pathQuery && remoteEntries.length > 0) {
-    const pfx = pathQuery.prefix.toLowerCase();
+    const pfx = pathQuery.prefix;
     const matched = remoteEntries
       .filter((e) => !pathQuery.dirsOnly || e.isDir)
-      .filter((e) => !pfx || e.name.toLowerCase().startsWith(pfx))
-      .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+      .map((e) => ({ e, score: pfx ? fuzzyScore(pfx, e.name) : 500 }))
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => b.score - a.score || Number(b.e.isDir) - Number(a.e.isDir) || a.e.name.localeCompare(b.e.name))
       .slice(0, 8);
-    for (const e of matched) {
+    for (const { e } of matched) {
       const suffix = e.isDir ? pathQuery.sep : "";
       const combined = `${pathQuery.rawDirPrefix}${e.name}${suffix}`;
       const quoted = combined.includes(" ") ? `"${combined}"` : combined;
@@ -365,20 +591,48 @@ export function computeTerminalSuggestions(
     }
   }
 
+  // 3. Fig 风格子命令与 `-` / `--` 选项补全
   const firstSpace = trimmed.indexOf(" ");
   if (firstSpace > 0) {
     const baseCmd = trimmed.slice(0, firstSpace).toLowerCase();
     const rest = trimmed.slice(firstSpace + 1);
-    const restLow = rest.toLowerCase();
+    const leadingSpaces = active.length - trimmed.length;
+    const prefixHead = `${chainPrefix}${active.slice(0, leadingSpaces + firstSpace + 1)}`;
+
+    // 当前最后一个词正在输入 `-` / `--` 选项时，优先推荐该命令的 Flag 规格
+    const lastSpaceInActive = active.lastIndexOf(" ");
+    const curToken = lastSpaceInActive >= 0 ? active.slice(lastSpaceInActive + 1) : "";
+    const flags = COMMAND_FLAGS[baseCmd];
+    if (flags && curToken.startsWith("-")) {
+      const beforeToken = `${chainPrefix}${active.slice(0, lastSpaceInActive + 1)}`;
+      const usedTokens = new Set(trimmed.split(/\s+/));
+      const matchedFlags = flags
+        .filter((f) => (!f.winOnly || isWindows) && (!f.unixOnly || !isWindows))
+        .filter((f) => !usedTokens.has(f.cmd.trim()))
+        .map((f) => ({ f, score: fuzzyScore(curToken, f.cmd) }))
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score);
+      for (const { f } of matchedFlags) {
+        const full = `${beforeToken}${f.cmd}`;
+        const cursorPos = f.cursorOffsetFromEnd ? full.length - f.cursorOffsetFromEnd : undefined;
+        addUnique({
+          label: f.cmd.trimEnd(),
+          insertText: full,
+          cursorPos,
+          kind: "flag",
+          hint: f.hint,
+        });
+      }
+    }
+
     const subs = SUBCOMMANDS[baseCmd];
     if (subs) {
-      const leadingSpaces = input.length - trimmed.length;
-      const prefixHead = input.slice(0, leadingSpaces + firstSpace + 1);
       const filteredSubs = subs
         .filter((it) => (!it.winOnly || isWindows) && (!it.unixOnly || !isWindows))
-        .filter((it) => !rest || it.cmd.toLowerCase().startsWith(restLow) || it.cmd.toLowerCase().includes(restLow))
-        .sort((a, b) => Number(b.cmd.toLowerCase().startsWith(restLow)) - Number(a.cmd.toLowerCase().startsWith(restLow)));
-      for (const spec of filteredSubs) {
+        .map((it) => ({ it, score: rest ? fuzzyScore(rest, it.cmd) : 500 }))
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score);
+      for (const { it: spec } of filteredSubs) {
         const full = `${prefixHead}${spec.cmd}`;
         const cursorPos = spec.cursorOffsetFromEnd ? full.length - spec.cursorOffsetFromEnd : undefined;
         addUnique({
@@ -392,16 +646,19 @@ export function computeTerminalSuggestions(
     }
   }
 
+  // 4. 全局命令模糊匹配（支持 `dk ps` -> `docker ps -a` / `sys re` -> `systemctl restart`）
   const filteredCmds = COMMON_COMMANDS.filter((it) => (!it.winOnly || isWindows) && (!it.unixOnly || !isWindows))
-    .filter((it) => it.cmd.toLowerCase().startsWith(low) || (trimmed.length >= 2 && it.cmd.toLowerCase().includes(low)))
-    .sort((a, b) => Number(b.cmd.toLowerCase().startsWith(low)) - Number(a.cmd.toLowerCase().startsWith(low)));
+    .filter((it) => it.cmd.toLowerCase() !== low)
+    .map((it) => ({ it, score: fuzzyScore(trimmed, it.cmd) }))
+    .filter((x) => x.score >= (trimmed.length >= 2 ? 120 : 500))
+    .sort((a, b) => b.score - a.score);
 
-  for (const spec of filteredCmds) {
-    if (spec.cmd.toLowerCase() === low) continue;
-    const cursorPos = spec.cursorOffsetFromEnd ? spec.cmd.length - spec.cursorOffsetFromEnd : undefined;
+  for (const { it: spec } of filteredCmds) {
+    const full = `${chainPrefix}${spec.cmd}`;
+    const cursorPos = spec.cursorOffsetFromEnd ? full.length - spec.cursorOffsetFromEnd : undefined;
     addUnique({
       label: spec.cmd.trimEnd(),
-      insertText: spec.cmd,
+      insertText: full,
       cursorPos,
       kind: "cmd",
       hint: spec.hint,

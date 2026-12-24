@@ -11,6 +11,10 @@ use airhand_proto::remote::{FS_MAX_CHUNK, FsEntry, FsReq, FsResp, FsRoot};
 
 /// 最多返回多少条目录项，防止超大目录撑爆单帧 `MAX_BULK_MSG`
 const MAX_LIST_ENTRIES: usize = 4000;
+const LIST_DIRECTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const MAX_LIST_DIRECTORY_WORKERS: usize = 4;
+static ACTIVE_LIST_DIRECTORY_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 pub fn handle_fs(req: FsReq) -> FsResp {
     match req {
@@ -26,6 +30,12 @@ pub fn handle_fs(req: FsReq) -> FsResp {
         FsReq::Mkdir { path } => make_dir(&path),
         FsReq::Delete { path } => delete_path(&path),
         FsReq::Rename { from, to } => rename_path(&from, &to),
+        FsReq::Snapshot { .. } => FsResp::Snapshot {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+            locked: false,
+        },
     }
 }
 
@@ -52,7 +62,10 @@ pub(crate) fn active_user_home_dir() -> Option<PathBuf> {
     let dir = dirs::home_dir();
     #[cfg(windows)]
     {
-        let is_system_profile = dir.as_deref().map(is_windows_system_profile).unwrap_or(true);
+        let is_system_profile = dir
+            .as_deref()
+            .map(is_windows_system_profile)
+            .unwrap_or(true);
         if is_system_profile {
             if let Some(real) = windows_active_console_profile() {
                 return Some(real);
@@ -210,7 +223,7 @@ pub(crate) fn active_user_launch_context() -> Option<ActiveUserLaunchContext> {
 
     use std::ffi::c_void;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::core::{PCSTR, PCWSTR};
 
     type GetActiveSessionFn = unsafe extern "system" fn() -> u32;
@@ -221,24 +234,32 @@ pub(crate) fn active_user_launch_context() -> Option<ActiveUserLaunchContext> {
     unsafe {
         let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
         let h_k32 = GetModuleHandleW(PCWSTR(k32.as_ptr())).ok()?;
-        let get_sid: GetActiveSessionFn =
-            std::mem::transmute(GetProcAddress(h_k32, PCSTR(b"WTSGetActiveConsoleSessionId\0".as_ptr()))?);
+        let get_sid: GetActiveSessionFn = std::mem::transmute(GetProcAddress(
+            h_k32,
+            PCSTR(b"WTSGetActiveConsoleSessionId\0".as_ptr()),
+        )?);
         let sid = get_sid();
         if sid == 0xFFFF_FFFF {
             return None;
         }
 
         let wts: Vec<u16> = "wtsapi32.dll\0".encode_utf16().collect();
-        let h_wts = LoadLibraryExW(PCWSTR(wts.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let query_token: QueryUserTokenFn =
-            std::mem::transmute(GetProcAddress(h_wts, PCSTR(b"WTSQueryUserToken\0".as_ptr()))?);
+        let h_wts = LoadLibraryW(PCWSTR(wts.as_ptr())).ok()?;
+        let query_token: QueryUserTokenFn = std::mem::transmute(GetProcAddress(
+            h_wts,
+            PCSTR(b"WTSQueryUserToken\0".as_ptr()),
+        )?);
 
         let userenv: Vec<u16> = "userenv.dll\0".encode_utf16().collect();
-        let h_userenv = LoadLibraryExW(PCWSTR(userenv.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let create_env: CreateEnvBlockFn =
-            std::mem::transmute(GetProcAddress(h_userenv, PCSTR(b"CreateEnvironmentBlock\0".as_ptr()))?);
-        let destroy_env: DestroyEnvBlockFn =
-            std::mem::transmute(GetProcAddress(h_userenv, PCSTR(b"DestroyEnvironmentBlock\0".as_ptr()))?);
+        let h_userenv = LoadLibraryW(PCWSTR(userenv.as_ptr())).ok()?;
+        let create_env: CreateEnvBlockFn = std::mem::transmute(GetProcAddress(
+            h_userenv,
+            PCSTR(b"CreateEnvironmentBlock\0".as_ptr()),
+        )?);
+        let destroy_env: DestroyEnvBlockFn = std::mem::transmute(GetProcAddress(
+            h_userenv,
+            PCSTR(b"DestroyEnvironmentBlock\0".as_ptr()),
+        )?);
 
         let mut token = HANDLE::default();
         if query_token(sid, &mut token) == 0 || token.is_invalid() {
@@ -259,7 +280,7 @@ pub(crate) fn active_user_launch_context() -> Option<ActiveUserLaunchContext> {
 #[cfg(windows)]
 fn windows_active_console_profile() -> Option<PathBuf> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::core::{PCSTR, PCWSTR};
 
     type GetActiveSessionFn = unsafe extern "system" fn() -> u32;
@@ -269,22 +290,28 @@ fn windows_active_console_profile() -> Option<PathBuf> {
     unsafe {
         let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
         let h_k32 = GetModuleHandleW(PCWSTR(k32.as_ptr())).ok()?;
-        let get_sid: GetActiveSessionFn =
-            std::mem::transmute(GetProcAddress(h_k32, PCSTR(b"WTSGetActiveConsoleSessionId\0".as_ptr()))?);
+        let get_sid: GetActiveSessionFn = std::mem::transmute(GetProcAddress(
+            h_k32,
+            PCSTR(b"WTSGetActiveConsoleSessionId\0".as_ptr()),
+        )?);
         let sid = get_sid();
         if sid == 0xFFFF_FFFF {
             return None;
         }
 
         let wts: Vec<u16> = "wtsapi32.dll\0".encode_utf16().collect();
-        let h_wts = LoadLibraryExW(PCWSTR(wts.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let query_token: QueryUserTokenFn =
-            std::mem::transmute(GetProcAddress(h_wts, PCSTR(b"WTSQueryUserToken\0".as_ptr()))?);
+        let h_wts = LoadLibraryW(PCWSTR(wts.as_ptr())).ok()?;
+        let query_token: QueryUserTokenFn = std::mem::transmute(GetProcAddress(
+            h_wts,
+            PCSTR(b"WTSQueryUserToken\0".as_ptr()),
+        )?);
 
         let userenv: Vec<u16> = "userenv.dll\0".encode_utf16().collect();
-        let h_userenv = LoadLibraryExW(PCWSTR(userenv.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let get_profile: GetProfileDirFn =
-            std::mem::transmute(GetProcAddress(h_userenv, PCSTR(b"GetUserProfileDirectoryW\0".as_ptr()))?);
+        let h_userenv = LoadLibraryW(PCWSTR(userenv.as_ptr())).ok()?;
+        let get_profile: GetProfileDirFn = std::mem::transmute(GetProcAddress(
+            h_userenv,
+            PCSTR(b"GetUserProfileDirectoryW\0".as_ptr()),
+        )?);
 
         let mut token = HANDLE::default();
         if query_token(sid, &mut token) == 0 || token.is_invalid() {
@@ -297,7 +324,10 @@ fn windows_active_console_profile() -> Option<PathBuf> {
         if !ok || len <= 1 {
             return None;
         }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or((len as usize).saturating_sub(1));
+        let end = buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or((len as usize).saturating_sub(1));
         let path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
         path.is_dir().then_some(path)
     }
@@ -367,6 +397,20 @@ fn list_roots() -> FsResp {
     push_shortcut("Downloads", from_active("Downloads", dirs::download_dir()));
     push_shortcut("Documents", from_active("Documents", dirs::document_dir()));
     push_shortcut("Home", active_home);
+
+    #[cfg(target_os = "macos")]
+    if let Ok(volumes) = fs::read_dir("/Volumes") {
+        for volume in volumes.flatten() {
+            let path = volume.path();
+            if volume.file_type().is_ok_and(|ty| ty.is_dir()) {
+                roots.push(FsRoot {
+                    label: volume.file_name().to_string_lossy().into_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                    kind: "drive".to_string(),
+                });
+            }
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -454,27 +498,111 @@ fn list_dir(raw_path: &str) -> FsResp {
     }
 
     let target = Path::new(&path_str);
-    let rd = match fs::read_dir(target) {
-        Ok(r) => r,
+    let (resolved_target, entries) = match read_directory_with_timeout(target) {
+        Ok(result) => result,
         Err(e) => {
             return FsResp::Err {
-                message: format!("{path_str}: {e}"),
+                message: format!("{}: {e}", target.display()),
             };
         }
     };
 
+    let parent = compute_parent(&resolved_target);
+    FsResp::Listing {
+        path: path_str,
+        parent,
+        entries,
+    }
+}
+
+struct ListingWorkerPermit;
+
+impl ListingWorkerPermit {
+    fn acquire() -> std::io::Result<Self> {
+        use std::sync::atomic::Ordering;
+
+        let mut active = ACTIVE_LIST_DIRECTORY_WORKERS.load(Ordering::Relaxed);
+        loop {
+            if active >= MAX_LIST_DIRECTORY_WORKERS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "too many directory scans are still running",
+                ));
+            }
+            match ACTIVE_LIST_DIRECTORY_WORKERS.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(current) => active = current,
+            }
+        }
+    }
+}
+
+impl Drop for ListingWorkerPermit {
+    fn drop(&mut self) {
+        ACTIVE_LIST_DIRECTORY_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn read_directory_with_timeout(target: &Path) -> std::io::Result<(PathBuf, Vec<FsEntry>)> {
+    let target = target.to_path_buf();
+    let permit = ListingWorkerPermit::acquire()?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("directory-listing".to_string())
+        .spawn(move || {
+            let _permit = permit;
+            #[cfg(unix)]
+            let resolved_target = std::fs::canonicalize(&target).unwrap_or(target);
+            #[cfg(not(unix))]
+            let resolved_target = target;
+            let result =
+                read_directory_entries(&resolved_target).map(|entries| (resolved_target, entries));
+            let _ = sender.send(result);
+        })?;
+    match receiver.recv_timeout(LIST_DIRECTORY_TIMEOUT) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "directory scan exceeded the time limit",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("directory scan worker failed"))
+        }
+    }
+}
+
+fn read_directory_entries(target: &Path) -> std::io::Result<Vec<FsEntry>> {
+    let rd = match fs::read_dir(target) {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+
     let mut entries: Vec<FsEntry> = Vec::new();
-    for item in rd.flatten() {
+    for item in rd {
         if entries.len() >= MAX_LIST_ENTRIES {
             break;
         }
+        let Ok(item) = item else {
+            continue;
+        };
         let p = item.path();
         let name = item.file_name().to_string_lossy().to_string();
+        let file_type = item.file_type().ok();
+        // macOS exposes directories such as /tmp and /var through symbolic links.
+        // fs::metadata follows symlinks and also populates directory mtime consistently with Windows.
+        #[cfg(unix)]
+        let meta = fs::metadata(&p).ok();
+        #[cfg(not(unix))]
         let meta = item.metadata().ok();
         let is_dir = meta
             .as_ref()
             .map(|m| m.is_dir())
-            .or_else(|| item.file_type().ok().map(|ft| ft.is_dir()))
+            .or_else(|| file_type.as_ref().map(|ft| ft.is_dir()))
             .unwrap_or(false);
         let size = if is_dir {
             0
@@ -497,12 +625,7 @@ fn list_dir(raw_path: &str) -> FsResp {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    let parent = compute_parent(target);
-    FsResp::Listing {
-        path: path_str,
-        parent,
-        entries,
-    }
+    Ok(entries)
 }
 
 fn compute_parent(path: &Path) -> Option<String> {
@@ -626,22 +749,8 @@ fn make_dir(path_str: &str) -> FsResp {
     }
 }
 
-fn is_protected_root_path(path: &Path) -> bool {
-    let trimmed = path.to_string_lossy().trim().to_string();
-    if trimmed.is_empty() {
-        return true;
-    }
-    // 拦截根目录（如 `/`、`C:\`、`\\server\share`）防止误删整盘
-    path.parent().is_none()
-}
-
 fn delete_path(path_str: &str) -> FsResp {
     let p = Path::new(path_str);
-    if is_protected_root_path(p) {
-        return FsResp::Err {
-            message: format!("refusing to delete root path: {path_str}"),
-        };
-    }
     let res = match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => fs::remove_dir_all(p),
         Ok(_) => fs::remove_file(p),
@@ -667,6 +776,73 @@ fn rename_path(from: &str, to: &str) -> FsResp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_symlinks_can_be_opened_and_removed_as_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("folder");
+        let alias = tmp.path().join("shortcut");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("file"), b"contents").unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let FsResp::Listing { entries, .. } = list_dir(tmp.path().to_str().unwrap()) else {
+            panic!("list")
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "shortcut" && entry.is_dir)
+        );
+        let FsResp::Listing { entries, .. } = list_dir(alias.to_str().unwrap()) else {
+            panic!("open link")
+        };
+        assert_eq!(entries[0].name, "file");
+        assert!(matches!(
+            delete_path(alias.to_str().unwrap()),
+            FsResp::Ok { .. }
+        ));
+        assert_eq!(fs::read(target.join("file")).unwrap(), b"contents");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_roots_and_permission_errors_use_the_current_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let FsResp::Roots { roots, home, sep } = list_roots() else {
+            panic!("expected Unix file-system roots");
+        };
+        assert_eq!(sep, "/");
+        assert!(
+            roots
+                .iter()
+                .any(|root| root.kind == "drive" && root.path == "/")
+        );
+        assert!(!home.is_empty() && Path::new(&home).is_absolute());
+        assert!(
+            roots
+                .iter()
+                .any(|root| root.kind == "shortcut" && root.label == "Home" && root.path == home)
+        );
+        assert_eq!(compute_parent(Path::new("/")), None);
+
+        // Hosted macOS runners run as an ordinary user. Skip the permission
+        // assertion if a locally configured test process is the superuser.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("create isolated test directory");
+        let protected = temp.path().join("protected");
+        fs::create_dir(&protected).expect("create protected test directory");
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0)).unwrap();
+        let result = list_dir(protected.to_str().expect("UTF-8 temporary path"));
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+        let FsResp::Err { message } = result else {
+            panic!("an inaccessible directory must return its filesystem error");
+        };
+        assert!(message.contains("Permission denied"), "{message}");
+    }
 
     #[test]
     fn fs_write_read_list_rename_delete_roundtrip() {

@@ -504,7 +504,7 @@ class VtScreen(
     }
 
     /** 渲染当前完整可视缓冲（普通模式下含回滚历史；备用屏模式下渲染精确 2D TUI 画面）。 */
-    fun renderAnnotated(showCursor: Boolean = false): AnnotatedString {
+    fun renderAnnotated(showCursor: Boolean = false, darkTheme: Boolean = true): AnnotatedString {
         val drawCursor = showCursor && cursorVisible
         val allLines = ArrayList<Array<Cell>>(if (inAltScreen) rows else scrollback.size + rows)
         val scrollOffset = if (inAltScreen) 0 else scrollback.size
@@ -545,11 +545,16 @@ class VtScreen(
                 fun flushRun() {
                     if (!hasRun || length == runStart) return
                     val color = when {
-                        runFg != 0 -> Color(runFg).let { if (runDim) it.copy(alpha = 0.65f) else it }
-                        runDim -> Color(0xFF8B949E)
+                        runFg != 0 -> Color(if (darkTheme) runFg else mapAnsiColorForLight(runFg, isBg = false))
+                            .let { if (runDim) it.copy(alpha = 0.65f) else it }
+                        runDim -> if (darkTheme) Color(0xFF8B949E) else Color(0xFF64748B)
                         else -> Color.Unspecified
                     }
-                    val bgColor = if (runBg != 0) Color(runBg) else Color.Unspecified
+                    val bgColor = if (runBg != 0) {
+                        Color(if (darkTheme) runBg else mapAnsiColorForLight(runBg, isBg = true))
+                    } else {
+                        Color.Unspecified
+                    }
                     if (color != Color.Unspecified || bgColor != Color.Unspecified || runBold) {
                         addStyle(
                             SpanStyle(
@@ -566,8 +571,16 @@ class VtScreen(
                 for (c in 0..end) {
                     val cell = line[c]
                     val isCursorCell = isCursorLine && c == curCol
-                    val effFg = if (isCursorCell) 0xFF0D1117.toInt() else cell.fg
-                    val effBg = if (isCursorCell) 0xFF60A5FA.toInt() else cell.bg
+                    val effFg = if (isCursorCell) {
+                        if (darkTheme) 0xFF0D1117.toInt() else 0xFFFFFFFF.toInt()
+                    } else {
+                        cell.fg
+                    }
+                    val effBg = if (isCursorCell) {
+                        if (darkTheme) 0xFF60A5FA.toInt() else 0xFF2563EB.toInt()
+                    } else {
+                        cell.bg
+                    }
                     val effBold = if (isCursorCell) true else cell.bold
                     val effDim = if (isCursorCell) false else cell.dim
                     if (!hasRun || effFg != runFg || effBg != runBg || effBold != runBold || effDim != runDim) {
@@ -608,6 +621,36 @@ private val ANSI_16_ARGB = intArrayOf(
     0xFF67E8F9.toInt(), // 96 bright cyan
     0xFFFFFFFF.toInt(), // 97 bright white
 )
+
+private val ANSI_16_LIGHT_ARGB = intArrayOf(
+    0xFF334155.toInt(), // 30 black/gray
+    0xFFDC2626.toInt(), // 31 red
+    0xFF15803D.toInt(), // 32 green
+    0xFFB45309.toInt(), // 33 yellow/amber
+    0xFF1D4ED8.toInt(), // 34 blue
+    0xFF7E22CE.toInt(), // 35 magenta
+    0xFF0E7490.toInt(), // 36 cyan
+    0xFF1E293B.toInt(), // 37 white -> dark slate on light bg
+    0xFF64748B.toInt(), // 90 bright black
+    0xFFEF4444.toInt(), // 91 bright red
+    0xFF16A34A.toInt(), // 92 bright green
+    0xFFD97706.toInt(), // 93 bright yellow
+    0xFF2563EB.toInt(), // 94 bright blue
+    0xFF9333EA.toInt(), // 95 bright magenta
+    0xFF0891B2.toInt(), // 96 bright cyan
+    0xFF0F172A.toInt(), // 97 bright white -> deep ink on light bg
+)
+
+private fun mapAnsiColorForLight(argb: Int, isBg: Boolean): Int {
+    if (argb == 0xFF0D1117.toInt()) return if (isBg) 0xFF0F172A.toInt() else 0xFFFFFFFF.toInt()
+    if (argb == 0xFFE6EDF3.toInt()) return if (isBg) 0xFF0F172A.toInt() else 0xFF0F172A.toInt()
+    for (i in ANSI_16_ARGB.indices) {
+        if (ANSI_16_ARGB[i] == argb) {
+            return if (isBg) argb else ANSI_16_LIGHT_ARGB[i]
+        }
+    }
+    return argb
+}
 
 private fun xterm256ToArgb(idx: Int): Int {
     val n = idx.coerceIn(0, 255)

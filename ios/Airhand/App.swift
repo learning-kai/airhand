@@ -11,8 +11,7 @@ struct AirhandApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(app: app)
-                .preferredColorScheme(.dark)
-                .tint(Theme.accent)
+                .tint(Theme.cobalt)
         }
         .onChange(of: phase) { _, p in
             app.controller.setForeground(p == .active)

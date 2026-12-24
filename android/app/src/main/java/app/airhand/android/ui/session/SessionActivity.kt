@@ -3,10 +3,7 @@ package app.airhand.android.ui.session
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.PictureInPictureParams
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -20,7 +17,6 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.WindowManager
-import app.airhand.android.core.PrivacyState
 import app.airhand.android.core.VirtualDisplaySpec
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -97,7 +93,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private val app get() = AirhandApp.instance
     private var session: RemoteSession? = null
     private lateinit var view: RemoteView
-    private val keyboardOpen = mutableStateOf(false)
     private val orientation = ScreenOrientation()
     private val landscape = mutableStateOf(true)
     private val inPip = mutableStateOf(false)
@@ -106,24 +101,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     private var manualLandscape: Boolean? = null
     private var exitingExplicitly = false
     private var suspendingToBackground = false
-    private var screenOffReceiverRegistered = false
-    private val screenOffReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                disconnectForScreenOff()
-            }
-        }
-    }
-
-    /**
-     * 平板合盖/锁屏熄屏时正常断开会话：
-     * 让被控端立即执行标准收尾流程（若开了断开锁屏则先锁屏再释放防窥黑屏，否则立即释放黑屏），
-     * 既不让电脑卡死黑屏 30 秒，也不会把未锁屏桌面暴露在外面，同时避免后台空耗电。
-     */
-    private fun disconnectForScreenOff() {
-        if (exitingExplicitly || isFinishing || session == null) return
-        exit()
-    }
 
     override val isLive: Boolean
         get() = session?.let { it.phase.value == RemoteSession.Phase.Live && it.frameReady.value } == true
@@ -143,14 +120,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             return
         }
         session = s
-        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(screenOffReceiver, screenOffFilter, RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(screenOffReceiver, screenOffFilter)
-        }
-        screenOffReceiverRegistered = true
         applyDisplayRefreshRate(s.quality.value.fps)
         reportDisplayPref()
         val monitor = s.monitorMode
@@ -235,7 +204,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                         monitor -> MonitorSession(s, view, landscape.value, onRotate = ::rotate, onExit = ::exit)
                         tv -> TvSession(s, view, onExit = ::exit)
                         else -> PhoneSession(
-                            s, view, keyboard, keyboardOpen, landscape.value,
+                            s, view, keyboard, landscape.value,
                             inPip = inPip.value,
                             displayHz = displayHz.floatValue,
                             onRotate = ::rotate,
@@ -323,7 +292,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip.value = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
-            keyboardOpen.value = false
             if (::view.isInitialized) {
                 view.hideKeyboard()
                 view.gestures.cancel()
@@ -350,6 +318,11 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     private fun applyOrientation() {
         val manual = manualLandscape
+        // 副屏由控制端决定方向。不要再用上一次收到的远端帧把本机转回去。
+        if (session?.monitorMode == true && !autoRotate && manual == null) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            return
+        }
         if (autoRotate && manual == null) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
             landscape.value = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -442,7 +415,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     /** 菜单里的“切到竖屏 / 切到横屏”：手动切到另一个方向 */
     private fun rotate() {
-        if (autoRotate) {
+        if (autoRotate || session?.monitorMode == true) {
             manualLandscape = !landscape.value
         } else {
             orientation.toggle()
@@ -532,10 +505,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         super.onStop()
         val pipActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         val screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive != false
-        if (!screenInteractive) {
-            disconnectForScreenOff()
-            return
-        }
         if (!pipActive || !screenInteractive) {
             if (!pipActive) inPip.value = false
             restoreDefaultRefreshRate()
@@ -550,10 +519,6 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
      * 转屏等配置变化重建界面时不算
      */
     override fun onDestroy() {
-        if (screenOffReceiverRegistered) {
-            runCatching { unregisterReceiver(screenOffReceiver) }
-            screenOffReceiverRegistered = false
-        }
         val s = session
         if (s != null && isFinishing && !isChangingConfigurations && !suspendingToBackground && app.session.value === s) {
             android.util.Log.i("airhand", "the session screen went away (task removed), disconnecting")

@@ -1,9 +1,9 @@
 [package]
 name = "airhand-ios"
 description = "Airhand iOS core: relay link, controller sessions and the host service, exposed to Swift through a C ABI"
-version = "0.5.0"
+version = "1.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 publish = false
 
 # 独立的 Cargo 工作区（和 android/native、client/src-tauri、web/ 一样），通过路径依赖使用 crates/ 里的库。

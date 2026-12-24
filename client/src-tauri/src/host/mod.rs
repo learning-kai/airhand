@@ -14,6 +14,9 @@ pub(crate) mod input;
 #[cfg(windows)]
 pub(crate) mod input_focus;
 #[cfg(target_os = "macos")]
+#[path = "input_focus_mac.rs"]
+pub(crate) mod input_focus;
+#[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod mic;
 mod pace;
@@ -25,6 +28,8 @@ mod session;
 pub(crate) mod term;
 #[cfg(windows)]
 pub(crate) mod unlock;
+#[cfg(target_os="macos")]
+pub(crate) mod unlock_mac;
 pub mod virtual_display;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
@@ -159,43 +164,6 @@ pub(crate) fn set_lock_on_end(hub: &StatusHub, on: bool) {
     hub.send_modify(|s| s.host.lock_on_end = Some(on));
 }
 
-static ALLOW_REMOTE_FS: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(config::settings().allow_remote_fs));
-static ALLOW_REMOTE_TERM: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(config::settings().allow_remote_term));
-
-pub(crate) fn allow_remote_fs() -> bool {
-    ALLOW_REMOTE_FS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn allow_remote_term() -> bool {
-    ALLOW_REMOTE_TERM.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn set_allow_remote_fs(hub: &StatusHub, on: bool) {
-    match config::save_allow_remote_fs(on) {
-        Ok(()) => {
-            ALLOW_REMOTE_FS.store(on, std::sync::atomic::Ordering::Relaxed);
-            info!(on, "remote file explorer permission changed");
-        }
-        Err(e) => warn!("can't change remote file explorer permission: {e:#}"),
-    }
-    let cur = allow_remote_fs();
-    hub.send_modify(|s| s.host.allow_remote_fs = Some(cur));
-}
-
-pub(crate) fn set_allow_remote_term(hub: &StatusHub, on: bool) {
-    match config::save_allow_remote_term(on) {
-        Ok(()) => {
-            ALLOW_REMOTE_TERM.store(on, std::sync::atomic::Ordering::Relaxed);
-            info!(on, "remote terminal permission changed");
-        }
-        Err(e) => warn!("can't change remote terminal permission: {e:#}"),
-    }
-    let cur = allow_remote_term();
-    hub.send_modify(|s| s.host.allow_remote_term = Some(cur));
-}
-
 /// 菜单栏图标的菜单里切换"不自动睡眠"（macOS，见 [`power`]）：写进 config.toml，马上生效，菜单里跟着变。
 /// 写不进去就不改（理由同 [`set_lock_on_end`]）。要写文件：不在主线程、异步任务里调用
 pub(crate) fn set_prevent_sleep(hub: &StatusHub, on: bool) {
@@ -225,8 +193,7 @@ pub(crate) fn missing_permission(e: &anyhow::Error) -> bool {
 
 /// 本机的控制码和取回它用的密钥（服务器分配的，固定不变，见 `airhand_proto::signal` 的"固定控制码"）。克隆出来的是同一份。
 ///
-/// 同一个进程里被控端会停下再启动：macOS / Linux 打开控制台时被控端停下，关掉控制台再启动（见
-/// [`crate::status::HOST_WITH_CONSOLE`]）。再启动时要接着用现在的控制码，所以服务器分配、更换控制码、换密钥时都记在这里，
+/// 登录状态变化可使被控端重新启动；复用服务器分配的控制码、密钥。
 /// 不能再从 [`config::settings`] 拿：那是进程启动时读到的内容，之后的变化都不在里面——拿着它去取回，
 /// 刚装好（还没有控制码）时每次都会领到一个新的，更换过控制码时又会把换掉的旧控制码取回来。
 /// 只在内存里：配置文件写不进去时，这次运行里也不会丢
@@ -268,23 +235,18 @@ impl HostService {
         clock::init();
         virtual_display::install_panic_hook();
         let lock_on_end = Some(ending::lock_on_end());
-        let allow_fs = Some(allow_remote_fs());
-        let allow_term = Some(allow_remote_term());
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         hub.send_if_modified(|s| {
-            let changed = s.host.lock_on_end != lock_on_end
-                || s.host.prevent_sleep != prevent_sleep
-                || s.host.allow_remote_fs != allow_fs
-                || s.host.allow_remote_term != allow_term;
+            let changed =
+                s.host.lock_on_end != lock_on_end || s.host.prevent_sleep != prevent_sleep;
             s.host.lock_on_end = lock_on_end;
             s.host.prevent_sleep = prevent_sleep;
-            s.host.allow_remote_fs = allow_fs;
-            s.host.allow_remote_term = allow_term;
             changed
         });
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
+        gate.set_commands(cmd.clone());
         let reload = Arc::new(tokio::sync::Notify::new());
         let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx, reload.clone()));
         Self {
@@ -360,7 +322,7 @@ async fn run(
             }
         },
     ) {
-        Ok(l) => Some(l),
+        Ok(l) => Some(Arc::new(l)),
         Err(e) => {
             warn!("couldn't start direct LAN listener: {e:#}");
             None
@@ -407,6 +369,7 @@ async fn run(
         // 按当前中转服务器加载对应的固定控制码，避免热切换时把旧服务器的控制码发给新服务器
         let reclaim = code.current_for(&server_key);
         let events = Arc::new(TrayStatus {
+            direct: direct_listener.clone(),
             hub: hub.clone(),
             gate: gate.clone(),
             code: code.clone(),
@@ -422,9 +385,7 @@ async fn run(
                 let gate = gate.clone();
                 move |inc| {
                     let gate = gate.clone();
-                    async move {
-                        let _ = session::run(inc, gate).await;
-                    }
+                    async move { let _ = session::run(inc, gate).await; }
                 }
             },
             inner_rx,
@@ -465,6 +426,7 @@ async fn run(
 
 /// 被控端的状态写进托盘的 [`StatusHub`]，控制码记在 [`HostCode`] 里，并保存在 config.toml 里
 struct TrayStatus {
+    direct: Option<Arc<DirectListener>>,
     hub: StatusHub,
     gate: Arc<DesktopGate>,
     code: HostCode,
@@ -473,13 +435,19 @@ struct TrayStatus {
 
 /// 按签发服务器保存控制码（找不到配置文件的位置时什么也不做），避免热切换瞬间旧回调写串新节点
 async fn save_code(server_key: String, code: Option<Reclaim>) {
-    let r = tokio::task::spawn_blocking(move || config::save_code_for_server(&server_key, code)).await;
+    let r =
+        tokio::task::spawn_blocking(move || config::save_code_for_server(&server_key, code)).await;
     if let Ok(Err(e)) = r {
         warn!("can't save the control code: {e:#}");
     }
 }
 
 impl HostEvents for TrayStatus {
+    fn rendezvous(
+        self: &Arc<Self>,
+    ) -> Option<(Arc<dyn Gate>, airhand_link::direct_listen::DirectProbe)> {
+        Some((self.gate.clone(), self.direct.as_ref()?.probe()))
+    }
     fn server(&self, state: ServerState) {
         self.hub.send_if_modified(|st| {
             let changed = st.host.server != state;
@@ -515,11 +483,13 @@ impl HostEvents for TrayStatus {
     }
 
     fn kicked(&self, cmd: HostCmd) {
-        // 更换控制码：配对码也换一个，配对过的控制端全部忘掉（被断开的人不能拿着旧的配对连回来）
+        // 手动换码时轮换配对码，已撤销访客凭据的自动换码无需重复轮换
         if cmd == HostCmd::NewCode {
             self.gate.reset();
         }
     }
+
+
 }
 
 #[cfg(test)]
@@ -539,6 +509,7 @@ mod tests {
             gate: DesktopGate::load(hub.clone()),
             code: code.clone(),
             server_key: server_key.clone(),
+            direct: None,
         };
         // 托盘里只有一份，被控端每次启动拿的是它的克隆
         let next_start = code.clone();

@@ -89,6 +89,16 @@ export class LocalFiles {
     return roots.size > 0 ? new LocalFiles(roots) : null;
   }
 
+  static fromFiles(files: FileList | null): LocalFiles | null {
+    const roots = new Map<string, Node>();
+    for (const file of Array.from(files ?? [])) {
+      if (validName(file.name) && !roots.has(file.name)) {
+        roots.set(file.name, { kind: "file", name: file.name, file, entry: null, size: file.size, mtime: file.lastModified });
+      }
+    }
+    return roots.size ? new LocalFiles(roots) : null;
+  }
+
   /** 公告里的那几项 */
   items(): FileEntry[] {
     return [...this.roots.values()].map(entryOf);
@@ -265,7 +275,8 @@ export async function download(
   if (single) {
     const parts: Uint8Array[] = [];
     await fetchFile(api, sid, clip, single, async (c) => void parts.push(c), step);
-    save(new Blob(parts as BlobPart[]), single.path[single.path.length - 1]);
+    const { saveDownload } = await import("./download");
+    await saveDownload(new Blob(parts as BlobPart[]), single.path[single.path.length - 1]);
     return true;
   }
   const zip = new ZipWriter();
@@ -280,20 +291,12 @@ export async function download(
     zip.file(name, parts, want.mtime);
   }
   const first = items[0]?.path[0] ?? "files";
-  save(zip.finish(), `${items.length === 1 ? first : "airhand-files"}.zip`);
+  const { saveDownload } = await import("./download");
+  await saveDownload(zip.finish(), `${items.length === 1 ? first : "airhand-files"}.zip`);
   return true;
 }
 
-function save(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
+
 
 // ───────────────────────── ZIP（不压缩） ─────────────────────────
 

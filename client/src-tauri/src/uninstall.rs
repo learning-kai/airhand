@@ -1,4 +1,4 @@
-//! macOS：菜单里的"卸载 Airhand…"。
+//! macOS：菜单里的"卸载 AirHand…"。
 //!
 //! macOS 的 App 没有卸载程序，拖进废纸篓只删掉了程序本身。这里按使用指南里"卸载"一节的步骤一次做完，
 //! 顺序有讲究（都是在真机上试出来的）：
@@ -41,12 +41,12 @@ pub fn confirm(mtm: MainThreadMarker) -> bool {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(&tr!(
-        "卸载 Airhand？",
-        "Uninstall Airhand?"
+        "卸载 AirHand？",
+        "Uninstall AirHand?"
     )));
     let mut text = tr!(
-        "会移除 Airhand 虚拟麦克风，关掉登录时自动启动，清除 Airhand 的“屏幕与系统录音”“辅助功能”等权限，删除配置文件（本机的控制码、“我的设备”里保存的电脑）和系统为它生成的缓存、记下的菜单栏图标设置，然后把 Airhand 移到废纸篓并退出。\n\n正在控制本机的连接会断开。已接收的文件会保留。",
-        "This removes Airhand Microphone, turns off open at login, clears Airhand's permissions (Screen & System Audio Recording, Accessibility and so on), deletes the configuration file (this computer's control code and the computers saved in My devices) and the caches and menu bar icon settings macOS keeps for it, then moves Airhand to the Trash and quits.\n\nAnyone controlling this computer will be disconnected. Files you have received will be kept."
+        "会移除 Airhand Microphone，关掉登录时自动启动，清除 AirHand 的“屏幕与系统录音”“辅助功能”等权限，删除配置文件（本机的控制码、“我的设备”里保存的电脑）和系统为它生成的缓存、记下的菜单栏图标设置，然后把 AirHand 移到废纸篓并退出。\n\n正在控制本机的连接会断开。已接收的文件会保留。",
+        "This removes Airhand Microphone, turns off open at login, clears AirHand's permissions (Screen & System Audio Recording, Accessibility and so on), deletes the configuration file (this computer's control code and the computers saved in My devices) and the caches and menu bar icon settings macOS keeps for it, then moves AirHand to the Trash and quits.\n\nAnyone controlling this computer will be disconnected. Files you have received will be kept."
     );
     if crate::awdl::present() {
         text.push_str(&tr!(
@@ -67,18 +67,18 @@ pub fn done(mtm: MainThreadMarker, problems: &[String]) {
     let alert = NSAlert::new(mtm);
     let text = if problems.is_empty() {
         alert.setMessageText(&NSString::from_str(&tr!(
-            "Airhand 已卸载",
-            "Airhand has been uninstalled"
+            "AirHand 已卸载",
+            "AirHand has been uninstalled"
         )));
         tr!(
-            "Airhand 已经移到废纸篓，清空废纸篓就彻底删掉了。",
-            "Airhand is in the Trash now; empty the Trash to delete it for good."
+            "AirHand 已经移到废纸篓，清空废纸篓就彻底删掉了。",
+            "AirHand is in the Trash now; empty the Trash to delete it for good."
         )
     } else {
         alert.setAlertStyle(NSAlertStyle::Warning);
         alert.setMessageText(&NSString::from_str(&tr!(
-            "Airhand 没有完全卸载",
-            "Airhand wasn't completely uninstalled"
+            "AirHand 没有完全卸载",
+            "AirHand wasn't completely uninstalled"
         )));
         let list = problems
             .iter()
@@ -133,7 +133,7 @@ pub fn run(plan: &Plan) -> Vec<String> {
     // Join the publisher before resetting permissions or deleting the bundle, including when
     // a controller still holds its microphone lease. Also sweeps objects left by a forced quit.
     step(
-        tr!("移除 Airhand 虚拟麦克风", "Remove Airhand Microphone"),
+        tr!("移除 Airhand Microphone", "Remove Airhand Microphone"),
         crate::host::mic::shutdown().map_err(|e| e.to_string()),
     );
     // 1、2 都要在 App 还在的时候做
@@ -182,8 +182,8 @@ pub fn run(plan: &Plan) -> Vec<String> {
         let shown = bundle.display();
         step(
             tr!(
-                "把 Airhand 移到废纸篓（{shown}）",
-                "Move Airhand to the Trash ({shown})"
+                "把 AirHand 移到废纸篓（{shown}）",
+                "Move AirHand to the Trash ({shown})"
             ),
             trash(bundle),
         );
@@ -216,7 +216,23 @@ fn remove_config(dir: &Path, bundle_id: &str) -> Result<(), String> {
             dir.display()
         ));
     }
-    remove(dir)
+    let mut errors = Vec::new();
+    if let Err(e) = remove(dir) {
+        errors.push(e);
+    }
+    if let Some(parent) = dir.parent() {
+        let legacy = parent.join("airhand");
+        if legacy.exists()
+            && let Err(e) = remove(&legacy)
+        {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// WebKit、Metal 以 bundle ID 在系统的临时 / 缓存目录（/var/folders/…/T、C）里建的目录。

@@ -1,30 +1,37 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AuthGate } from "./components/AuthGate";
-import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ConfirmDialog, HostApprovalDialog } from "./components/ConfirmDialog";
 import { DesktopWorkspace } from "./components/DesktopWorkspace";
 import { GridView } from "./components/GridView";
 import { Popouts } from "./components/PopoutView";
-import { QrShareModal } from "./components/QrModal";
+import { AuthQrConfirmModal, QrShareModal } from "./components/QrModal";
 import { ServerOnboarding } from "./components/ServerOnboarding";
 import { SessionView } from "./components/SessionView";
+import { ScanDropRuntime } from "./components/ScanDropWindow";
+import { GlobalSshDock } from "./components/SshWorkspace";
 import { TitleBar } from "./components/TitleBar";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
 import {
   allowClose,
   applyFullscreen,
-  toggleFullscreen,
+  captureAccountDataScope,
   closeTab,
-  loadDevices,
+  hydrateAuthorized,
+  isCurrentAccountDataScope,
   openHostQrModal,
+  readIosShareState,
   reopenLast,
-  runWebDavAutoSync,
+  toggleFullscreen,
+  updateAccountState,
+  watchAccountSync,
 } from "./lib/actions";
 import { api } from "./lib/api";
-import { isFullscreenShortcut } from "./lib/input";
 import { supportedDecoders } from "./lib/codec";
-import { setLang, useLang } from "./lib/i18n";
+import { applyNativeLang, useLang, useT } from "./lib/i18n";
+import { isFullscreenShortcut } from "./lib/input";
+import { IOS } from "./lib/ios";
 import { markPlatform } from "./lib/platform";
-import { store, useStore } from "./lib/store";
+import { store, syncVisibility, useStore } from "./lib/store";
 
 markPlatform();
 
@@ -63,62 +70,55 @@ function shortcut(e: KeyboardEvent): boolean {
 }
 
 function Console() {
+  const t = useT();
   const view = useStore((s) => s.view);
   const sessions = useStore((s) => s.sessions);
   const immersive = useStore((s) => s.immersive);
   const app = useStore((s) => s.app);
   const account = useStore((s) => s.account);
-  const trayHostCode = useStore((s) => s.tray?.hostCode ?? null);
   const skipRelay = useStore((s) => s.skipRelayOnboarding);
   const qrModal = useStore((s) => s.qrModal);
+  const authQrId = useStore((s) => s.authQrId);
+  const toast = useStore((s) => s.toast);
+  const [accountStatusUnavailable, setAccountStatusUnavailable] = useState(false);
+  const [accountStatusRetry, setAccountStatusRetry] = useState(0);
 
-  const authChecking = api.kind === "desktop" && !!api.account && account === null;
+  const authChecking = api.kind === "desktop" && !!api.account && account === null && !accountStatusUnavailable;
   const authLocked = api.kind === "desktop" && !!account?.enabled && !account.loggedIn;
 
-  const hydrateAuthorized = useCallback(() => {
-    void api.appInfo().then((info) => {
-      store.setApp(info);
-      setLang(info.lang);
-    });
-    void api.serverStatus().then(store.setServer);
-    void api.tray?.state().then(store.setTray);
-    void loadDevices().then(() => runWebDavAutoSync(true));
-  }, []);
+  useEffect(() => {
+    if (!api.account) {
+      void hydrateAuthorized();
+      return;
+    }
+
+    let active = true;
+    const scope = captureAccountDataScope();
+    setAccountStatusUnavailable(false);
+    void api.account
+      .state()
+      .then((next) => {
+        if (!active || !isCurrentAccountDataScope(scope)) return;
+        updateAccountState(next);
+        if (!next.enabled) hydrateAuthorized();
+      })
+      .catch(() => {
+        if (!active || !isCurrentAccountDataScope(scope)) return;
+        updateAccountState(null, { endSessions: false, hydrate: false });
+        setAccountStatusUnavailable(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [accountStatusRetry]);
 
   useEffect(() => {
-    const unLang = api.onLangChanged(setLang);
+    const unLang = api.onLangChanged(applyNativeLang);
     const unAuth = api.account?.onChanged((next) => {
-      const prevLogged = store.get().account?.loggedIn;
-      store.setAccount(next);
-      if (next.enabled && !next.loggedIn) {
-        for (const s of [...store.get().sessions]) store.remove(s.id);
-      } else if (!prevLogged && next.loggedIn) {
-        hydrateAuthorized();
-      }
+      updateAccountState(next);
+      setAccountStatusUnavailable(false);
     });
-    if (api.account) {
-      void api.account
-        .state()
-        .then((st) => {
-          store.setAccount(st);
-          if (!st.enabled || st.loggedIn) {
-            hydrateAuthorized();
-          }
-        })
-        .catch(() => {
-          store.setAccount({
-            enabled: false,
-            loggedIn: true,
-            offlineGrace: false,
-            userId: "",
-            phone: "",
-            passwordSet: false,
-          });
-          hydrateAuthorized();
-        });
-    } else {
-      hydrateAuthorized();
-    }
     // 桌面版托盘状态统一订阅（供标题栏、主页本机卡片与设置中心共享，避免各组件重复拉取）
     const unTray = api.tray?.onChanged(store.setTray);
     // 托盘菜单点击"本机配对二维码…"时，在任意页面都能直接弹出二维码弹窗
@@ -191,11 +191,38 @@ function Console() {
     const onExitFsEvent = () => {
       if (store.get().immersive) void toggleFullscreen();
     };
+    const onVisibilityChange = () => {
+      syncVisibility();
+      if (!IOS || document.hidden) return;
+      const { account, sessions } = store.get();
+      if (account?.enabled && !account.loggedIn) return;
+      void readIosShareState().catch(() => {});
+      if (sessions.length) api.resumeConsole?.();
+      for (const session of sessions) session.resumeFromBackground();
+    };
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("airhand:toggle-fullscreen", onToggleFsEvent);
     window.addEventListener("airhand:exit-fullscreen", onExitFsEvent);
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
+    let unDropOffer: (() => void) | undefined;
+    if (IOS) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen("scandrop-offer-available", () => {
+            if (store.get().navPage !== "drop") {
+              store.setDropOfferBadge(true);
+              store.showToast(t("drop.offerTitle"), true);
+            }
+          }),
+        )
+        .then((un) => {
+          unDropOffer = un;
+        })
+        .catch(() => {});
+    }
     return () => {
+      unDropOffer?.();
       unStatus();
       unOnline();
       unLang();
@@ -211,39 +238,18 @@ function Console() {
       window.removeEventListener("drop", preventStrayFileDrop);
       window.removeEventListener("beforeunload", confirmLeave);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("airhand:toggle-fullscreen", onToggleFsEvent);
       window.removeEventListener("airhand:exit-fullscreen", onExitFsEvent);
     };
-  }, [hydrateAuthorized]);
+  }, []);
 
-  // 本机被控端拿到 6 位控制码后立即补做一次账号云同步，确保同账号其他设备立刻看到本机
-  const syncedHostCodeRef = useRef<string | null>(null);
   useEffect(() => {
-    if (account?.enabled && !account.loggedIn) {
-      syncedHostCodeRef.current = null;
-      return;
-    }
-    if (trayHostCode == null) return;
-    const key = `${account?.userId ?? ""}:${trayHostCode}`;
-    if (syncedHostCodeRef.current === key) return;
-    syncedHostCodeRef.current = key;
-    const timer = window.setTimeout(() => void runWebDavAutoSync(), 600);
-    return () => window.clearTimeout(timer);
-  }, [trayHostCode, account?.enabled, account?.loggedIn, account?.userId]);
+    const dav = api.kind === "desktop" ? api.webdav : undefined;
+    if (!dav || !account?.loggedIn || !account.userId) return;
 
-  // 窗口切回前台时（节流 20 秒）自动拉取同账号最新设备列表
-  const lastFocusSyncRef = useRef(0);
-  useEffect(() => {
-    if (!account?.enabled || !account.loggedIn) return;
-    const onFocus = () => {
-      const now = Date.now();
-      if (now - lastFocusSyncRef.current < 20_000) return;
-      lastFocusSyncRef.current = now;
-      void runWebDavAutoSync();
-    };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [account?.enabled, account?.loggedIn]);
+    return watchAccountSync(dav, account.userId);
+  }, [account?.loggedIn, account?.userId]);
 
   // 退出沉浸模式（包括关掉了全屏中的会话、切到了别的页面）时，窗口也退出全屏
   const wasImmersive = useRef(immersive);
@@ -252,18 +258,41 @@ function Console() {
     wasImmersive.current = immersive;
   }, [immersive]);
 
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => store.clearToast(), 3200);
+    return () => window.clearTimeout(id);
+  }, [toast]);
+
   const active = sessions.find((s) => s.id === view);
 
   return (
     <div className={`app ${immersive ? "immersive" : ""}`}>
-      {!immersive && <TitleBar />}
+      <ScanDropRuntime key={account?.userId} active={api.kind === "desktop" && !!account?.enabled && !!account.loggedIn} />
+      {!immersive && !IOS && <TitleBar />}
       <main className="main">
         {authChecking ? (
           <div className="auth-gate">
             <span className="spinner" />
           </div>
+        ) : accountStatusUnavailable ? (
+          <div className="auth-gate">
+            <section className="auth-card" role="alert">
+              <div className="auth-head">
+                <h1>{t("auth.statusUnavailableTitle")}</h1>
+                <p>{t("auth.statusUnavailableBody")}</p>
+              </div>
+              <button className="btn btn-primary" onClick={() => setAccountStatusRetry((attempt) => attempt + 1)}>
+                {t("update.retry")}
+              </button>
+            </section>
+          </div>
         ) : authLocked ? (
-          <AuthGate onAuthenticated={() => hydrateAuthorized()} />
+          <AuthGate
+            onAuthenticated={(next) => {
+              updateAccountState(next);
+            }}
+          />
         ) : api.kind === "desktop" && app && app.configured === false && !app.addressesLocked && !(account?.enabled && account.loggedIn) && !skipRelay ? (
           <ServerOnboarding />
         ) : view === "grid" && sessions.length > 0 ? (
@@ -271,10 +300,11 @@ function Console() {
         ) : active ? (
           <SessionView key={active.id} s={active} />
         ) : (
-          <DesktopWorkspace />
+          <DesktopWorkspace key={account?.userId} />
         )}
       </main>
       <ConfirmDialog />
+      <HostApprovalDialog />
       {qrModal && (
         <QrShareModal
           title={qrModal.title}
@@ -284,8 +314,19 @@ function Console() {
           onClose={() => store.closeQrModal()}
         />
       )}
+      {authQrId && <AuthQrConfirmModal qrId={authQrId} onClose={() => store.closeAuthQr()} />}
+      {toast && (
+        <div
+          className={`global-toast ${toast.ok ? "ok" : "err"}`}
+          role="status"
+          onClick={() => store.clearToast()}
+        >
+          {toast.text}
+        </div>
+      )}
       {/* 放在单独窗口里的显示器：界面渲染到那些窗口里（portal） */}
       <Popouts />
+      {api.kind !== "web" && <GlobalSshDock />}
     </div>
   );
 }

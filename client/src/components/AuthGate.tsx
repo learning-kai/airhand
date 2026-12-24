@@ -1,10 +1,11 @@
 // 私有版受邀用户登录门禁：未登录前拦截所有服务，支持 Android 扫码登录、手机号短信验证码登录/注册（可同步设密码）、密码登录与短信重置密码。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, toProblem, type AccountState } from "../lib/api";
 import { useT } from "../lib/i18n";
-import { encodeQrMatrix } from "../lib/qr";
-import { store, useStore } from "../lib/store";
-import { IconCheck, IconQr, IconRefresh, IconShield, IconWarn } from "./Icons";
+import { QrMatrixSvg } from "./QrModal";
+import { useStore } from "../lib/store";
+import { CaptchaModal } from "./CaptchaModal";
+import { IconCheck, IconEye, IconEyeOff, IconQr, IconRefresh, IconShield, IconWarn } from "./Icons";
 import { Logo } from "./Logo";
 
 type AuthMode = "qr" | "sms" | "password" | "reset";
@@ -28,6 +29,9 @@ export function formatAuthError(raw: unknown, t: ReturnType<typeof useT>): strin
   }
   if (tag.startsWith("password_complexity")) {
     return t("auth.err.passwordRule");
+  }
+  if (tag.startsWith("storage_error:")) {
+    return t("auth.err.storage");
   }
   switch (tag) {
     case "not_allowed":
@@ -66,19 +70,18 @@ export function formatAuthError(raw: unknown, t: ReturnType<typeof useT>): strin
       return t("auth.err.captchaExpired");
     case "rate_limited":
       return t("auth.err.rateLimited");
+    case "storage_error":
+      return t("auth.err.storage");
+    case "invalid_response":
+      return t("auth.err.invalidResponse");
     case "network_error":
       return t("auth.err.network");
     default:
       if (detail.toLowerCase().includes("network") || detail.toLowerCase().includes("timed out")) {
         return t("auth.err.network");
       }
-      return detail || t("auth.err.generic");
+      return t("auth.err.generic");
   }
-}
-
-export function isValidEmailLocal(email: string): boolean {
-  const s = email.trim();
-  return s.length >= 5 && s.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 }
 
 export function validatePasswordLocal(pw: string): boolean {
@@ -86,32 +89,58 @@ export function validatePasswordLocal(pw: string): boolean {
   return /[A-Z]/.test(pw) && /[a-z]/.test(pw) && /\d/.test(pw) && /[^A-Za-z0-9]/.test(pw);
 }
 
-function AuthQrSvg({ text, size = 196 }: { text: string; size?: number }) {
-  const matrix = useMemo(() => (text ? encodeQrMatrix(text) : []), [text]);
-  if (!matrix.length) return null;
-  const n = matrix.length;
-  const pad = 2;
-  const viewSize = n + pad * 2;
-  const rects: string[] = [];
-  for (let r = 0; r < n; r++) {
-    for (let c = 0; c < n; c++) {
-      if (matrix[r][c]) {
-        rects.push(`M${c + pad},${r + pad}h1v1h-1z`);
-      }
-    }
-  }
+/** 带显示/隐藏小眼睛切换按钮的密码输入框 */
+export function PasswordInput({
+  value,
+  onChange,
+  placeholder,
+  autoComplete,
+  disabled,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  autoComplete?: string;
+  disabled?: boolean;
+}) {
+  const [visible, setVisible] = useState(false);
   return (
-    <svg viewBox={`0 0 ${viewSize} ${viewSize}`} width={size} height={size} className="auth-qr-svg">
-      <path d={rects.join("")} fill="#0f172a" />
-    </svg>
+    <div className="pw-input-wrap">
+      <input
+        className="sp-input"
+        type={visible ? "text" : "password"}
+        autoComplete={autoComplete}
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+      />
+      <button
+        type="button"
+        className="pw-eye-btn"
+        tabIndex={-1}
+        aria-label={visible ? "隐藏密码" : "显示密码"}
+        aria-pressed={visible}
+        disabled={disabled}
+        onClick={() => setVisible((v) => !v)}
+      >
+        {visible ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+      </button>
+    </div>
   );
+}
+
+function maskAccountPhone(phone: string): string {
+  const value = phone.trim();
+  if (/^\+?\d{8,}$/.test(value)) return `${value.slice(0, 3)}••••${value.slice(-3)}`;
+  return value || "—";
 }
 
 export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountState) => void }) {
   const t = useT();
   const account = useStore((s) => s.account);
   const app = useStore((s) => s.app);
-  const [mode, setMode] = useState<AuthMode>("sms");
+  const [mode, setMode] = useState<AuthMode>("qr");
 
   // 表单字段
   const [phone, setPhone] = useState("");
@@ -123,18 +152,25 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
   const [cooldown, setCooldown] = useState(0);
   const [sendingSms, setSendingSms] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(() =>
     account?.notice ? formatAuthError(account.notice, t) : null,
   );
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [captchaReq, setCaptchaReq] = useState<{
+    purpose: "sms" | "login" | "reset";
+    onToken: (token: string) => Promise<void>;
+  } | null>(null);
 
   // 扫码登录状态
   const [qrPayload, setQrPayload] = useState("");
   const [qrStatus, setQrStatus] = useState<"loading" | "pending" | "scanned" | "rejected" | "expired" | "error">("loading");
   const [qrMaskedPhone, setQrMaskedPhone] = useState<string | null>(null);
   const [qrRemaining, setQrRemaining] = useState(0);
-  const qrSessionRef = useRef<{ qrId: string; pollSecret: string } | null>(null);
-  const pollBusyRef = useRef(false);
+  const qrSessionRef = useRef<{ qrId: string; deadline: number; polling: boolean } | null>(null);
+  const qrGeneration = useRef(0);
+  const authenticated = useRef(onAuthenticated);
+  useEffect(() => { authenticated.current = onAuthenticated; }, [onAuthenticated]);
 
   useEffect(() => {
     if (account?.notice) {
@@ -150,179 +186,240 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
     return () => window.clearInterval(id);
   }, [cooldown]);
 
+  const cancelQr = useCallback(() => {
+    qrGeneration.current++;
+    const session = qrSessionRef.current;
+    qrSessionRef.current = null;
+    if (session) void api.account?.qrCancel(session.qrId).catch(() => {});
+  }, []);
+
   const startQr = useCallback(async () => {
     const authApi = api.account;
     if (!authApi) return;
+    cancelQr();
+    const generation = qrGeneration.current;
     setQrStatus("loading");
+    setQrPayload("");
     setQrMaskedPhone(null);
     setError(null);
-    qrSessionRef.current = null;
     try {
       const res = await authApi.qrCreate(app?.hostname || null);
-      qrSessionRef.current = { qrId: res.qrId, pollSecret: res.pollSecret };
+      if (generation !== qrGeneration.current) {
+        void authApi.qrCancel(res.qrId).catch(() => {});
+        return;
+      }
+      qrSessionRef.current = { qrId: res.qrId, deadline: Date.now() + res.expiresIn * 1000, polling: false };
       setQrPayload(res.qrPayload);
-      setQrRemaining(res.expiresIn || 180);
+      setQrRemaining(res.expiresIn);
       setQrStatus("pending");
     } catch (e) {
+      if (generation !== qrGeneration.current) return;
       setQrStatus("error");
       setError(formatAuthError(e, t));
     }
-  }, [app?.hostname, t]);
+  }, [app?.hostname, t, cancelQr]);
 
   useEffect(() => {
     if (mode !== "qr") return;
     void startQr();
-  }, [mode, startQr]);
+    return cancelQr;
+  }, [mode, startQr, cancelQr]);
 
+  const qrActive = qrStatus === "pending" || qrStatus === "scanned";
   useEffect(() => {
-    if (mode !== "qr" || (qrStatus !== "pending" && qrStatus !== "scanned")) return;
+    if (mode !== "qr" || !qrActive) return;
     const authApi = api.account;
     if (!authApi) return;
-    let alive = true;
+    const countdown = window.setInterval(() => {
+      const session = qrSessionRef.current;
+      if (!session) return;
+      const remaining = Math.max(0, Math.ceil((session.deadline - Date.now()) / 1000));
+      setQrRemaining(remaining);
+      if (!remaining) {
+        cancelQr();
+        setQrStatus("expired");
+      }
+    }, 500);
     const timer = window.setInterval(async () => {
       const sess = qrSessionRef.current;
-      if (!alive || !sess || pollBusyRef.current) return;
-      pollBusyRef.current = true;
+      if (!sess || sess.polling || Date.now() >= sess.deadline) return;
+      sess.polling = true;
       try {
-        const res = await authApi.qrPoll(sess.qrId, sess.pollSecret);
-        if (!alive) return;
-        if (typeof res.expiresIn === "number") setQrRemaining(res.expiresIn);
-        if (res.status === "pending") {
-          setQrStatus("pending");
-        } else if (res.status === "scanned") {
-          setQrStatus("scanned");
-          setQrMaskedPhone(res.phoneMasked ?? null);
-        } else if (res.status === "rejected") {
+        const res = await authApi.qrPoll(sess.qrId);
+        if (qrSessionRef.current !== sess) return;
+        if (res.status === "approved" && res.account?.loggedIn) {
           qrSessionRef.current = null;
-          setQrStatus("rejected");
-        } else if (res.status === "expired") {
-          qrSessionRef.current = null;
-          setQrStatus("expired");
-        } else if (res.status === "approved" && res.account) {
-          qrSessionRef.current = null;
-          store.setAccount(res.account);
-          onAuthenticated(res.account);
+          authenticated.current(res.account);
+        } else if (res.status === "rejected" || res.status === "expired") {
+          cancelQr();
+          setQrStatus(res.status);
+        } else {
+          if (typeof res.expiresIn === "number") sess.deadline = Math.min(sess.deadline, Date.now() + res.expiresIn * 1000);
+          if (res.status === "scanned") {
+            setQrStatus("scanned");
+            setQrMaskedPhone(res.phoneMasked ?? null);
+          }
         }
       } catch (e) {
-        if (!alive) return;
+        if (qrSessionRef.current !== sess) return;
         const msg = formatAuthError(e, t);
-        if (msg.includes(t("auth.err.notAllowed")) || msg.includes(t("auth.err.userDisabled"))) {
-          qrSessionRef.current = null;
-          setQrStatus("error");
+        if (msg !== t("auth.err.network")) {
+          cancelQr();
+          setQrStatus(msg === t("auth.err.qrExpired") ? "expired" : "error");
           setError(msg);
         }
       } finally {
-        pollBusyRef.current = false;
+        sess.polling = false;
       }
     }, 1500);
     return () => {
-      alive = false;
       window.clearInterval(timer);
+      window.clearInterval(countdown);
     };
-  }, [mode, qrStatus, onAuthenticated, t]);
+  }, [mode, qrActive, cancelQr, t]);
 
-  const sendCode = async () => {
+  const sendCode = () => {
     const authApi = api.account;
     if (!authApi || sendingSms || cooldown > 0) return;
     const trimmed = phone.trim();
-    if (!isValidEmailLocal(trimmed)) {
+    if (!trimmed) {
       setError(t("auth.err.invalidPhone"));
       return;
     }
     setError(null);
     setInfoMsg(null);
-    setSendingSms(true);
-    try {
-      await authApi.sendSms(trimmed, "");
-      setCooldown(60);
-      setInfoMsg(t("auth.smsSent"));
-    } catch (e) {
-      const raw = toProblem(e);
-      const detail = raw.kind === "failed" ? raw.detail : "";
-      const m = detail.match(/AUTH:cooldown:(\d+)/);
-      if (m) setCooldown(Number(m[1]) || 60);
-      setError(formatAuthError(e, t));
-    } finally {
-      setSendingSms(false);
-    }
+    setCaptchaReq({
+      purpose: "sms",
+      onToken: async (captchaToken) => {
+        setSendingSms(true);
+        try {
+          await authApi.sendSms(trimmed, captchaToken);
+          setCooldown(60);
+          setInfoMsg(t("auth.smsSent"));
+        } catch (e) {
+          const raw = toProblem(e);
+          const detail = raw.kind === "failed" ? raw.detail : "";
+          const m = detail.match(/AUTH:cooldown:(\d+)/);
+          if (m) setCooldown(Number(m[1]) || 60);
+          setError(formatAuthError(e, t));
+        } finally {
+          setSendingSms(false);
+        }
+      },
+    });
   };
 
-  const submitSms = async (e: React.FormEvent) => {
+  const submitSms = (e: React.FormEvent) => {
     e.preventDefault();
     const authApi = api.account;
     if (!authApi || submitting) return;
     setError(null);
     setInfoMsg(null);
-    const p = phone.trim();
-    if (!isValidEmailLocal(p)) return setError(t("auth.err.invalidPhone"));
+    if (!phone.trim()) return setError(t("auth.err.invalidPhone"));
     if (!/^\d{4,8}$/.test(smsCode.trim())) return setError(t("auth.err.otpInvalid"));
     if (alsoSetPassword) {
       if (!validatePasswordLocal(password)) return setError(t("auth.err.passwordRule"));
       if (password !== confirmPassword) return setError(t("auth.err.passwordMismatch"));
     }
+    const p = phone.trim();
     const c = smsCode.trim();
     const pw = alsoSetPassword ? password : null;
-    setSubmitting(true);
-    try {
-      const st = await authApi.verifySms(p, c, pw, "");
-      store.setAccount(st);
-      onAuthenticated(st);
-    } catch (err) {
-      setError(formatAuthError(err, t));
-    } finally {
-      setSubmitting(false);
-    }
+    setCaptchaReq({
+      purpose: "login",
+      onToken: async (captchaToken) => {
+        setSubmitting(true);
+        try {
+          const st = await authApi.verifySms(p, c, pw, captchaToken);
+          onAuthenticated(st);
+        } catch (err) {
+          setError(formatAuthError(err, t));
+        } finally {
+          setSubmitting(false);
+        }
+      },
+    });
   };
 
-  const submitPassword = async (e: React.FormEvent) => {
+  const submitPassword = (e: React.FormEvent) => {
     e.preventDefault();
     const authApi = api.account;
     if (!authApi || submitting) return;
     setError(null);
     setInfoMsg(null);
-    const p = phone.trim();
-    if (!isValidEmailLocal(p)) return setError(t("auth.err.invalidPhone"));
+    if (!phone.trim()) return setError(t("auth.err.invalidPhone"));
     if (!password) return setError(t("auth.err.invalidCredentials"));
-    setSubmitting(true);
-    try {
-      const st = await authApi.loginPassword(p, password, "");
-      store.setAccount(st);
-      onAuthenticated(st);
-    } catch (err) {
-      setError(formatAuthError(err, t));
-    } finally {
-      setSubmitting(false);
-    }
+    const p = phone.trim();
+    const pw = password;
+    setCaptchaReq({
+      purpose: "login",
+      onToken: async (captchaToken) => {
+        setSubmitting(true);
+        try {
+          const st = await authApi.loginPassword(p, pw, captchaToken);
+          onAuthenticated(st);
+        } catch (err) {
+          setError(formatAuthError(err, t));
+        } finally {
+          setSubmitting(false);
+        }
+      },
+    });
   };
 
-  const submitReset = async (e: React.FormEvent) => {
+  const submitReset = (e: React.FormEvent) => {
     e.preventDefault();
     const authApi = api.account;
     if (!authApi || submitting) return;
     setError(null);
     setInfoMsg(null);
-    const p = phone.trim();
-    if (!isValidEmailLocal(p)) return setError(t("auth.err.invalidPhone"));
+    if (!phone.trim()) return setError(t("auth.err.invalidPhone"));
     if (!/^\d{4,8}$/.test(smsCode.trim())) return setError(t("auth.err.otpInvalid"));
     if (!validatePasswordLocal(password)) return setError(t("auth.err.passwordRule"));
     if (password !== confirmPassword) return setError(t("auth.err.passwordMismatch"));
+    const p = phone.trim();
     const c = smsCode.trim();
-    setSubmitting(true);
-    try {
-      const st = await authApi.resetPassword(p, c, password, "");
-      store.setAccount(st);
-      onAuthenticated(st);
-    } catch (err) {
-      setError(formatAuthError(err, t));
-    } finally {
-      setSubmitting(false);
-    }
+    const pw = password;
+    setCaptchaReq({
+      purpose: "reset",
+      onToken: async (captchaToken) => {
+        setSubmitting(true);
+        try {
+          const st = await authApi.resetPassword(p, c, pw, captchaToken);
+          onAuthenticated(st);
+        } catch (err) {
+          setError(formatAuthError(err, t));
+        } finally {
+          setSubmitting(false);
+        }
+      },
+    });
   };
 
   const switchMode = (next: AuthMode) => {
+    if (submitting || mode === next) return;
+    if (mode === "qr") cancelQr();
+    setPassword("");
+    setConfirmPassword("");
+    setSmsCode("");
+    setAlsoSetPassword(false);
     setMode(next);
     setError(null);
     setInfoMsg(null);
+  };
+
+  const switchSavedAccount = async (userId: string) => {
+    const authApi = api.account;
+    if (!authApi || switchingUserId) return;
+    setSwitchingUserId(userId);
+    setError(null);
+    try {
+      const next = await authApi.switchSavedAccount(userId);
+      authenticated.current(next);
+    } catch (err) {
+      setError(formatAuthError(err, t));
+    } finally {
+      setSwitchingUserId(null);
+    }
   };
 
   return (
@@ -355,9 +452,37 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
             <IconShield size={13} />
             <span>{t("auth.inviteOnlyBadge")}</span>
           </div>
+        {account?.savedAccounts?.some((saved) => !saved.active) && (
+          <div className="auth-saved-accounts">
+            <div className="auth-saved-accounts-title">{t("auth.savedAccountsTitle")}</div>
+            {account.savedAccounts.filter((saved) => !saved.active).map((saved) => (
+              <div className="auth-saved-account-row" key={saved.userId}>
+                <span className="account-phone">{maskAccountPhone(saved.phone)}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={switchingUserId !== null || submitting}
+                  onClick={() => void switchSavedAccount(saved.userId)}
+                >
+                  {switchingUserId === saved.userId ? t("common.connecting") : t("auth.switchSavedAccount")}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         </div>
 
-        <div className="segmented auth-tabs" role="tablist">
+        <div
+          className="segmented auth-tabs sliding"
+          role="tablist"
+          style={
+            {
+              "--seg-count": 3,
+              "--seg-idx": mode === "qr" ? 0 : mode === "sms" ? 1 : 2,
+            } as React.CSSProperties
+          }
+        >
+          <span className="seg-thumb" aria-hidden="true" />
           <button
             type="button"
             role="tab"
@@ -409,7 +534,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
                   <span className="muted small">{t("auth.qrLoading")}</span>
                 </div>
               ) : qrPayload ? (
-                <AuthQrSvg text={qrPayload} size={192} />
+                <QrMatrixSvg className="auth-qr-svg" text={qrPayload} size={192} />
               ) : (
                 <div className="auth-qr-placeholder">
                   <IconQr size={32} className="muted" />
@@ -434,7 +559,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
             </div>
 
             {qrStatus === "scanned" ? (
-              <div className="auth-qr-status ok">
+              <div className="auth-qr-status ok" role="status">
                 <IconCheck size={15} />
                 <span>
                   {qrMaskedPhone
@@ -452,7 +577,8 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
             <button
               type="button"
               className="btn btn-sm"
-              disabled={qrStatus === "loading"}
+              hidden={!qrActive}
+              disabled={!qrActive}
               onClick={() => void startQr()}
             >
               <IconRefresh size={13} />
@@ -467,9 +593,9 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <span>{t("auth.phone")}</span>
               <input
                 className="sp-input"
-                type="email"
-                inputMode="email"
-                autoComplete="email"
+                type="tel"
+                inputMode="tel"
+                autoComplete="tel"
                 placeholder={t("auth.phonePlaceholder")}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -514,25 +640,21 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <>
                 <label className="auth-field">
                   <span>{t("auth.newPassword")}</span>
-                  <input
-                    className="sp-input"
-                    type="password"
+                  <PasswordInput
                     autoComplete="new-password"
                     placeholder={t("auth.passwordRuleHint")}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={setPassword}
                     disabled={submitting}
                   />
                 </label>
                 <label className="auth-field">
                   <span>{t("auth.confirmPassword")}</span>
-                  <input
-                    className="sp-input"
-                    type="password"
+                  <PasswordInput
                     autoComplete="new-password"
                     placeholder={t("auth.confirmPasswordPlaceholder")}
                     value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    onChange={setConfirmPassword}
                     disabled={submitting}
                   />
                 </label>
@@ -552,9 +674,9 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <span>{t("auth.phone")}</span>
               <input
                 className="sp-input"
-                type="email"
-                inputMode="email"
-                autoComplete="email"
+                type="tel"
+                inputMode="tel"
+                autoComplete="tel"
                 placeholder={t("auth.phonePlaceholder")}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -563,13 +685,11 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
             </label>
             <label className="auth-field">
               <span>{t("auth.password")}</span>
-              <input
-                className="sp-input"
-                type="password"
+              <PasswordInput
                 autoComplete="current-password"
                 placeholder={t("auth.passwordPlaceholder")}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={setPassword}
                 disabled={submitting}
               />
             </label>
@@ -599,8 +719,8 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
               <span>{t("auth.phone")}</span>
               <input
                 className="sp-input"
-                type="email"
-                inputMode="email"
+                type="tel"
+                inputMode="tel"
                 placeholder={t("auth.phonePlaceholder")}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -632,25 +752,21 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
             </label>
             <label className="auth-field">
               <span>{t("auth.newPassword")}</span>
-              <input
-                className="sp-input"
-                type="password"
+              <PasswordInput
                 autoComplete="new-password"
                 placeholder={t("auth.passwordRuleHint")}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={setPassword}
                 disabled={submitting}
               />
             </label>
             <label className="auth-field">
               <span>{t("auth.confirmPassword")}</span>
-              <input
-                className="sp-input"
-                type="password"
+              <PasswordInput
                 autoComplete="new-password"
                 placeholder={t("auth.confirmPasswordPlaceholder")}
                 value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
+                onChange={setConfirmPassword}
                 disabled={submitting}
               />
             </label>
@@ -663,7 +779,17 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (st: AccountSta
 
       </div>
 
-
+      {captchaReq && (
+        <CaptchaModal
+          purpose={captchaReq.purpose}
+          onClose={() => setCaptchaReq(null)}
+          onVerified={(token) => {
+            const action = captchaReq;
+            setCaptchaReq(null);
+            void action.onToken(token);
+          }}
+        />
+      )}
     </>
   );
 }

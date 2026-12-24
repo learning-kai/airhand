@@ -994,6 +994,14 @@ fn pull_drop_offer(
     hint: airhand_proto::files::DropHint,
 ) {
     use std::io::Write;
+    use windows::core::{HSTRING, w};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_YESNO, MB_ICONQUESTION, MB_DEFBUTTON2};
+    let names = items.iter().take(4).map(|item| item.name()).collect::<Vec<_>>().join("\n");
+    let question = HSTRING::from(format!("是否下载远端发来的 {} 项文件？\n{}", items.len(), names));
+    if unsafe { MessageBoxW(None, &question, w!("AirHand"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) } != IDYES {
+        conn.send(Msg::DropDone { key }, Vec::new());
+        return;
+    }
     let mut received = Vec::with_capacity(items.len());
     for entry in items {
         if entry.kind != airhand_proto::files::FileKind::File {

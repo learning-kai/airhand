@@ -57,4 +57,72 @@ class Av1AndCodecTest {
         assertFalse(Av1Obu.hasSequenceHeader(ByteArray(0), 0, 0))
         assertFalse(Av1Obu.hasSequenceHeader(byteArrayOf(0x12, 0x7F), 0, 2))
     }
+
+    @Test
+    fun decoderStallRecoveryRequiresLivePacketsAndAStaleRenderedStream() {
+        val now = 10_000_000_000L
+
+        assertFalse(
+            DecoderStallGuard.shouldRecover(
+                hasReadyFrame = false,
+                nowNs = now + 2_000_000_000L,
+                lastPacketNs = now,
+                lastOutputNs = now,
+                lastRecoveryNs = 0,
+            ),
+        )
+        assertFalse(
+            DecoderStallGuard.shouldRecover(
+                hasReadyFrame = true,
+                nowNs = now + 1_499_999_999L,
+                lastPacketNs = now + 1_200_000_000L,
+                lastOutputNs = now,
+                lastRecoveryNs = 0,
+            ),
+        )
+        assertTrue(
+            DecoderStallGuard.shouldRecover(
+                hasReadyFrame = true,
+                nowNs = now + 1_500_000_000L,
+                lastPacketNs = now + 1_200_000_000L,
+                lastOutputNs = now,
+                lastRecoveryNs = 0,
+            ),
+        )
+        assertFalse(
+            DecoderStallGuard.shouldRecover(
+                hasReadyFrame = true,
+                nowNs = now + 1_700_000_001L,
+                lastPacketNs = now + 1_200_000_000L,
+                lastOutputNs = now,
+                lastRecoveryNs = 0,
+            ),
+        )
+    }
+
+    @Test
+    fun decoderStallRecoveryHonorsTheFiveSecondCooldownBoundary() {
+        val now = 20_000_000_000L
+        val packetAt = now - 200_000_000L
+        val outputAt = now - 1_500_000_000L
+
+        assertTrue(
+            DecoderStallGuard.shouldRecover(
+                hasReadyFrame = true,
+                nowNs = now,
+                lastPacketNs = packetAt,
+                lastOutputNs = outputAt,
+                lastRecoveryNs = now - 5_000_000_000L,
+            ),
+        )
+        assertFalse(
+            DecoderStallGuard.shouldRecover(
+                hasReadyFrame = true,
+                nowNs = now,
+                lastPacketNs = packetAt,
+                lastOutputNs = outputAt,
+                lastRecoveryNs = now - 4_999_999_999L,
+            ),
+        )
+    }
 }

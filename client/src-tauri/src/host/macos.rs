@@ -1,12 +1,11 @@
 //! macOS 被控端的公共部分：系统权限、显示器枚举、笔记本的盖子、锁屏状态、CoreMedia 时间换算、线程优先级。
 //!
 //! macOS 上采集屏幕 / 系统声音需要"屏幕与系统录音"权限，注入键鼠需要"辅助功能"权限，
-//! 都只能由本机用户在"系统设置 → 隐私与安全性"里授予。被控端启动时会请求一次（系统弹出对话框），
-//! 没有授权时托盘菜单里会一直提示，并且可以直接打开对应的设置页面。
+//! 都只能由本机用户在"系统设置 → 隐私与安全性"里授予。用户可以从菜单栏逐项申请缺少的权限。
 
 use std::ffi::{c_char, c_void};
 use std::ptr::NonNull;
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use airhand_proto::session::DisplayInfo;
@@ -41,12 +40,29 @@ unsafe extern "C" {
     /// 返回的字典交给 `IOServiceGetMatchingService`（它负责释放）
     fn IOServiceMatching(name: *const c_char) -> *mut c_void;
     fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> IoObject;
+    fn IOObjectRelease(object: IoObject) -> i32;
     fn IORegistryEntryCreateCFProperty(
         entry: IoObject,
         key: &CFString,
         allocator: *const c_void,
         options: u32,
     ) -> Option<NonNull<CFType>>;
+}
+
+pub fn platform_uuid() -> Option<String> {
+    let service = unsafe {
+        IOServiceGetMatchingService(0, IOServiceMatching(c"IOPlatformExpertDevice".as_ptr()))
+    };
+    if service == 0 {
+        return None;
+    }
+    let key = CFString::from_static_str("IOPlatformUUID");
+    let value = unsafe {
+        let value = IORegistryEntryCreateCFProperty(service, &key, std::ptr::null(), 0);
+        IOObjectRelease(service);
+        CFRetained::from_raw(value?)
+    };
+    value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
 /// 被控端需要的系统权限是否已经授予。
@@ -75,18 +91,13 @@ pub fn input_allowed() -> bool {
     unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
 }
 
-/// 请求还没有授予的权限（系统弹出对话框）。每次运行只请求一次：
-/// 对话框里点了"拒绝"之后，系统不会再弹，需要用户自己去系统设置里打开。
-pub fn request_permissions() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let p = permissions();
-        tracing::info!(screen = p.screen, input = p.input, "macOS permissions");
-        unsafe {
-            if !p.screen {
+fn request_permission(pane: PrivacyPane) {
+    unsafe {
+        match pane {
+            PrivacyPane::ScreenRecording if !screen_allowed() => {
                 CGRequestScreenCaptureAccess();
             }
-            if !p.input {
+            PrivacyPane::Accessibility if !input_allowed() => {
                 let key = &*(kAXTrustedCheckOptionPrompt as *const CFString);
                 let options = CFDictionary::<CFString, CFBoolean>::from_slices(
                     &[key],
@@ -98,8 +109,9 @@ pub fn request_permissions() {
                         .cast(),
                 );
             }
+            _ => {}
         }
-    });
+    }
 }
 
 /// 系统设置里的隐私页面
@@ -118,6 +130,7 @@ pub fn open_privacy_settings(pane: PrivacyPane) {
     let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
     // 在后台等 open 退出（不等的话会留下僵尸进程），不阻塞菜单事件
     std::thread::spawn(move || {
+        request_permission(pane);
         if let Err(e) = std::process::Command::new("/usr/bin/open")
             .arg(url)
             .status()

@@ -733,6 +733,179 @@ fn open(
     anyhow::bail!("screen capture isn't supported on this platform yet")
 }
 
+/// 尝试复用当前已在进行的主屏采集最新帧（零额外采集线程与 GPU/CPU 开销）
+fn try_existing_primary_frame() -> Option<Arc<Frame>> {
+    let shared = {
+        let hub = HUB.lock().unwrap();
+        hub.iter()
+            .filter(|((idx, _, _), _)| *idx == 0)
+            .find_map(|(_, weak)| weak.upgrade())
+            .filter(|s| !s.stop.load(Ordering::Acquire))
+    }?;
+    shared.slot.try_newer(0, false).map(|(_, f)| f)
+}
+
+/// 将紧密排列的 BGRA 原始帧快速缩放到 `max_width` 以内并编码为轻量 JPEG 缩略图。
+pub fn encode_bgra_thumbnail(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_width: u16,
+    quality: u8,
+) -> Result<(Vec<u8>, u16, u16)> {
+    use fast_image_resize as fir;
+    use image::codecs::jpeg::JpegEncoder;
+
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
+        anyhow::bail!("invalid frame dimensions for thumbnail");
+    }
+    let max_w = (max_width.clamp(160, 640) as u32).min(src_w);
+    let tw = max_w.max(2);
+    let th = (((src_h as u64) * (tw as u64)) / (src_w as u64)).clamp(2, 640) as u32;
+
+    let resized_bgra: Vec<u8> = if tw == src_w && th == src_h {
+        bgra[..(src_w as usize * src_h as usize * 4)].to_vec()
+    } else {
+        let src_img = fir::images::ImageRef::new(
+            src_w,
+            src_h,
+            &bgra[..(src_w as usize * src_h as usize * 4)],
+            fir::PixelType::U8x4,
+        )
+        .map_err(|e| anyhow!("invalid source thumbnail image: {e}"))?;
+        let mut dst_buf = vec![0u8; (tw as usize) * (th as usize) * 4];
+        let mut dst_img = fir::images::Image::from_slice_u8(
+            tw,
+            th,
+            &mut dst_buf,
+            fir::PixelType::U8x4,
+        )
+        .map_err(|e| anyhow!("invalid target thumbnail image: {e}"))?;
+        let mut resizer = fir::Resizer::new();
+        let opts = fir::ResizeOptions::new()
+            .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Bilinear))
+            .use_alpha(false);
+        resizer
+            .resize(&src_img, &mut dst_img, &opts)
+            .map_err(|e| anyhow!("thumbnail resize failed: {e}"))?;
+        dst_buf
+    };
+
+    let mut rgb = Vec::with_capacity((tw as usize) * (th as usize) * 3);
+    for px in resized_bgra.chunks_exact(4) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    let mut jpeg = Vec::with_capacity(24 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut jpeg, quality.clamp(40, 85));
+    enc.encode(&rgb, tw, th, image::ExtendedColorType::Rgb8)
+        .map_err(|e| anyhow!("thumbnail jpeg encode failed: {e}"))?;
+    Ok((jpeg, tw as u16, th as u16))
+}
+
+struct CachedSnapshot {
+    at: Instant,
+    max_width: u16,
+    quality: u8,
+    locked: bool,
+    jpeg: Vec<u8>,
+    width: u16,
+    height: u16,
+}
+
+const SNAPSHOT_TTL: Duration = Duration::from_secs(10);
+
+/// 在不唤醒熄屏显示器的前提下截取主屏低分辨率 JPEG 缩略图（带 10 秒单飞缓存，支持锁屏界面预览）。
+pub fn snapshot_primary_jpeg(
+    max_width: u16,
+    quality: u8,
+    locked: bool,
+) -> Result<Option<(Vec<u8>, u16, u16)>> {
+    static CACHE: LazyLock<Mutex<Option<CachedSnapshot>>> = LazyLock::new(Mutex::default);
+    let max_w = max_width.clamp(160, 640);
+    let qual = quality.clamp(40, 85);
+
+    let mut guard = CACHE.lock().unwrap();
+    if let Some(hit) = guard.as_ref()
+        && hit.at.elapsed() < SNAPSHOT_TTL
+        && hit.max_width == max_w
+        && hit.quality == qual
+        && hit.locked == locked
+    {
+        return Ok(Some((hit.jpeg.clone(), hit.width, hit.height)));
+    }
+
+    let frame = if let Some(existing) = try_existing_primary_frame() {
+        existing
+    } else {
+        #[cfg(windows)]
+        {
+            // Windows 优先走 ~8ms 零醒屏 GDI 抓取；若在锁屏安全桌面（Winlogon / LockApp）上 GDI 返回黑屏或受限，
+            // 回退到一次性不醒屏 DXGI 抓取，确保亮屏锁屏界面同样可被预览。
+            let gdi = super::dpi_aware(dxgi::snapshot_primary_gdi).ok().flatten();
+            let got = match gdi {
+                Some(f) => Some(f),
+                None => super::dpi_aware(dxgi::snapshot_primary_dxgi_once)
+                    .ok()
+                    .flatten(),
+            };
+            let Some(f) = got else {
+                return Ok(None);
+            };
+            f
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                if !super::macos::screen_allowed() {
+                    return Ok(None);
+                }
+                let awake = super::macos::displays()
+                    .first()
+                    .is_some_and(|d| !objc2_core_graphics::CGDisplayIsAsleep(d.id));
+                if !awake {
+                    return Ok(None);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if displays().is_empty() {
+                    return Ok(None);
+                }
+            }
+            let sub = subscribe(0, 5, max_w, false);
+            let (seq, _) = sub
+                .slot()
+                .wait_change(0, u64::MAX, Duration::from_millis(1200), false);
+            let got = if seq > 0 {
+                sub.slot().try_newer(0, false).map(|(_, f)| f)
+            } else {
+                None
+            };
+            drop(sub);
+            let Some(f) = got else {
+                return Ok(None);
+            };
+            f
+        }
+    };
+
+    let pixels = frame.pixels()?;
+    let (jpeg, w, h) = encode_bgra_thumbnail(pixels, frame.width, frame.height, max_w, qual)?;
+    *guard = Some(CachedSnapshot {
+        at: Instant::now(),
+        max_width: max_w,
+        quality: qual,
+        locked,
+        jpeg: jpeg.clone(),
+        width: w,
+        height: h,
+    });
+    Ok(Some((jpeg, w, h)))
+}
+
 /// 列出所有显示器。
 pub fn displays() -> Vec<DisplayInfo> {
     #[cfg(windows)]
@@ -862,6 +1035,43 @@ pub(crate) fn sleep_precise(d: Duration) {
 mod tests {
     use anyhow::Context;
 
+    /// The encoder waits on network room while ScreenCaptureKit continues publishing frames.
+    /// Compare the age a FIFO backlog would leave with the latest-frame slot the capture
+    /// pipeline drains after the wait. This is deterministic and does not require a display.
+    #[test]
+    fn latest_frame_slot_drops_capture_backlog_during_encoder_stall() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let captured_at = Instant::now();
+        let mut queued_frames = VecDeque::new();
+        let slot = super::FrameSlot::new();
+
+        for index in 0..63u64 {
+            let stamp = captured_at + Duration::from_millis(index * 16);
+            queued_frames.push_back(stamp);
+            slot.publish(super::CaptureUpdate {
+                frame: Some(Arc::new(super::Frame::from_pixels(1, 1, vec![0; 4], stamp))),
+                ..Default::default()
+            });
+        }
+
+        // A one-second encoder/network stall leaves the hypothetical FIFO one second old.
+        let encoder_resumes = captured_at + Duration::from_secs(1);
+        let fifo_age = encoder_resumes.duration_since(*queued_frames.front().unwrap());
+        let (latest_seq, latest_frame) = slot.try_newer(0, false).expect("latest frame");
+        let latest_age = encoder_resumes.saturating_duration_since(latest_frame.captured);
+
+        assert_eq!(latest_seq, 63);
+        assert_eq!(fifo_age, Duration::from_secs(1));
+        assert_eq!(latest_age, Duration::from_millis(8));
+        println!(
+            "one-second blocked encoder: FIFO would resume with {:?} old video, latest slot resumes with {:?} old video",
+            fifo_age, latest_age
+        );
+    }
+
     /// NV12 → BGRA：每行有填充（CoreVideo 按 64 字节对齐）时和紧密排列的结果一样；BT.709 有限范围的红、蓝
     #[test]
     fn nv12_with_padded_rows() {
@@ -963,5 +1173,25 @@ mod tests {
             let e = Err::<(), _>(w).context("AcquireNextFrame").unwrap_err();
             assert_eq!(super::wire_detail(&e), "AcquireNextFrame: 0x887A0026");
         }
+    }
+
+    #[test]
+    fn encode_bgra_thumbnail_scales_and_produces_valid_jpeg() {
+        let (src_w, src_h) = (640u32, 360u32);
+        let mut bgra = vec![0u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = ((y * src_w + x) * 4) as usize;
+                bgra[idx] = (x % 256) as u8; // B
+                bgra[idx + 1] = (y % 256) as u8; // G
+                bgra[idx + 2] = 180; // R
+                bgra[idx + 3] = 255; // A
+            }
+        }
+        let (jpeg, w, h) = super::encode_bgra_thumbnail(&bgra, src_w, src_h, 320, 68).unwrap();
+        assert_eq!((w, h), (320, 180));
+        assert!(jpeg.len() > 200 && jpeg.len() < 40_000);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
     }
 }

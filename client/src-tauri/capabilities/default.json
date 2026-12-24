@@ -2,6 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "控制台窗口的权限（无边框窗口：拖动、最小化、最大化、关闭由界面处理）",
+  "platforms": ["windows", "linux", "macOS"],
   "windows": ["main", "scandrop"],
   "permissions": [
     "core:default",
@@ -12,6 +13,8 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-set-focus",
     "core:window:allow-close",
+    "core:window:allow-set-size",
+    "core:window:allow-set-min-size",
     "core:window:allow-destroy"
   ]
 }

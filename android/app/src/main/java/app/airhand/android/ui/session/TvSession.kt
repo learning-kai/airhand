@@ -28,7 +28,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.VideoSettings
-import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LinkOff
@@ -74,7 +73,7 @@ import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
 import app.airhand.android.data.ScaleMode
 import app.airhand.android.ui.Messages
-import app.airhand.android.ui.phone.presetName
+import app.airhand.android.ui.phone.QualityDeck
 import app.airhand.android.ui.theme.Brand
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -324,10 +323,42 @@ private fun TvMenu(
         if (displays.size > 1) {
             TvMenuItem(Icons.Outlined.Monitor, stringResource(R.string.menu_displays), stringResource(R.string.display_n, current + 1)) { onDisplay() }
         }
-        val preset = Preset.match(q) ?: Preset.DEFAULT
-        TvMenuItem(Icons.Outlined.HighQuality, stringResource(R.string.menu_quality), presetName(preset)) {
-            val next = Preset.entries[(Preset.entries.indexOf(preset) + 1) % Preset.entries.size]
-            session.setQuality(next.quality(q.codec))
+        val preset = Preset.matchClarity(q) ?: Preset.DEFAULT
+        var qualityFocused by remember { mutableStateOf(false) }
+        fun selectQuality(next: Preset) {
+            val current = session.quality.value
+            session.setQuality(next.quality(current.codec, current.hdr))
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .border(2.dp, if (qualityFocused) Color.White else Color.Transparent, RoundedCornerShape(14.dp))
+                .onFocusChanged { qualityFocused = it.isFocused }
+                .onPreviewKeyEvent { event ->
+                    // Several key releases can arrive before Compose redraws the selected tier.
+                    val current = Preset.matchClarity(session.quality.value) ?: Preset.DEFAULT
+                    val index = when (event.key.nativeKeyCode) {
+                        AndroidKeyEvent.KEYCODE_DPAD_LEFT -> (current.ordinal - 1).coerceAtLeast(0)
+                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> (current.ordinal + 1).coerceAtMost(Preset.entries.lastIndex)
+                        AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER,
+                        AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> (current.ordinal + 1) % Preset.entries.size
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    if (event.type == KeyEventType.KeyUp && index != current.ordinal) {
+                        selectQuality(Preset.entries[index])
+                    }
+                    true
+                }
+                .focusable()
+                .padding(12.dp),
+        ) {
+            QualityDeck(
+                selected = preset,
+                codec = q.codec.wire,
+                custom = q.takeIf { Preset.match(it) == null },
+                onSelect = ::selectQuality,
+            )
         }
         // 编码格式：自动 → 双方都支持的各种格式，按一下换一个；选择会记下来
         if (hello != null) {

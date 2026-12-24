@@ -1,7 +1,7 @@
 //! 自动更新（桌面版）：从 GitHub Releases 查新版本，下载安装包，校验之后安装。
 //!
 //! * **更新源**：构建时的环境变量 `AIRHAND_UPDATE_REPO`（`owner/repo`，见 [`REPO`]），默认指向
-//!   `learning-kai/airhand`（CI 构建也会设为 `${{ github.repository }}`）；显式设为空字符串时禁用更新检查；
+//!   `ULing19/Yunshu`（CI 构建也会设为 `${{ github.repository }}`）；显式设为空字符串时禁用更新检查；
 //! * **通道**（[`Channel`]）：正式版（默认）只看正式发布的版本（GitHub 上没有标成 Pre-release、版本号不带 `-rc.N`）；
 //!   预发布版也看 Pre-release，哪个版本号大就用哪个。只往新版本升级：从预发布版换回正式版不会降级，
 //!   等比现在新的正式版出来了再升级；
@@ -27,23 +27,11 @@ use crate::status::StatusHub;
 
 pub use install::{Target, open_url};
 
-/// 默认更新源（本项目的独立仓库，或私有定制版仓库）
+/// 默认更新源（本项目的公开 GitHub Releases 仓库）
 pub const DEFAULT_REPO: &str = airhand_link::edition::EDITION_UPDATE_REPO;
 
-/// 可选：私有 GitHub 仓库检查与下载 Release 资产所需的只读 Token（公开版为空）
-pub const UPDATE_TOKEN: Option<&str> = match option_env!("AIRHAND_UPDATE_TOKEN") {
-    Some(t) if !t.is_empty() => Some(t),
-    _ => {
-        if airhand_link::edition::EDITION_UPDATE_TOKEN.is_empty() {
-            None
-        } else {
-            Some(airhand_link::edition::EDITION_UPDATE_TOKEN)
-        }
-    }
-};
-
 /// 更新源：GitHub 仓库 `owner/repo`，构建时可用环境变量 `AIRHAND_UPDATE_REPO` 覆盖；
-/// 未设置时默认使用 [`DEFAULT_REPO`]（`learning-kai/airhand`），显式设为空字符串时禁用自动更新。
+/// 未设置时默认使用 [`DEFAULT_REPO`]（`ULing19/Yunshu`），显式设为空字符串时禁用自动更新。
 pub const REPO: Option<&str> = match option_env!("AIRHAND_UPDATE_REPO") {
     Some(r) if r.is_empty() => None,
     Some(r) => Some(r),
@@ -56,7 +44,7 @@ const _: () = assert!(
         Some(r) => repo_is_valid(r),
         None => true,
     },
-    "AIRHAND_UPDATE_REPO must be a GitHub repository like learning-kai/airhand"
+    "AIRHAND_UPDATE_REPO must be a GitHub repository like ULing19/Yunshu"
 );
 
 const fn repo_is_valid(s: &str) -> bool {
@@ -80,7 +68,10 @@ const fn repo_is_valid(s: &str) -> bool {
     slashes == 1 && part > 0
 }
 
-/// 本平台的安装包在发布里叫 `Airhand_<版本>_<这个>`（见 release.yml 的"发布的文件"）
+/// 本平台的安装包在发布里叫 `Airhand_<版本>_<平台>`（见 release.yml 的"发布的文件"）
+pub const ASSET_PREFIX: &str = "Airhand";
+const LEGACY_ASSET_PREFIX: &str = "Yunshu";
+
 pub const ASSET_SUFFIX: &str = if cfg!(windows) {
     "windows-x64-setup.exe"
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -98,35 +89,7 @@ const FIRST_CHECK: Duration = Duration::from_secs(60);
 /// 之后多久自动检查一次
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
-/// 更新通道
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Channel {
-    /// 只升级到正式版（默认）
-    #[default]
-    Stable,
-    /// 也升级到预发布版（`-rc.N`）
-    Prerelease,
-}
-
-impl Channel {
-    /// 配置文件里的写法（`update_channel`）
-    pub fn code(self) -> &'static str {
-        match self {
-            Channel::Stable => "stable",
-            Channel::Prerelease => "prerelease",
-        }
-    }
-
-    /// [`Channel::code`] 反过来，认不出来时为 `None`
-    pub fn from_code(code: &str) -> Option<Channel> {
-        match code.trim() {
-            "stable" => Some(Channel::Stable),
-            "prerelease" => Some(Channel::Prerelease),
-            _ => None,
-        }
-    }
-}
+pub use crate::update_channel::Channel;
 
 /// 找到的新版本
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -280,7 +243,8 @@ fn parse_digest(d: &str) -> Option<[u8; 32]> {
     airhand_link::secure::unhex32(&hex.to_ascii_lowercase())
 }
 
-/// 从 `releases` 里挑出这个通道上比 `current` 新、有本平台安装包（`Airhand_<版本>_<suffix>`）的最新版本。
+/// 从 `releases` 里挑出这个通道上比 `current` 新、有本平台安装包（`Yunshu_<版本>_<suffix>`）的最新版本。
+/// 兼容旧附件名称，同一 Release 同时有两个前缀时优先用 Yunshu。
 /// 文件的地址必须在 `repo` 的发布下载地址下面
 pub fn pick(
     releases: Vec<GhRelease>,
@@ -290,8 +254,6 @@ pub fn pick(
     suffix: &str,
 ) -> Option<Release> {
     let download = format!("https://github.com/{repo}/releases/download/");
-    let api_assets = format!("https://api.github.com/repos/{repo}/releases/assets/");
-    let use_api_asset = UPDATE_TOKEN.is_some();
     let page = format!("https://github.com/{repo}/releases/");
     releases
         .into_iter()
@@ -302,29 +264,23 @@ pub fn pick(
             if (channel == Channel::Stable && pre) || v <= *current {
                 return None;
             }
-            let name = format!("Airhand_{v}_{suffix}");
-            let a = r.assets.iter().find(|a| a.name == name)?;
-            if !a.browser_download_url.starts_with(&download) {
-                return None;
-            }
-            let asset_url = if use_api_asset && a.url.starts_with(&api_assets) {
-                a.url.clone()
-            } else {
-                a.browser_download_url.clone()
-            };
+            let (name, a) = [ASSET_PREFIX, LEGACY_ASSET_PREFIX]
+                .into_iter()
+                .map(|prefix| format!("{prefix}_{v}_{suffix}"))
+                .find_map(|name| {
+                    r.assets
+                        .iter()
+                        .find(|a| a.name == name && a.browser_download_url.starts_with(&download))
+                        .map(|a| (name, a))
+                })?;
+            let asset_url = a.browser_download_url.clone();
             let sums = r
                 .assets
                 .iter()
                 .find(|a| {
                     a.name == "SHA256SUMS.txt" && a.browser_download_url.starts_with(&download)
                 })
-                .map(|a| {
-                    if use_api_asset && a.url.starts_with(&api_assets) {
-                        a.url.clone()
-                    } else {
-                        a.browser_download_url.clone()
-                    }
-                });
+                .map(|a| a.browser_download_url.clone());
             let release = Release {
                 version: v.to_string(),
                 prerelease: pre,
@@ -662,7 +618,7 @@ impl Worker {
 mod tests {
     use super::*;
 
-    const REPO: &str = "learning-kai/airhand";
+    const REPO: &str = "ULing19/Yunshu";
     const SUFFIX: &str = "windows-x64-setup.exe";
 
     fn release(tag: &str, prerelease: bool, with_asset: bool) -> GhRelease {
@@ -678,10 +634,10 @@ mod tests {
         }];
         if with_asset {
             assets.push(GhAsset {
-                name: format!("Airhand_{v}_{SUFFIX}"),
+                name: format!("{ASSET_PREFIX}_{v}_{SUFFIX}"),
                 url: String::new(),
                 browser_download_url: format!(
-                    "https://github.com/{REPO}/releases/download/{tag}/Airhand_{v}_{SUFFIX}"
+                    "https://github.com/{REPO}/releases/download/{tag}/{ASSET_PREFIX}_{v}_{SUFFIX}"
                 ),
                 size: 4_000_000,
                 digest: Some(format!("sha256:{}", "AB".repeat(32))),
@@ -764,8 +720,46 @@ mod tests {
     #[test]
     fn asset_must_come_from_the_repo() {
         let mut r = release("v0.4.1", false, true);
-        r.assets[1].browser_download_url = "https://example.com/Airhand.exe".into();
+        r.assets[1].browser_download_url = "https://example.com/Yunshu.exe".into();
         assert_eq!(picked(vec![r], Channel::Stable, "0.4.0"), None);
+    }
+
+    #[test]
+    fn prefers_airhand_assets_and_falls_back_to_legacy_names() {
+        let mut both = release("v0.4.1", false, true);
+        both.assets.push(GhAsset {
+            name: "Yunshu_0.4.1_windows-x64-setup.exe".into(),
+            url: String::new(),
+            browser_download_url: format!(
+                "https://github.com/{REPO}/releases/download/v0.4.1/Yunshu_0.4.1_windows-x64-setup.exe"
+            ),
+            size: 4_000_000,
+            digest: None,
+        });
+        let selected = pick(
+            vec![both],
+            Channel::Stable,
+            &Version::parse("0.4.0").unwrap(),
+            REPO,
+            SUFFIX,
+        )
+        .unwrap();
+        assert_eq!(selected.asset.name, "Airhand_0.4.1_windows-x64-setup.exe");
+
+        let mut legacy = release("v0.4.1", false, true);
+        legacy.assets[1].name = "Yunshu_0.4.1_windows-x64-setup.exe".into();
+        legacy.assets[1].browser_download_url = format!(
+            "https://github.com/{REPO}/releases/download/v0.4.1/Yunshu_0.4.1_windows-x64-setup.exe"
+        );
+        let selected = pick(
+            vec![legacy],
+            Channel::Stable,
+            &Version::parse("0.4.0").unwrap(),
+            REPO,
+            SUFFIX,
+        )
+        .unwrap();
+        assert_eq!(selected.asset.name, "Airhand_0.4.1_windows-x64-setup.exe");
     }
 
     #[test]
@@ -783,7 +777,7 @@ mod tests {
             r.page,
             format!("https://github.com/{REPO}/releases/tag/v0.4.1")
         );
-        assert_eq!(r.asset.name, "Airhand_0.4.1_windows-x64-setup.exe");
+        assert_eq!(r.asset.name, "Yunshu_0.4.1_windows-x64-setup.exe");
         assert_eq!(r.asset.size, 4_000_000);
         assert_eq!(r.asset.sha256, Some([0xab; 32]));
         assert!(r.asset.sums.unwrap().ends_with("/v0.4.1/SHA256SUMS.txt"));
@@ -793,10 +787,10 @@ mod tests {
     fn github_json() {
         // GitHub API 的回答（截取）
         let json = r#"[{"tag_name":"v0.4.1-rc.4","draft":false,"prerelease":true,
-            "html_url":"https://github.com/learning-kai/airhand/releases/tag/v0.4.1-rc.4","published_at":"2026-11-28T10:09:12Z",
-            "assets":[{"name":"Airhand_0.4.1-rc.4_windows-x64-setup.exe","size":4331010,
+            "html_url":"https://github.com/ULing19/Yunshu/releases/tag/v0.4.1-rc.4","published_at":"2026-11-28T10:09:12Z",
+            "assets":[{"name":"Yunshu_0.4.1-rc.4_windows-x64-setup.exe","size":4331010,
             "digest":"sha256:eb9901c6be1e4a137095007aeeeb9d3d52a24fd02f3a6c13054db6291d13e714",
-            "browser_download_url":"https://github.com/learning-kai/airhand/releases/download/v0.4.1-rc.4/Airhand_0.4.1-rc.4_windows-x64-setup.exe"}]}]"#;
+            "browser_download_url":"https://github.com/ULing19/Yunshu/releases/download/v0.4.1-rc.4/Yunshu_0.4.1-rc.4_windows-x64-setup.exe"}]}]"#;
         let list: Vec<GhRelease> = serde_json::from_str(json).unwrap();
         let r = pick(
             list,
@@ -814,12 +808,12 @@ mod tests {
     #[test]
     fn sums_file() {
         let sums = format!(
-            "{}  Airhand_0.4.1_android.apk\n{}  Airhand_0.4.1_windows-x64-setup.exe\n",
+            "{}  Yunshu_0.4.1_android.apk\n{}  Yunshu_0.4.1_windows-x64-setup.exe\n",
             "11".repeat(32),
             "CD".repeat(32)
         );
         assert_eq!(
-            sum_of(&sums, "Airhand_0.4.1_windows-x64-setup.exe"),
+            sum_of(&sums, "Yunshu_0.4.1_windows-x64-setup.exe"),
             Some([0xcd; 32])
         );
         assert_eq!(sum_of(&sums, "Airhand_0.4.1_linux-x64.deb"), None);

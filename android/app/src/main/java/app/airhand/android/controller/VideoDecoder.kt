@@ -121,6 +121,8 @@ class VideoDecoder(
     private val decodeWindow = PercentileWindow()
     private val recvToDecodeWindow = PercentileWindow()
     private val presentWindow = PercentileWindow()
+    private val frameGaps = PercentileWindow()
+    private var lastPresentedNs = 0L
     private val pendingPresent = LinkedHashMap<Long, Long>()
     private var renderedCount = 0
     private var renderedWindowStartNs = 0L
@@ -128,6 +130,8 @@ class VideoDecoder(
     private var dropDecodeCount = 0
     private var dropRenderExpiredCount = 0
     private var lastRenderedOutputNs = 0L
+    private var lastPacketNs = 0L
+    private var lastStallRecoveryNs = 0L
     private var choreographer: Choreographer? = null
     private data class FrameTiming(val receivedNs: Long, val queuedNs: Long)
     private val decoding = HashMap<Long, FrameTiming>()
@@ -156,6 +160,7 @@ class VideoDecoder(
         handler.post {
             if (targetFps == fps) return@post
             targetFps = fps
+            resetCadence()
             surface?.let { applySurfaceFrameRate(it, fps) }
         }
     }
@@ -333,6 +338,27 @@ class VideoDecoder(
             return
         }
         val now = System.nanoTime()
+        if (DecoderStallGuard.shouldRecover(
+                hasReadyFrame = frameReady,
+                nowNs = now,
+                lastPacketNs = lastPacketNs,
+                lastOutputNs = lastRenderedOutputNs,
+                lastRecoveryNs = lastStallRecoveryNs,
+            )
+        ) {
+            Log.w(TAG, "video decoder stopped producing frames while packets are still arriving")
+            p.ack()
+            p.recycle()
+            pending.forEach { it.ack(); it.recycle() }
+            pending.clear()
+            pendingBytes = 0
+            releaseCodec()
+            needKey = true
+            lastStallRecoveryNs = now
+            askKeyframe(force = true)
+            return
+        }
+        lastPacketNs = now
         val c = config
         val wantHdr = p.colorHdr?.isHdr10 == true
         val changed = c == null || codec == null || c.first != p.codec ||
@@ -546,6 +572,9 @@ class VideoDecoder(
         val parameterSets = csd(p)
         fun basic(hdr: Media.ColorHdr? = null) = MediaFormat.createVideoFormat(p.codec.mime, p.width, p.height).apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (p.width * p.height * 3 / 2).coerceAtLeast(p.length * 2))
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             parameterSets.forEachIndexed { i, b -> setByteBuffer("csd-$i", ByteBuffer.wrap(b)) }
             if (hdr != null && hdr.isHdr10) applyHdr10(this, hdr)
         }
@@ -688,6 +717,7 @@ class VideoDecoder(
         activeLowLatency = false
         awaitingPostFlushFrame = false
         lastRenderedOutputNs = 0L
+        lastPacketNs = 0L
         pendingBytes = 0
         decoding.clear()
         pendingPresent.clear()
@@ -696,9 +726,7 @@ class VideoDecoder(
         decodeWindow.clear()
         recvToDecodeWindow.clear()
         presentWindow.clear()
-        renderedCount = 0
-        renderedWindowStartNs = 0L
-        renderedFps = null
+        resetCadence()
         if (activeHdr) {
             activeHdr = false
             onHdrChanged(false)
@@ -715,6 +743,14 @@ class VideoDecoder(
         runCatching { mc.release() }
     }
 
+    private fun resetCadence() {
+        lastPresentedNs = 0L
+        frameGaps.clear()
+        renderedCount = 0
+        renderedWindowStartNs = 0L
+        renderedFps = null
+    }
+
     private fun frameRendered(rendered: MediaCodec, presentationTimeUs: Long = -1L, nanoTime: Long = 0L) {
         if (rendered !== codec) return
         val now = if (nanoTime > 0L) nanoTime else System.nanoTime()
@@ -724,8 +760,15 @@ class VideoDecoder(
                 val presentMs = (now - decodeOutNs) / 1_000_000f
                 if (presentMs <= 500f) presentWindow.push(presentMs)
             }
-            if (renderedWindowStartNs == 0L) renderedWindowStartNs = now
-            renderedCount++
+            if (now > lastPresentedNs) {
+                if (lastPresentedNs == 0L) {
+                    renderedWindowStartNs = now
+                } else {
+                    frameGaps.push((now - lastPresentedNs) / 1_000_000f)
+                    renderedCount++
+                }
+                lastPresentedNs = now
+            }
             val elapsedNs = now - renderedWindowStartNs
             if (elapsedNs >= 1_000_000_000L) {
                 renderedFps = renderedCount * 1_000_000_000f / elapsedNs
@@ -788,6 +831,7 @@ class VideoDecoder(
                 presentP50Ms = presentSummary?.p50,
                 presentP95Ms = presentSummary?.p95,
                 renderedFps = renderedFps,
+                frameGapP95Ms = frameGaps.summary()?.p95,
                 dropDecode = dropDec,
                 dropRenderExpired = dropExp,
             ),
@@ -911,10 +955,8 @@ class VideoDecoder(
                         }
                     }
                     // 一级软追赶（快解跳渲）：积压期间保参考链全速解码并跳过旧帧上屏，零 flush / 零关键帧风暴追平实时画面
-                    val hasNewerInflight = pending.isNotEmpty() || decoding.isNotEmpty()
-                    val skipRenderForCatchUp = !sync.enabled && frameReady && hasNewerInflight &&
-                        (pending.size >= 2 || (pending.isNotEmpty() && frameAgeNs >= 45_000_000L)) &&
-                        (lastRenderedOutputNs != 0L && now - lastRenderedOutputNs < 100_000_000L)
+                    val skipRenderForCatchUp = !sync.enabled && frameReady && lastRenderedOutputNs != 0L &&
+                        DecoderQueueBudget.skipForCatchUp(pending.size, frameAgeNs, now - lastRenderedOutputNs, targetFps)
                     if (skipRenderForCatchUp) {
                         dropRenderExpiredCount++
                         codec.releaseOutputBuffer(index, false)
@@ -959,7 +1001,7 @@ class VideoDecoder(
                 }
                 if (render && !submittedFirstFrame) {
                     submittedFirstFrame = true
-                    // 部分 Android 13/14/15/16 机型硬解器会漏发 OnFrameRenderedListener 回调，统一做 300ms 兜底揭幕，避免死锁在“等待第一帧画面”
+                    // 部分机型硬解器会漏发 OnFrameRenderedListener 回调，统一做 300ms 兜底揭幕
                     if (!frameReady) {
                         handler.postDelayed({ frameRendered(codec) }, 300)
                     }
@@ -1118,7 +1160,6 @@ internal class PercentileWindow(private val cap: Int = 120) {
         return StageMetric(
             p50 = percentile(sorted, 0.50f),
             p95 = percentile(sorted, 0.95f),
-            p99 = percentile(sorted, 0.99f),
         )
     }
 
@@ -1140,6 +1181,13 @@ internal object DecoderQueueBudget {
     const val MAX_LOW_LATENCY_DECODING = 4
     const val MAX_CATCHUP_DECODING = 8
     private const val MAX_SYNC_PENDING = 120
+
+    // 追帧时也要定期提交画面，避免高刷设备积压几帧就连续 100ms 不更新。
+    fun skipForCatchUp(pending: Int, ageNs: Long, sinceOutputNs: Long, targetFps: Int): Boolean {
+        val frameNs = 1_000_000_000L / targetFps.coerceIn(30, 120)
+        return pending > 0 && (pending >= 2 || ageNs >= 2 * frameNs) &&
+            sinceOutputNs < frameNs + frameNs / 2
+    }
 
     fun maxLowLatencyInflight(targetFps: Int): Int {
         val fps = targetFps.coerceAtLeast(30)
@@ -1169,6 +1217,27 @@ internal object DecoderQueueBudget {
         val fps = targetFps.coerceAtLeast(1)
         val budgetNs = (10_000_000_000L / fps).coerceIn(320_000_000L, 500_000_000L)
         return ageNs >= budgetNs
+    }
+}
+
+/** Recover only when the session was rendering, video packets remain active, and decoder output has gone stale. */
+internal object DecoderStallGuard {
+    private const val PACKET_RECENT_NS = 500_000_000L
+    private const val OUTPUT_STALL_NS = 1_500_000_000L
+    private const val RECOVERY_COOLDOWN_NS = 5_000_000_000L
+
+    fun shouldRecover(
+        hasReadyFrame: Boolean,
+        nowNs: Long,
+        lastPacketNs: Long,
+        lastOutputNs: Long,
+        lastRecoveryNs: Long,
+    ): Boolean {
+        if (!hasReadyFrame || nowNs < lastPacketNs || nowNs < lastOutputNs) return false
+        if (lastPacketNs == 0L || lastOutputNs == 0L) return false
+        if (nowNs - lastPacketNs > PACKET_RECENT_NS) return false
+        if (nowNs - lastOutputNs < OUTPUT_STALL_NS) return false
+        return lastRecoveryNs == 0L || nowNs - lastRecoveryNs >= RECOVERY_COOLDOWN_NS
     }
 }
 

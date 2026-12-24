@@ -230,6 +230,18 @@ class InputSender(
         else -> false
     }
 
+    /** Discard queued input, then release held keys in order after any in-flight batch.
+     * Keep the sender alive so leaving view-only mode works without reconnecting. */
+    fun resetHeldInput() {
+        synchronized(lock) {
+            pending.clear()
+            pending.add(Input.releaseAll())
+            handler.removeCallbacks(flushTask)
+            scheduled = true
+            handler.postAtFrontOfQueue(flushTask)
+        }
+    }
+
     fun release() {
         handler.post { flush() }
         thread.quitSafely()

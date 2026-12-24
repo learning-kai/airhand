@@ -10,9 +10,9 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.5.0"
+    MARKETING_VERSION: "1.1.0"
     # 完整的版本号（带 -rc.N，MARKETING_VERSION 只能是 X.Y.Z）：检查更新时和发布比较。发布时 set-version.mjs 按 tag 改写
-    AIRHAND_VERSION: "0.5.0"
+    AIRHAND_VERSION: "1.1.0"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Manual
@@ -57,7 +57,7 @@ targets:
     info:
       path: Airhand/Info.plist
       properties:
-        CFBundleDisplayName: Airhand
+        CFBundleDisplayName: AirHand
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSRequiresIPhoneOS: true
@@ -70,7 +70,7 @@ targets:
         LSSupportsOpeningDocumentsInPlace: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-        NSLocalNetworkUsageDescription: "Airhand 会尝试在局域网里和对方设备直连，画面和声音不再绕道服务器，延迟更低。"
+        NSLocalNetworkUsageDescription: "AirHand 会尝试在局域网里和对方设备直连，画面和声音不再绕道服务器，延迟更低。"
         NSMicrophoneUsageDescription: "只在你打开“麦克风”时把声音转发给正在控制的电脑，供那里的会议软件和语音输入使用。"
         CFBundleURLTypes:
           - CFBundleURLName: app.airhand.ios
@@ -109,7 +109,7 @@ targets:
     info:
       path: Broadcast/Info.plist
       properties:
-        CFBundleDisplayName: Airhand
+        CFBundleDisplayName: AirHand
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         AirhandServer: "$(AIRHAND_SERVER)"

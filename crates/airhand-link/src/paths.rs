@@ -199,7 +199,7 @@ struct Shared {
     sbd: Mutex<SbdFuse>,
     /// 往现在这条直连上写画面失败了几次（[`Paths::report_broken`]）
     broken: watch::Sender<u64>,
-    /// 最近一次在直连上收到经认证的双向活跃信号（`Echo` 或推进序号的 `Ack`）的单调时刻（微秒，0 表示尚无）
+    /// 最近一次在直连上收到经认证的双向活跃信号的单调时刻（微秒，0 表示尚无）
     direct_rx_us: AtomicU64,
 }
 
@@ -224,6 +224,7 @@ struct State {
 
 struct Direct {
     conn: Connection,
+    kind: PathKind,
     /// 本端在直连上开的控制通道（的写任务）；写任务不在了就是 `None`，直连上不再发控制帧
     control: Option<mpsc::Sender<Bytes>>,
 }
@@ -249,6 +250,7 @@ impl Paths {
             direct_only: true,
             state: Mutex::new(State {
                 direct: Some(Direct {
+                    kind: classify_peer(direct_conn.remote_address()),
                     conn: direct_conn,
                     control: None,
                 }),
@@ -267,33 +269,7 @@ impl Paths {
 
     /// 当前直连路径类型（无直连时返回 [`PathKind::Relay`]）
     pub fn direct_path_kind(&self) -> PathKind {
-        self.direct()
-            .map_or(PathKind::Relay, |d| classify_peer(d.remote_address()))
-    }
-
-    /// 采集当前会话的真实直连路径遥测：`(path_kind, rtt_ms, loss_pct_x100, direct_total_bytes)`。
-    /// 仅当直连通道已建立且媒体计划正在使用直连时返回非 Relay 类型。
-    pub fn direct_telemetry(&self) -> (PathKind, u32, u16, u64) {
-        let st = self.0.state.lock().unwrap();
-        let using_direct = matches!(
-            st.plan,
-            MediaPlan::Direct | MediaPlan::Overlap { target: Via::Direct, .. }
-        );
-        if using_direct && let Some(d) = st.direct.as_ref() {
-            let kind = classify_peer(d.conn.remote_address());
-            let rtt_ms = d.conn.rtt().as_millis().min(u32::MAX as u128) as u32;
-            let stats = d.conn.stats();
-            let sent = stats.path.sent_packets;
-            let lost = stats.path.lost_packets;
-            let loss_x100 = if sent > 0 {
-                ((lost as u128 * 10_000) / (sent as u128)).min(10_000) as u16
-            } else {
-                0
-            };
-            let bytes = stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes);
-            return (kind, rtt_ms, loss_x100, bytes);
-        }
-        (PathKind::Relay, 0, 0, 0)
+        self.0.state.lock().unwrap().direct.as_ref().map_or(PathKind::Relay, |d| d.kind)
     }
 
     pub fn relay(&self) -> &Connection {
@@ -304,6 +280,25 @@ impl Paths {
     pub fn direct(&self) -> Option<Connection> {
         let st = self.0.state.lock().unwrap();
         st.direct.as_ref().map(|d| d.conn.clone())
+    }
+
+    /// A direct-only session stores the same connection in both slots.
+    /// Mirror traffic only when there really are two independent routes.
+    pub(crate) fn additional_direct(&self) -> Option<Connection> {
+        if self.0.direct_only {
+            None
+        } else {
+            self.direct()
+        }
+    }
+
+    pub(crate) fn send_datagram(&self, packet: Bytes) {
+        if let Some(direct) = self.additional_direct() {
+            let _ = direct.send_datagram(packet.clone());
+        }
+        if let Err(error) = self.0.relay.send_datagram(packet) {
+            debug!("dropped a session datagram: {error}");
+        }
     }
 
     /// 画面、声音现在走的直连；`None`：走中转
@@ -353,12 +348,14 @@ impl Paths {
         &self,
         conn: Connection,
         mut control: SendStream,
+        kind: PathKind,
     ) -> impl Future<Output = ()> + Send + 'static {
         let (tx, mut rx) = mpsc::channel::<Bytes>(MIRROR_QUEUE);
         self.0.direct_rx_us.store(0, Ordering::Relaxed);
         *self.0.state.lock().unwrap() = State {
             direct: Some(Direct {
                 conn,
+                kind,
                 control: Some(tx),
             }),
             plan: MediaPlan::RelayOnly,
@@ -382,7 +379,7 @@ impl Paths {
         *self.0.state.lock().unwrap() = State::default();
     }
 
-    /// 记录当前直连收到一次经认证的双向活跃信号（`Echo` 或推进序号的 `Ack`），防止 `Probe` 偶发丢包误判断连
+    /// 记录当前直连收到一次经认证的双向活跃信号，防止 Probe 偶发丢包误判断连
     pub(crate) fn note_direct_rx(&self) {
         let now = crate::clock::now_us().max(1);
         self.0.direct_rx_us.store(now, Ordering::Relaxed);
@@ -517,20 +514,8 @@ impl DatagramSender {
 
     /// 两条路都发**同一份**（同一个计数，对方的重放窗口挡掉后到的那份）：总是走更快的那条。Ping、Pong、画面确认用它
     pub fn send<T: Encode<()>>(&self, msg: &T) {
-        let Some(d) = self.seal(msg) else { return };
-        if self.0.paths.is_direct_only() {
-            if let Some(direct) = self.0.paths.direct()
-                && let Err(e) = direct.send_datagram(d)
-            {
-                debug!("dropped a control datagram: {e}");
-            }
-            return;
-        }
-        if let Some(direct) = self.0.paths.direct() {
-            let _ = direct.send_datagram(d.clone());
-        }
-        if let Err(e) = self.0.paths.relay().send_datagram(d) {
-            debug!("dropped a control datagram: {e}");
+        if let Some(packet) = self.seal(msg) {
+            self.0.paths.send_datagram(packet);
         }
     }
 
@@ -570,12 +555,30 @@ mod tests {
     use crate::tests::quic_pair;
 
     #[tokio::test]
+    async fn direct_only_datagrams_arrive_once() {
+        let (direct, peer) = quic_pair().await;
+        let paths = Paths::new_direct_only(direct);
+        assert!(paths.additional_direct().is_none());
+        for packet in [b"one", b"two"] {
+            paths.send_datagram(Bytes::from_static(packet));
+        }
+        for packet in [b"one", b"two"] {
+            let got = tokio::time::timeout(Duration::from_secs(1), peer.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.as_ref(), packet);
+        }
+    }
+
+    #[tokio::test]
     async fn overlap_mirrors_then_converges_to_target() {
         let (relay, _) = quic_pair().await;
         let (direct, _) = quic_pair().await;
         let ctl = direct.open_uni().await.unwrap();
         let paths = Paths::new(relay);
-        let _task = paths.attach(direct, ctl);
+        let _task = paths.attach(direct, ctl, PathKind::Lan);
+        assert_eq!(paths.direct_path_kind(), PathKind::Lan);
 
         assert!(paths.media_plan().0.is_none());
         assert!(paths.media_plan().1);

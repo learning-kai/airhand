@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS：与 Tauri 生成的 Info.plist 合并 -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>AirHand</string>
+	<key>CFBundleName</key>
+	<string>AirHand</string>
+	<!-- 登录项在菜单栏运行；用户打开应用时切换为普通程序并显示控制台 -->
+	<key>LSUIElement</key>
+	<true/>
+	<!-- 被控端：把本进程自己的语音播放通过 Core Audio tap 发给录音设备。 -->
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>AirHand麦克风会在开启麦克风转发时播放控制端传来的语音。 AirHand Microphone plays remote controller voice when microphone forwarding is enabled.</string>
+	<!-- 控制端：读取本机麦克风。 -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>When you enable the microphone in a connection, AirHand sends your voice to the remote computer. 在连接里打开麦克风时，AirHand会将你的声音发送给对方电脑。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>AirHand需要访问你选择的显示器以与已配对的设备共享画面。 AirHand needs access to the display you select to share its screen with a paired device.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>在本地网络中发现和连接AirHand设备及 SSH 主机。 Find and connect to AirHand devices and SSH hosts on the local network.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>AirHand需要通过系统事件在远程控制请求时锁定、睡眠、重启或关闭这台 Mac。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>AirHand需要访问桌面文件夹以便远程文件管理或文件快传。 AirHand accesses the Desktop folder for remote file management and file transfer.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>AirHand需要访问文稿文件夹以便远程文件管理或文件快传。 AirHand accesses the Documents folder for remote file management and file transfer.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>AirHand需要访问下载文件夹以便保存和传输文件。 AirHand accesses the Downloads folder to save and transfer files.</string>
+</dict>
+</plist>

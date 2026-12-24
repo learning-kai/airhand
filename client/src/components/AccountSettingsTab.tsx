@@ -4,15 +4,24 @@ import {
   api,
   toProblem,
   type LoggedInSession,
-  type RemoteProfileSummary,
   type WebDavConfig,
 } from "../lib/api";
-import { applyWebDavSyncResult, refreshWebDavPeriodicSync } from "../lib/actions";
+import {
+  captureAccountDataScope,
+  isCurrentAccountDataScope,
+  refreshWebDavPeriodicSync,
+  runCloudSync,
+  scheduleWebDavAutoSync,
+  updateAccountState,
+} from "../lib/actions";
 import { useT } from "../lib/i18n";
 import { problemText } from "../lib/messages";
-import { exportFrontendPrefs, store, useStore } from "../lib/store";
-import { formatAuthError, validatePasswordLocal } from "./AuthGate";
-import { IconCheck, IconCloud, IconMonitor, IconRefresh, IconShield, IconWarn } from "./Icons";
+import { useStore } from "../lib/store";
+import { AuthGate, PasswordInput, formatAuthError, validatePasswordLocal } from "./AuthGate";
+import { CaptchaModal } from "./CaptchaModal";
+import { IOS } from "../lib/ios";
+import { scanAndApplyIosQr } from "../lib/inviteDispatch";
+import { IconCheck, IconCloud, IconMonitor, IconQr, IconRefresh, IconShield, IconWarn } from "./Icons";
 
 const DEFAULT_ACCOUNT_SYNC: WebDavConfig = {
   url: "",
@@ -32,18 +41,10 @@ const DEFAULT_ACCOUNT_SYNC: WebDavConfig = {
   deletedDevices: {},
 };
 
-const INTERVAL_OPTIONS = [0, 5, 15, 30, 60, 360, 1440];
-
 function maskPhoneDisplay(phone: string): string {
   const s = phone.trim();
-  if (!s) return "—";
-  if (s.includes("@")) {
-    const [local, domain] = s.split("@");
-    if (local.length <= 2) return `${local.slice(0, 1)}***@${domain}`;
-    return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
-  }
   if (/^\+861\d{10}$/.test(s)) return `+86 ${s.slice(3, 6)} ${s.slice(6, 10)} ${s.slice(10)}`;
-  return s;
+  return s || "—";
 }
 
 function formatSyncTime(ts: number): string {
@@ -62,9 +63,15 @@ export function AccountSettingsTab() {
   const syncApi = api.webdav;
 
   const [cfg, setCfg] = useState<WebDavConfig>(DEFAULT_ACCOUNT_SYNC);
-  const [profiles, setProfiles] = useState<RemoteProfileSummary[]>([]);
+  const sync = useStore((s) => s.accountSync);
+  const profiles = sync?.profiles ?? [];
+  const [configReady, setConfigReady] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
   const [busySync, setBusySync] = useState<null | "sync" | "backup" | "restore">(null);
   const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [switchingAccount, setSwitchingAccount] = useState<string | null>(null);
+  const [accountSwitchNotice, setAccountSwitchNotice] = useState<string | null>(null);
+  const [addingAccount, setAddingAccount] = useState(false);
 
   // 修改 / 设置密码
   const [pwOpen, setPwOpen] = useState(false);
@@ -81,12 +88,18 @@ export function AccountSettingsTab() {
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [kickingId, setKickingId] = useState<string | null>(null);
   const [sessionsNotice, setSessionsNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [captchaReq, setCaptchaReq] = useState<{
+    purpose: "sms" | "reset";
+    onToken: (token: string) => Promise<void>;
+  } | null>(null);
 
   const loadSessions = async () => {
     if (!authApi || !account?.loggedIn) return;
+    const scope = captureAccountDataScope();
     setSessionsLoading(true);
     try {
       const res = await authApi.sessions();
+      if (!isCurrentAccountDataScope(scope)) return;
       setSessions(res.sessions ?? []);
     } catch (e) {
       setSessionsNotice({ ok: false, text: formatAuthError(e, t) });
@@ -98,7 +111,7 @@ export function AccountSettingsTab() {
   useEffect(() => {
     if (!authApi || !account?.loggedIn) return;
     void loadSessions();
-  }, [authApi, account?.loggedIn]);
+  }, [authApi, account?.loggedIn, account?.userId]);
 
   const handleKickSession = async (sessionId: string) => {
     if (!authApi || kickingId) return;
@@ -150,12 +163,13 @@ export function AccountSettingsTab() {
   };
 
   useEffect(() => {
-    if (!syncApi) return;
+    if (!syncApi || !account?.loggedIn) return;
+    const scope = captureAccountDataScope();
     let alive = true;
     void syncApi
-      .loadConfig()
+      .loadConfig(account.userId)
       .then((c) => {
-        if (!alive) return;
+        if (!alive || !isCurrentAccountDataScope(scope)) return;
         setCfg({
           ...c,
           remoteFile: "airhand-sync.json",
@@ -163,12 +177,15 @@ export function AccountSettingsTab() {
           backupRetention: 1,
           syncServer: false,
         });
+        setConfigReady(true);
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (alive && isCurrentAccountDataScope(scope)) setSyncNotice({ ok: false, text: problemText(toProblem(error)) });
+      });
     return () => {
       alive = false;
     };
-  }, [syncApi]);
+  }, [syncApi, account?.loggedIn, account?.userId]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -177,6 +194,8 @@ export function AccountSettingsTab() {
   }, [cooldown]);
 
   const patchSync = (p: Partial<WebDavConfig>) => {
+    if (!syncApi || !account?.loggedIn || !configReady || savingConfig) return;
+    const scope = captureAccountDataScope();
     const next: WebDavConfig = {
       ...cfg,
       ...p,
@@ -186,62 +205,32 @@ export function AccountSettingsTab() {
       syncServer: false,
     };
     setCfg(next);
-    if (syncApi) {
-      void syncApi
-        .saveConfig(next)
-        .then((saved) => {
-          setCfg(saved);
-          void refreshWebDavPeriodicSync(saved);
-        })
-        .catch(() => {});
-    }
+    setSavingConfig(true);
+    setSyncNotice(null);
+    void syncApi.saveConfig(next, account.userId)
+      .then((saved) => {
+        if (!isCurrentAccountDataScope(scope)) return;
+        setCfg(saved);
+        void refreshWebDavPeriodicSync(saved);
+        scheduleWebDavAutoSync(0);
+      })
+      .catch((error) => {
+        if (!isCurrentAccountDataScope(scope)) return;
+        setCfg(cfg);
+        setSyncNotice({ ok: false, text: problemText(toProblem(error)) });
+      })
+      .finally(() => setSavingConfig(false));
   };
 
-  const intervalLabel = (min: number) => {
-    switch (min) {
-      case 0:
-        return t("webdav.interval.changeOnly");
-      case 5:
-        return t("webdav.interval.5m");
-      case 15:
-        return t("webdav.interval.15m");
-      case 30:
-        return t("webdav.interval.30m");
-      case 60:
-        return t("webdav.interval.1h");
-      case 360:
-        return t("webdav.interval.6h");
-      case 1440:
-        return t("webdav.interval.24h");
-      default:
-        return t("webdav.interval.customMin", { min });
-    }
-  };
-
+  const syncDisabled = !configReady || savingConfig || busySync !== null || (!cfg.syncDevices && !cfg.syncSettings);
   const runSyncAction = async (kind: "sync" | "backup" | "restore") => {
-    if (!syncApi || busySync) return;
+    if (!syncApi || syncDisabled || !account?.loggedIn) return;
     setBusySync(kind);
     setSyncNotice(null);
+    const accountScope = captureAccountDataScope();
     try {
-      const sel = {
-        sourceProfile: "__all__",
-        syncDevices: cfg.syncDevices,
-        syncServer: false,
-        syncSettings: cfg.syncSettings,
-        backupFile: null,
-      };
-      const prefs = exportFrontendPrefs();
-      const res =
-        kind === "backup"
-          ? await syncApi.backup(prefs)
-          : kind === "restore"
-            ? await syncApi.restore(sel, prefs)
-            : await syncApi.sync(sel, prefs);
-      if (kind !== "backup") {
-        await applyWebDavSyncResult(res);
-      }
-      setProfiles(res.profiles ?? []);
-      setCfg((prev) => ({ ...prev, lastSyncAt: res.syncedAt, lastSyncStatus: "ok" }));
+      if (!(await runCloudSync(kind, accountScope))) return;
+      if (!isCurrentAccountDataScope(accountScope)) return;
       setSyncNotice({
         ok: true,
         text:
@@ -263,16 +252,22 @@ export function AccountSettingsTab() {
     }
   };
 
-  const sendResetCode = async () => {
+  const sendResetCode = () => {
     if (!authApi || !account?.phone || cooldown > 0) return;
     setPwNotice(null);
-    try {
-      await authApi.sendSms(account.phone, "");
-      setCooldown(60);
-      setPwNotice({ ok: true, text: t("auth.smsSent") });
-    } catch (e) {
-      setPwNotice({ ok: false, text: formatAuthError(e, t) });
-    }
+    const phone = account.phone;
+    setCaptchaReq({
+      purpose: "sms",
+      onToken: async (captchaToken) => {
+        try {
+          await authApi.sendSms(phone, captchaToken);
+          setCooldown(60);
+          setPwNotice({ ok: true, text: t("auth.smsSent") });
+        } catch (e) {
+          setPwNotice({ ok: false, text: formatAuthError(e, t) });
+        }
+      },
+    });
   };
 
   const submitPasswordChange = async (e: React.FormEvent) => {
@@ -289,27 +284,35 @@ export function AccountSettingsTab() {
       if (!/^\d{4,8}$/.test(smsCode.trim())) {
         return setPwNotice({ ok: false, text: t("auth.err.otpInvalid") });
       }
-      setPwBusy(true);
-      try {
-        const nextState = await authApi.resetPassword(account.phone, smsCode.trim(), newPw, "");
-        store.setAccount(nextState);
-        setCurPw("");
-        setNewPw("");
-        setConfirmPw("");
-        setSmsCode("");
-        setPwOpen(false);
-        setPwNotice({ ok: true, text: t("account.passwordUpdated") });
-      } catch (err) {
-        setPwNotice({ ok: false, text: formatAuthError(err, t) });
-      } finally {
-        setPwBusy(false);
-      }
+      const phone = account.phone;
+      const code = smsCode.trim();
+      const pw = newPw;
+      setCaptchaReq({
+        purpose: "reset",
+        onToken: async (captchaToken) => {
+          setPwBusy(true);
+          try {
+            const nextState = await authApi.resetPassword(phone, code, pw, captchaToken);
+            updateAccountState(nextState);
+            setCurPw("");
+            setNewPw("");
+            setConfirmPw("");
+            setSmsCode("");
+            setPwOpen(false);
+            setPwNotice({ ok: true, text: t("account.passwordUpdated") });
+          } catch (err) {
+            setPwNotice({ ok: false, text: formatAuthError(err, t) });
+          } finally {
+            setPwBusy(false);
+          }
+        },
+      });
       return;
     }
     setPwBusy(true);
     try {
       const nextState = await authApi.setPassword(newPw, account?.passwordSet && curPw ? curPw : null);
-      store.setAccount(nextState);
+      updateAccountState(nextState);
       setCurPw("");
       setNewPw("");
       setConfirmPw("");
@@ -328,16 +331,31 @@ export function AccountSettingsTab() {
     setLoggingOut(true);
     try {
       const st = await authApi.logout();
-      store.setAccount(st);
+      updateAccountState(st);
     } finally {
       setLoggingOut(false);
     }
   };
 
+  const handleSwitchAccount = async (userId: string) => {
+    if (!authApi || switchingAccount) return;
+    setSwitchingAccount(userId);
+    setAccountSwitchNotice(null);
+    try {
+      const next = await authApi.switchSavedAccount(userId);
+      updateAccountState(next);
+    } catch (error) {
+      setAccountSwitchNotice(formatAuthError(error, t));
+    } finally {
+      setSwitchingAccount(null);
+    }
+  };
+
   return (
-    <div className="st-stack">
-      {/* 分组 1：受邀账号与安全卡片 */}
-      <section className="st-section">
+    <div className="st-col-split">
+      <div className="st-col">
+        {/* 分组 1：受邀账号与安全卡片 */}
+        <section className="st-section">
         <div className="st-section-title">{t("account.sectionTitle")}</div>
         <div className="st-card account-card">
           <div className="account-hero">
@@ -359,6 +377,9 @@ export function AccountSettingsTab() {
               </div>
             </div>
             <div className="account-hero-actions">
+              <button type="button" className="btn btn-sm" onClick={() => setAddingAccount(true)}>
+                {t("account.addAccount")}
+              </button>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -380,6 +401,47 @@ export function AccountSettingsTab() {
             </div>
           </div>
 
+          {(account?.savedAccounts?.length ?? 0) > 1 && (
+            <div className="account-saved-list">
+              <div className="account-saved-heading">{t("account.savedAccountsTitle")}</div>
+              {account?.savedAccounts?.map((saved) => (
+                <div className="account-saved-row" key={saved.userId}>
+                  <span className="account-phone">{maskPhoneDisplay(saved.phone)}</span>
+                  {saved.active ? (
+                    <span className="account-pill-status ok">{t("account.activeAccount")}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={switchingAccount !== null}
+                      onClick={() => void handleSwitchAccount(saved.userId)}
+                    >
+                      {switchingAccount === saved.userId ? t("common.connecting") : t("account.switchAccount")}
+                    </button>
+                  )}
+                </div>
+              ))}
+              {accountSwitchNotice && <div className="inline-error">{accountSwitchNotice}</div>}
+            </div>
+          )}
+
+          {IOS && account?.loggedIn && (
+            <div className="st-row account-meta-row">
+              <div className="st-row-text">
+                <div className="st-row-title">{t("qr.scanLoginPc")}</div>
+                <div className="st-row-desc">{t("qr.scanLoginPcDesc")}</div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void scanAndApplyIosQr()}
+              >
+                <IconQr size={14} />
+                <span>{t("qr.scanBtn")}</span>
+              </button>
+            </div>
+          )}
+
           <div className="st-row account-meta-row">
             <div className="st-row-text">
               <div className="st-row-title">{t("account.passwordTitle")}</div>
@@ -395,7 +457,11 @@ export function AccountSettingsTab() {
           {pwOpen && (
             <form className="st-row st-row-col account-pw-form" onSubmit={submitPasswordChange}>
               {account?.passwordSet && (
-                <div className="segmented account-pw-tabs">
+                <div
+                  className="segmented account-pw-tabs sliding"
+                  style={{ "--seg-count": 2, "--seg-idx": pwUseSms ? 1 : 0 } as React.CSSProperties}
+                >
+                  <span className="seg-thumb" aria-hidden="true" />
                   <button
                     type="button"
                     className={!pwUseSms ? "active" : ""}
@@ -414,12 +480,11 @@ export function AccountSettingsTab() {
               )}
 
               {account?.passwordSet && !pwUseSms && (
-                <input
-                  className="sp-input"
-                  type="password"
+                <PasswordInput
+                  autoComplete="current-password"
                   placeholder={t("account.currentPasswordPlaceholder")}
                   value={curPw}
-                  onChange={(e) => setCurPw(e.target.value)}
+                  onChange={setCurPw}
                   disabled={pwBusy}
                 />
               )}
@@ -448,22 +513,18 @@ export function AccountSettingsTab() {
               )}
 
               <div className="account-pw-grid">
-                <input
-                  className="sp-input"
-                  type="password"
+                <PasswordInput
                   autoComplete="new-password"
                   placeholder={t("auth.passwordRuleHint")}
                   value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
+                  onChange={setNewPw}
                   disabled={pwBusy}
                 />
-                <input
-                  className="sp-input"
-                  type="password"
+                <PasswordInput
                   autoComplete="new-password"
                   placeholder={t("auth.confirmPasswordPlaceholder")}
                   value={confirmPw}
-                  onChange={(e) => setConfirmPw(e.target.value)}
+                  onChange={setConfirmPw}
                   disabled={pwBusy}
                 />
               </div>
@@ -578,7 +639,28 @@ export function AccountSettingsTab() {
         </section>
       )}
 
+      {addingAccount && (
+        <div className="account-add-overlay" role="dialog" aria-modal="true" aria-label={t("account.addAccount")}>
+          <button
+            type="button"
+            className="btn btn-sm account-add-close"
+            aria-label={t("common.close")}
+            onClick={() => setAddingAccount(false)}
+          >
+            ×
+          </button>
+          <AuthGate
+            onAuthenticated={(next) => {
+              updateAccountState(next);
+              setAddingAccount(false);
+            }}
+          />
+        </div>
+      )}
+
       {/* 分组 2：账号单份云同步（全设备共享复用） */}
+      </div>
+      <div className="st-col">
       {syncApi && (
         <section className="st-section">
           <div className="st-section-title">{t("account.sync.title")}</div>
@@ -596,46 +678,13 @@ export function AccountSettingsTab() {
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                disabled={busySync !== null}
+                disabled={syncDisabled}
                 onClick={() => void runSyncAction("sync")}
               >
                 <IconRefresh size={13} />
                 <span>{busySync === "sync" ? t("account.sync.working") : t("account.sync.syncNow")}</span>
               </button>
             </div>
-
-            <div className="st-row">
-              <div className="st-row-text">
-                <div className="st-row-title">{t("webdav.autoSync")}</div>
-                <div className="st-row-desc">{t("webdav.autoSyncHint")}</div>
-              </div>
-              <input
-                type="checkbox"
-                className="switch"
-                checked={cfg.autoSync}
-                onChange={(e) => patchSync({ autoSync: e.target.checked })}
-              />
-            </div>
-
-            {cfg.autoSync && (
-              <div className="st-row">
-                <div className="st-row-text">
-                  <div className="st-row-title">{t("webdav.autoSyncInterval")}</div>
-                </div>
-                <select
-                  className="sp-input wd-select"
-                  style={{ width: "auto", minWidth: 156 }}
-                  value={cfg.autoSyncIntervalMin}
-                  onChange={(e) => patchSync({ autoSyncIntervalMin: Number(e.target.value) })}
-                >
-                  {INTERVAL_OPTIONS.map((m) => (
-                    <option key={m} value={m}>
-                      {intervalLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
 
             <div className="st-row">
               <div className="st-row-text">
@@ -646,6 +695,7 @@ export function AccountSettingsTab() {
                 type="checkbox"
                 className="switch"
                 checked={cfg.syncDevices}
+                disabled={!configReady || savingConfig || busySync !== null}
                 onChange={(e) => patchSync({ syncDevices: e.target.checked })}
               />
             </div>
@@ -659,20 +709,23 @@ export function AccountSettingsTab() {
                 type="checkbox"
                 className="switch"
                 checked={cfg.syncSettings}
+                disabled={!configReady || savingConfig || busySync !== null}
                 onChange={(e) => patchSync({ syncSettings: e.target.checked })}
               />
             </div>
 
             <div className="st-row st-row-col account-sync-footer">
               <div className="account-sync-foot-bar">
-                <span className="account-sync-time">
-                  {t("account.sync.lastSync", { time: formatSyncTime(cfg.lastSyncAt) })}
+                <span className="account-sync-time" role="status">
+                  {sync?.retrying && (cfg.syncDevices || cfg.syncSettings)
+                    ? t("account.sync.retrying")
+                    : t("account.sync.lastSync", { time: formatSyncTime(sync?.syncedAt || cfg.lastSyncAt) })}
                 </span>
                 <div className="account-sync-secondary-btns">
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={busySync !== null}
+                    disabled={syncDisabled}
                     onClick={() => void runSyncAction("backup")}
                   >
                     {busySync === "backup" ? t("account.sync.working") : t("account.sync.uploadOverwrite")}
@@ -680,7 +733,7 @@ export function AccountSettingsTab() {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={busySync !== null}
+                    disabled={syncDisabled}
                     onClick={() => void runSyncAction("restore")}
                   >
                     {busySync === "restore" ? t("account.sync.working") : t("account.sync.restoreCloud")}
@@ -710,6 +763,19 @@ export function AccountSettingsTab() {
           </div>
         </section>
       )}
+
+      {captchaReq && (
+        <CaptchaModal
+          purpose={captchaReq.purpose}
+          onClose={() => setCaptchaReq(null)}
+          onVerified={(token) => {
+            const action = captchaReq;
+            setCaptchaReq(null);
+            void action.onToken(token);
+          }}
+        />
+      )}
+      </div>
     </div>
   );
 }

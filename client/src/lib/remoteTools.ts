@@ -104,7 +104,7 @@ export function fmtBytes(n: number): string {
 
 export function joinRemotePath(dir: string, name: string, sep: string): string {
   if (!dir) return name;
-  if (dir.endsWith("/") || dir.endsWith("\\")) return `${dir}${name}`;
+  if (dir.endsWith(sep) || (sep === "\\" && dir.endsWith("/"))) return `${dir}${name}`;
   return `${dir}${sep}${name}`;
 }
 

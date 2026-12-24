@@ -8,6 +8,10 @@ import en from "../locales/en.ts";
 import zh from "../locales/zh.ts";
 
 export type Lang = "zh" | "en";
+export interface LanguageChange {
+  lang: Lang;
+  revision: number;
+}
 
 export type Params = Record<string, string | number | boolean>;
 /** 文案：字符串里的 {name} 会被参数替换；需要处理单复数等情况时写成函数 */
@@ -30,6 +34,12 @@ function initialLang(): Lang {
 }
 
 let lang: Lang = initialLang();
+let langRevision = 0;
+let nativeLangRevision = 0;
+let nativeLang = lang;
+let webLangRevision = 0;
+let languageSelectionId = 0;
+let pendingLanguageSelection: { id: number; lang: Lang; baselineRevision: number } | null = null;
 const listeners = new Set<() => void>();
 
 function applyDocument() {
@@ -40,13 +50,74 @@ function applyDocument() {
 applyDocument();
 
 export const getLang = () => lang;
+export const getLangRevision = () => langRevision;
+export const getNativeLangRevision = () => nativeLangRevision;
+
+/** The browser backend has no native event source, so it creates ordered acknowledgements locally. */
+export function nextWebLanguageChange(next: Lang): LanguageChange {
+  return { lang: next, revision: ++webLangRevision };
+}
 
 /** 只切换界面（通知 Rust 端请用 api.setLanguage） */
 export function setLang(next: Lang) {
+  langRevision++;
   if (next === lang) return;
   lang = next;
   applyDocument();
   for (const l of listeners) l();
+}
+
+/** 只接受读取应用信息期间没有发生新语言选择的结果。 */
+export function setLangIfUnchanged(next: Lang, expectedRevision: number): boolean {
+  if (langRevision !== expectedRevision) return false;
+  setLang(next);
+  return true;
+}
+
+/** Apply a user's choice immediately while protecting it from older native events. */
+export function chooseLang(next: Lang): number {
+  const id = ++languageSelectionId;
+  pendingLanguageSelection = { id, lang: next, baselineRevision: nativeLangRevision };
+  setLang(next);
+  return id;
+}
+
+/** Apply an ordered native language event from the desktop or iOS process. */
+export function applyNativeLang(change: LanguageChange): boolean {
+  if (!Number.isSafeInteger(change.revision) || change.revision < 0) return false;
+  if (change.revision < nativeLangRevision) return false;
+  if (change.revision === nativeLangRevision && change.lang !== nativeLang) return false;
+
+  const pending = pendingLanguageSelection;
+  if (pending && change.lang !== pending.lang && change.revision <= pending.baselineRevision + 1) {
+    return false;
+  }
+
+  nativeLangRevision = change.revision;
+  nativeLang = change.lang;
+  setLang(change.lang);
+
+  if (pending && (change.lang === pending.lang || change.revision > pending.baselineRevision + 1)) {
+    pendingLanguageSelection = null;
+  }
+  return true;
+}
+
+/** Record the native acknowledgement without letting an older request replace a newer choice. */
+export function acknowledgeLangChoice(id: number, change: LanguageChange): void {
+  if (!Number.isSafeInteger(change.revision) || change.revision < 0) return;
+  if (change.revision > nativeLangRevision) {
+    nativeLangRevision = change.revision;
+    nativeLang = change.lang;
+  }
+
+  if (
+    pendingLanguageSelection?.id === id &&
+    (nativeLangRevision > change.revision ||
+      (nativeLangRevision === change.revision && nativeLang === change.lang))
+  ) {
+    pendingLanguageSelection = null;
+  }
 }
 
 function subscribe(fn: () => void) {

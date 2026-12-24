@@ -7,6 +7,7 @@ import type { Codec } from "./api";
 import type { AvSync } from "./avsync";
 import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc, paramSetHash } from "./codec.ts";
 import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
+import { imageSize, type VideoImage } from "./fit.ts";
 import type { VideoHeader } from "./media.ts";
 
 interface PendingVideo {
@@ -29,10 +30,22 @@ interface VideoOptions {
   /** 画面的大小（像素）变了 */
   resized(w: number, h: number): void;
   /** 增强（默认用 enhance.ts 的；测试里换掉）：返回画好的 canvas，null 时照原来的方法画 */
-  enhance?: (frame: VideoFrame, w: number, h: number, level: EnhanceLevel) => OffscreenCanvas | null;
+  enhance?: typeof enhanceFrame;
 }
+
+// macOS 上 AV1 硬解可能把整个缓冲区（例如 1920×1088）当成可见画面，桌面在左上角。
+// 包头是实际编码尺寸。只处理未裁剪、未缩放且能完整容纳桌面的帧，避免重复裁剪。
+function hasExposedPadding(frame: VideoFrame, width: number, height: number): boolean {
+  const { displayWidth: w, displayHeight: h } = frame;
+  if ((w === width && h === height) || width <= 0 || height <= 0 || w < width || h < height) return false;
+  const r = frame.visibleRect;
+  return frame.codedWidth === w && frame.codedHeight === h &&
+    r?.x === 0 && r.y === 0 && r.width === w && r.height === h;
+}
+
 const MAX_QUEUED = 120;
 const MAX_BYTES = 32 * 1024 * 1024;
+const OUTPUT_TIMEOUT_MS = 2_000;
 export class VideoPlayer {
   decodeAvg = 0;
   private options: VideoOptions;
@@ -41,15 +54,17 @@ export class VideoPlayer {
   private codec: Codec = "h264";
   private avc = false;
   private waitKey = true;
-  private chunks = 0;
   private decoded = 0;
   private configuredAt = 0;
+  private outputTimer: ReturnType<typeof setTimeout> | undefined;
   private pending = new Map<number, number>();
+  private latestSubmittedTimestamp = 0;
+  private lastPresentedAt = -Infinity;
   private queue: PendingVideo[] = [];
   private queuedBytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** 最后画的一帧（重画用） */
-  private last: VideoFrame | null = null;
+  private last: VideoImage | null = null;
   private frameW = 0;
   private frameH = 0;
   /** 显示区域（设备像素；null = 1:1 显示）和增强的强度，见 setLayout */
@@ -60,13 +75,26 @@ export class VideoPlayer {
 
   constructor(options: VideoOptions) { this.options = options; }
 
-  reset() {
+  private releaseLast() {
+    if (this.last && "close" in this.last) this.last.close();
+    this.last = null;
+  }
+
+  private closeDecoder() {
     const decoder = this.decoder;
     this.decoder = null; // reject any late callback from the old decoder
     if (decoder && decoder.state !== "closed") decoder.close();
+    clearTimeout(this.outputTimer);
+    this.outputTimer = undefined;
+    this.pending.clear();
+    this.decoded = 0;
+    this.lastPresentedAt = -Infinity;
+  }
+
+  reset() {
+    this.closeDecoder();
     this.configKey = "";
     this.waitKey = true;
-    this.pending.clear();
     clearTimeout(this.timer);
     this.timer = undefined;
     this.queue = [];
@@ -76,8 +104,16 @@ export class VideoPlayer {
   /** 画面不要了：连最后一帧也放掉 */
   dispose() {
     this.reset();
-    this.last?.close();
-    this.last = null;
+    this.releaseLast();
+    this.frameW = this.frameH = this.decodeAvg = 0;
+  }
+
+  recoverStalledDecoder(now: number) {
+    if (!this.pending.size || now - this.configuredAt < 2000) return;
+    const oldest = this.pending.values().next().value;
+    if (oldest === undefined || now - oldest < 2000 || now - this.lastPresentedAt < 2000) return;
+    this.reset();
+    this.options.requestKeyframe();
   }
 
   /**
@@ -85,8 +121,8 @@ export class VideoPlayer {
    * 变了就用最后一帧马上重画（画面静止时被控端不再发新的帧）
    */
   setLayout(area: Area | null, level: EnhanceLevel) {
-    if (this.level === level && this.area?.w === area?.w && this.area?.h === area?.h) return;
-    this.area = area ? { w: area.w, h: area.h } : null;
+    if (this.level === level && this.area?.w === area?.w && this.area?.h === area?.h && this.area?.fixed === area?.fixed) return;
+    this.area = area ? { ...area } : null;
     this.level = level;
     if (this.last) this.render(this.last);
   }
@@ -143,6 +179,24 @@ export class VideoPlayer {
     this.options.requestKeyframe();
   }
 
+  private decoderFailed() {
+    if (this.decoded === 0) this.unsupported(this.codec);
+    else { this.reset(); this.options.requestKeyframe(); }
+  }
+
+  private watchOutput() {
+    if (this.outputTimer !== undefined) return;
+    const before = this.decoded;
+    this.outputTimer = setTimeout(() => {
+      this.outputTimer = undefined;
+      if (!this.pending.size) return;
+      if (this.decoded !== before) { this.watchOutput(); return; }
+      console.warn("video decoder stopped producing frames", this.codec, this.decoded);
+      if (this.decoded === 0 && this.pending.size < 10) { this.options.requestKeyframe(); return; }
+      this.decoderFailed();
+    }, OUTPUT_TIMEOUT_MS);
+  }
+
   private decode(v: PendingVideo) {
     let data = v.data;
     if (v.key) {
@@ -165,15 +219,13 @@ export class VideoPlayer {
       return;
     }
     const decoder = this.decoder!;
-    if (this.decoded === 0 && this.chunks >= 10 && performance.now() - this.configuredAt > 2000) {
-      this.unsupported(this.codec);
-      return;
-    }
-    if (decoder.decodeQueueSize > 6) { this.reset(); this.options.requestKeyframe(); return; }
+    if (decoder.decodeQueueSize > 16) { this.reset(); this.options.requestKeyframe(); return; }
     if (this.avc && !v.key) data = annexBToAvc(data).data;
-    this.chunks++;
     const timestamp = v.hostUs > 0 ? v.hostUs : v.seq * 1000;
+    this.latestSubmittedTimestamp = timestamp;
+    if (this.pending.size >= 32) this.pending.delete(this.pending.keys().next().value!);
     this.pending.set(timestamp, performance.now());
+    this.watchOutput();
     try {
       decoder.decode(new EncodedVideoChunk({ type: v.key ? "key" : "delta", timestamp, data }));
     } catch {
@@ -183,27 +235,37 @@ export class VideoPlayer {
   }
 
   private configure(kind: Codec, codec: string, width: number, height: number, key: string, description?: Uint8Array): boolean {
-    const old = this.decoder;
-    this.decoder = null;
-    if (old && old.state !== "closed") old.close();
-    this.pending.clear();
+    this.closeDecoder();
     this.codec = kind;
     this.avc = description !== undefined;
-    this.chunks = this.decoded = 0;
     this.configuredAt = performance.now();
     let decoder: VideoDecoder | null = null;
+    let crop: OffscreenCanvasRenderingContext2D | null = null;
     try {
       decoder = new VideoDecoder({
         output: (frame) => {
           if (this.decoder !== decoder) { frame.close(); return; }
+          const timestamp = frame.timestamp;
+          let image: VideoImage = frame;
+          if (kind === "av1" && hasExposedPadding(frame, width, height)) {
+            try {
+              crop ??= new OffscreenCanvas(width, height).getContext("2d", { alpha: false });
+              if (!crop) throw new Error("no 2D canvas");
+              crop.drawImage(frame, 0, 0);
+              image = crop.canvas;
+            } catch (e) {
+              console.warn("can't crop the decoded AV1 frame", e);
+              this.unsupported(kind);
+              return;
+            } finally { frame.close(); }
+          }
           if (this.decoded++ === 0) this.options.recovered();
-          this.draw(frame);
+          this.draw(image, timestamp);
         },
         error: (e) => {
           console.warn("video decoder error", e);
           if (this.decoder !== decoder) return;
-          if (this.decoded === 0) this.unsupported(kind);
-          else { this.reset(); this.options.requestKeyframe(); }
+          this.decoderFailed();
         },
       });
       this.decoder = decoder;
@@ -224,30 +286,38 @@ export class VideoPlayer {
     }
   }
 
-  private draw(frame: VideoFrame) {
-    const t0 = this.pending.get(frame.timestamp);
+  private draw(frame: VideoImage, timestamp: number) {
+    const now = performance.now();
+    const t0 = this.pending.get(timestamp);
     if (t0 !== undefined) {
-      this.pending.delete(frame.timestamp);
-      const ms = performance.now() - t0;
+      for (const stamp of this.pending.keys()) {
+        this.pending.delete(stamp);
+        if (stamp === timestamp) break;
+      }
+      const ms = now - t0;
       this.decodeAvg = this.decodeAvg === 0 ? ms : this.decodeAvg * 0.9 + ms * 0.1;
     }
-    if (this.pending.size > 32) this.pending.clear();
-    const w = frame.displayWidth;
-    const h = frame.displayHeight;
+    if (!this.options.sync.enabled && this.latestSubmittedTimestamp - timestamp > 32_000 &&
+        now - this.lastPresentedAt < 32) {
+      if ("close" in frame) frame.close();
+      return;
+    }
+    this.lastPresentedAt = now;
+    const [w, h] = imageSize(frame);
     if (w !== this.frameW || h !== this.frameH) {
       this.frameW = w;
       this.frameH = h;
       this.options.resized(w, h);
     }
-    this.last?.close();
+    this.releaseLast();
     this.last = frame;
     this.render(frame);
   }
 
-  private render(frame: VideoFrame) {
+  private render(frame: VideoImage) {
     const { canvas, ctx } = this.options;
-    const fw = frame.displayWidth;
-    const fh = frame.displayHeight;
+    const fw = this.frameW;
+    const fh = this.frameH;
     const plan = renderPlan(fw, fh, this.area, this.level);
     // 先增强（失败了 canvas 还没动过）；改 canvas 的大小会清空它，所以紧接着就画
     const enhanced = plan.enhance && !this.enhanceBroken

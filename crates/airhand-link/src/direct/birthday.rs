@@ -39,9 +39,9 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            aux_sockets: 160,
-            spray_ports_per_wave: 600,
-            spray_waves: 2,
+            aux_sockets: 192,
+            spray_ports_per_wave: 700,
+            spray_waves: 3,
             port_min: 1024,
             port_max: 65535,
             allow_non_public: false,
@@ -50,16 +50,48 @@ impl Default for Config {
 }
 
 const AUX_BATCH_SIZE: usize = 16;
-const AUX_BATCH_PACING: Duration = Duration::from_millis(15);
-const AUX_KEEPALIVE: Duration = Duration::from_millis(1200);
-const SPRAY_BATCH_SIZE: usize = 12;
-const SPRAY_BATCH_PACING: Duration = Duration::from_millis(20);
-const SPRAY_WAVE_GAP: Duration = Duration::from_millis(350);
+const AUX_BATCH_PACING: Duration = Duration::from_millis(12);
+const AUX_KEEPALIVE: Duration = Duration::from_millis(1100);
+const SPRAY_BATCH_SIZE: usize = 14;
+const SPRAY_BATCH_PACING: Duration = Duration::from_millis(18);
+const SPRAY_WAVE_GAP: Duration = Duration::from_millis(300);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_BIRTHDAY_TARGETS: usize = 4;
 const MAX_SPRAY_IPS: usize = 3;
-/// 局部端口聚集窗口半径（针对运营商 CGNAT 局部/顺序端口分配习惯，25% 探测集中于已知端口附近）
+/// 局部端口聚集窗口半径（针对运营商 CGNAT 局部/顺序端口分配习惯，优先覆盖已知端口附近）
 const LOCAL_PORT_RADIUS: u16 = 2048;
+
+/// 为运营商 PBA（RFC 7422 256 端口连续块分配）与顺序对称 NAT 构造首波紧凑扫描端口：
+/// 从 `base_port` 由近及远交错覆盖 `base_port ± 64` 及所属 256 端口对齐块 `[base & !0xff ..= base | 0xff]`。
+pub(super) fn build_pba_sweep_ports(base_port: u16, port_min: u16, port_max: u16) -> Vec<u16> {
+    if port_min >= port_max {
+        return Vec::new();
+    }
+    let block_lo = (base_port & !0xff).max(port_min);
+    let block_hi = (base_port | 0xff).min(port_max);
+    let near_lo = base_port.saturating_sub(64).max(port_min);
+    let near_hi = base_port.saturating_add(64).min(port_max);
+    let lo = block_lo.min(near_lo);
+    let hi = block_hi.max(near_hi);
+
+    let mut out = Vec::with_capacity(usize::from(hi.saturating_sub(lo)) + 1);
+    let max_delta = base_port.saturating_sub(lo).max(hi.saturating_sub(base_port));
+    for d in 1..=max_delta {
+        if let Some(p) = base_port.checked_add(d)
+            && p >= lo
+            && p <= hi
+        {
+            out.push(p);
+        }
+        if let Some(p) = base_port.checked_sub(d)
+            && p >= lo
+            && p <= hi
+        {
+            out.push(p);
+        }
+    }
+    out
+}
 
 /// 挑选适合生日悖论多端口探测的对端公网 IPv4 端点列表（优先覆盖多出口 IP 池如移动 CGNAT 多公网 IP）
 pub(crate) fn target_public_v4s(addrs: &[SocketAddr], allow_non_public: bool) -> Vec<SocketAddr> {
@@ -125,6 +157,7 @@ pub(crate) async fn spray_main_socket(
     }
     let span = u32::from(cfg.port_max.saturating_sub(cfg.port_min)) + 1;
     let per_ip_wave = (cfg.spray_ports_per_wave / spray_ips.len()).max(1);
+    let prefer_stun = punch.relay_is_masked();
 
     for wave in 0..cfg.spray_waves {
         if wave > 0 {
@@ -133,17 +166,31 @@ pub(crate) async fn spray_main_socket(
         let mut probes: Vec<SocketAddr> = Vec::with_capacity(cfg.spray_ports_per_wave);
         for &(ip, base_port) in &spray_ips {
             let count = per_ip_wave.min(span.saturating_sub(1) as usize);
+            let mut added = 0usize;
+            // 第 1 波优先由近及远扫满 256 端口 PBA 块（速杀国内三大运营商 PBA CGNAT 与顺序对称 NAT）
+            if wave == 0 && span > 512 {
+                let pba_quota = (count / 2).min(280);
+                for p in build_pba_sweep_ports(base_port, cfg.port_min, cfg.port_max) {
+                    if added >= pba_quota {
+                        break;
+                    }
+                    if used.insert((ip, p)) {
+                        probes.push(SocketAddr::new(ip, p));
+                        added += 1;
+                    }
+                }
+            }
             let local_quota = if span > u32::from(LOCAL_PORT_RADIUS) * 2 {
-                count / 4
+                (count / 5).min(count.saturating_sub(added))
             } else {
                 0
             };
+            let local_target = added + local_quota;
             let lo = base_port.saturating_sub(LOCAL_PORT_RADIUS).max(cfg.port_min);
             let hi = base_port.saturating_add(LOCAL_PORT_RADIUS).min(cfg.port_max);
-            let mut added = 0usize;
             let mut tries = 0usize;
             if lo < hi {
-                while added < local_quota && tries < local_quota * 4 {
+                while added < local_target && tries < local_quota * 4 {
                     tries += 1;
                     let p = rand::random_range(lo..=hi);
                     if used.insert((ip, p)) {
@@ -167,16 +214,22 @@ pub(crate) async fn spray_main_socket(
             wave = wave + 1,
             probes = probes.len(),
             from_host,
+            prefer_stun,
             "birthday paradox port spray wave started"
         );
         let mut seq = 0usize;
         for chunk in probes.chunks(SPRAY_BATCH_SIZE) {
             for &dst in chunk {
-                // 交替使用原生高熵 Disco 与 RFC 5389 STUN 伪装 Disco，兼顾抗 DPI 与 WebRTC 白名单穿透
-                if seq.is_multiple_of(2) {
-                    punch.send_disco_ping(dst, &host_cert, round, from_host, false);
+                // 检测到校园网 DPI 时偏置 75% 走 RFC 5389 STUN 伪装帧，防止 STUN 白名单丢弃一半喷射包
+                let send_stun = if prefer_stun {
+                    !seq.is_multiple_of(4)
                 } else {
+                    !seq.is_multiple_of(2)
+                };
+                if send_stun {
                     punch.send_disco_ping_stun(dst, &host_cert, round, from_host, false);
+                } else {
+                    punch.send_disco_ping(dst, &host_cert, round, from_host, false);
                 }
                 seq += 1;
             }
@@ -205,6 +258,12 @@ async fn race_aux_sockets(
         return None;
     }
     let only_loopback = peer_targets.iter().all(|a| a.ip().is_loopback());
+    #[cfg(target_os = "android")]
+    let phys_route = {
+        let _ = only_loopback;
+        None
+    };
+    #[cfg(not(target_os = "android"))]
     let phys_route = if only_loopback {
         None
     } else {
@@ -255,19 +314,33 @@ async fn race_aux_sockets(
             if !initial_delay.is_zero() {
                 tokio::time::sleep(initial_delay).await;
             }
-            for &dst in &targets {
-                let pkt = if idx.is_multiple_of(2) {
-                    disco::encode_ping(&host_cert, round, is_host, true, disco::random_tx_id())
-                } else {
-                    disco::encode_stun_ping(
+            for (t_idx, &dst) in targets.iter().enumerate() {
+                if t_idx == 0 {
+                    // 主公网目标首轮同时发原生 + STUN 双格式，确保 STUN 白名单校园网下 100% 辅助端口立即可打开洞口
+                    let p1 = disco::encode_ping(&host_cert, round, is_host, true, disco::random_tx_id());
+                    let p2 = disco::encode_stun_ping(
                         &host_cert,
                         round,
                         is_host,
                         true,
                         disco::random_tx_id(),
-                    )
-                };
-                let _ = sock.send_to(&pkt, dst).await;
+                    );
+                    let _ = sock.send_to(&p1, dst).await;
+                    let _ = sock.send_to(&p2, dst).await;
+                } else {
+                    let pkt = if (idx + t_idx).is_multiple_of(2) {
+                        disco::encode_ping(&host_cert, round, is_host, true, disco::random_tx_id())
+                    } else {
+                        disco::encode_stun_ping(
+                            &host_cert,
+                            round,
+                            is_host,
+                            true,
+                            disco::random_tx_id(),
+                        )
+                    };
+                    let _ = sock.send_to(&pkt, dst).await;
+                }
             }
 
             let mut buf = [0u8; 256];
@@ -374,25 +447,47 @@ pub(crate) async fn run_controller(
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
             .context("can't create birthday controller endpoint")?;
 
-    // 先连发 2 帧同格式 Disco Pong 确保对端 NAT 洞口鲜活且知晓本端胜出端口
+    // 先连发 2 帧同格式 Disco Pong 并在 QUIC 握手期补发 2 帧，抵御丢包乱序、确保对端洞口与掩码表就绪
+    let tx_id = winner.decoded.tx_id;
+    let fmt = winner.decoded.wire_format;
+    let peer = winner.peer;
     for _ in 0..2 {
         aux_punch.send_disco_pong_with_format(
-            winner.decoded.wire_format,
-            winner.peer,
+            fmt,
+            peer,
             &host_cert,
             round,
             false,
             true,
-            winner.decoded.tx_id,
-            Some(winner.peer),
+            tx_id,
+            Some(peer),
         );
     }
 
     let client_cfg = tls::client_config(cert, host_cert)?;
-    let conn = tokio::time::timeout(
-        HANDOFF_TIMEOUT,
-        aux_endpoint.connect_with(client_cfg, winner.peer, SERVER_NAME)?,
-    )
+    let connecting = aux_endpoint.connect_with(client_cfg, peer, SERVER_NAME)?;
+    let refresher = async {
+        for delay_ms in [35u64, 95] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            aux_punch.send_disco_pong_with_format(
+                fmt,
+                peer,
+                &host_cert,
+                round,
+                false,
+                true,
+                tx_id,
+                Some(peer),
+            );
+        }
+        std::future::pending::<()>().await
+    };
+    let conn = tokio::time::timeout(HANDOFF_TIMEOUT, async {
+        tokio::select! {
+            res = connecting => res,
+            () = refresher => unreachable!(),
+        }
+    })
     .await
     .map_err(|_| anyhow!("birthday auxiliary QUIC handshake timed out"))??;
 

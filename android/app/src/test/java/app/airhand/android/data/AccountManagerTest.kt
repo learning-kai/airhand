@@ -38,14 +38,51 @@ class AccountManagerTest {
     }
 
     @Test
-    fun emailValidationAndMaskingWork() {
-        assertTrue(AccountManager.isValidEmail("alice@example.com"))
-        assertTrue(AccountManager.isValidEmail("user.name+tag@sub.domain.org"))
-        assertFalse(AccountManager.isValidEmail(""))
-        assertFalse(AccountManager.isValidEmail("not-an-email"))
-        assertFalse(AccountManager.isValidEmail("a@b"))
-        assertEquals("al***e@example.com", AccountManager.maskPhone("alice@example.com"))
-        assertEquals("a***@example.com", AccountManager.maskPhone("ab@example.com"))
-        assertEquals("+86 138****8000", AccountManager.maskPhone("+8613800138000"))
+    fun classifiesTransientGlitchesAsOfflineGraceAndExplicitRejectionsAsRevoke() {
+        // 真实鉴权拒绝必须立刻吊销
+        assertEquals(
+            AccountManager.VerifyDecision.REVOKE to "AUTH:unauthorized",
+            AccountManager.classifyVerifyFailure(401, JSONObject().put("error", "unauthorized"), true, "u1", true),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.REVOKE to "AUTH:not_allowed",
+            AccountManager.classifyVerifyFailure(403, JSONObject().put("error", "not_allowed"), true, "u1", true),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.REVOKE to "AUTH:user_disabled",
+            AccountManager.classifyVerifyFailure(200, JSONObject().put("disabled", true), true, "u1", true),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.REVOKE to "AUTH:account_changed",
+            AccountManager.classifyVerifyFailure(200, JSONObject().put("id", "u2"), true, "u1", true),
+        )
+
+        // 非 JSON 200（断流/门户 HTML）、302 跳转、非 JSON 403 WAF、5xx 在宽限期内绝不能误踢
+        assertEquals(
+            AccountManager.VerifyDecision.OFFLINE_GRACE to null,
+            AccountManager.classifyVerifyFailure(200, JSONObject(), false, "u1", true),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.OFFLINE_GRACE to null,
+            AccountManager.classifyVerifyFailure(302, JSONObject(), false, "u1", true),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.OFFLINE_GRACE to null,
+            AccountManager.classifyVerifyFailure(403, JSONObject(), false, "u1", true),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.OFFLINE_GRACE to null,
+            AccountManager.classifyVerifyFailure(null, JSONObject(), false, "u1", true),
+        )
+
+        // 超过离线宽限期后才触发重新登录
+        assertEquals(
+            AccountManager.VerifyDecision.REVOKE to "AUTH:invalid_response",
+            AccountManager.classifyVerifyFailure(200, JSONObject(), false, "u1", false),
+        )
+        assertEquals(
+            AccountManager.VerifyDecision.REVOKE to "AUTH:network_error",
+            AccountManager.classifyVerifyFailure(302, JSONObject(), false, "u1", false),
+        )
     }
 }

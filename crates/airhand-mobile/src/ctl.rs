@@ -18,6 +18,7 @@ use airhand_link::controller::{Command, ConnectOptions, ControllerService, Front
 use airhand_link::net::{MemoryTrust, Report, TrustStore, format_fingerprint, parse_fingerprint};
 use airhand_link::secure::{Identity, hex, unhex32};
 use airhand_link::{LinkConfig, Problem, ServerState};
+use airhand_proto::signal::WatchedDevice;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
@@ -27,7 +28,7 @@ use crate::rt::rt;
 use crate::session_queue::SessionQueue;
 
 /// 连接服务器用的配置（Kotlin 传来的 JSON）
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkSettings {
     pub server: String,
@@ -45,6 +46,26 @@ pub struct LinkSettings {
     /// 没有时生成一个，用 [`IDENTITY_EVENT`] 交给 Kotlin 保存。做被控端和做控制端用的是同一个
     #[serde(default)]
     pub identity: Option<String>,
+    /// One-time JNI transfer only. This field is never written to Settings or identity files.
+    #[serde(default)]
+    relay_token: Option<String>,
+}
+
+impl std::fmt::Debug for LinkSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkSettings")
+            .field("server", &self.server)
+            .field("fingerprint", &self.fingerprint)
+            .field("trust", &self.trust.as_ref().map(|_| "[present]"))
+            .field("name", &self.name)
+            .field("os", &self.os)
+            .field("identity", &self.identity.as_ref().map(|_| "[present]"))
+            .field(
+                "relay_token",
+                &self.relay_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// 本机还没有身份、刚生成了一个：`{"type":"identity","key":"64 位十六进制的私钥"}`，
@@ -109,6 +130,7 @@ impl LinkSettings {
                 trust: airhand_link::net::Trust::FirstUse(Arc::new(EventTrust { mem, events })),
                 name: self.name.clone(),
                 os: self.os.clone(),
+                relay_token: None,
                 #[cfg(windows)]
                 network_interface: None,
             });
@@ -131,6 +153,11 @@ fn default_discover_ms() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Cmd {
+    /// 替换在线状态订阅列表，不等网络；快照由 `poll_event` 取。
+    WatchDevices {
+        generation: u32,
+        devices: Vec<WatchedDevice>,
+    },
     /// 连接被控端（阻塞到有结果），回复 `SessionInfo`。`code` 加上 [`ConnectOptions`] 的字段：重连凭证、
     /// 记下的对方公钥、配对码、开始时的画质和声音（和桌面版、网页版一样）
     Connect {
@@ -171,12 +198,38 @@ pub struct Ctl {
     svc: ControllerService,
     events: Arc<Queue<String>>,
     sessions: Mutex<HashMap<u32, Arc<SessionQueue>>>,
+    relay_token_state: Option<Arc<Mutex<Option<String>>>>,
+}
+
+fn attach_relay_token(
+    link: &mut LinkConfig,
+    token: Option<String>,
+    default_server: &str,
+    default_fingerprint: &str,
+) -> Option<Arc<Mutex<Option<String>>>> {
+    if !link.matches_pinned_relay(default_server, default_fingerprint) {
+        return None;
+    }
+
+    let state = Arc::new(Mutex::new(token.filter(|token| !token.trim().is_empty())));
+    let read_state = state.clone();
+    link.relay_token = Some(Arc::new(move || {
+        read_state.lock().ok().and_then(|token| token.clone())
+    }));
+    Some(state)
 }
 
 impl Ctl {
     pub fn start(cfg: &LinkSettings) -> Result<Arc<Ctl>> {
         let events = Arc::new(Queue::new(256));
-        let link = Arc::new(cfg.link(events.clone())?);
+        let mut link = cfg.link(events.clone())?;
+        let relay_token_state = attach_relay_token(
+            &mut link,
+            cfg.relay_token.clone(),
+            airhand_link::edition::EDITION_SERVER,
+            airhand_link::edition::EDITION_SERVER_FP,
+        );
+        let link = Arc::new(link);
         let ev = events.clone();
         let report: Report = Arc::new(move |s: ServerState| {
             ev.push(json!({ "type": "server", "state": s }).to_string());
@@ -192,7 +245,18 @@ impl Ctl {
             svc,
             events,
             sessions: Mutex::default(),
+            relay_token_state,
         }))
+    }
+
+    /// Update only the in-memory first-party relay credential used by subsequent handshakes.
+    pub fn set_relay_token(&self, token: Option<String>) {
+        let Some(state) = &self.relay_token_state else {
+            return;
+        };
+        if let Ok(mut current) = state.lock() {
+            *current = token.filter(|token| !token.trim().is_empty());
+        }
     }
 
     pub fn poll_event(&self, timeout: Duration) -> Option<String> {
@@ -272,6 +336,24 @@ impl Ctl {
             Err(e) => return err(Problem::failed(format!("bad command: {e}"))),
         };
         let r = match cmd {
+            Cmd::WatchDevices {
+                generation,
+                devices,
+            } => {
+                let events = self.events.clone();
+                self.svc
+                    .watch_devices(generation, devices, move |snapshot| {
+                        events.push(
+                            json!({
+                                "type": "devicePresence",
+                                "generation": snapshot.generation,
+                                "online": snapshot.online,
+                                "offline": snapshot.offline,
+                            })
+                            .to_string(),
+                        );
+                    })
+            }
             Cmd::Connect { code, opts } => return self.connect(&code, opts),
             Cmd::ConnectDirect { addr, opts } => return self.connect_direct(&addr, opts),
             Cmd::DiscoverLan { timeout_ms, hints } => {
@@ -333,10 +415,11 @@ impl Ctl {
 
     fn connect_direct(&self, addr: &str, opts: ConnectOptions) -> String {
         let queue = Arc::new(SessionQueue::default());
-        let result = rt().block_on(
-            self.svc
-                .connect_direct(addr, opts, queue.clone(), Frontend::Browser),
-        );
+        let result =
+            rt().block_on(
+                self.svc
+                    .connect_direct(addr, opts, queue.clone(), Frontend::Browser),
+            );
         match result {
             Ok(info) => {
                 self.sessions.lock().unwrap().insert(info.sid, queue);
@@ -402,6 +485,7 @@ mod tests {
             name: String::new(),
             os: String::new(),
             identity: None,
+            relay_token: None,
         };
         assert!(cfg.link(Arc::new(Queue::new(4))).is_err());
     }
@@ -436,6 +520,78 @@ mod tests {
     }
 
     #[test]
+    fn relay_token_is_live_redacted_and_bound_to_the_pinned_build_relay() {
+        let fingerprint = "ab".repeat(32);
+        let mut link =
+            LinkConfig::new("relay.example:4433", &fingerprint, "phone", "Android").unwrap();
+        let state = attach_relay_token(
+            &mut link,
+            Some("initial-secret".into()),
+            "relay.example:4433",
+            &fingerprint,
+        )
+        .expect("pinned default relay should accept the token provider");
+        let read = link.relay_token.as_ref().unwrap();
+        assert_eq!(read().as_deref(), Some("initial-secret"));
+        *state.lock().unwrap() = Some("rotated-secret".into());
+        assert_eq!(read().as_deref(), Some("rotated-secret"));
+        *state.lock().unwrap() = None;
+        assert_eq!(
+            read(),
+            None,
+            "logout clears the token for the next handshake"
+        );
+
+        let mut changed_fingerprint =
+            LinkConfig::new("relay.example:4433", &"cd".repeat(32), "phone", "Android").unwrap();
+        assert!(
+            attach_relay_token(
+                &mut changed_fingerprint,
+                Some("secret".into()),
+                "relay.example:4433",
+                &fingerprint,
+            )
+            .is_none()
+        );
+        assert!(changed_fingerprint.relay_token.is_none());
+
+        let mut custom_server =
+            LinkConfig::new("custom.example:4433", &fingerprint, "phone", "Android").unwrap();
+        assert!(
+            attach_relay_token(
+                &mut custom_server,
+                Some("secret".into()),
+                "relay.example:4433",
+                &fingerprint,
+            )
+            .is_none()
+        );
+
+        let mut tofu = LinkConfig::new("relay.example:4433", "", "phone", "Android").unwrap();
+        assert!(
+            attach_relay_token(
+                &mut tofu,
+                Some("secret".into()),
+                "relay.example:4433",
+                &fingerprint,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn link_settings_redact_ephemeral_tokens_from_debug_output() {
+        let cfg: LinkSettings =
+            serde_json::from_str(r#"{"server":"relay.example:4433","relayToken":"secret-value"}"#)
+                .unwrap();
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("secret-value"));
+        assert!(debug.contains("[redacted]"));
+        let old: LinkSettings = serde_json::from_str(r#"{"server":"relay.example:4433"}"#).unwrap();
+        assert!(old.relay_token.is_none());
+    }
+
+    #[test]
     fn invalid_code() {
         let ctl = Ctl::start(&LinkSettings {
             server: "127.0.0.1:1".into(),
@@ -444,6 +600,7 @@ mod tests {
             name: "test".into(),
             os: "test".into(),
             identity: Some("11".repeat(32)),
+            relay_token: None,
         })
         .unwrap();
         let r: serde_json::Value = serde_json::from_str(&ctl.call(
@@ -473,6 +630,7 @@ mod tests {
             name: "phone".into(),
             os: "Android".into(),
             identity: Some("22".repeat(32)),
+            relay_token: None,
         };
         let events = Arc::new(Queue::new(4));
         let link = cfg.link(events).unwrap();
@@ -485,11 +643,22 @@ mod tests {
         );
 
         let c2: Cmd = serde_json::from_str(r#"{"cmd":"discoverLan"}"#).unwrap();
-        assert!(matches!(c2, Cmd::DiscoverLan { timeout_ms: 800, .. }));
+        assert!(matches!(
+            c2,
+            Cmd::DiscoverLan {
+                timeout_ms: 800,
+                ..
+            }
+        ));
 
-        let c3: Cmd =
-            serde_json::from_str(r#"{"cmd":"discoverLan","timeoutMs":450}"#).unwrap();
-        assert!(matches!(c3, Cmd::DiscoverLan { timeout_ms: 450, .. }));
+        let c3: Cmd = serde_json::from_str(r#"{"cmd":"discoverLan","timeoutMs":450}"#).unwrap();
+        assert!(matches!(
+            c3,
+            Cmd::DiscoverLan {
+                timeout_ms: 450,
+                ..
+            }
+        ));
 
         let c4: Cmd = serde_json::from_str(r#"{"cmd":"filesBusy","sid":7}"#).unwrap();
         assert!(matches!(c4, Cmd::FilesBusy { sid: 7 }));

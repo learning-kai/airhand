@@ -61,10 +61,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -132,8 +128,6 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     var confirmNewCode by remember { mutableStateOf(false) }
     var confirmKick by remember { mutableStateOf(false) }
     var confirmForget by remember { mutableStateOf(false) }
-    var editPermanentDialog by remember { mutableStateOf(false) }
-    var permanentInput by remember { mutableStateOf("") }
     var showQrDialog by remember { mutableStateOf(false) }
     val pairing by app.pairing.flow.collectAsState()
     var showA11yGuide by remember { mutableStateOf(false) }
@@ -197,11 +191,11 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 border = cardBorder(),
             ) {
-                Column(Modifier.padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
                         Modifier
                             .size(60.dp)
@@ -225,7 +219,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                         Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                     }
                     Spacer(Modifier.height(18.dp))
-                    Button(onClick = { start() }, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Button(onClick = { start() }, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().height(48.dp)) {
                         Text(stringResource(R.string.share_start), style = MaterialTheme.typography.titleSmall)
                     }
                 }
@@ -235,7 +229,6 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 code = st.code,
                 server = st.server,
                 pairingCode = pairing?.code,
-                permanentCode = pairing?.permanentCode,
                 pairingLocked = pairing?.locked == true,
                 pairedCount = pairing?.paired?.size ?: 0,
                 onCopyCode = {
@@ -261,20 +254,47 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                     }
                 },
                 onNewPairing = { HostService.newPairingCode() },
-                onCopyPermanent = {
-                    pairing?.permanentCode?.let { app.clipboard.write(Code.format(it)) }
-                    scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
-                },
-                onNewPermanent = { app.newPermanentPairingCode() },
-                onEditPermanent = {
-                    permanentInput = pairing?.permanentCode.orEmpty()
-                    editPermanentDialog = true
-                },
-                onDisablePermanent = { app.setPermanentPairingCode(null) },
                 onForgetPaired = { confirmForget = true },
                 onNewCode = { confirmNewCode = true },
                 onStop = { if (st.viewers.isEmpty()) HostService.stop(ctx) else confirmStop = true },
             )
+
+            if (st.pendingApprovals.isNotEmpty()) {
+                SectionTitle(stringResource(R.string.share_pending_approvals), count = st.pendingApprovals.size)
+                SettingsGroupCard {
+                    st.pendingApprovals.forEachIndexed { idx, request ->
+                        if (idx > 0) {
+                            HorizontalDivider(
+                                Modifier.padding(horizontal = 16.dp),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                            )
+                        }
+                        Row(
+                            Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    request.name.ifBlank { stringResource(R.string.unknown_device) },
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                Text(
+                                    stringResource(R.string.share_pending_approval_text),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(onClick = { HostService.decidePairing(request.id, false) }) {
+                                Text(stringResource(R.string.share_reject))
+                            }
+                            Button(onClick = { HostService.decidePairing(request.id, true) }) {
+                                Text(stringResource(R.string.share_allow))
+                            }
+                        }
+                    }
+                }
+            }
 
             SectionTitle(stringResource(R.string.share_viewers), count = st.viewers.size.takeIf { it > 0 })
             SettingsGroupCard {
@@ -406,64 +426,24 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
         )
     }
     if (confirmForget) {
-        val currentPaired = pairing?.paired.orEmpty()
-        PairedDevicesDialog(
-            devices = currentPaired,
-            onRemoveOne = { key ->
-                app.forgetPairedOne(key)
-                if (currentPaired.size <= 1) confirmForget = false
-            },
-            onForgetAll = {
+        ConfirmDialog(
+            title = stringResource(R.string.share_forget_paired_title),
+            text = stringResource(R.string.share_forget_paired_text),
+            confirm = stringResource(R.string.forget),
+            destructive = true,
+            onDismiss = { confirmForget = false },
+            onConfirm = {
                 confirmForget = false
                 app.forgetPaired()
             },
-            onDismiss = { confirmForget = false },
         )
     }
     if (showA11yGuide) {
         AccessibilityGuide(onDismiss = { showA11yGuide = false })
     }
-    if (editPermanentDialog) {
-        val digitsOnly = permanentInput.filter(Char::isDigit).take(6)
-        AlertDialog(
-            onDismissRequest = { editPermanentDialog = false },
-            title = { Text(stringResource(R.string.share_perm_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        stringResource(R.string.share_perm_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = digitsOnly,
-                        onValueChange = { permanentInput = it.filter(Char::isDigit).take(6) },
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.share_perm_input_label)) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = digitsOnly.length == 6,
-                    onClick = {
-                        app.setPermanentPairingCode(digitsOnly)
-                        editPermanentDialog = false
-                    },
-                ) { Text(stringResource(R.string.save)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { editPermanentDialog = false }) { Text(stringResource(R.string.cancel)) }
-            },
-        )
-    }
-
     if (showQrDialog && st.code != null) {
         val cfg = app.settings.value
-        val acc = app.account.state.value
-        val locked = BuildConfig.LOCK_SERVERS || (acc.enabled && acc.loggedIn)
+        val locked = BuildConfig.LOCK_SERVERS
         val pairedCount = pairing?.paired?.size ?: 0
         val sdCreds = remember(showQrDialog, cfg.scandropUrl, locked) {
             if (cfg.scandropUrl.isNotBlank() || BuildConfig.DEFAULT_SCANDROP_URL.isNotBlank()) {
@@ -505,7 +485,6 @@ private fun UnifiedHostPanel(
     code: String?,
     server: ServerState,
     pairingCode: String?,
-    permanentCode: String?,
     pairingLocked: Boolean,
     pairedCount: Int,
     onCopyCode: () -> Unit,
@@ -513,17 +492,12 @@ private fun UnifiedHostPanel(
     onShowQr: () -> Unit,
     onShareText: () -> Unit,
     onNewPairing: () -> Unit,
-    onCopyPermanent: () -> Unit,
-    onNewPermanent: () -> Unit,
-    onEditPermanent: () -> Unit,
-    onDisablePermanent: () -> Unit,
     onForgetPaired: () -> Unit,
     onNewCode: () -> Unit,
     onStop: () -> Unit,
 ) {
     val ctx = LocalContext.current
     var revealPairing by remember { mutableStateOf(false) }
-    var revealPermanent by remember { mutableStateOf(false) }
 
     Card(
         Modifier
@@ -547,7 +521,7 @@ private fun UnifiedHostPanel(
                 FilledTonalButton(
                     onClick = onShowQr,
                     enabled = code != null,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = CircleShape,
                 ) {
                     Icon(Icons.Outlined.QrCode2, null, Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
@@ -589,9 +563,8 @@ private fun UnifiedHostPanel(
 
             // 配对码与已配对管理行
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = cardBorder(alpha = 0.55f),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.6f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp)) {
@@ -652,87 +625,26 @@ private fun UnifiedHostPanel(
                 }
             }
 
-            // 永久连接码（常用设备长期免密直连）
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = cardBorder(alpha = 0.55f),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                stringResource(R.string.share_perm_title),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                when {
-                                    permanentCode == null -> stringResource(R.string.share_perm_off)
-                                    revealPermanent -> Code.format(permanentCode)
-                                    else -> "••• •••"
-                                },
-                                fontFamily = if (permanentCode == null) null else Mono,
-                                style = if (permanentCode == null) MaterialTheme.typography.bodySmall else MaterialTheme.typography.titleLarge,
-                                color = if (permanentCode == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                        if (permanentCode != null) {
-                            IconButton(onClick = { revealPermanent = !revealPermanent }) {
-                                Icon(
-                                    if (revealPermanent) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                    null,
-                                    Modifier.size(19.dp),
-                                )
-                            }
-                            IconButton(onClick = onCopyPermanent) {
-                                Icon(Icons.Outlined.ContentCopy, stringResource(R.string.copy), Modifier.size(19.dp))
-                            }
-                            IconButton(onClick = onNewPermanent) {
-                                Icon(Icons.Outlined.Refresh, stringResource(R.string.share_pairing_new), Modifier.size(19.dp))
-                            }
-                        } else {
-                            FilledTonalButton(onClick = onNewPermanent, shape = RoundedCornerShape(10.dp)) {
-                                Text(stringResource(R.string.share_perm_enable), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = onEditPermanent) {
-                            Text(stringResource(R.string.share_perm_custom), style = MaterialTheme.typography.labelMedium)
-                        }
-                        if (permanentCode != null) {
-                            TextButton(onClick = onDisablePermanent) {
-                                Text(
-                                    stringResource(R.string.share_perm_disable),
-                                    color = MaterialTheme.colorScheme.error,
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
             // 底部控制操作栏：更换控制码 + 停止共享
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onNewCode,
-                    modifier = Modifier.weight(1f).height(44.dp),
-                    shape = RoundedCornerShape(13.dp),
+                    modifier = Modifier.weight(1f).height(46.dp),
+                    shape = RoundedCornerShape(16.dp),
                     enabled = server == ServerState.Connected,
                 ) {
                     Icon(Icons.Outlined.Refresh, null, Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.share_new_code_button), maxLines = 1)
                 }
-                Button(
+                FilledTonalButton(
                     onClick = onStop,
-                    modifier = Modifier.weight(1f).height(44.dp),
-                    shape = RoundedCornerShape(13.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.weight(1f).height(46.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
                 ) {
                     Text(stringResource(R.string.share_stop), maxLines = 1)
                 }
@@ -774,7 +686,7 @@ private fun PermissionRow(
                 modifier = Modifier.padding(12.dp),
             )
         } else {
-            FilledTonalButton(onClick = onAction) { Text(action) }
+            FilledTonalButton(onClick = onAction, shape = CircleShape) { Text(action) }
         }
     }
 }
@@ -785,6 +697,7 @@ private fun AccessibilityGuide(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(26.dp),
         icon = { Icon(Icons.Outlined.TouchApp, null) },
         title = { Text(stringResource(R.string.a11y_guide_title)) },
         text = {

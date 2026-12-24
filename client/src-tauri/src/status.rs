@@ -11,16 +11,11 @@ use tokio::sync::watch;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// 被控端（默认）：控制台没有打开。Windows 上被控端一直在运行（见 [`HOST_WITH_CONSOLE`]），这里只表示控制台没有打开
+    /// 被控端（默认）：控制台没有打开。桌面端被控服务独立于窗口运行
     Host,
     /// 控制端（控制台打开着）
     Controller,
 }
-
-/// 打开控制台（控制端模式）时被控端照常运行，本机照样能被控制：Windows 上被控端不管在系统服务里
-/// （为所有用户安装）还是在本进程里（仅为当前用户安装、调试构建）都一直运行，模式只表示控制台开没开。
-/// macOS / Linux 上本进程里的被控端和控制端轮流运行：打开控制台时被控端停下，关掉控制台再启动
-pub const HOST_WITH_CONSOLE: bool = cfg!(windows);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppStatus {
@@ -40,6 +35,7 @@ pub struct AppStatus {
     #[cfg(target_os = "macos")]
     pub(crate) login_item: Option<crate::login_item::State>,
     /// 自动更新（见 [`crate::update`]）：托盘菜单和控制台的设置里显示
+    #[cfg(not(target_os = "ios"))]
     pub update: crate::update::UpdateStatus,
 }
 
@@ -54,15 +50,16 @@ impl Default for AppStatus {
             user_autostart: None,
             #[cfg(target_os = "macos")]
             login_item: None,
+            #[cfg(not(target_os = "ios"))]
             update: crate::update::UpdateStatus::default(),
         }
     }
 }
 
 impl AppStatus {
-    /// 托盘要不要显示被控端的状态：被控端一直运行时（Windows）一直显示，否则只在被控端模式显示
+    /// 桌面被控服务独立运行；iOS 的屏幕共享由用户在系统面板中管理。
     pub fn shows_host(&self) -> bool {
-        HOST_WITH_CONSOLE || self.mode == Mode::Host
+        !cfg!(target_os = "ios")
     }
 }
 
@@ -74,31 +71,22 @@ pub struct HostStatus {
     pub code: Option<u32>,
     /// 正在控制本机的控制端
     pub controllers: Vec<Controller>,
+    /// Cross-account pairing requests waiting for local approval.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
     /// 配对码（6 位数字，见 `airhand_proto::handshake` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
     #[serde(default)]
     pub pairing: Option<String>,
-    /// 6 位永久连接码（固定访问密码，可选；None 表示未启用）
-    #[serde(default)]
-    pub permanent_pairing: Option<String>,
     /// 有人多次输错配对码，配对暂停了：本机用户换一个配对码才恢复
     #[serde(default)]
     pub pairing_locked: bool,
     /// 配对过的控制端有几个
     #[serde(default)]
     pub paired: usize,
-    /// 配对过的控制端明细列表（用于界面选择性删除单个已配对设备）
-    #[serde(default)]
-    pub paired_devices: Vec<airhand_link::host::Paired>,
     /// 远程控制结束后锁屏（托盘菜单里切换，见 `host::ending`）。`None`：还不知道（被控端还没启动、
     /// 托盘还没连上服务里的被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
     pub lock_on_end: Option<bool>,
-    /// 允许远端文件浏览器访问（被控端安全开关，默认开启）
-    #[serde(default)]
-    pub allow_remote_fs: Option<bool>,
-    /// 允许远端交互式终端访问（被控端安全开关，默认关闭）
-    #[serde(default)]
-    pub allow_remote_term: Option<bool>,
     /// 不自动睡眠（macOS，菜单栏图标的菜单里切换，见 `host::power`）。`None`：这个平台没有这一项（Windows、Linux）、
     /// 被控端还没启动，菜单里不显示这一项
     #[serde(default)]
@@ -117,14 +105,11 @@ impl Default for HostStatus {
             server: ServerState::Connecting,
             code: None,
             controllers: Vec::new(),
+            pending_approvals: Vec::new(),
             pairing: None,
-            permanent_pairing: None,
             pairing_locked: false,
             paired: 0,
-            paired_devices: Vec::new(),
             lock_on_end: None,
-            allow_remote_fs: None,
-            allow_remote_term: None,
             prevent_sleep: None,
             direct_port: None,
             direct_addrs: Vec::new(),
@@ -143,6 +128,12 @@ pub struct ServiceStatus {
     pub elsewhere: bool,
     /// 开机自动启动
     pub autostart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -273,6 +273,21 @@ object Commands {
             if (hints.isNotEmpty()) put("hints", JSONArray(hints))
         }
 
+    /** 订阅已配对设备的实时在线状态（#372 DevicePresence；无有效重连凭证的条目跳过） */
+    fun watchDevices(generation: Int, devices: List<Pair<Int, String>>): JSONObject {
+        val arr = JSONArray()
+        for ((code, resumeHex) in devices) {
+            val resumeJson = Resume.toJson(resumeHex)
+            if (resumeJson is JSONArray) {
+                arr.put(JSONObject().put("code", code).put("resume", resumeJson))
+            }
+        }
+        return JSONObject()
+            .put("cmd", "watchDevices")
+            .put("generation", generation)
+            .put("devices", arr)
+    }
+
     /** 连接选项（`ConnectOptions`） */
     fun options(
         resume: String?,
@@ -339,13 +354,15 @@ object Commands {
     fun term(sid: Int, ctrl: JSONObject): JSONObject = cmd("term", sid).put("ctrl", ctrl)
     fun clipboard(sid: Int, text: String): JSONObject = cmd("clipboard", sid).put("text", text)
     fun filesBusy(sid: Int): JSONObject = cmd("filesBusy", sid)
+    fun retryDirect(sid: Int): JSONObject = cmd("retryDirect", sid)
+    fun networkChanged(sid: Int): JSONObject = cmd("networkChanged", sid)
     fun disconnect(sid: Int): JSONObject = cmd("disconnect", sid)
 }
 
 /** 重连凭证：Rust 那边是 16 个字节（JSON 数组），这里存成十六进制字符串（"我的设备"里） */
 object Resume {
     fun toJson(hex: String?): Any {
-        if (hex == null || hex.length != 32) return JSONObject.NULL
+        if (hex == null || hex.length != 32 || hex.all { it == '0' }) return JSONObject.NULL
         val a = JSONArray()
         for (i in 0 until 16) a.put(hex.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: return JSONObject.NULL)
         return a
@@ -354,5 +371,6 @@ object Resume {
     fun fromJson(a: JSONArray?): String? {
         if (a == null || a.length() != 16) return null
         return (0 until 16).joinToString("") { "%02x".format(a.optInt(it) and 0xff) }
+            .takeUnless { token -> token.all { it == '0' } }
     }
 }

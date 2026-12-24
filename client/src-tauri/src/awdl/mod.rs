@@ -334,8 +334,8 @@ fn install(app: AppHandle, enable: bool) {
     refresh();
     std::thread::spawn(move || {
         let r = helper::install(&tr!(
-            "Airhand 要安装一个小组件，在远程控制时暂停隔空投送，让 Wi-Fi 更流畅。",
-            "Airhand wants to install a small helper that pauses AirDrop during remote control for smoother Wi-Fi."
+            "AirHand要安装一个小组件，在远程控制时暂停隔空投送，让 Wi-Fi 更流畅。",
+            "AirHand wants to install a small helper that pauses AirDrop during remote control for smoother Wi-Fi."
         ));
         {
             let mut st = state();
@@ -380,8 +380,8 @@ pub fn remove() -> Result<(), String> {
         return Ok(());
     }
     let r = helper::uninstall(&tr!(
-        "Airhand 要移除在远程控制时暂停隔空投送的组件。",
-        "Airhand wants to remove the helper that pauses AirDrop during remote control."
+        "AirHand要移除在远程控制时暂停隔空投送的组件。",
+        "AirHand wants to remove the helper that pauses AirDrop during remote control."
     ));
     state().installed = None;
     r.map_err(|e| e.to_string())
@@ -401,8 +401,8 @@ mod ui {
             "Pause AirDrop during remote control?"
         )));
         alert.setInformativeText(&NSString::from_str(&tr!(
-            "隔空投送、隔空播放、随航、通用控制等功能用的 Wi-Fi 直连（AWDL）和 Wi-Fi 共用这台 Mac 的无线网卡，每隔一会儿就把网卡借走一下，走 Wi-Fi 的远程控制因此会周期性地卡顿。\n\n打开之后，这台 Mac 用 Wi-Fi 联网、正在被远程控制或者控制别的电脑时，Airhand 会暂停 AWDL，远程控制结束后恢复。在此期间隔空投送、隔空播放到这台 Mac、随航、通用控制、连续互通相机、iPhone 镜像等用不了。插着网线时不暂停。\n\n这要安装一个只做这件事的小组件（以系统权限运行，要输入一次管理员密码），卸载 Airhand 时会一起移除。",
-            "AirDrop, AirPlay, Sidecar, Universal Control and similar features use a Wi-Fi peer-to-peer link (AWDL) that shares this Mac's wireless card with Wi-Fi and keeps borrowing it for a moment, so remote control over Wi-Fi stutters now and then.\n\nWith this on, while this Mac is on Wi-Fi and is being controlled or controls another computer, Airhand pauses AWDL and resumes it when the remote control ends. Meanwhile AirDrop, AirPlay to this Mac, Sidecar, Universal Control, Continuity Camera, iPhone Mirroring and the like don't work. Nothing is paused while you use an Ethernet cable.\n\nThis needs a small helper that does only this (it runs with system privileges; you enter an administrator password once). It's removed when you uninstall Airhand."
+            "隔空投送、隔空播放、随航、通用控制等功能用的 Wi-Fi 直连（AWDL）和 Wi-Fi 共用这台 Mac 的无线网卡，每隔一会儿就把网卡借走一下，走 Wi-Fi 的远程控制因此会周期性地卡顿。\n\n打开之后，这台 Mac 用 Wi-Fi 联网、正在被远程控制或者控制别的电脑时，AirHand会暂停 AWDL，远程控制结束后恢复。在此期间隔空投送、隔空播放到这台 Mac、随航、通用控制、连续互通相机、iPhone 镜像等用不了。插着网线时不暂停。\n\n这要安装一个只做这件事的小组件（以系统权限运行，要输入一次管理员密码），卸载AirHand时会一起移除。",
+            "AirDrop, AirPlay, Sidecar, Universal Control and similar features use a Wi-Fi peer-to-peer link (AWDL) that shares this Mac's wireless card with Wi-Fi and keeps borrowing it for a moment, so remote control over Wi-Fi stutters now and then.\n\nWith this on, while this Mac is on Wi-Fi and is being controlled or controls another computer, AirHand pauses AWDL and resumes it when the remote control ends. Meanwhile AirDrop, AirPlay to this Mac, Sidecar, Universal Control, Continuity Camera, iPhone Mirroring and the like don't work. Nothing is paused while you use an Ethernet cable.\n\nThis needs a small helper that does only this (it runs with system privileges; you enter an administrator password once). It's removed when you uninstall AirHand."
         )));
         alert.addButtonWithTitle(&NSString::from_str(&tr!("继续…", "Continue…")));
         alert.addButtonWithTitle(&NSString::from_str(&tr!("取消", "Cancel")));

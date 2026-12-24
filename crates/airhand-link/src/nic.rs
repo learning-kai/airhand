@@ -132,8 +132,16 @@ pub fn is_container_or_virtual_name(name: &str) -> bool {
         "virtualbox",
         "vmware",
         "npcap",
+        "awdl",
+        "llw",
+        "anpi",
+        "bridge",
+        "feth",
+        "vmenet",
+        "gif0",
+        "stf0",
     ];
-    VIRTUAL_KEYWORDS.iter().any(|k| lower.contains(k))
+    VIRTUAL_KEYWORDS.iter().any(|k| lower.contains(k)) || lower == "ap1"
 }
 
 fn is_usable_unicast(ip: IpAddr) -> bool {
@@ -231,6 +239,113 @@ fn default_gateway_interfaces() -> (HashMap<u32, GatewayMetric>, std::collection
     (out, tun_indices)
 }
 
+#[cfg(windows)]
+fn windows_v4_default_gateways() -> Vec<(u32, u32, Ipv4Addr)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut out = Vec::new();
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if status != 0 || table.is_null() {
+        return out;
+    }
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        for row in rows {
+            if row.DestinationPrefix.PrefixLength != 0 {
+                continue;
+            }
+            let nh = Ipv4Addr::from(u32::from_be(row.NextHop.Ipv4.sin_addr.S_un.S_addr));
+            if nh.is_unspecified() || nh.is_loopback() || is_fake_ip(IpAddr::V4(nh)) {
+                continue;
+            }
+            out.push((row.Metric, row.InterfaceIndex, nh));
+        }
+        FreeMibTable(table.cast());
+    }
+    out.sort_unstable_by_key(|&(metric, idx, _)| (metric, idx));
+    out
+}
+
+/// 枚举真实物理局域网 IPv4 接口及其默认网关 `(local_lan_v4, gateway_v4)`（彻底绕开代理 TUN Fake-IP 与虚拟网卡）。
+/// 供 UPnP SSDP 组播接口绑定、RFC 6886 NAT-PMP 与 RFC 6887 PCP 直接向真实家用路由器申请端口映射。
+pub(crate) fn physical_lan_v4_gateways() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::new();
+    for (lan_ip, gw_ip) in crate::udp::android_lan_gateways() {
+        if lan_ip.is_private()
+            && !lan_ip.is_loopback()
+            && !lan_ip.is_link_local()
+            && !is_fake_ip(IpAddr::V4(lan_ip))
+            && gw_ip.is_private()
+            && gw_ip != lan_ip
+            && !is_fake_ip(IpAddr::V4(gw_ip))
+            && !out.contains(&(lan_ip, gw_ip))
+        {
+            out.push((lan_ip, gw_ip));
+        }
+    }
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        out.truncate(6);
+        return out;
+    };
+    let mut phys_by_idx: HashMap<u32, Ipv4Addr> = HashMap::new();
+    let mut phys_lans: Vec<Ipv4Addr> = Vec::new();
+    for iface in ifaces.iter().filter(|i| i.is_oper_up()) {
+        if iface.is_p2p()
+            || is_tun_proxy_name(&iface.name)
+            || is_mesh_vpn_name(&iface.name)
+            || is_container_or_virtual_name(&iface.name)
+        {
+            continue;
+        }
+        if let IpAddr::V4(v4) = iface.ip().to_canonical()
+            && v4.is_private()
+            && !v4.is_loopback()
+            && !v4.is_link_local()
+            && !is_fake_ip(IpAddr::V4(v4))
+        {
+            if let Some(idx) = iface.index {
+                phys_by_idx.entry(idx).or_insert(v4);
+            }
+            if !phys_lans.contains(&v4) {
+                phys_lans.push(v4);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for (_, idx, gw) in windows_v4_default_gateways() {
+            if let Some(&lan_ip) = phys_by_idx.get(&idx)
+                && gw.is_private()
+                && !out.contains(&(lan_ip, gw))
+            {
+                out.push((lan_ip, gw));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = phys_by_idx;
+
+    for lan_ip in phys_lans {
+        let o = lan_ip.octets();
+        let gw1 = Ipv4Addr::new(o[0], o[1], o[2], 1);
+        if gw1 != lan_ip && !out.contains(&(lan_ip, gw1)) {
+            out.push((lan_ip, gw1));
+        }
+        let gw254 = Ipv4Addr::new(o[0], o[1], o[2], 254);
+        if gw254 != lan_ip && !out.contains(&(lan_ip, gw254)) {
+            out.push((lan_ip, gw254));
+        }
+    }
+    out.truncate(6);
+    out
+}
+
 #[cfg(not(windows))]
 fn default_gateway_interfaces() -> (HashMap<u32, GatewayMetric>, std::collections::HashSet<u32>) {
     (HashMap::new(), std::collections::HashSet::new())
@@ -263,7 +378,7 @@ fn discover_from_with_tuns(
     let mut fake_ip_seen = false;
 
     for iface in interfaces.iter().filter(|i| i.is_oper_up()) {
-        let ip = iface.ip();
+        let ip = iface.ip().to_canonical();
         let by_route = iface
             .index
             .is_some_and(|idx| tun_route_indices.contains(&idx) && !gateways.contains_key(&idx))
@@ -274,7 +389,14 @@ fn discover_from_with_tuns(
                 tun_nic = Some(iface.name.clone());
             }
         } else if is_tun_proxy_name(&iface.name) || by_route {
-            if tun_nic.is_none() {
+            // macOS / iOS 系统自带空闲 utun0/utun1/utun2 仅挂 fe80:: 链路本地地址；
+            // Tailscale 也会使用 utun* 并分配 100.64/10 或 fd7a:115c:a1e0::/48。
+            // 仅当 utun 确实承载非链路本地单播（非 Tailscale）地址时才视为活动代理 TUN，
+            // 避免 Mac/iPhone 无代理时误触发物理单口绑定导致 Wi-Fi/5G 切换与 USB 网卡选路异常。
+            let lower = iface.name.to_ascii_lowercase();
+            let is_idle_apple_utun = lower.starts_with("utun")
+                && (!is_usable_unicast(ip) || crate::direct::is_tailscale_ip(ip));
+            if !is_idle_apple_utun && tun_nic.is_none() {
                 tun_nic = Some(iface.name.clone());
             }
         }
@@ -318,10 +440,18 @@ fn discover_from_with_tuns(
             || lower.starts_with("eth")
             || lower.starts_with("enp")
             || lower.starts_with("eno")
+            || lower == "en0"
         {
             0
-        } else {
+        } else if lower.contains("wi-fi")
+            || lower.contains("wifi")
+            || lower.contains("wlan")
+            || lower == "en1"
+            || lower.starts_with("pdp_ip")
+        {
             1
+        } else {
+            2
         };
         let entry = by_name.entry(iface.name.clone()).or_insert(Candidate {
             name: iface.name.clone(),
@@ -333,13 +463,19 @@ fn discover_from_with_tuns(
         });
         let route = InterfaceRoute {
             ip,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
             index,
         };
         if ip.is_ipv4() {
             entry.v4.get_or_insert(route);
         } else {
-            entry.v6.get_or_insert(route);
+            let is_global = matches!(ip, IpAddr::V6(v6) if crate::direct::stun::is_global_v6(v6));
+            let cur_global = entry
+                .v6
+                .is_some_and(|r| matches!(r.ip, IpAddr::V6(v6) if crate::direct::stun::is_global_v6(v6)));
+            if entry.v6.is_none() || (is_global && !cur_global) {
+                entry.v6 = Some(route);
+            }
         }
         entry.has_gw |= has_gw;
         entry.metric = entry.metric.min(metric);
@@ -367,50 +503,63 @@ fn discover_from_with_tuns(
     NicDiscovery { physical, tun }
 }
 
-/// 按目标 IPv4 查找同一子网的本机物理网卡路由（最长掩码优先），
-/// 避免多网卡环境下（如同时连接有线与 Wi-Fi、USB 共享网络）因默认网关指向另一网段而把局域网直连包发错网卡。
-pub fn same_subnet_route(target: IpAddr) -> Option<InterfaceRoute> {
-    let IpAddr::V4(target_v4) = target.to_canonical() else {
-        return None;
-    };
-    if target_v4.is_loopback() || target_v4.is_unspecified() || is_fake_ip(IpAddr::V4(target_v4)) {
+/// Return the matching prefix length only for a usable peer address on this link.
+pub(crate) fn on_link_prefix(iface: &Interface, target: IpAddr) -> Option<u32> {
+    let target = target.to_canonical();
+    if !iface.is_oper_up()
+        || !is_usable_unicast(iface.ip())
+        || !is_usable_unicast(target)
+        || iface.ip().to_canonical() == target
+    {
         return None;
     }
+    match (&iface.addr, target) {
+        (if_addrs::IfAddr::V4(v4), IpAddr::V4(peer)) => {
+            let prefix = u32::from(v4.prefixlen);
+            let mask = u32::MAX.checked_shl(32u32.checked_sub(prefix)?)?;
+            let peer = u32::from(peer);
+            let host_bits = peer & !mask;
+            ((u32::from(v4.ip) ^ peer) & mask == 0
+                && (prefix >= 31 || (host_bits != 0 && host_bits != !mask)))
+                .then_some(prefix)
+        }
+        (if_addrs::IfAddr::V6(v6), IpAddr::V6(peer)) => {
+            let prefix = u32::from(v6.prefixlen);
+            let mask = u128::MAX.checked_shl(128u32.checked_sub(prefix)?)?;
+            ((u128::from(v6.ip) ^ u128::from(peer)) & mask == 0).then_some(prefix)
+        }
+        _ => None,
+    }
+}
+
+/// 按目标地址查找同一子网的本机物理网卡路由（最长掩码优先），
+/// 避免多网卡环境下（如同时连接有线与 Wi-Fi、USB 共享网络）因默认网关指向另一网段而把局域网直连包发错网卡。
+pub fn same_subnet_route(target: IpAddr) -> Option<InterfaceRoute> {
     let ifaces = if_addrs::get_if_addrs().ok()?;
-    let target_u32 = u32::from(target_v4);
     let mut best: Option<(u32, bool, InterfaceRoute)> = None;
     for iface in ifaces {
-        if !iface.is_oper_up() || is_tun_proxy_name(&iface.name) || is_mesh_vpn_name(&iface.name) {
+        if iface.is_p2p() || is_tun_proxy_name(&iface.name) || is_mesh_vpn_name(&iface.name) {
             continue;
         }
-        let if_addrs::IfAddr::V4(v4) = iface.addr else {
+        let Some(prefix) = on_link_prefix(&iface, target) else {
             continue;
         };
-        if !is_usable_unicast(IpAddr::V4(v4.ip)) {
-            continue;
-        }
-        let mask = u32::from(v4.netmask);
-        if mask == 0 || (u32::from(v4.ip) & mask) != (target_u32 & mask) {
-            continue;
-        }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
         let Some(index) = iface.index else {
             continue;
         };
         let route = InterfaceRoute {
-            ip: IpAddr::V4(v4.ip),
-            #[cfg(any(windows, target_os = "macos"))]
+            ip: iface.ip(),
+            #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
             index,
         };
         let is_virtual = is_container_or_virtual_name(&iface.name);
         let replace = match best {
             None => true,
-            Some((best_mask, best_virt, _)) => {
-                (mask.count_ones(), !is_virtual) > (best_mask.count_ones(), !best_virt)
-            }
+            Some((best_prefix, best_virt, _)) => (prefix, !is_virtual) > (best_prefix, !best_virt),
         };
         if replace {
-            best = Some((mask, is_virtual, route));
+            best = Some((prefix, is_virtual, route));
         }
     }
     best.map(|(_, _, r)| r)
@@ -566,7 +715,7 @@ pub async fn connect_tcp_direct(host: &str, port: u16, timeout: Duration) -> std
                 let _ = sock.set_tcp_nodelay(true);
                 #[cfg(target_os = "android")]
                 crate::udp::bind_socket_to_android_physical(&sock);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
                     use std::os::fd::AsRawFd;
                     let (level, option) = if target.is_ipv4() {
@@ -818,5 +967,76 @@ mod tests {
         let ips = parse_dns_a_response(&resp, 0x1234);
         assert_eq!(ips, vec![Ipv4Addr::new(203, 0, 113, 42)]);
         assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
+    }
+
+    #[test]
+    fn excludes_apple_virtual_nics_and_prefers_global_ipv6_over_ula() {
+        use if_addrs::Ifv6Addr;
+        let v6_iface = |name: &str, ip: &str, index: u32| Interface {
+            name: name.to_owned(),
+            addr: IfAddr::V6(Ifv6Addr {
+                ip: ip.parse().unwrap(),
+                netmask: std::net::Ipv6Addr::UNSPECIFIED,
+                prefixlen: 64,
+                broadcast: None,
+            }),
+            index: Some(index),
+            oper_status: IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: name.to_owned(),
+        };
+
+        let ifaces = vec![
+            v4_iface("bridge100", "192.168.64.1", 1, false),
+            v4_iface("awdl0", "169.254.10.1", 2, false),
+            v4_iface("ap1", "192.168.2.1", 3, false),
+            v4_iface("anpi0", "192.168.3.1", 4, false),
+            v4_iface("en0", "192.168.1.88", 5, false),
+            v6_iface("en0", "fd00::88", 5),
+            v6_iface("en0", "2001:db8::88", 5),
+        ];
+        // macOS/Linux 下 gateways 为空时仍必须精准选中 en0 且优先全局公网 IPv6
+        let d = discover_from(&ifaces, &HashMap::new(), "relay.airhand.dev:4433");
+        let phys = d.physical.expect("should select en0 over Apple virtual bridges");
+        assert_eq!(phys.name, "en0");
+        assert_eq!(phys.v4.unwrap().ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)));
+        assert_eq!(phys.v6.unwrap().ip, "2001:db8::88".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn ignores_idle_link_local_and_tailscale_utun_but_detects_active_proxy_utun() {
+        use if_addrs::Ifv6Addr;
+        let v6_iface = |name: &str, ip: &str, index: u32| Interface {
+            name: name.to_owned(),
+            addr: IfAddr::V6(Ifv6Addr {
+                ip: ip.parse().unwrap(),
+                netmask: std::net::Ipv6Addr::UNSPECIFIED,
+                prefixlen: 64,
+                broadcast: None,
+            }),
+            index: Some(index),
+            oper_status: IfOperStatus::Up,
+            is_p2p: true,
+            #[cfg(windows)]
+            adapter_name: name.to_owned(),
+        };
+        let clean = vec![
+            v6_iface("utun0", "fe80::1", 10),
+            v4_iface("utun1", "100.100.1.2", 11, true),
+            v4_iface("en0", "192.168.1.22", 5, false),
+        ];
+        let d_clean = discover_from(&clean, &HashMap::new(), "relay.airhand.dev:4433");
+        assert!(d_clean.tun.is_none(), "idle system utun and Tailscale utun must not trigger proxy TUN");
+
+        let proxied = vec![
+            v6_iface("utun0", "fe80::1", 10),
+            v4_iface("utun3", "198.18.0.1", 12, true),
+            v4_iface("en0", "192.168.1.22", 5, false),
+        ];
+        let d_proxied = discover_from(&proxied, &HashMap::new(), "relay.airhand.dev:4433");
+        let tun = d_proxied.tun.expect("active Fake-IP utun must trigger proxy TUN");
+        assert_eq!(tun.tun_nic, "utun3");
+        assert!(tun.fake_ip);
     }
 }

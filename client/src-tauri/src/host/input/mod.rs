@@ -80,6 +80,7 @@ pub fn inject_paste() {
         };
         let mut inj = Injector::new();
         let dummy = DisplayInfo {
+            index: 0,
             name: String::new(),
             x: 0,
             y: 0,

@@ -9,6 +9,13 @@ import org.junit.Test
 
 class CodeTest {
     @Test
+    fun recognizesMacAndIosPeerNamesBeforeConnecting() {
+        assertEquals(OsKind.MAC, OsKind.of("Darwin 25 arm64"))
+        assertEquals(OsKind.IOS, OsKind.of("iPadOS (Darwin)"))
+        assertEquals(OsKind.WINDOWS, OsKind.of("Windows 11"))
+    }
+
+    @Test
     fun parse() {
         // 与 airhand_proto::parse_code 相同的规则
         assertEquals("123456", Code.parse("123 456"))
@@ -40,7 +47,10 @@ class CodeTest {
         assertEquals(Preset.EXTREME, Preset.match(Preset.EXTREME.quality(Codec.H265)))
         assertEquals(120, Preset.EXTREME.fps)
         assertEquals(150000, Preset.EXTREME.kbps)
-        assertFalse(Preset.EXTREME.adaptive)
+        assertTrue(Preset.EXTREME.adaptive)
+        val extreme = Preset.EXTREME.quality(Codec.AV1)
+        assertEquals(Preset.EXTREME, Preset.matchClarity(extreme.copy(kbps = 120_000)))
+        assertEquals(Preset.EXTREME, Preset.matchClarity(extreme.copy(adaptive = false)))
         val q120 = Preset.NATIVE.qualityForFps(Codec.H265, 120)
         assertEquals(120, q120.fps)
         assertEquals(45_000, q120.kbps)
@@ -51,6 +61,43 @@ class CodeTest {
         assertEquals(90, VirtualDisplaySpec.snapHz(90f))
         assertEquals(120, VirtualDisplaySpec.snapHz(119.88f))
         assertEquals(120, VirtualDisplaySpec.snapHz(144f))
+    }
+
+    @Test
+    fun monitorRotationKeepsTheSelectedResolutionAndRefreshRate() {
+        val portrait = VirtualDisplaySpec.matchScreen(1152, 2560, 120)
+        val landscape = portrait.adaptedTo(2560, 1152, true, true, false)
+        assertEquals(VirtualDisplaySpec(2560, 1152, 120), landscape)
+        assertEquals(portrait, landscape.adaptedTo(1152, 2560, true, true, false))
+        val pinned = VirtualDisplaySpec(1920, 1200, 90, true)
+        assertEquals(pinned.swapped(), pinned.adaptedTo(1152, 2560, false, true, false))
+        assertEquals(pinned, pinned.adaptedTo(1152, 2560, false, false, false))
+        assertEquals(pinned, pinned.adaptedTo(1152, 2560, false, true, true))
+        assertEquals(pinned, pinned.adaptedTo(0, 0, true, true, false))
+        assertEquals(VirtualDisplaySpec(480, 960), VirtualDisplaySpec.matchScreen(360, 720))
+        assertEquals(VirtualDisplaySpec(1706, 2560), VirtualDisplaySpec.matchScreen(2064, 3096))
+        assertTrue(VirtualDisplaySpec.validSide(3840))
+        assertFalse(VirtualDisplaySpec.validSide(3839))
+        assertFalse(VirtualDisplaySpec.validSide(420))
+    }
+
+    @Test
+    fun monitorPresetsSurviveRefreshRateChanges() {
+        for (preset in Preset.entries) {
+            for (hz in VirtualDisplaySpec.REFRESH_RATES) {
+                val q = preset.monitorQuality(Codec.H265, hz, hdr = true)
+                assertEquals(preset, Preset.matchMonitor(q))
+                assertEquals(if (preset.fps < 60) preset.fps else hz, q.fps)
+                assertEquals(Codec.H265, q.codec)
+                assertTrue(q.hdr)
+                assertTrue(q.drawCursor)
+                assertNull(Preset.matchMonitor(q.copy(kbps = q.kbps + 100)))
+            }
+        }
+        val ultra60 = Preset.ULTRA.monitorQuality(Codec.H264, 60)
+        assertEquals(60_000, ultra60.kbps)
+        assertEquals(Preset.ULTRA, Preset.matchMonitor(ultra60))
+        assertEquals(37_500, Preset.NATIVE.monitorQuality(Codec.AV1, 90).kbps)
     }
 
     @Test

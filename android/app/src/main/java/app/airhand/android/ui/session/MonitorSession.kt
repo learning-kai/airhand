@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -50,9 +51,8 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import app.airhand.android.ui.YunshuSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -68,8 +68,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,24 +84,11 @@ import app.airhand.android.core.Preset
 import app.airhand.android.core.VirtualDisplaySpec
 import app.airhand.android.data.ScaleMode
 import app.airhand.android.ui.ConfirmDialog
-import app.airhand.android.ui.phone.presetDesc
-import app.airhand.android.ui.phone.presetName
+import app.airhand.android.ui.phone.QualityDeck
 import app.airhand.android.ui.theme.Brand
 import app.airhand.android.ui.theme.LocalAirhandDark
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
-
-private data class MonitorPreset(val ratio: String, val spec: VirtualDisplaySpec)
-
-private val MONITOR_PRESETS = listOf(
-    MonitorPreset("16:10", VirtualDisplaySpec(1920, 1200)),
-    MonitorPreset("16:10", VirtualDisplaySpec(2560, 1600)),
-    MonitorPreset("16:9", VirtualDisplaySpec(1920, 1080)),
-    MonitorPreset("16:9", VirtualDisplaySpec(2560, 1440)),
-    MonitorPreset("4:3", VirtualDisplaySpec(1600, 1200)),
-    MonitorPreset("4:3", VirtualDisplaySpec(2048, 1536)),
-    MonitorPreset("3:2", VirtualDisplaySpec(1920, 1280)),
-)
 
 /**
  * 无线副屏专用界面：让平板 / 手机像一块纯粹的无线显示器一样工作。
@@ -122,7 +107,6 @@ fun MonitorSession(
     onRotate: () -> Unit,
     onExit: () -> Unit,
 ) {
-    val ctx = LocalContext.current
     val app = AirhandApp.instance
     val video by session.videoSize.collectAsState()
     val rendered by session.frameRendered.collectAsState()
@@ -165,8 +149,8 @@ fun MonitorSession(
     }
 
     // 画面正常显示后，OSD 悬浮条 4 秒自动隐藏
-    LaunchedEffect(osdVisible, settingsOpen, rendered) {
-        if (osdVisible && !settingsOpen && rendered) {
+    LaunchedEffect(osdVisible, settingsOpen, rendered, confirmExit, landscape) {
+        if (osdVisible && !settingsOpen && !confirmExit && rendered) {
             delay(4000)
             osdVisible = false
         }
@@ -181,15 +165,12 @@ fun MonitorSession(
 
     val who = hostName.ifBlank { Code.format(session.code) }
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = { osdVisible = !osdVisible })
-            },
-    ) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+        // 仅画面空白处切换悬浮条，按钮手势由上层单独接收。
+        Box(Modifier.fillMaxSize().pointerInput(session) {
+            detectTapGestures(onTap = { osdVisible = !osdVisible })
+        })
 
         // 顶部状态浮层（可选常显）
         if (showStats && rendered && !osdVisible) {
@@ -197,11 +178,12 @@ fun MonitorSession(
                 encoder?.let { add(it.codec.label) }
                 video?.let { add("${it.first}×${it.second}") }
                 stats?.let { st ->
-                    add("${st.fps.roundToInt()} fps")
+                    add("${(decoder?.renderedFps ?: st.fps).roundToInt()} fps")
                     st.rttMs?.let { add("${it.roundToInt()} ms") }
                     add(stringResource(pathLabelRes(st)))
                 }
                 decoder?.decodeMs?.let { add("${it.roundToInt()} ms dec") }
+                decoder?.frameGapP95Ms?.let { add("${stringResource(R.string.hud_frame_gap)} ${it.roundToInt()} ms") }
             }
             if (parts.isNotEmpty()) {
                 val isDark = LocalAirhandDark.current
@@ -232,62 +214,66 @@ fun MonitorSession(
                 .padding(top = 12.dp, start = 16.dp, end = 16.dp),
         ) {
             val isDark = LocalAirhandDark.current
-            Row(
-                Modifier
-                    .shadow(14.dp, RoundedCornerShape(30.dp), ambientColor = Color.Black.copy(alpha = if (isDark) 0.6f else 0.24f), spotColor = Brand.c2.copy(alpha = 0.35f))
-                    .clip(RoundedCornerShape(30.dp))
-                    .background(Brand.pillBrush(isDark))
-                    .border(1.dp, Brand.pillBorder(isDark), RoundedCornerShape(30.dp))
-                    .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
+            BoxWithConstraints(Modifier.widthIn(max = 476.dp)) {
+                val showBadge = maxWidth >= 360.dp
+                Row(
                     Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Brand.gradient),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .shadow(14.dp, RoundedCornerShape(30.dp), ambientColor = Color.Black.copy(alpha = if (isDark) 0.6f else 0.24f), spotColor = Brand.c2.copy(alpha = 0.35f))
+                        .clip(RoundedCornerShape(30.dp))
+                        .background(Brand.pillBrush(isDark))
+                        .border(1.dp, Brand.pillBorder(isDark), RoundedCornerShape(30.dp))
+                        .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Outlined.Monitor, null, tint = Color.White, modifier = Modifier.size(17.dp))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.widthIn(max = 260.dp)) {
-                    Text(
-                        who,
-                        color = Brand.hudTextPrimary(isDark),
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val meta = buildList {
-                        add("${extendSpec.width}×${extendSpec.height} · ${extendSpec.hz} Hz")
-                        encoder?.let { add(it.codec.label) }
-                        stats?.let { st ->
-                            add("${st.fps.roundToInt()} fps")
-                            st.rttMs?.let { add("${it.roundToInt()} ms") }
+                    if (showBadge) {
+                        Box(
+                            Modifier.size(32.dp).clip(CircleShape).background(Brand.gradient),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Outlined.Monitor, null, tint = Color.White, modifier = Modifier.size(17.dp))
                         }
-                    }.joinToString(" · ")
-                    Text(
-                        meta,
-                        color = Brand.hudTextSecondary(isDark),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                IconButton(onClick = { settingsOpen = true }) {
-                    Icon(Icons.Outlined.Tune, stringResource(R.string.monitor_settings), tint = Brand.hudIconTint(isDark))
-                }
-                IconButton(onClick = onRotate) {
-                    Icon(
-                        Icons.Outlined.ScreenRotation,
-                        stringResource(if (landscape) R.string.menu_to_portrait else R.string.menu_to_landscape),
-                        tint = Brand.hudIconTint(isDark),
-                    )
-                }
-                IconButton(onClick = { confirmExit = true }) {
-                    Icon(Icons.Outlined.LinkOff, stringResource(R.string.disconnect), tint = Brand.badText(isDark))
+                        Spacer(Modifier.width(10.dp))
+                    }
+                    // 先分配三枚 48dp 按钮的空间，设备名和实时参数只使用剩余宽度。
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            who,
+                            color = Brand.hudTextPrimary(isDark),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val meta = buildList {
+                            add("${extendSpec.width}×${extendSpec.height} · ${extendSpec.hz} Hz")
+                            encoder?.let { add(it.codec.label) }
+                            stats?.let { st ->
+                                add("${(decoder?.renderedFps ?: st.fps).roundToInt()} fps")
+                                st.rttMs?.let { add("${it.roundToInt()} ms") }
+                            }
+                        }.joinToString(" · ")
+                        Text(
+                            meta,
+                            color = Brand.hudTextSecondary(isDark),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    IconButton(onClick = { settingsOpen = true }, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.Tune, stringResource(R.string.monitor_settings), tint = Brand.hudIconTint(isDark))
+                    }
+                    IconButton(onClick = onRotate, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            Icons.Outlined.ScreenRotation,
+                            stringResource(if (landscape) R.string.menu_to_portrait else R.string.menu_to_landscape),
+                            tint = Brand.hudIconTint(isDark),
+                        )
+                    }
+                    IconButton(onClick = { confirmExit = true }, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.LinkOff, stringResource(R.string.disconnect), tint = Brand.badText(isDark))
+                    }
                 }
             }
         }
@@ -348,7 +334,7 @@ fun MonitorSession(
                                     Text(stringResource(R.string.retry))
                                 }
                                 OutlinedButton(onClick = {
-                                    session.setExtend(VirtualDisplaySpec(1920, 1080, hz = 60))
+                                    session.chooseExtendSize(VirtualDisplaySpec(1920, 1080, hz = 60), follow = false)
                                     session.setFps(60)
                                 }) {
                                     Text(stringResource(R.string.monitor_retry_1080p), color = Color.White)
@@ -445,22 +431,12 @@ private fun MonitorSettingsSheet(
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val ctx = LocalContext.current
     val app = AirhandApp.instance
     val spec by session.extendSpec.collectAsState()
     val quality by session.quality.collectAsState()
     val encoder by session.encoder.collectAsState()
     val audioOn by session.audioOn.collectAsState()
     val settings by app.settings.flow.collectAsState()
-    val cfg = LocalConfiguration.current
-    val dm = ctx.resources.displayMetrics
-    val nativeSpec = remember(cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, spec.hz, spec.hidpi) {
-        VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = spec.hz, hidpi = spec.hidpi)
-    }
-
-    fun pickSpec(next: VirtualDisplaySpec) {
-        session.setExtend(next.copy(hz = spec.hz, hidpi = if (os == OsKind.MAC) spec.hidpi else false))
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -500,46 +476,8 @@ private fun MonitorSettingsSheet(
                 }
             }
 
-            // 1. 分辨率与纵横比
             HorizontalDivider(Modifier.padding(vertical = 10.dp, horizontal = 16.dp))
-            Text(
-                stringResource(R.string.extend_resolution),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
-            )
-            FlowRow(
-                Modifier.padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                FilterChip(
-                    selected = spec.width == nativeSpec.width && spec.height == nativeSpec.height,
-                    onClick = { pickSpec(nativeSpec) },
-                    label = { Text(stringResource(R.string.extend_match_screen, nativeSpec.width, nativeSpec.height)) },
-                )
-                MONITOR_PRESETS.forEach { preset ->
-                    if (preset.spec.width == nativeSpec.width && preset.spec.height == nativeSpec.height) return@forEach
-                    val same = spec.width == preset.spec.width && spec.height == preset.spec.height
-                    FilterChip(
-                        selected = same,
-                        onClick = { pickSpec(preset.spec) },
-                        label = { Text("${preset.ratio} · ${preset.spec.width}×${preset.spec.height}") },
-                    )
-                }
-                FilterChip(
-                    selected = spec.height > spec.width,
-                    onClick = { pickSpec(spec.swapped()) },
-                    label = { Text(stringResource(R.string.extend_swap_orientation)) },
-                )
-                if (os == OsKind.MAC) {
-                    FilterChip(
-                        selected = spec.hidpi,
-                        onClick = { session.setExtend(spec.copy(hidpi = !spec.hidpi)) },
-                        label = { Text(stringResource(R.string.extend_hidpi)) },
-                    )
-                }
-            }
+            ExtendSizePicker(session, os)
 
             // 1.5 刷新率（Windows / Linux 虚拟显示器支持 60 / 90 / 120 Hz；macOS 私有接口仅支持 60 Hz）
             if (os != OsKind.MAC) {
@@ -556,7 +494,7 @@ private fun MonitorSettingsSheet(
                 ) {
                     VirtualDisplaySpec.REFRESH_RATES.forEach { hz ->
                         FilterChip(
-                            selected = spec.hz == hz && quality.fps == hz,
+                            selected = spec.hz == hz,
                             onClick = { session.setMonitorRefreshRate(hz) },
                             label = { Text(stringResource(R.string.hz_value, hz)) },
                         )
@@ -566,30 +504,15 @@ private fun MonitorSettingsSheet(
 
             // 2. 清晰度 / 画质
             HorizontalDivider(Modifier.padding(vertical = 10.dp, horizontal = 16.dp))
-            Text(
-                stringResource(R.string.menu_quality),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
-            )
-            val currentPreset = Preset.matchClarity(quality)
-            Preset.entries.forEach { p ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            val targetFps = if (p.fps >= 60) spec.hz else p.fps
-                            session.setQuality(p.qualityForFps(quality.codec, targetFps).copy(drawCursor = true))
-                        }
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = p == currentPreset, onClick = null)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(presetName(p), style = MaterialTheme.typography.bodyLarge)
-                        Text(presetDesc(p), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+            Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)) {
+                val current = Preset.matchMonitor(quality)
+                QualityDeck(
+                    selected = current ?: Preset.matchClarity(quality) ?: Preset.NATIVE,
+                    codec = quality.codec.wire,
+                    custom = quality.takeIf { current == null },
+                    monitorHz = spec.hz,
+                ) { preset ->
+                    session.setQuality(preset.monitorQuality(quality.codec, spec.hz, quality.hdr))
                 }
             }
 
@@ -664,7 +587,7 @@ private fun MonitorSettingsSheet(
             }
             ListItem(
                 headlineContent = { Text(stringResource(R.string.show_stats)) },
-                trailingContent = { Switch(checked = showStats, onCheckedChange = onShowStats) },
+                trailingContent = { YunshuSwitch(checked = showStats, onCheckedChange = onShowStats) },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -673,7 +596,7 @@ private fun MonitorSettingsSheet(
             )
             ListItem(
                 headlineContent = { Text(stringResource(R.string.play_audio)) },
-                trailingContent = { Switch(checked = audioOn, onCheckedChange = session::setAudio) },
+                trailingContent = { YunshuSwitch(checked = audioOn, onCheckedChange = session::setAudio) },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 modifier = Modifier
                     .fillMaxWidth()

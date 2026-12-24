@@ -42,9 +42,7 @@ use tracing::{info, warn};
 
 use crate::direct::Punch;
 use crate::problem::Problem;
-#[cfg(windows)]
-use crate::udp::InterfaceRoute;
-use crate::udp::PhysicalRoutes;
+use crate::udp::{InterfaceRoute, PhysicalRoutes};
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
@@ -57,6 +55,8 @@ pub struct LinkConfig {
     pub name: String,
     /// 本机操作系统，仅用于展示
     pub os: String,
+    /// Reads current account credentials at admission time, only for a trusted first-party relay.
+    pub relay_token: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// Windows 上用户为 Airhand 指定的网卡名称。
     #[cfg(windows)]
     pub network_interface: Option<String>,
@@ -132,6 +132,7 @@ impl LinkConfig {
             trust,
             name: name.into(),
             os: os.into(),
+            relay_token: None,
             #[cfg(windows)]
             network_interface: None,
         })
@@ -145,9 +146,29 @@ impl LinkConfig {
         self
     }
 
+    /// Credentials are scoped to a build-configured relay and its certificate, independent of TOFU.
+    pub fn matches_pinned_relay(&self, addr: &str, fingerprint: &str) -> bool {
+        let Trust::Pinned(actual) = self.trust else {
+            return false;
+        };
+        let Ok(expected_addr) = crate::invite::normalize_addr(addr) else {
+            return false;
+        };
+        crate::invite::normalize_addr(&self.server).ok().as_ref() == Some(&expected_addr)
+            && parse_fingerprint(fingerprint).ok().flatten() == Some(actual)
+    }
+
     /// 是否配置了固定的指纹（否则是第一次连上时记下的，见模块说明）
     pub fn pinned(&self) -> bool {
         matches!(self.trust, Trust::Pinned(_))
+    }
+
+    /// Read the current login at request time, never for first-use trust.
+    pub(crate) fn account_token(&self) -> Option<airhand_proto::signal::RelayToken> {
+        if !self.pinned() {
+            return None;
+        }
+        (self.relay_token.as_ref()?)().map(Into::into)
     }
 
     /// 这次连接认哪个指纹：配置的，或者之前记下的；`None` 表示第一次连接，记下对方的
@@ -207,6 +228,9 @@ pub enum ServerState {
 pub type Report = Arc<dyn Fn(ServerState) + Send + Sync>;
 
 pub struct Signal {
+    pub account_devices: bool,
+    pub direct_lookup: bool,
+    pub direct_auth: bool,
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
@@ -241,18 +265,18 @@ pub fn transport_config() -> TransportConfig {
     t.send_window(64 * 1024 * 1024);
     // 限制声音和控制数据报的排队时延。
     t.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
-    // 国内直连/单跳中转 RTT 通常在 10–60ms；降低默认 333ms 初始 RTT，加快建连初期 BBR 爬坡与首包重传恢复
-    t.initial_rtt(Duration::from_millis(50));
-    // 中转始终走公网：锁定 1200B MTU 并关闭向上 PMTUD，避免 PPPoE / 移动网 / 隧道路径首分钟 MTU 探测黑洞
+    // 公网中转固定 1200B MTU 并关闭向上 PMTUD，彻底消除 PPPoE 1492 / IPv6 1280 路径黑洞丢包
     t.initial_mtu(1200);
     t.min_mtu(1200);
     t.mtu_discovery_config(None);
-    // 降低对端延迟 ACK 上限（默认 25ms → 2ms），公网乱序阈值设为 2 避免单包乱序误判丢包触发 BBR 抖动
+    // 国内直连/单跳中转 RTT 通常在 10–60ms；降低默认 333ms 初始 RTT，加快建连初期 BBR 爬坡与首包重传恢复
+    t.initial_rtt(Duration::from_millis(50));
+    // 降低对端延迟 ACK 上限并允许公网单包轻度乱序，防 Wi-Fi/ECMP 乱序误判丢包
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     ack_freq.max_ack_delay(Some(Duration::from_millis(2)));
     ack_freq.reordering_threshold(VarInt::from_u32(2));
     t.ack_frequency_config(Some(ack_freq));
-    // 中转路径采用温和的 32 KiB 初始窗口：既避免 12 KiB 慢启动卡顿，又防止 64 KiB × 2.885x 首秒冲爆小带宽 VPS 中转
+    // 中转路径保持保守 32 KiB 初始窗口，保护小带宽中转与家宽上行不因 BBR 2.885x 启动打满丢包
     let mut bbr = quinn::congestion::BbrConfig::default();
     bbr.initial_window(32 * 1024);
     t.congestion_controller_factory(Arc::new(bbr));
@@ -288,24 +312,12 @@ fn tls_client_config(
     Ok(tls)
 }
 
+/// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
 fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
     let tls = tls_client_config(expected, seen, ALPN.to_vec())?;
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(Arc::new(transport_config()));
     Ok(cfg)
-}
-
-static NETWORK_CHANGE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> =
-    std::sync::OnceLock::new();
-
-fn network_change_notify() -> &'static Arc<tokio::sync::Notify> {
-    NETWORK_CHANGE_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
-}
-
-/// 平台网络变化回调入口（Android `ConnectivityManager.NetworkCallback` / iOS `NWPathMonitor` /
-/// Windows `NotifyRouteChange2`）：立即唤醒活跃连接迁移监听任务，重新绑定物理网卡并触发 QUIC 路径迁移。
-pub fn notify_network_changed() {
-    network_change_notify().notify_waiters();
 }
 
 /// 解析服务器地址，返回 (全部地址，按连接的先后排好, SNI)。
@@ -325,11 +337,27 @@ async fn resolve(addr: &str) -> Result<(Vec<SocketAddr>, String)> {
             .await
             .map_err(|_| anyhow!("DNS lookup timed out for {addr}"))?
             .with_context(|| format!("can't resolve {addr}"))?
+            .filter(|a| !is_proxy_fake_ip(a.ip()))
             .collect();
     if addrs.is_empty() {
-        bail!("{addr} has no usable IP address");
+        bail!("{addr} has no usable IP address (check proxy Fake-IP settings)");
     }
     Ok((interleave(addrs), sni))
+}
+
+/// 过滤 Clash / Mihomo / sing-box / Surge 等透明代理下发的 Fake-IP（`198.18.0.0/15`、`fc00::/18`），
+/// 确保 QUIC 中转与直连彻底绕过代理劫持。
+fn is_proxy_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfc00 && (s[1] & 0xc000) == 0
+        }
+    }
 }
 
 /// RFC 8305：去掉重复的地址，IPv6 和 IPv4 交替排列，系统给的第一个地址的类型排在前面
@@ -389,8 +417,8 @@ async fn interface_addresses(name: &str, addrs: Vec<SocketAddr>) -> Result<Vec<R
     Ok(addrs)
 }
 
-/// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹、是否启用了伪装、是否走 TCP 兜底
-type Attempt = (Endpoint, Punch, Connection, [u8; 32], bool, bool);
+/// 连上了的一个地址：endpoint、打洞用的句柄、连接、对方证书的指纹
+type Attempt = (Endpoint, Punch, Connection, [u8; 32]);
 
 #[derive(Clone, Copy)]
 enum AttemptMode {
@@ -411,13 +439,15 @@ async fn attempt(
     let (socket, punch, runtime, masked, is_tcp) = match mode {
         AttemptMode::UdpPlain | AttemptMode::UdpMasked => {
             let masked = matches!(mode, AttemptMode::UdpMasked);
-            let (socket, punch, runtime) =
-                crate::direct::bind_relay(addr, masked, routes).with_context(|| {
-                    match routes.and_then(|r| r.for_peer(addr)) {
-                        Some(route) => format!("can't bind a UDP socket to {}", route.ip),
-                        None => "can't create a UDP socket".into(),
-                    }
-                })?;
+            let (socket, punch, runtime) = if crate::direct::is_tailscale_ip(addr.ip()) {
+                crate::direct::bind_system_route(addr)
+            } else {
+                crate::direct::bind_relay(addr, masked, routes)
+            }
+            .with_context(|| match routes.and_then(|r| r.for_peer(addr)) {
+                Some(route) => format!("can't bind a UDP socket to {}", route.ip),
+                None => "can't create a UDP socket".into(),
+            })?;
             (socket, punch, runtime, masked, false)
         }
         AttemptMode::TcpTlsFallback => {
@@ -460,14 +490,13 @@ async fn attempt(
         .unwrap()
         .ok_or_else(|| anyhow!("{addr} didn't present a certificate"))?;
     info!(%addr, masked, is_tcp, "QUIC relay handshake completed");
-    Ok((endpoint, punch, conn, fp, masked, is_tcp))
+    Ok((endpoint, punch, conn, fp))
 }
 
-/// Happy Eyeballs（RFC 8305）+ 校园网 DPI 伪装 + UDP 443 + TCP/TLS 443 防 HOLB 自动竞速回退：
-/// 1. 先按标准明文 QUIC（已清零 ECN）每隔 250ms 依次尝试；
-/// 2. 随后并发发起 Long Header 无特征伪装握手（绕过拦截 QUIC Initial 的 DPI）；
-/// 3. 若主端口非 443，并发尝试 UDP 443；
-/// 4. 若所有 UDP 均被企业/医院/酒店防火墙一刀切封禁，自动回退到 TCP/TLS 443 防 HOLB 隧道。
+/// Happy Eyeballs（RFC 8305）+ 校园网 DPI 伪装 + TCP/TLS 443 防 HOLB 自动竞速回退：
+/// 1. 先按标准明文 QUIC（已清零 ECN 防黑洞）每隔 250 ms 依次尝试各地址；
+/// 2. 随后并发发起 Long Header 无特征伪装握手（绕过拦截 QUIC Initial 的校园网/企业网 DPI）；
+/// 3. 若所有 UDP 均被企业/医院/酒店防火墙一刀切封禁，自动回退到 TCP/TLS 443 防 HOLB 隧道。
 async fn connect_any(
     server: &str,
     addrs: Vec<RelayAddress>,
@@ -477,31 +506,25 @@ async fn connect_any(
 ) -> Result<Attempt> {
     const PLAIN_STAGGER: Duration = Duration::from_millis(250);
     const MASKED_STAGGER: Duration = Duration::from_millis(500);
-    const FALLBACK_STAGGER: Duration = Duration::from_millis(700);
+    const TCP_STAGGER: Duration = Duration::from_millis(900);
     type Attempts = JoinSet<Result<Attempt>>;
     let sni: Arc<str> = sni.into();
-
-    let mut candidates: Vec<(RelayAddress, AttemptMode)> = Vec::new();
-    for &a in &addrs {
-        candidates.push((a, AttemptMode::UdpPlain));
-    }
-    for &a in &addrs {
-        candidates.push((a, AttemptMode::UdpMasked));
-    }
-    // 收集去重后的 IP 用于 UDP 443 与 TCP/TLS 443 兜底竞速
-    let mut seen_ips = Vec::new();
-    for &(addr, routes) in &addrs {
-        if !seen_ips.contains(&addr.ip()) {
-            seen_ips.push(addr.ip());
-            if addr.port() != 443 {
-                let udp443 = (SocketAddr::new(addr.ip(), 443), routes);
-                candidates.push((udp443, AttemptMode::UdpMasked));
-            }
-            let tcp443 = (SocketAddr::new(addr.ip(), 443), None);
-            candidates.push((tcp443, AttemptMode::TcpTlsFallback));
-        }
-    }
-
+    let candidates: Vec<(RelayAddress, AttemptMode)> = addrs
+        .iter()
+        .map(|&a| (a, AttemptMode::UdpPlain))
+        .chain(
+            addrs
+                .iter()
+                .filter(|(addr, _)| !crate::direct::is_tailscale_ip(addr.ip()))
+                .map(|&a| (a, AttemptMode::UdpMasked)),
+        )
+        .chain(
+            addrs
+                .iter()
+                .filter(|(addr, _)| !crate::direct::is_tailscale_ip(addr.ip()))
+                .map(|&a| (a, AttemptMode::TcpTlsFallback)),
+        )
+        .collect();
     let mut next = candidates.into_iter().peekable();
     let mut tasks: Attempts = JoinSet::new();
     let mut last_err: Option<anyhow::Error> = None;
@@ -520,11 +543,10 @@ async fn connect_any(
     let deadline = tokio::time::sleep(CONNECT_TIMEOUT);
     tokio::pin!(deadline);
     loop {
-        let wait = match next.peek().map(|&(_, m)| m) {
-            Some(AttemptMode::UdpPlain) => PLAIN_STAGGER,
+        let wait = match next.peek().map(|&(_, mode)| mode) {
             Some(AttemptMode::UdpMasked) => MASKED_STAGGER,
-            Some(AttemptMode::TcpTlsFallback) => FALLBACK_STAGGER,
-            None => PLAIN_STAGGER,
+            Some(AttemptMode::TcpTlsFallback) => TCP_STAGGER,
+            _ => PLAIN_STAGGER,
         };
         let stagger = tokio::time::sleep(wait);
         tokio::select! {
@@ -553,185 +575,6 @@ async fn connect_any(
     }
 }
 
-/// 主动连接迁移监听器：因为客户端 socket 为绕过代理 TUN 显式绑定了物理网卡（`IP_UNICAST_IF` /
-/// `IP_BOUND_IF` / `android_setsocknetwork`），Wi-Fi ↔ 5G 或有线 ↔ Wi-Fi 切换时旧网卡失效后
-/// Quinn 不会自动换网卡。本任务监听物理路由变化（每 2 秒轮询 + 平台回调零延迟唤醒），
-/// 检测到主物理网卡变更后立即绑定新物理 socket 并调用 `endpoint.rebind_abstract` 触发 QUIC 连接迁移。
-/// Windows 原生网络地址变更监听：首次启动时拉起单个后台阻塞线程调用 `NotifyAddrChange`，
-/// 网卡切换/IP 变更瞬间零延迟唤醒 [`notify_network_changed`]，不再等待 2 秒轮询周期。
-#[cfg(windows)]
-fn ensure_windows_route_hook() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("airhand-win-netwatch".into())
-            .spawn(|| unsafe {
-                use windows_sys::Win32::NetworkManagement::IpHelper::NotifyAddrChange;
-                loop {
-                    let mut handle = std::ptr::null_mut();
-                    let rc = NotifyAddrChange(&mut handle, std::ptr::null());
-                    if rc == 0 {
-                        notify_network_changed();
-                    } else {
-                        std::thread::sleep(Duration::from_secs(5));
-                    }
-                }
-            });
-    });
-}
-
-/// 仅比较当前中转对端所属地址族的物理路由（如 IPv4 中转忽略无关的临时 IPv6 隐私地址轮换），
-/// 且忽略瞬时路由消失（`None`，如 Wi-Fi 漫游/扫描），防止 Windows 11 IPv6 租约更新或虚拟网卡变动触发误 rebind、无端打断活跃连接。
-#[cfg(any(test, not(target_os = "android")))]
-fn peer_route_changed(
-    peer: SocketAddr,
-    prev: Option<PhysicalRoutes>,
-    cur: Option<PhysicalRoutes>,
-) -> bool {
-    let pick = |r: Option<PhysicalRoutes>| {
-        r.and_then(|p| if peer.is_ipv6() { p.v6 } else { p.v4 })
-    };
-    let Some(cur_route) = pick(cur) else {
-        return false;
-    };
-    pick(prev) != Some(cur_route)
-}
-
-fn spawn_route_migration_watcher(
-    endpoint: Endpoint,
-    punch: Punch,
-    conn: Connection,
-    server: String,
-    peer: SocketAddr,
-    masked: bool,
-) {
-    const REBIND_SETTLE: Duration = Duration::from_millis(500);
-    const MIN_REBIND_INTERVAL: Duration = Duration::from_secs(5);
-
-    #[cfg(windows)]
-    ensure_windows_route_hook();
-    tokio::spawn(async move {
-        let notify = network_change_notify().clone();
-        #[cfg(not(target_os = "android"))]
-        let mut last_routes = crate::nic::discover(&server)
-            .await
-            .physical
-            .map(|p| PhysicalRoutes { v4: p.v4, v6: p.v6 });
-        #[cfg(target_os = "android")]
-        let mut last_android_net = crate::udp::android_physical_network();
-        #[cfg(target_os = "android")]
-        let _ = &server;
-        let mut last_rebind: Option<std::time::Instant> = None;
-
-        let mut poll = tokio::time::interval(Duration::from_secs(2));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        poll.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = conn.closed() => break,
-                _ = notify.notified() => {}
-                _ = poll.tick() => {}
-            }
-            if conn.close_reason().is_some() {
-                break;
-            }
-            if last_rebind.is_some_and(|t| t.elapsed() < MIN_REBIND_INTERVAL) {
-                continue;
-            }
-
-            #[cfg(target_os = "android")]
-            let changed_routes: Option<Option<PhysicalRoutes>> = {
-                let cur_net = crate::udp::android_physical_network();
-                if cur_net == last_android_net || cur_net == 0 {
-                    None
-                } else {
-                    // 等待 500ms 防抖，确认底层物理网络确实稳定切换后再 rebind
-                    tokio::select! {
-                        _ = conn.closed() => break,
-                        _ = tokio::time::sleep(REBIND_SETTLE) => {}
-                    }
-                    let settled = crate::udp::android_physical_network();
-                    if settled == last_android_net || settled == 0 {
-                        None
-                    } else {
-                        last_android_net = settled;
-                        Some(None)
-                    }
-                }
-            };
-
-            #[cfg(not(target_os = "android"))]
-            let changed_routes: Option<Option<PhysicalRoutes>> = {
-                let cur_routes = crate::nic::discover(&server)
-                    .await
-                    .physical
-                    .map(|p| PhysicalRoutes { v4: p.v4, v6: p.v6 });
-                if !peer_route_changed(peer, last_routes, cur_routes) {
-                    if cur_routes.is_some() {
-                        last_routes = cur_routes;
-                    }
-                    None
-                } else {
-                    tokio::select! {
-                        _ = conn.closed() => break,
-                        _ = tokio::time::sleep(REBIND_SETTLE) => {}
-                    }
-                    let settled = crate::nic::discover(&server)
-                        .await
-                        .physical
-                        .map(|p| PhysicalRoutes { v4: p.v4, v6: p.v6 });
-                    if !peer_route_changed(peer, last_routes, settled) {
-                        None
-                    } else {
-                        last_routes = settled;
-                        Some(settled)
-                    }
-                }
-            };
-
-            let Some(bind_routes) = changed_routes else {
-                continue;
-            };
-            if conn.close_reason().is_some() {
-                break;
-            }
-
-            match crate::direct::bind_relay(peer, masked, bind_routes) {
-                Ok((new_socket, new_punch, _)) => {
-                    // 严格校验新旧 socket 地址族一致（IPv6 双栈 vs IPv4 单栈），防止跨族 rebind 导致发包永久 EINVAL/EAFNOSUPPORT 断连
-                    let same_family = match (endpoint.local_addr(), new_socket.local_addr()) {
-                        (Ok(old_addr), Ok(new_addr)) => old_addr.is_ipv6() == new_addr.is_ipv6(),
-                        _ => true,
-                    };
-                    if !same_family {
-                        warn!(
-                            %peer,
-                            old = ?endpoint.local_addr().ok(),
-                            new = ?new_socket.local_addr().ok(),
-                            "skipping QUIC endpoint rebind due to socket address-family mismatch"
-                        );
-                        continue;
-                    }
-                    match endpoint.rebind_abstract(new_socket) {
-                        Ok(()) => {
-                            punch.replace(new_punch);
-                            last_rebind = Some(std::time::Instant::now());
-                            info!(%peer, ?bind_routes, "physical NIC changed; rebound QUIC endpoint and Punch socket for active connection migration");
-                        }
-                        Err(e) => {
-                            warn!(%peer, err = %e, "failed to rebind QUIC endpoint after NIC change");
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(%peer, err = %e, "failed to bind fresh physical UDP socket on NIC change");
-                }
-            }
-        }
-    });
-}
-
 /// 连上服务器（QUIC + TLS，所有地址一起算）最多等这么久
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -757,6 +600,35 @@ pub async fn connect_signal(
                 Problem::from_error(e, |detail| Problem::ServerUnreachable { detail })
             }
         })
+}
+
+/// Obtain this login's transfer room independently of control/host mode. An old
+/// broker may ignore the extension. Time out without creating a control session.
+pub async fn account_room(cfg: &LinkConfig) -> Option<airhand_proto::signal::AccountRoom> {
+    use airhand_proto::signal::ServerMsg;
+    let request = ClientMsg::AccountRoom {
+        token: cfg.account_token()?,
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut signal = connect_signal(cfg, Role::Controller, Some(&request))
+            .await
+            .ok()?;
+        let mut buf = Vec::new();
+        match crate::wire::read_msg::<_, ServerMsg>(
+            &mut signal.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut buf,
+        )
+        .await
+        .ok()??
+        {
+            ServerMsg::AccountRoom { room } => room,
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn handshake(
@@ -792,7 +664,15 @@ async fn handshake(
     let mut auto_nic: Option<String> = None;
     let mut tun_proxy: Option<crate::nic::TunProxyInfo> = None;
 
-    let addrs: Vec<RelayAddress> = if let Some(name) = explicit_iface {
+    // Mesh destinations need the OS tunnel, including when Android has a bound
+    // physical network. Avoid a doomed physical attempt and external DNS lookup.
+    let mesh_only = !resolved_addrs.is_empty()
+        && resolved_addrs
+            .iter()
+            .all(|a| crate::direct::is_tailscale_ip(a.ip()));
+    let addrs: Vec<RelayAddress> = if mesh_only {
+        default_route(resolved_addrs)
+    } else if let Some(name) = explicit_iface {
         #[cfg(windows)]
         {
             interface_addresses(name, resolved_addrs).await?
@@ -804,9 +684,13 @@ async fn handshake(
         }
     } else {
         let discovery = crate::nic::discover(&cfg.server).await;
-        let any_fake_ip = resolved_addrs.iter().any(|a| crate::nic::is_fake_ip(a.ip()));
+        let any_fake_ip = resolved_addrs
+            .iter()
+            .any(|a| crate::nic::is_fake_ip(a.ip()));
         let all_fake_ip = !resolved_addrs.is_empty()
-            && resolved_addrs.iter().all(|a| crate::nic::is_fake_ip(a.ip()));
+            && resolved_addrs
+                .iter()
+                .all(|a| crate::nic::is_fake_ip(a.ip()));
         if let Some(mut tun) = discovery.tun {
             if any_fake_ip {
                 tun.fake_ip = true;
@@ -860,7 +744,10 @@ async fn handshake(
         }
 
         // 剔除所有代理 Fake-IP（除非真的没有任何真实地址时才保留兜底）
-        if resolved_addrs.iter().any(|a| !crate::nic::is_fake_ip(a.ip())) {
+        if resolved_addrs
+            .iter()
+            .any(|a| !crate::nic::is_fake_ip(a.ip()))
+        {
             resolved_addrs.retain(|a| !crate::nic::is_fake_ip(a.ip()));
         } else if all_fake_ip {
             warn!(server = %cfg.server, "only Fake-IP resolved; falling back to system route");
@@ -870,8 +757,8 @@ async fn handshake(
             bail!("{} has no usable IP address", cfg.server);
         }
 
-        // Android 上底层已通过 android_setsocknetwork 将双栈 [::]:0 直接绑定至物理网络，
-        // 无需（也不应）按不含网关表的 if_addrs 枚举做单栈 IPv4 绑定，以免丢失 IPv6 P2P 或触发 rebind 地址族不匹配。
+        // Android 底层通过 android_setsocknetwork 将双栈 [::]:0 直接绑定至物理网络，
+        // 不应按不含网关表的 if_addrs 做单栈 IPv4 绑定，以免丢失 IPv6 P2P。
         #[cfg(target_os = "android")]
         {
             if let Some(phys) = discovery.physical {
@@ -880,17 +767,19 @@ async fn handshake(
             default_route(resolved_addrs)
         }
         #[cfg(not(target_os = "android"))]
-        // 无论 Clash / Mihomo 是关闭、规则还是全局模式（甚至使用自定义无关键字 TUN 名称），
-        // 只要探测到了真实默认网关物理网卡，始终优先双栈绑定物理网卡直连（保留 IPv4 + 公网 IPv6 双栈打洞），
-        // 并将系统默认路由置于末尾兜底！
-        if let Some(phys) = discovery.physical {
+        // Windows 具备精确默认网关路由表（GetIpForwardTable2），始终优先双栈绑定物理网卡以绕过含自定义名称的 TUN；
+        // macOS / iOS / Linux 无网关 metric 表且存在 USB 扩展坞/Wi-Fi↔5G 切换，仅在检测到真实代理 TUN 或 Fake-IP 时
+        // 绑定物理网卡双栈旁路，无代理时保持未绑定双栈 [::]:0 兼顾全网卡漫游、IPv6 与 Tailscale！
+        if let Some(phys) = discovery.physical
+            && (cfg!(windows) || tun_proxy.is_some() || any_fake_ip)
+        {
             let phys_routes = PhysicalRoutes {
                 v4: phys.v4,
                 v6: phys.v6,
             };
             let mut candidates: Vec<RelayAddress> = Vec::new();
             for &addr in &resolved_addrs {
-                if crate::nic::is_fake_ip(addr.ip()) {
+                if crate::nic::is_fake_ip(addr.ip()) || crate::direct::is_tailscale_ip(addr.ip()) {
                     continue;
                 }
                 let has_family = if addr.is_ipv6() {
@@ -915,18 +804,8 @@ async fn handshake(
         }
     };
     let expected = cfg.expected();
-    let (endpoint, punch, conn, fp, masked, is_tcp) =
+    let (endpoint, punch, conn, fp) =
         connect_any(&cfg.server, addrs, sni, expected, mismatch).await?;
-    if !is_tcp && explicit_iface.is_none() {
-        spawn_route_migration_watcher(
-            endpoint.clone(),
-            punch.clone(),
-            conn.clone(),
-            cfg.server.clone(),
-            conn.remote_address(),
-            masked,
-        );
-    }
     let (mut send, mut recv) = conn.open_bi().await?;
     let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
     let mut out = framing::encode(&hello);
@@ -974,6 +853,9 @@ async fn handshake(
         send,
         recv,
         file_limit: resp.file_limit,
+        direct_lookup: resp.direct_lookup.unwrap_or(false),
+        direct_auth: resp.direct_auth.unwrap_or(false),
+        account_devices: resp.account_devices.unwrap_or(false),
         endpoint,
         punch,
         nic,
@@ -1000,10 +882,7 @@ fn detect_active_nic(local: Option<SocketAddr>, peer: SocketAddr) -> Option<Stri
     }
     let ip = ip?;
     let ifaces = if_addrs::get_if_addrs().ok()?;
-    ifaces
-        .into_iter()
-        .find(|i| i.ip() == ip)
-        .map(|i| i.name)
+    ifaces.into_iter().find(|i| i.ip() == ip).map(|i| i.name)
 }
 
 /// 证书固定校验器：只比较叶子证书的 SHA-256 指纹，但仍然校验 TLS 1.3 握手签名。
@@ -1149,6 +1028,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_tokens_require_both_release_address_and_pin() {
+        let pin = "ab".repeat(32);
+        let trusted = LinkConfig::new("relay.example.com:4433", &pin, "test", "test").unwrap();
+        assert!(trusted.matches_pinned_relay("relay.example.com:4433", &pin));
+        assert!(!trusted.matches_pinned_relay("other.example.com:4433", &pin));
+        assert!(!trusted.matches_pinned_relay("relay.example.com:4433", &"cd".repeat(32)));
+        assert!(!trusted.matches_pinned_relay("relay.example.com:4433", ""));
+        let tofu = LinkConfig::new("relay.example.com:4433", "", "test", "test").unwrap();
+        assert!(!tofu.matches_pinned_relay("relay.example.com:4433", &pin));
+    }
+
+    #[test]
     fn fingerprint() {
         let hex = "3a".repeat(32);
         assert_eq!(parse_fingerprint(&hex).unwrap(), Some([0x3a; 32]));
@@ -1186,6 +1077,13 @@ mod tests {
     }
 
     #[test]
+    fn first_use_trust_never_reads_login_credentials() {
+        let mut cfg = LinkConfig::new("relay.example.com:4433", "", "test", "test").unwrap();
+        cfg.relay_token = Some(Arc::new(|| panic!("read token without pin")));
+        assert!(cfg.account_token().is_none());
+    }
+
+    #[test]
     fn trust_follows_the_server_address() {
         let store = MemoryTrust::with("a:1", Some([1; 32]));
         assert_eq!(store.load("a:1"), Some([1; 32]));
@@ -1204,60 +1102,5 @@ mod tests {
             .with_store(Arc::new(MemoryTrust::with("a:1", Some([3; 32]))));
         assert!(pinned.pinned());
         assert_eq!(pinned.expected(), Some([0xab; 32]));
-    }
-
-    #[test]
-    fn peer_route_changed_ignores_unrelated_family_churn() {
-        use crate::udp::InterfaceRoute;
-        let peer_v4: SocketAddr = "121.43.180.198:4433".parse().unwrap();
-        let peer_v6: SocketAddr = "[2001:db8::1]:4433".parse().unwrap();
-        let r_v4_a = InterfaceRoute {
-            ip: "192.168.1.10".parse().unwrap(),
-            #[cfg(any(windows, target_os = "macos"))]
-            index: 7,
-        };
-        let r_v4_b = InterfaceRoute {
-            ip: "10.0.0.5".parse().unwrap(),
-            #[cfg(any(windows, target_os = "macos"))]
-            index: 9,
-        };
-        let r_v6_a = InterfaceRoute {
-            ip: "2409:8a00::1".parse().unwrap(),
-            #[cfg(any(windows, target_os = "macos"))]
-            index: 7,
-        };
-        let r_v6_b = InterfaceRoute {
-            ip: "2409:8a00::2".parse().unwrap(),
-            #[cfg(any(windows, target_os = "macos"))]
-            index: 7,
-        };
-        let prev = Some(PhysicalRoutes {
-            v4: Some(r_v4_a),
-            v6: Some(r_v6_a),
-        });
-        // IPv4 中转下临时 IPv6 地址变更不得触发 rebind
-        let v6_rotated = Some(PhysicalRoutes {
-            v4: Some(r_v4_a),
-            v6: Some(r_v6_b),
-        });
-        assert!(!peer_route_changed(peer_v4, prev, v6_rotated));
-        // IPv6 中转下临时 IPv6 地址变更会触发 rebind
-        assert!(peer_route_changed(peer_v6, prev, v6_rotated));
-        // IPv4 中转下主 IPv4 物理网卡切换会触发 rebind
-        let v4_switched = Some(PhysicalRoutes {
-            v4: Some(r_v4_b),
-            v6: Some(r_v6_a),
-        });
-        assert!(peer_route_changed(peer_v4, prev, v4_switched));
-        // 瞬时路由消失（None，例如 Wi-Fi 漫游瞬间）绝不触发向默认路由误 rebind
-        assert!(!peer_route_changed(peer_v4, prev, None));
-        assert!(!peer_route_changed(
-            peer_v4,
-            prev,
-            Some(PhysicalRoutes {
-                v4: None,
-                v6: Some(r_v6_a)
-            })
-        ));
     }
 }

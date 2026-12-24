@@ -6,8 +6,8 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use airhand_proto::minicbor;
@@ -15,12 +15,15 @@ use airhand_proto::session::ByeReason;
 use airhand_proto::signal::Peer;
 use airhand_proto::{DIRECT_PAIRING_CODE, MAX_SIGNAL_MSG, SESSION_VERSION};
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{StreamExt, stream};
 use quinn::{Connection, Endpoint, EndpointConfig};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info};
 
-use crate::direct::tls::{Cert, SERVER_NAME, lan_client_config, lan_server_config, peer_fingerprint};
+use crate::direct::tls::{
+    Cert, SERVER_NAME, lan_client_config, lan_server_config, peer_fingerprint,
+};
 use crate::direct::{PathKind, canonical, classify_peer, local_direct_addrs};
 use crate::host::Incoming;
 use crate::lan_discovery::LanResponder;
@@ -33,7 +36,7 @@ use crate::wire::{read_frame, write_frame};
 pub const DEFAULT_DIRECT_PORT: u16 = 4434;
 const PREHANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(6);
-const LAN_PRIMARY_DIAL_TIMEOUT: Duration = Duration::from_millis(2500);
+const SYSTEM_ROUTE_DELAY: Duration = Duration::from_millis(180);
 const FIRST_DIRECT_SESSION_ID: u64 = 1u64 << 62;
 
 #[derive(Debug, Clone)]
@@ -54,7 +57,7 @@ struct DirectConnectResp {
 pub struct DirectListener {
     port: u16,
     kick_tx: watch::Sender<ByeReason>,
-    _endpoint: Endpoint,
+    probe: DirectProbe,
     _accept_task: OwnedTask<()>,
     _responder: Option<LanResponder>,
 }
@@ -90,11 +93,18 @@ impl DirectListener {
         let cert = Cert::generate()?;
         let host_cert_fp = cert.fingerprint;
         let server_cfg = lan_server_config(&cert)?;
-        let runtime =
-            quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime available"))?;
         let sock = bind_direct_socket(port)?;
-        let endpoint = Endpoint::new(EndpointConfig::default(), Some(server_cfg), sock, runtime)?;
+        let (socket, punch, runtime) = crate::direct::socket::wrap_std(sock, None)?;
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            socket,
+            runtime,
+        )?;
         let actual_port = endpoint.local_addr()?.port();
+        if actual_port != 0 {
+            crate::direct::spawn_upnp_prefetch(actual_port);
+        }
 
         let responder = if enable_discovery && actual_port != 0 {
             LanResponder::start(
@@ -154,10 +164,14 @@ impl DirectListener {
         Ok(Self {
             port: actual_port,
             kick_tx,
-            _endpoint: endpoint,
+            probe: DirectProbe { endpoint, punch },
             _accept_task: accept_task,
             _responder: responder,
         })
+    }
+
+    pub fn probe(&self) -> DirectProbe {
+        self.probe.clone()
     }
 
     pub fn port(&self) -> u16 {
@@ -249,7 +263,6 @@ where
         direct_cert_binding: Some((host_cert_fp, peer_cert_fp)),
         file_limit: None,
         nic: None,
-        telemetry_tx: None,
     })
     .await;
     Ok(())
@@ -261,19 +274,13 @@ enum DialAttempt {
     Retryable(anyhow::Error),
 }
 
-async fn dial_once(
-    target: SocketAddr,
-    sock: std::net::UdpSocket,
-    cfg: quinn::ClientConfig,
-    runtime: Arc<dyn quinn::Runtime>,
+struct DirectTransport {
+    endpoint: Endpoint,
+    conn: Connection,
     local_cert_fp: [u8; 32],
-    init: Vec<u8>,
-    dial_timeout: Duration,
-) -> DialAttempt {
-    let endpoint = match Endpoint::new(EndpointConfig::default(), None, sock, runtime) {
-        Ok(ep) => ep,
-        Err(e) => return DialAttempt::Retryable(anyhow!(e)),
-    };
+}
+
+async fn connect_transport(target: SocketAddr, endpoint: &Endpoint, cfg: quinn::ClientConfig, timeout: Duration) -> Result<Connection> {
     let connect_target = if endpoint.local_addr().is_ok_and(|l| l.is_ipv6()) {
         match target {
             SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
@@ -282,30 +289,27 @@ async fn dial_once(
     } else {
         target
     };
-    let connecting = match endpoint.connect_with(cfg, connect_target, SERVER_NAME) {
-        Ok(c) => c,
-        Err(e) => return DialAttempt::Retryable(anyhow!(e)),
-    };
-    let conn = match tokio::time::timeout(dial_timeout, connecting).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return DialAttempt::Retryable(anyhow!(e)),
-        Err(_) => return DialAttempt::Retryable(anyhow!("timed out connecting to {target}")),
-    };
+    let connecting = endpoint.connect_with(cfg, connect_target, SERVER_NAME)?;
+    Ok(tokio::time::timeout(timeout, connecting).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "direct QUIC handshake timed out"))??)
+}
+
+async fn complete_direct_dial(endpoint: Endpoint, conn: Connection, local_cert_fp: [u8;32], init: Vec<u8>) -> DialAttempt {
     let Some(remote_cert_fp) = peer_fingerprint(&conn) else {
         conn.close(0u32.into(), b"no cert");
-        return DialAttempt::Retryable(anyhow!("missing TLS certificate from {target}"));
+        return DialAttempt::Retryable(anyhow!("missing TLS certificate on direct connection"));
     };
-    let (mut send, mut recv) = match tokio::time::timeout(PREHANDSHAKE_TIMEOUT, conn.open_bi()).await {
-        Ok(Ok(bi)) => bi,
-        Ok(Err(e)) => {
-            conn.close(0u32.into(), b"bi");
-            return DialAttempt::Retryable(anyhow!(e));
-        }
-        Err(_) => {
-            conn.close(0u32.into(), b"bi timeout");
-            return DialAttempt::Retryable(anyhow!("timed out opening pre-handshake stream"));
-        }
-    };
+    let (mut send, mut recv) =
+        match tokio::time::timeout(PREHANDSHAKE_TIMEOUT, conn.open_bi()).await {
+            Ok(Ok(bi)) => bi,
+            Ok(Err(e)) => {
+                conn.close(0u32.into(), b"bi");
+                return DialAttempt::Retryable(anyhow!(e));
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"bi timeout");
+                return DialAttempt::Retryable(anyhow!("timed out opening pre-handshake stream"));
+            }
+        };
     let req_bytes = encode_req(&DirectConnectReq {
         version: SESSION_VERSION,
         init,
@@ -363,99 +367,384 @@ async fn dial_once(
     })
 }
 
+/// A listener's existing UDP socket can publish STUN candidates without a relay session.
+#[derive(Clone)]
+pub struct DirectProbe {
+    endpoint: Endpoint,
+    punch: crate::direct::Punch,
+}
+
+impl DirectProbe {
+    pub(crate) async fn candidates(&self, relay: SocketAddr) -> Vec<SocketAddr> {
+        let port = self
+            .endpoint
+            .local_addr()
+            .map(|addr| addr.port())
+            .unwrap_or(0);
+        let ipv6 = self.endpoint.local_addr().is_ok_and(|addr| addr.is_ipv6());
+        let mut candidates: Vec<SocketAddr> = local_direct_addrs(port)
+            .into_iter()
+            .filter_map(|a| a.parse().ok())
+            .collect();
+        if let Some(interfaces) = crate::direct::interfaces::enumerate_sync() {
+            for interface in interfaces
+                .into_iter()
+                .filter(|interface| {
+                    interface.is_oper_up()
+                        && !interface.is_p2p()
+                        && !crate::direct::interfaces::is_junk_virtual_iface(&interface.name)
+                })
+            {
+                if let IpAddr::V6(ip) = interface.ip().to_canonical()
+                    && crate::direct::stun::is_global_v6(ip)
+                {
+                    let addr = SocketAddr::new(IpAddr::V6(ip), port);
+                    if !candidates.contains(&addr) {
+                        candidates.push(addr);
+                    }
+                }
+            }
+        }
+        if let Some(upnp_mapped) = crate::direct::cached_upnp_map_udp(port)
+            && !candidates.contains(&upnp_mapped)
+        {
+            candidates.push(upnp_mapped);
+        }
+        let mapped = crate::direct::stun::probe(
+            &self.punch,
+            &self.endpoint,
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+            relay,
+        )
+        .await;
+        for addr in mapped
+            .public_v6
+            .into_iter()
+            .chain(mapped.public_v4)
+            .chain(mapped.predicted_v4)
+        {
+            if !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
+        }
+        candidates.retain(|addr| ipv6 || addr.is_ipv4());
+        // Multi-homed tablets often return many LAN and IPv6 privacy
+        // addresses. Keep a slot for each usable route before the wire cap.
+        candidates = ordered_candidates(candidates);
+        candidates.truncate(32);
+        candidates
+    }
+
+    pub(crate) fn punch_candidates(&self, candidates: Vec<SocketAddr>) -> OwnedTask<()> {
+        let punch = self.punch.clone();
+        OwnedTask(tokio::spawn(async move {
+            // Both peers use the socket advertised by STUN. Send both lightweight 4B punch
+            // and 20B RFC 5389 STUN Binding Request so STUN-only campus firewalls also open pinholes.
+            let mut tx_id = [0u8; 12];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut tx_id);
+            let stun_punch = crate::direct::stun::build_binding_request(tx_id);
+            for i in 0..36 {
+                for addr in &candidates {
+                    punch.send(*addr);
+                    if i < 6 || i % 2 == 0 {
+                        punch.send_raw(*addr, &stun_punch);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+        }))
+    }
+}
+
+pub(crate) struct DirectConnector {
+    probe: DirectProbe,
+    cert: Cert,
+    relay_masked: bool,
+}
+
+impl DirectConnector {
+    pub(crate) async fn new(relay: SocketAddr, relay_masked: bool) -> Result<Self> {
+        let cert = Cert::generate()?;
+        let routes = if relay.ip().is_loopback() {
+            None
+        } else {
+            crate::nic::discover(&relay.to_string())
+                .await
+                .physical
+                .map(|p| udp::PhysicalRoutes { v4: p.v4, v6: p.v6 })
+        };
+        let (socket, punch, runtime) = crate::direct::bind_relay(relay, false, routes)?;
+        let endpoint =
+            Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)?;
+        Ok(Self {
+            probe: DirectProbe { endpoint, punch },
+            cert,
+            relay_masked,
+        })
+    }
+
+    pub(crate) async fn candidates(&self, relay: SocketAddr) -> Vec<SocketAddr> {
+        // Tailscale and LAN dials choose their own route. Only advertise the
+        // public candidates of this physically-bound socket for NAT traversal.
+        self.probe
+            .candidates(relay)
+            .await
+            .into_iter()
+            .filter(|addr| classify_peer(*addr) == PathKind::P2p)
+            .collect()
+    }
+
+    fn can_punch(&self, target: SocketAddr) -> bool {
+        classify_peer(target) == PathKind::P2p
+            && (target.is_ipv4()
+                || self
+                    .probe
+                    .endpoint
+                    .local_addr()
+                    .is_ok_and(|addr| addr.is_ipv6()))
+    }
+}
+
 /// 控制端直拨指定 `ip[:port]` 或 Tailscale MagicDNS 域名（未指定端口时默认 `:4434`）。
 pub async fn dial_direct(addr: &str, init: Vec<u8>) -> Result<DirectDialed> {
     let addrs = resolve_target_addrs(addr).await?;
     if addrs.is_empty() {
         bail!("invalid or unresolvable direct address");
     }
-    let cert = Cert::generate()?;
-    let runtime =
-        quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime available"))?;
+    dial_candidates(addrs, init, None, DIAL_TIMEOUT).await
+}
 
-    let phys = crate::nic::discover(addr).await.physical;
-    let mut last_err = None;
-    for target in addrs {
-        let kind = classify_peer(target);
-        let use_system_only = kind == PathKind::Tailscale || target.ip().is_loopback();
-        if use_system_only {
-            let cfg = lan_client_config(&cert, kind)?;
-            let sock = udp::bind_system_route((Ipv6Addr::UNSPECIFIED, 0).into(), true)
-                .or_else(|_| udp::bind_system_route((Ipv4Addr::UNSPECIFIED, 0).into(), false))?;
-            match dial_once(
-                target,
-                sock,
-                cfg,
-                runtime.clone(),
-                cert.fingerprint,
-                init.clone(),
-                DIAL_TIMEOUT,
-            )
-            .await
-            {
-                DialAttempt::Connected(d) => return Ok(d),
-                DialAttempt::Rejected(e) => return Err(e),
-                DialAttempt::Retryable(e) => last_err = Some(e),
-            }
-            continue;
+/// Keep the responding address first, then give each other path a slot before
+/// trying more interfaces of the same kind (e.g. virtual LAN adapters).
+fn ordered_candidates(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = std::collections::HashSet::new();
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for addr in addrs
+        .into_iter()
+        .map(canonical)
+        .filter(|addr| seen.insert(*addr))
+    {
+        let kind = classify_peer(addr);
+        if first.iter().any(|a: &SocketAddr| {
+            classify_peer(*a) == kind && a.is_ipv4() == addr.is_ipv4()
+        }) {
+            rest.push(addr);
+        } else {
+            first.push(addr);
         }
+    }
+    first.extend(rest);
+    first
+}
 
-        // 局域网直连：优先按同子网物理网卡选路（避免多网卡时默认网关发错口），
-        // 其次默认物理网卡/Android 物理网络；若首轮超时或失败，立即回退系统默认路由兜底。
-        let primary_route = crate::nic::same_subnet_route(target.ip()).or_else(|| {
-            phys.as_ref()
-                .and_then(|p| if target.is_ipv6() { p.v6 } else { p.v4 })
-        });
-        let primary_sock = match primary_route.map(udp::bind_interface) {
-            Some(Ok(s)) => Ok(s),
-            _ => udp::bind((Ipv6Addr::UNSPECIFIED, 0).into(), true)
-                .or_else(|_| udp::bind((Ipv4Addr::UNSPECIFIED, 0).into(), false)),
+/// Race only QUIC transports. Even when several interfaces answer together,
+/// exactly one candidate at a time receives a session request or pairing proof.
+pub(crate) async fn dial_candidates(
+    addrs: Vec<SocketAddr>,
+    init: Vec<u8>,
+    connector: Option<&DirectConnector>,
+    timeout: Duration,
+) -> Result<DirectDialed> {
+    let targets = ordered_candidates(addrs);
+    let physical = match targets.iter().copied().find(|a| {
+        !a.ip().is_loopback()
+            && classify_peer(*a) != PathKind::Tailscale
+            && !connector.is_some_and(|c| c.can_punch(*a))
+    }) {
+        Some(target) => crate::nic::discover(&target.to_string()).await.physical,
+        None => None,
+    };
+    let cert = Cert::generate()?;
+    let attempts = stream::iter(targets)
+        .map(|target| connect_candidate(target, &cert, physical.as_ref(), connector, timeout))
+        .buffer_unordered(8);
+    tokio::pin!(attempts);
+    let mut last_err = None;
+    while let Some(result) = attempts.next().await {
+        let transport = match result {
+            Ok(transport) => transport,
+            Err(error) => {
+                last_err = Some(error);
+                continue;
+            }
         };
-        if let Ok(sock) = primary_sock {
-            let cfg = lan_client_config(&cert, kind)?;
-            match dial_once(
-                target,
-                sock,
-                cfg,
-                runtime.clone(),
-                cert.fingerprint,
-                init.clone(),
-                LAN_PRIMARY_DIAL_TIMEOUT,
-            )
-            .await
-            {
-                DialAttempt::Connected(d) => return Ok(d),
-                DialAttempt::Rejected(e) => return Err(e),
-                DialAttempt::Retryable(e) => {
-                    debug!(%target, err = %e, "LAN primary interface dial failed, retrying via system route");
-                    last_err = Some(e);
+        match complete_direct_dial(
+            transport.endpoint,
+            transport.conn,
+            transport.local_cert_fp,
+            init.clone(),
+        )
+        .await
+        {
+            DialAttempt::Connected(dialed) => return Ok(dialed),
+            DialAttempt::Rejected(error) => return Err(error),
+            DialAttempt::Retryable(error) => last_err = Some(error),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no direct routes available",
+        )
+        .into()
+    }))
+}
+
+async fn connect_transport_with_dpi_race(
+    target: SocketAddr,
+    endpoint: &Endpoint,
+    punch: &crate::direct::Punch,
+    cert: &Cert,
+    kind: PathKind,
+    force_mask: bool,
+    timeout: Duration,
+) -> Result<Connection> {
+    if force_mask {
+        punch.enable_mask_for(target);
+        let cfg = lan_client_config(cert, kind)?;
+        return connect_transport(target, endpoint, cfg, timeout).await;
+    }
+    let cfg_plain = lan_client_config(cert, kind)?;
+    let plain = connect_transport(target, endpoint, cfg_plain, timeout);
+    if kind != PathKind::P2p || target.ip().is_loopback() {
+        return plain.await;
+    }
+    let masked_delay = Duration::from_millis(550);
+    let masked = async {
+        tokio::time::sleep(masked_delay).await;
+        let rem = timeout.saturating_sub(masked_delay);
+        if rem.is_zero() {
+            bail!("masked fallback budget exhausted");
+        }
+        punch.enable_mask_for(target);
+        let cfg_masked = lan_client_config(cert, kind)?;
+        connect_transport(target, endpoint, cfg_masked, rem).await
+    };
+    tokio::pin!(plain);
+    tokio::pin!(masked);
+    let mut plain_done = false;
+    let mut masked_done = false;
+    loop {
+        tokio::select! {
+            res = &mut plain, if !plain_done => {
+                plain_done = true;
+                match res {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) if masked_done => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            res = &mut masked, if !masked_done => {
+                masked_done = true;
+                match res {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) if plain_done => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
+    }
+}
 
-        if let Ok(fallback_sock) = udp::bind_system_route((Ipv6Addr::UNSPECIFIED, 0).into(), true)
-            .or_else(|_| udp::bind_system_route((Ipv4Addr::UNSPECIFIED, 0).into(), false))
-        {
-            let cfg = lan_client_config(&cert, kind)?;
-            match dial_once(
-                target,
-                fallback_sock,
-                cfg,
-                runtime.clone(),
-                cert.fingerprint,
-                init.clone(),
-                DIAL_TIMEOUT,
-            )
-            .await
-            {
-                DialAttempt::Connected(d) => return Ok(d),
-                DialAttempt::Rejected(e) => return Err(e),
-                DialAttempt::Retryable(e) => last_err = Some(e),
+async fn connect_candidate(
+    target: SocketAddr,
+    cert: &Cert,
+    physical: Option<&crate::nic::PhysicalSelection>,
+    connector: Option<&DirectConnector>,
+    timeout: Duration,
+) -> Result<DirectTransport> {
+    let kind = classify_peer(target);
+    if let Some(connector) = connector.filter(|c| c.can_punch(target)) {
+        // Public paths must reuse the socket and certificate advertised during rendezvous.
+        // Keep punching NAT pinholes across the dial window alongside QUIC Initial + DPI mask race.
+        let mut tx_id = [0u8; 12];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut tx_id);
+        let stun_punch = crate::direct::stun::build_binding_request(tx_id);
+        connector.probe.punch.send(target);
+        connector.probe.punch.send_raw(target, &stun_punch);
+        let punch_keep = connector.probe.punch.clone();
+        let punch_task = OwnedTask(tokio::spawn(async move {
+            for delay_ms in [120u64, 220, 340, 480] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                punch_keep.send(target);
+                punch_keep.send_raw(target, &stun_punch);
             }
+        }));
+        let endpoint = connector.probe.endpoint.clone();
+        let conn = connect_transport_with_dpi_race(
+            target,
+            &endpoint,
+            &connector.probe.punch,
+            &connector.cert,
+            kind,
+            connector.relay_masked,
+            timeout,
+        )
+        .await?;
+        drop(punch_task);
+        return Ok(DirectTransport {
+            endpoint,
+            conn,
+            local_cert_fp: connector.cert.fingerprint,
+        });
+    }
+    let wildcard = if target.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let system = udp::bind_system_route(wildcard, false);
+    let mut sockets = Vec::with_capacity(2);
+    if kind != PathKind::Tailscale && !target.ip().is_loopback() {
+        let route = crate::nic::same_subnet_route(target.ip())
+            .or_else(|| physical.and_then(|p| if target.is_ipv6() { p.v6 } else { p.v4 }));
+        let primary = match route.map(udp::bind_interface) {
+            Some(Ok(socket)) => Ok(socket),
+            _ => udp::bind(wildcard, false),
+        };
+        if let Ok(socket) = primary {
+            sockets.push((socket, Duration::ZERO));
         }
     }
-
-    Err(last_err.unwrap_or_else(|| anyhow!("failed to connect directly to {addr}")))
+    if sockets.is_empty() {
+        sockets.push((system?, Duration::ZERO));
+    } else if let Ok(socket) = system {
+        sockets.push((socket, SYSTEM_ROUTE_DELAY));
+    }
+    let routes = stream::iter(sockets)
+        .map(|(socket, delay)| async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            // 使用 PunchSocket 统一清零 ECN（规避老旧路由/校园网 ECT(0) 黑洞）并支持公网 P2P DPI 掩码竞速
+            let (wrapped, punch, runtime) = crate::direct::socket::wrap_std(socket, None)?;
+            let endpoint = Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(),
+                None,
+                wrapped,
+                runtime,
+            )?;
+            let conn = connect_transport_with_dpi_race(
+                target, &endpoint, &punch, cert, kind, false, timeout,
+            )
+            .await?;
+            anyhow::Ok(DirectTransport {
+                endpoint,
+                conn,
+                local_cert_fp: cert.fingerprint,
+            })
+        })
+        .buffer_unordered(2);
+    tokio::pin!(routes);
+    let mut last_error = None;
+    while let Some(result) = routes.next().await {
+        match result {
+            Ok(transport) => return Ok(transport),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.expect("at least one socket was bound"))
 }
 
 fn bind_direct_socket(port: u16) -> std::io::Result<std::net::UdpSocket> {
@@ -545,7 +834,9 @@ async fn resolve_target_addrs(raw: &str) -> Result<Vec<SocketAddr>> {
 fn encode_req(req: &DirectConnectReq) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + req.init.len());
     let mut enc = minicbor::Encoder::new(&mut out);
-    let _ = enc.array(2).and_then(|e| e.u16(req.version)?.bytes(&req.init));
+    let _ = enc
+        .array(2)
+        .and_then(|e| e.u16(req.version)?.bytes(&req.init));
     out
 }
 
@@ -619,6 +910,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_relay_direct_listener_penetrates_campus_dpi() {
+        let host_id = Identity::generate();
+        let host_gate = Arc::new(AllowAny(host_id.clone()));
+        use std::sync::atomic::AtomicUsize;
+        let listener = DirectListener::start(
+            0,
+            secure::hex(host_id.public()),
+            "dpi-host".into(),
+            "linux".into(),
+            false,
+            move |inc| {
+                let gate = host_gate.clone();
+                async move {
+                    if let Ok((streams, _)) = HostStreams::open(&inc, 4, 4, &*gate).await {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let _ = streams.close(inc.session_id, Ok(())).await;
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let real_host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listener.port());
+        let dpi_sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let dpi_addr = dpi_sock.local_addr().unwrap();
+        let dropped_plain = Arc::new(AtomicUsize::new(0));
+        let dropped = dropped_plain.clone();
+        let _dpi = OwnedTask(tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            let mut client_addr: Option<SocketAddr> = None;
+            while let Ok((n, from)) = dpi_sock.recv_from(&mut buf).await {
+                if crate::obfs::is_long_header(&buf[..n]) {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if from == real_host {
+                    if let Some(c) = client_addr {
+                        let _ = dpi_sock.send_to(&buf[..n], c).await;
+                    }
+                } else {
+                    client_addr = Some(from);
+                    let _ = dpi_sock.send_to(&buf[..n], real_host).await;
+                }
+            }
+        }));
+
+        // 验证 DirectConnector 开启 relay_masked=true 时穿过 100% 拦截明文 QUIC Initial 的校园网 DPI
+        let connector = DirectConnector::new(dpi_addr, true).await.unwrap();
+        let ctrl_id = Identity::generate();
+        let intro = secure::controller_intro("ctrl", "linux", Default::default(), false, Vec::new(), false);
+        let (initiator, init) = secure::initiate(InitiatorParams {
+            code: DIRECT_PAIRING_CODE,
+            me: &ctrl_id,
+            host_key: Some(*host_id.public()),
+            pairing: None,
+            intro: &intro,
+        })
+        .unwrap();
+        let cfg = lan_client_config(&connector.cert, PathKind::P2p).unwrap();
+        connector.probe.punch.enable_mask_for(dpi_addr);
+        let conn = connect_transport(dpi_addr, &connector.probe.endpoint, cfg, Duration::from_secs(3))
+            .await
+            .expect("masked zero-relay dial must penetrate Campus DPI");
+        let dialed = match complete_direct_dial(
+            connector.probe.endpoint.clone(),
+            conn,
+            connector.cert.fingerprint,
+            init,
+        )
+        .await
+        {
+            DialAttempt::Connected(d) => d,
+            DialAttempt::Rejected(e) | DialAttempt::Retryable(e) => panic!("dial failed: {e:#}"),
+        };
+        let _link = establish_direct(&dialed.router, &dialed.conn, dialed.session_id, initiator)
+            .await
+            .expect("Noise handshake over masked zero-relay direct path must succeed");
+        assert_eq!(dropped_plain.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn direct_listener_and_dialer_complete_noise_and_cert_binding() {
         let host_id = Identity::generate();
         let host_id_gate = host_id.clone();
@@ -679,7 +1052,9 @@ mod tests {
         })
         .unwrap();
 
-        let dialed = dial_direct(&target, init).await.expect("dial direct succeeds");
+        let dialed = dial_direct(&target, init)
+            .await
+            .expect("dial direct succeeds");
         assert_eq!(dialed.host_name, "DirectHost");
         let est = establish_direct(&dialed.router, &dialed.conn, dialed.session_id, initiator)
             .await
@@ -691,7 +1066,10 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let mut verified = false;
         while let Ok(msg) = recv.recv().await {
-            if let crate::controller::FromHost::Control(airhand_proto::session::HostMsg::Direct(offer)) = msg {
+            if let crate::controller::FromHost::Control(airhand_proto::session::HostMsg::Direct(
+                offer,
+            )) = msg
+            {
                 assert_eq!(offer.round, 0);
                 assert_eq!(offer.cert, dialed.remote_cert_fp);
                 let reply = airhand_proto::session::ControllerMsg::Direct(
@@ -709,7 +1087,38 @@ mod tests {
             }
         }
         assert!(verified);
-        assert!(done_rx.await.unwrap(), "single_crypto should activate after round-0 cert binding");
+        assert!(
+            done_rx.await.unwrap(),
+            "single_crypto should activate after round-0 cert binding"
+        );
+    }
+
+    #[test]
+    fn distinct_paths_get_a_first_attempt_before_extra_lan_adapters() {
+        let lan = "192.168.0.2:4434".parse().unwrap();
+        let other = "172.18.0.2:4434".parse().unwrap();
+        let mesh = "[fd7a:115c:a1e0::2]:4434".parse().unwrap();
+        let wan = "203.0.113.4:4434".parse().unwrap();
+        let duplicate = "[::ffff:192.168.0.2]:4434".parse().unwrap();
+        assert_eq!(
+            ordered_candidates(vec![lan, other, duplicate, mesh, wan, other]),
+            vec![lan, mesh, wan, other],
+        );
+    }
+
+    #[test]
+    fn first_dial_batch_includes_both_public_families_on_a_busy_tablet() {
+        let mut addrs: Vec<SocketAddr> = (1..45)
+            .map(|i| format!("[2001:db8::{i}]:4434").parse().unwrap())
+            .collect();
+        let v4 = "203.0.113.4:4434".parse().unwrap();
+        let lan = "192.168.1.15:4434".parse().unwrap();
+        let mesh = "100.84.7.8:4434".parse().unwrap();
+        addrs.extend([lan, mesh, v4]);
+        let ordered = ordered_candidates(addrs);
+        assert!(ordered[..4].contains(&v4));
+        assert!(ordered[..4].contains(&lan));
+        assert!(ordered[..4].contains(&mesh));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ name = "airhand-mobile"
 description = "Airhand mobile core shared by Android (JNI) and iOS (C ABI): controller sessions for a native UI and the network side of a phone host"
 version = "0.4.1"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 publish = false
 
 # 手机应用共用的核心（与界面、与 JNI / C ABI 无关）：

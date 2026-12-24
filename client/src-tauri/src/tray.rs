@@ -9,7 +9,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{AppHandle, Wry};
 
 use crate::i18n::{self, Lang};
-use crate::status::{AppStatus, HOST_WITH_CONSOLE, Mode, ServiceStatus};
+use crate::status::{AppStatus, Mode, ServiceStatus};
 use crate::update::{Channel, UpdateProblem, UpdateState, UpdateStatus};
 use airhand_link::{Problem, ServerState};
 
@@ -80,7 +80,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<TrayIcon> {
     let builder = builder.temp_dir_path(crate::ephemeral::process_dir().join("tray"));
     builder
         .icon(icon_offline())
-        .tooltip("Airhand")
+        .tooltip("AirHand")
         .menu(&build_menu(app, &st)?)
         // macOS 保留左键菜单；Windows 用左键双击打开控制台。
         .show_menu_on_left_click(cfg!(target_os = "macos"))
@@ -177,7 +177,7 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
     menu.append(&label(
         app,
-        format!("Airhand  v{}", crate::config::VERSION),
+        format!("AirHand  v{}", crate::config::VERSION),
     )?)?;
     // 找到了新版本：紧接着版本号，一眼看得到
     update_banner(app, &menu, &st.update)?;
@@ -204,50 +204,13 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
     };
 
     // 1. 常用主入口与状态概要
-    match st.service {
-        Some(svc) => {
-            menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
-            menu.append(&item(app, "scandrop", scandrop_label)?)?;
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            service_top_items(app, &menu, st, svc)?;
-        }
-        None if HOST_WITH_CONSOLE => {
-            menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
-            menu.append(&item(app, "scandrop", scandrop_label)?)?;
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            host_top_items(app, &menu, st)?;
-        }
-        None => {
-            let mode = match st.mode {
-                Mode::Host => tr!("当前模式：被控端", "Mode: Host"),
-                Mode::Controller => tr!("当前模式：控制端", "Mode: Controller"),
-            };
-            menu.append(&label(app, mode)?)?;
-            if st.mode == Mode::Host {
-                host_top_items(app, &menu, st)?;
-            } else {
-                append_server_status(app, &menu, &st.controller)?;
-            }
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            match st.mode {
-                Mode::Host => {
-                    menu.append(&item(
-                        app,
-                        "to_controller",
-                        tr!("切换为控制端", "Switch to controller"),
-                    )?)?;
-                }
-                Mode::Controller => {
-                    menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
-                    menu.append(&item(
-                        app,
-                        "to_host",
-                        tr!("切换为被控端", "Switch to host"),
-                    )?)?;
-                }
-            }
-            menu.append(&item(app, "scandrop", scandrop_label)?)?;
-        }
+    menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
+    menu.append(&item(app, "scandrop", scandrop_label)?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(svc) = st.service {
+        service_top_items(app, &menu, st, svc)?;
+    } else {
+        host_top_items(app, &menu, st)?;
     }
 
     #[cfg(target_os = "macos")]
@@ -273,10 +236,10 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         menu.append(&item(
             app,
             "uninstall",
-            tr!("卸载 Airhand…", "Uninstall Airhand…"),
+            tr!("卸载AirHand…", "Uninstall AirHand…"),
         )?)?;
     }
-    menu.append(&item(app, "quit", tr!("退出 Airhand", "Quit Airhand"))?)?;
+    menu.append(&item(app, "quit", tr!("退出AirHand", "Quit AirHand"))?)?;
     Ok(menu)
 }
 
@@ -309,6 +272,12 @@ fn host_top_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::R
                 ),
             )?)?;
         }
+    }
+    for request in &st.host.pending_approvals {
+        let name = &request.name;
+        menu.append(&label(app, tr!("等待确认连接 {name}", "Approve connection from {name}"))?)?;
+        menu.append(&item(app, &format!("approve_pairing:{}", request.id), tr!("允许本次协助", "Allow this session"))?)?;
+        menu.append(&item(app, &format!("reject_pairing:{}", request.id), tr!("拒绝", "Reject"))?)?;
     }
     if !st.host.controllers.is_empty() {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -541,8 +510,8 @@ fn login_item_entry(
     use crate::login_item::State;
     let text = match s {
         State::NotInstalled => tr!(
-            "登录时自动启动（先把 Airhand 拖进“应用程序”文件夹）",
-            "Open at login (move Airhand to the Applications folder first)"
+            "登录时自动启动（先把 AirHand 拖进“应用程序”文件夹）",
+            "Open at login (move AirHand to the Applications folder first)"
         ),
         State::NeedsApproval => tr!(
             "登录时自动启动（要在系统设置里允许，点击打开）",
@@ -716,8 +685,8 @@ fn update_banner(app: &AppHandle, menu: &Menu<Wry>, u: &UpdateStatus) -> tauri::
             menu.append(&label(
                 app,
                 tr!(
-                    "正在安装 v{v}，装好后 Airhand 自动重新打开…",
-                    "Installing v{v}, Airhand reopens when it's done…"
+                    "正在安装 v{v}，装好后 AirHand 自动重新打开…",
+                    "Installing v{v}, AirHand reopens when it's done…"
                 ),
             )?)?;
         }
@@ -753,7 +722,7 @@ fn update_menu(app: &AppHandle, u: &UpdateStatus) -> tauri::Result<Submenu<Wry>>
         UpdateState::Checking => Some(tr!("正在检查更新…", "Checking for updates…")),
         UpdateState::UpToDate => Some(tr!(
             "已是最新版本（v{v}）",
-            "Airhand is up to date (v{v})",
+            "AirHand is up to date (v{v})",
             v = u.current
         )),
         UpdateState::Available { release } => Some(tr!(
@@ -830,8 +799,8 @@ fn update_problem(p: &UpdateProblem) -> String {
         UpdateProblem::Corrupted => tr!("下载的文件校验不对", "the download failed verification"),
         UpdateProblem::Declined => tr!("没有得到允许", "permission wasn't granted"),
         UpdateProblem::NoPermission => tr!(
-            "没有权限替换 Airhand，请用管理员账户更新或手动下载",
-            "no permission to replace Airhand, update from an administrator account or download it manually"
+            "没有权限替换 AirHand，请用管理员账户更新或手动下载",
+            "no permission to replace AirHand, update from an administrator account or download it manually"
         ),
         UpdateProblem::Install { .. } => tr!("安装失败", "installation failed"),
     }
@@ -870,8 +839,8 @@ fn server_problem(p: &Problem) -> String {
         Problem::CertMismatch => tr!("服务器：证书指纹不匹配", "Server: certificate mismatch"),
         Problem::Incompatible { server, client } if server > client => {
             tr!(
-                "服务器：版本不兼容，请更新 Airhand",
-                "Server: incompatible, please update Airhand"
+                "服务器：版本不兼容，请更新 AirHand",
+                "Server: incompatible, please update AirHand"
             )
         }
         Problem::Incompatible { .. } => tr!(
@@ -929,22 +898,22 @@ pub fn refresh(app: &AppHandle, st: &AppStatus) {
         .count();
     let tip = match (shown, server, code) {
         (Mode::Host, _, _) if !host_known => match st.service {
-            Some(s) if s.running => tr!("Airhand · 被控端", "Airhand · Host"),
+            Some(s) if s.running => tr!("AirHand · 被控端", "AirHand · Host"),
             _ => tr!(
-                "Airhand · 被控端服务未运行",
-                "Airhand · Host service not running"
+                "AirHand · 被控端服务未运行",
+                "AirHand · Host service not running"
             ),
         },
         (Mode::Host, ServerState::Connected, Some(code)) if remote_controllers > 0 => {
             format!(
-                "Airhand · {}\n{}",
+                "AirHand · {}\n{}",
                 controlled_by(remote_controllers),
                 code_line(code)
             )
         }
         (Mode::Host, ServerState::Connected, Some(code)) if total_controllers > 0 => {
             format!(
-                "Airhand · {}\n{}",
+                "AirHand · {}\n{}",
                 tr!(
                     "文件快传已连接（{total_controllers}）",
                     "Quick transfer connected ({total_controllers})"
@@ -953,23 +922,23 @@ pub fn refresh(app: &AppHandle, st: &AppStatus) {
             )
         }
         (Mode::Host, ServerState::Connected, Some(code)) => {
-            format!("Airhand · {}\n{}", tr!("被控端", "Host"), code_line(code))
+            format!("AirHand · {}\n{}", tr!("被控端", "Host"), code_line(code))
         }
-        (Mode::Host, ServerState::Connected, None) => tr!("Airhand · 被控端", "Airhand · Host"),
+        (Mode::Host, ServerState::Connected, None) => tr!("AirHand · 被控端", "AirHand · Host"),
         (Mode::Controller, ServerState::Connected, _) => {
-            tr!("Airhand · 控制端", "Airhand · Controller")
+            tr!("AirHand · 控制端", "AirHand · Controller")
         }
         (_, ServerState::Unconfigured, _) => tr!(
-            "Airhand · 尚未配置服务器",
-            "Airhand · Server not configured"
+            "AirHand · 尚未配置服务器",
+            "AirHand · Server not configured"
         ),
         (_, ServerState::Connecting, _) => tr!(
-            "Airhand · 正在连接服务器…",
-            "Airhand · Connecting to server…"
+            "AirHand · 正在连接服务器…",
+            "AirHand · Connecting to server…"
         ),
         (_, ServerState::Disconnected { .. }, _) => tr!(
-            "Airhand · 未连接服务器",
-            "Airhand · Not connected to server"
+            "AirHand · 未连接服务器",
+            "AirHand · Not connected to server"
         ),
     };
     // 找到了新版本：鼠标停在图标上就看得到

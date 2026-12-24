@@ -7,7 +7,50 @@ pub fn host_identity() -> (String, String) {
     CACHE.get_or_init(|| (hostname(), os_name())).clone()
 }
 
+// Used only to derive room-local identifiers. The system identifier stays on this device.
+pub fn transfer_identity() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        #[cfg(windows)]
+        let id = windows_registry_string(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid");
+        #[cfg(target_os = "macos")]
+        let id = crate::host::macos::platform_uuid();
+        #[cfg(target_os = "linux")]
+        let id = std::fs::read_to_string("/etc/machine-id").ok();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        let id = None::<String>;
+
+        id.map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                let (identity, _) = crate::config::controller_identity();
+                airhand_link::secure::hex(identity.public())
+            })
+    })
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn yunshu_ios_device_name(buffer: *mut u8, capacity: usize) -> i32;
+    fn yunshu_ios_os_name(buffer: *mut u8, capacity: usize) -> i32;
+}
+
+#[cfg(target_os = "ios")]
+fn read_ios_utf8(f: unsafe extern "C" fn(*mut u8, usize) -> i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let n = unsafe { f(buf.as_mut_ptr(), buf.len()) };
+    if n <= 0 || n as usize > buf.len() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&buf[..n as usize]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 fn hostname() -> String {
+    #[cfg(target_os = "ios")]
+    if let Some(name) = read_ios_utf8(yunshu_ios_device_name) {
+        return name;
+    }
     // macOS："系统设置 → 通用 → 共享"里的电脑名称（例如"张三的 MacBook Pro"），比主机名好认
     #[cfg(target_os = "macos")]
     if let Some(name) = mac_computer_name() {
@@ -33,33 +76,35 @@ fn hostname() -> String {
 }
 
 #[cfg(windows)]
-fn os_name() -> String {
+fn windows_registry_string(path: &str, name: &str) -> Option<String> {
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::{HSTRING, PCWSTR};
 
-    fn reg(name: &str) -> Option<String> {
-        let key = HSTRING::from(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-        let name = HSTRING::from(name);
-        let mut buf = [0u16; 256];
-        let mut len = (buf.len() * 2) as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(key.as_ptr()),
-                PCWSTR(name.as_ptr()),
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr().cast()),
-                Some(&mut len),
-            )
-        };
-        if ok.is_err() {
-            return None;
-        }
-        let n = (len as usize / 2).saturating_sub(1);
-        Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+    let key = HSTRING::from(path);
+    let name = HSTRING::from(name);
+    let mut buf = [0u16; 256];
+    let mut len = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if ok.is_err() {
+        return None;
     }
+    let n = (len as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+}
 
+#[cfg(windows)]
+fn os_name() -> String {
+    let reg = |name| windows_registry_string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", name);
     let build: u32 = reg("CurrentBuild")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -130,7 +175,12 @@ fn os_name() -> String {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "ios")]
+fn os_name() -> String {
+    read_ios_utf8(yunshu_ios_os_name).unwrap_or_else(|| "iOS".to_string())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn os_name() -> String {
     std::env::consts::OS.to_string()
 }

@@ -104,6 +104,14 @@ impl ClientHello {
 /// 服务器对 [`ClientHello`] 的回答，始终报告自己的版本。
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub struct ServerHello {
+    /// Account-bound device identities can resolve a rotated control code.
+    #[n(4)]
+    pub account_devices: Option<bool>,
+    /// The broker requires account verification before forwarding a direct lookup.
+    #[n(3)]
+    pub direct_auth: Option<bool>,
+    #[n(2)]
+    pub direct_lookup: Option<bool>,
     #[n(0)]
     pub version: u16,
     /// 单次粘贴经中转的字节上限（见 [`crate::files`]）。`None` 不限，`Some(0)` 只允许直连。
@@ -116,15 +124,67 @@ impl ServerHello {
         Self {
             version: SIGNAL_VERSION,
             file_limit,
+            direct_lookup: None,
+            direct_auth: None,
+            account_devices: None,
         }
     }
 }
 
 // ───────────────────────────── 之后的消息 ─────────────────────────────
 
+/// Opaque access token for a single relay admission request. Never log its contents.
+#[derive(Encode, Decode, Clone, PartialEq, Eq)]
+#[cbor(transparent)]
+pub struct RelayToken(#[n(0)] String);
+
+impl From<String> for RelayToken {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl std::ops::Deref for RelayToken {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RelayToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayToken([redacted])")
+    }
+}
+
 /// 客户端 → 服务器（版本握手之后）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone)]
 pub enum ClientMsg {
+    /// Refresh the authenticated account ownership of this host connection.
+    #[n(22)]
+    HostAccount {
+        #[n(0)]
+        token: RelayToken,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        key: [u8; 32],
+    },
+    /// Resolve a saved public identity within the caller's own account.
+    #[n(23)]
+    AccountDevice {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        token: RelayToken,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        key: [u8; 32],
+    },
+    /// Request the logged-in account's file-transfer room on a pinned broker connection.
+    #[n(16)]
+    AccountRoom {
+        #[n(0)]
+        token: RelayToken,
+    },
     /// 被控端申请控制码。断线重连时携带上次的控制码与密钥，以便取回同一个控制码。
     ///
     /// `keep`：被控端会保存控制码（重启后也带着它来取回），服务器应该一直为它保留（见模块说明的"固定控制码"）。
@@ -154,6 +214,54 @@ pub enum ClientMsg {
         resume: Option<ResumeToken>,
         #[cbor(n(3), with = "minicbor::bytes")]
         init: Vec<u8>,
+        #[n(4)]
+        relay_token: Option<RelayToken>,
+        /// Opt in to a bounded P2P bootstrap after this authenticated lookup.
+        #[n(5)]
+        assist_lookup: Option<u32>,
+    },
+    /// Starts a short E2E-only rendezvous. The relay forwards bounded opaque
+    /// Noise handshake bytes and never creates a media/session grant.
+    #[n(17)]
+    DirectRendezvousStart {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        code: u32,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        resume: Option<ResumeToken>,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        init: Vec<u8>,
+        #[n(4)]
+        account_token: Option<RelayToken>,
+    },
+    /// One opaque controller-to-host handshake chunk for an active rendezvous.
+    #[n(18)]
+    DirectRendezvousData {
+        #[n(0)]
+        req_id: u32,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    /// Releases a controller's pending direct rendezvous.
+    #[n(19)]
+    DirectRendezvousCancel {
+        #[n(0)]
+        req_id: u32,
+    },
+    /// One opaque host-to-controller handshake or encrypted offer chunk.
+    #[n(20)]
+    DirectRendezvousHostData {
+        #[n(0)]
+        rendezvous_id: u64,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    /// Releases a host's pending direct rendezvous.
+    #[n(21)]
+    DirectRendezvousHostCancel {
+        #[n(0)]
+        rendezvous_id: u64,
     },
     /// 被控端放弃当前的控制码（托盘"更换控制码"）：服务器作废它，谁的密钥都不再认（包括这台被控端的），
     /// 7 天（服务器的 `RETIRED_HOLD`）之内也不分给别人。之后被控端断开连接、不带 `reclaim` 重新注册。
@@ -168,9 +276,17 @@ pub enum ClientMsg {
         #[cbor(n(0), with = "minicbor::bytes")]
         secret: [u8; 16],
     },
+    /// 控制端的设备列表。空列表取消订阅；每次替换换一个 `generation`，以便丢弃在途的旧快照。
+    #[n(5)]
+    WatchDevices {
+        #[n(0)]
+        generation: u32,
+        #[n(1)]
+        devices: Vec<WatchedDevice>,
+    },
     /// 会话直连（P2P / LAN / Tailscale）实时状态上报，供服务器聚合真实直连遥测。
     /// `path_kind`: 0=Relay, 1=P2p, 2=Lan, 3=Tailscale
-    #[n(5)]
+    #[n(24)]
     SessionTelemetry {
         #[n(0)]
         session_id: u64,
@@ -183,27 +299,59 @@ pub enum ClientMsg {
         #[n(4)]
         direct_bytes: u64,
     },
-    /// 控制端批量查询已保存设备的在线状态（必须携带有效重连凭证，防猜码撞库），同时对离线设备订阅上线通知。
-    #[n(6)]
-    CheckPresence {
-        #[n(0)]
-        req_id: u32,
-        #[n(1)]
-        targets: Vec<PresenceTarget>,
-    },
 }
 
-/// 在线状态查询目标（必须附带服务器签发的重连凭证）
-#[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PresenceTarget {
+/// Account-scoped room identifier and encryption key, returned over pinned TLS.
+#[derive(Clone, Encode, Decode, PartialEq, Eq)]
+pub struct AccountRoom {
+    #[cbor(n(0), with = "minicbor::bytes")]
+    pub id: [u8; 16],
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub key: [u8; 32],
+    #[n(2)]
+    pub relay_allowed: Option<bool>,
+    #[n(3)]
+    pub ws_ticket: Option<String>,
+}
+
+impl std::fmt::Debug for AccountRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountRoom([redacted])")
+    }
+}
+
+/// 重连凭证（见模块说明）。对客户端来说是不透明的，原样带回即可
+pub type ResumeToken = [u8; 16];
+
+/// 每条控制端连接的订阅上限，独立于等重连的会话数。
+pub const MAX_WATCHED_DEVICES: usize = 128;
+
+#[derive(Encode, Decode, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct WatchedDevice {
     #[n(0)]
     pub code: u32,
     #[cbor(n(1), with = "minicbor::bytes")]
     pub resume: ResumeToken,
 }
 
-/// 重连凭证（见模块说明）。对客户端来说是不透明的，原样带回即可
-pub type ResumeToken = [u8; 16];
+impl std::fmt::Debug for WatchedDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchedDevice")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 没有列出的控制码状态未知（例如凭证作废、无法验证）。不向控制端返回任何凭证。
+#[derive(Encode, Decode, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevicePresence {
+    #[n(0)]
+    pub generation: u32,
+    #[n(1)]
+    pub online: Vec<u32>,
+    #[n(2)]
+    pub offline: Vec<u32>,
+}
 
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reclaim {
@@ -216,6 +364,18 @@ pub struct Reclaim {
 /// 服务器 → 客户端（版本握手之后）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone)]
 pub enum ServerMsg {
+    #[n(23)]
+    AccountDevice {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        code: Option<u32>,
+    },
+    #[n(16)]
+    AccountRoom {
+        #[n(0)]
+        room: Option<AccountRoom>,
+    },
     /// 被控端注册成功。
     #[n(1)]
     Registered {
@@ -262,14 +422,57 @@ pub enum ServerMsg {
         #[cbor(n(0), with = "minicbor::bytes")]
         secret: [u8; 16],
     },
-    /// 对 [`ClientMsg::CheckPresence`] 的应答：返回当前在线且凭证有效的控制码列表。
-    #[n(6)]
-    PresenceResult {
+    /// Admission result for a bounded direct-only Noise rendezvous.
+    #[n(17)]
+    DirectRendezvousStarted {
         #[n(0)]
         req_id: u32,
         #[n(1)]
-        online_codes: Vec<u32>,
+        error: Option<ConnectError>,
     },
+    /// Starts the rendezvous handshake on the host's registered signal connection.
+    #[n(18)]
+    DirectRendezvousStart {
+        #[n(0)]
+        rendezvous_id: u64,
+        #[n(1)]
+        code: u32,
+        #[n(2)]
+        peer: Peer,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        init: Vec<u8>,
+    },
+    /// One opaque controller-to-host handshake chunk.
+    #[n(19)]
+    DirectRendezvousHostData {
+        #[n(0)]
+        rendezvous_id: u64,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    /// One opaque host-to-controller handshake or encrypted offer chunk.
+    #[n(20)]
+    DirectRendezvousData {
+        #[n(0)]
+        req_id: u32,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        data: Vec<u8>,
+    },
+    /// Ends the rendezvous and releases its bounded broker state.
+    #[n(21)]
+    DirectRendezvousEnded {
+        #[n(0)]
+        req_id: u32,
+    },
+    /// Ends the host-side rendezvous and releases its bounded broker state.
+    #[n(22)]
+    DirectRendezvousHostEnded {
+        #[n(0)]
+        rendezvous_id: u64,
+    },
+    /// [`ClientMsg::WatchDevices`] 当前订阅的完整快照。
+    #[n(6)]
+    DevicePresence(#[n(0)] DevicePresence),
 }
 
 impl ServerMsg {
@@ -321,6 +524,9 @@ pub struct SessionGrant {
     /// 服务器看到的控制端自己的地址（见模块说明的"公网地址"）
     #[n(4)]
     pub observed: SocketAddr,
+    /// Only a short media window is available. Move to a direct path or stop.
+    #[n(5)]
+    pub assisted: Option<bool>,
 }
 
 open_enum! {
@@ -337,12 +543,72 @@ open_enum! {
         /// 重连凭证作废了（被控端的用户断开过所有控制端、控制码换了主人），或者不是这台服务器为这个控制码发的
         ///（只回答带凭证的请求，见模块说明）
         Revoked = 4 => "revoked",
+        /// Access to this relay requires account authorization. Direct listeners remain available.
+        DirectRequired = 5 => "directRequired",
+        /// The broker could not validate the account for a direct lookup.
+        AccountRequired = 6 => "accountRequired",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_token_is_transparent_on_wire_and_redacted_from_diagnostics() {
+        let marker = "private-test-marker";
+        let msg = ClientMsg::Connect {
+            assist_lookup: None,
+            req_id: 1,
+            code: 0,
+            resume: None,
+            init: vec![],
+            relay_token: Some(marker.to_owned().into()),
+        };
+        assert!(!format!("{msg:?}").contains(marker));
+        let bytes = minicbor::to_vec(&msg).unwrap();
+        let ClientMsg::Connect { relay_token, .. } = minicbor::decode(&bytes).unwrap() else {
+            panic!("unexpected message type")
+        };
+        assert_eq!(relay_token.as_deref(), Some(marker));
+    }
+
+    #[test]
+    fn direct_login_is_redacted_and_legacy_lookup_still_decodes() {
+        #[derive(minicbor::Encode, minicbor::Decode)]
+        enum Legacy {
+            #[n(17)]
+            Lookup {
+                #[n(0)]
+                req_id: u32,
+                #[n(1)]
+                code: u32,
+                #[cbor(n(2), with = "minicbor::bytes")]
+                resume: Option<ResumeToken>,
+                #[cbor(n(3), with = "minicbor::bytes")]
+                init: Vec<u8>,
+            },
+        }
+        let legacy = Legacy::Lookup {
+            req_id: 1,
+            code: 234567,
+            resume: None,
+            init: vec![1],
+        };
+        let bytes = minicbor::to_vec(legacy).unwrap();
+        let mut lookup: ClientMsg = minicbor::decode(&bytes).unwrap();
+        let ClientMsg::DirectRendezvousStart { account_token, .. } = &mut lookup else {
+            panic!("expected lookup");
+        };
+        assert!(account_token.is_none());
+        *account_token = Some("private-test-marker".to_owned().into());
+        assert!(!format!("{lookup:?}").contains("private-test-marker"));
+        let bytes = minicbor::to_vec(lookup).unwrap();
+        assert!(matches!(
+            minicbor::decode::<Legacy>(&bytes).unwrap(),
+            Legacy::Lookup { req_id: 1, .. }
+        ));
+    }
 
     #[test]
     fn unknown_connect_errors_keep_their_value() {

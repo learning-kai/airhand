@@ -423,13 +423,7 @@ impl InputDatagramSender {
                 }
             }
         };
-        // 双路竞速：直连通着时优先走直连，同时在中转保底发一份（后到的被 AEAD 重放窗口与 seq 丢弃）
-        if let Some(direct) = self.0.paths.direct() {
-            let _ = direct.send_datagram(sealed.clone());
-        }
-        if let Err(e) = self.0.paths.relay().send_datagram(sealed) {
-            debug!("dropped an input datagram on relay: {e}");
-        }
+        self.0.paths.send_datagram(sealed);
     }
 
     /// 后台补发循环：仅当存在未确认离散事件时才每 25ms 唤醒重传，空闲时零 CPU/定时器唤醒。

@@ -94,8 +94,25 @@ internal object UnlockVaultCrypto {
  * - 密文存放在 `filesDir/unlock_vault.json`（清单已关闭备份与设备迁移），不写入 `devices.json`；
  * - 每条密文用 GCM AAD 绑定设备控制码与 `hostKey`；对端公钥变化时自动失效。
  */
-class UnlockVault(context: Context) {
-    private val file = File(context.filesDir, "unlock_vault.json")
+class UnlockVault(
+    private val context: Context,
+    private val accountScoped: Boolean = false,
+    initialUserId: String? = null,
+) {
+    private val legacyFile = File(context.filesDir, "unlock_vault.json")
+    @Volatile private var accountId = initialUserId
+    private var file = scopedAccountFile(context, "unlock_vault.json", accountScoped, accountId)
+
+    @Synchronized
+    fun switchAccount(userId: String?) {
+        if (!accountScoped || userId == accountId) return
+        val nextFile = scopedAccountFile(context, "unlock_vault.json", true, userId)
+        if (userId != null) {
+            migrateLegacyAccountFileOnce(context, legacyFile, nextFile, "unlock-vault-account-migration-v1")
+        }
+        accountId = userId
+        file = nextFile
+    }
     private val _revision = MutableStateFlow(0)
     val revision: StateFlow<Int> = _revision.asStateFlow()
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # 编译 iOS 的 Rust 核心（ios/native）成静态库：
 #   build/rust/iphoneos/libairhand_ios.a         真机（aarch64-apple-ios）
-#   build/rust/iphonesimulator/libairhand_ios.a  模拟器（aarch64-apple-ios-sim）
+#   build/rust/iphonesimulator/libairhand_ios.a  通用模拟器库（arm64 和 x86_64）
 #
 # 用法：build-rust.sh [iphoneos|iphonesimulator|all] [release|debug]
 # Xcode 的构建阶段会按当前的 SDK 调用它（PLATFORM_NAME），也可以手动运行。
@@ -26,12 +26,24 @@ build() {
   cp "$HERE/native/target/$target/$PROFILE/libairhand_ios.a" "$HERE/build/rust/$out/libairhand_ios.a"
 }
 
+build_simulator() {
+  local flag=""
+  [ "$PROFILE" = "release" ] && flag="--release"
+  (cd "$HERE/native" && cargo build $flag --lib --target aarch64-apple-ios-sim)
+  (cd "$HERE/native" && cargo build $flag --lib --target x86_64-apple-ios)
+  mkdir -p "$HERE/build/rust/iphonesimulator"
+  lipo -create \
+    "$HERE/native/target/aarch64-apple-ios-sim/$PROFILE/libairhand_ios.a" \
+    "$HERE/native/target/x86_64-apple-ios/$PROFILE/libairhand_ios.a" \
+    -output "$HERE/build/rust/iphonesimulator/libairhand_ios.a"
+}
+
 case "$PLATFORM" in
   iphoneos) build aarch64-apple-ios iphoneos ;;
-  iphonesimulator) build aarch64-apple-ios-sim iphonesimulator ;;
+  iphonesimulator) build_simulator ;;
   all)
     build aarch64-apple-ios iphoneos
-    build aarch64-apple-ios-sim iphonesimulator
+    build_simulator
     ;;
   *) echo "unknown platform $PLATFORM" >&2; exit 1 ;;
 esac

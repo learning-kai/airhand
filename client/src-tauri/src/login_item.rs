@@ -29,6 +29,14 @@ pub enum State {
     NeedsApproval,
 }
 
+/// Called on the main thread while AppKit delivers the initial open-application event.
+pub fn launched_at_login() -> bool {
+    unsafe extern "C" {
+        fn airhand_launched_at_login() -> bool;
+    }
+    unsafe { airhand_launched_at_login() }
+}
+
 /// 本程序所在的 App 包（`…/Airhand.app`）。直接运行可执行文件时（开发时）为 `None`：没有这个功能
 pub fn bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;

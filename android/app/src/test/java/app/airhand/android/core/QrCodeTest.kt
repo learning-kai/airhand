@@ -63,6 +63,11 @@ class QrCodeTest {
             room,
         )
 
+        val accountRoom = QrInvite.parse(
+            "https://drop.example.com/?room=0123456789abcdef0123456789abcdef&account=1#k=secret",
+        )
+        assertEquals(true, (accountRoom as AirhandInvite.ScanDropRoom).accountRoom)
+
         val sdKey = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_"
         val unifiedUri = QrInvite.formatDevice(
             code = "234567",
@@ -113,6 +118,25 @@ class QrCodeTest {
     }
 
     @Test
+    fun accountInvitesRequireMatchingRoomAndKey() {
+        val id = "0123456789abcdef0123456789abcdef"
+        val key = ScanDropCrypto.encodeBase64Url(ScanDropCrypto.randomKey())
+        val invite = QrInvite.parse("https://drop.example.com/?room=$id&account=1#k=$key") as AirhandInvite.ScanDropRoom
+        assertTrue(ScanDropCrypto.matchesAccountInvite(invite, id, key))
+        assertTrue(ScanDropCrypto.matchesAccountInvite(invite.copy(keyB64 = "$key="), id, key))
+        assertTrue(!ScanDropCrypto.matchesAccountInvite(invite, id.reversed(), key))
+        assertTrue(!ScanDropCrypto.matchesAccountInvite(invite, id, "other"))
+        assertTrue(!ScanDropCrypto.matchesAccountInvite(invite.copy(accountRoom = false), id, key))
+    }
+
+    @Test
+    fun unsupportedLengthsHaveNoQr() {
+        assertTrue(QrCode.encodeMatrix("").isEmpty())
+        assertTrue(QrCode.encodeMatrix("x".repeat(2954)).isEmpty())
+        assertTrue(QrCode.encodeMatrix("云".repeat(985)).isEmpty())
+    }
+
+    @Test
     fun builtInDecoderReadsEncodedQrInvites() {
         val samples = listOf(
             QrInvite.formatServer("relay.example.com:4433", sampleFp, "家中中转"),
@@ -120,6 +144,10 @@ class QrCodeTest {
             QrInvite.formatWebDav("https://dav.example.com/airhand/", "alice", "p@ss&1", "sync.json"),
             QrInvite.formatScanDropServer("https://drop.example.com/"),
             "https://drop.example.com/?room=abcd1234#k=secret_key_99",
+            "https://drop.example.com/?room=0123456789abcdef0123456789abcdef&account=1#k=" + "x".repeat(43),
+            "https://drop.example.com/" + "p".repeat(590) + "/?room=abcd1234#k=" + "y".repeat(43),
+            "云枢".repeat(101),
+            "x".repeat(2953),
             QrInvite.formatDevice(
                 code = "234567",
                 pairing = "891011",

@@ -153,6 +153,7 @@ import app.airhand.android.core.Code
 import app.airhand.android.core.OsKind
 import app.airhand.android.data.SavedDevice
 import app.airhand.android.ui.session.SessionActivity
+import app.airhand.android.ui.theme.LocalAirhandDark
 import app.airhand.android.ui.theme.Mono
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -170,7 +171,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
@@ -201,6 +202,7 @@ fun FullScreenToolOverlayHost(
             content()
             FullScreenToolOverlaySlot(controller)
             GlobalLiveTerminalOverlay(app.terminal)
+            GlobalSshWorkspaceOverlay(app.ssh)
             SuspendedSessionsDock(app = app, inSessionActivity = inSessionActivity)
         }
     }
@@ -2261,6 +2263,7 @@ private fun GlobalLiveTerminalOverlay(mgr: LiveTerminalManager) {
                                         TermSuggestKind.DIR -> Triple("DIR", Color(0xFF1E3A5F), Color(0xFF93C5FD))
                                         TermSuggestKind.FILE -> Triple("FILE", Color(0xFF164E63), Color(0xFF67E8F9))
                                         TermSuggestKind.HISTORY -> Triple("历史", Color(0xFF451A03), Color(0xFFFCD34D))
+                                        TermSuggestKind.FLAG -> Triple("FLAG", Color(0xFF064E3B), Color(0xFF6EE7B7))
                                         TermSuggestKind.SUBCMD -> Triple("子命令", Color(0xFF3B0764), Color(0xFFD8B4FE))
                                         TermSuggestKind.CMD -> Triple("CMD", Color(0xFF1F2937), Color(0xFF9CA3AF))
                                     }
@@ -2664,19 +2667,33 @@ private fun BoxScopeSuspendedSessionsDock(
     modifier: Modifier,
 ) {
     val ctx = LocalContext.current
-    val session by app.session.collectAsState()
+    val isDark = LocalAirhandDark.current
+    val pillBg = if (isDark) Color(0xFF0F172A).copy(alpha = 0.94f) else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f)
+    val sshPillBg = if (isDark) Color(0xFF1A1033).copy(alpha = 0.95f) else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.96f)
+    val termPillBg = if (isDark) Color(0xFF0D1117).copy(alpha = 0.94f) else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f)
+    val pillText = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+    val pillMuted = if (isDark) Color(0xFF94A3B8) else MaterialTheme.colorScheme.onSurfaceVariant
+    val allSessions by app.sessions.collectAsState()
+    val activeSession by app.session.collectAsState()
     val sessionSuspended by app.sessionSuspended.collectAsState()
-    val showDesktopPill = !inSessionActivity && session != null && sessionSuspended
+    // 主界面展示全部挂起/后台远控会话；在远控界面内仅展示"其他"并发远控会话以便一键切屏
+    val desktopPills = if (inSessionActivity) {
+        allSessions.filter { it !== activeSession }
+    } else {
+        allSessions.filter { it !== activeSession || sessionSuspended }
+    }
     val showTermPill = app.terminal.isActive && app.terminal.minimized
-    if (!showDesktopPill && !showTermPill) return
+    val showSshPill = app.ssh.hasActiveTabs && !app.ssh.workspaceOpen
+    if (desktopPills.isEmpty() && !showTermPill && !showSshPill) return
 
     Row(
-        modifier = modifier,
+        modifier = modifier
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (showDesktopPill) {
-            val s = session!!
+        desktopPills.forEach { s ->
             val phase by s.phase.collectAsState()
             val hostName by s.hostName.collectAsState()
             val dotColor = when (phase) {
@@ -2690,13 +2707,15 @@ private fun BoxScopeSuspendedSessionsDock(
             val title = hostName.ifBlank { Code.format(s.code) }
             Surface(
                 onClick = {
-                    app.setSessionSuspended(false)
-                    ctx.startActivity(Intent(ctx, SessionActivity::class.java))
+                    app.focusSession(s)
+                    ctx.startActivity(
+                        Intent(ctx, SessionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    )
                 },
                 shape = RoundedCornerShape(999.dp),
-                color = Color(0xFF0F172A).copy(alpha = 0.94f),
-                border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.65f)),
-                shadowElevation = 10.dp,
+                color = pillBg,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.55f else 0.32f)),
+                shadowElevation = if (isDark) 6.dp else 3.dp,
             ) {
                 Row(
                     Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
@@ -2704,10 +2723,10 @@ private fun BoxScopeSuspendedSessionsDock(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-                    Icon(Icons.Outlined.DesktopWindows, null, tint = Color(0xFF93C5FD), modifier = Modifier.size(15.dp))
+                    Icon(Icons.Outlined.DesktopWindows, null, tint = if (isDark) Color(0xFF93C5FD) else MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
                     Text(
-                        "远控 · $title",
-                        color = Color.White,
+                        if (inSessionActivity) title else "远控 · $title",
+                        color = pillText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -2718,7 +2737,60 @@ private fun BoxScopeSuspendedSessionsDock(
                         onClick = { app.endSession(s) },
                         modifier = Modifier.size(24.dp),
                     ) {
-                        Icon(Icons.Outlined.Close, stringResource(R.string.disconnect), tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                        Icon(Icons.Outlined.Close, stringResource(R.string.disconnect), tint = pillMuted, modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
+        }
+
+        if (showSshPill) {
+            val count = app.ssh.tabs.size
+            val firstTitle = app.ssh.tabs.firstOrNull { it.id == app.ssh.activeTabId }?.title
+                ?: app.ssh.tabs.firstOrNull()?.title
+                ?: "SSH"
+            Surface(
+                onClick = { app.ssh.openWorkspace() },
+                shape = RoundedCornerShape(999.dp),
+                color = sshPillBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (app.ssh.hasUnread) {
+                        if (isDark) Color(0xFFA78BFA) else MaterialTheme.colorScheme.primary
+                    } else {
+                        if (isDark) Color(0xFF7C3AED).copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                    },
+                ),
+                shadowElevation = if (isDark) 6.dp else 3.dp,
+            ) {
+                Row(
+                    Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFF22C55E)))
+                    Icon(
+                        Icons.Outlined.Terminal,
+                        null,
+                        tint = if (isDark) Color(0xFFC4B5FD) else MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        if (count > 1) "SSH($count)" else if (inSessionActivity) "SSH" else "SSH · $firstTitle",
+                        color = if (isDark) Color.White else MaterialTheme.colorScheme.onSecondaryContainer,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (app.ssh.hasUnread) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFF38BDF8)))
+                    }
+                    IconButton(
+                        onClick = { app.ssh.closeAll() },
+                        modifier = Modifier.size(24.dp),
+                    ) {
+                        Icon(Icons.Outlined.Close, stringResource(R.string.close), tint = pillMuted, modifier = Modifier.size(14.dp))
                     }
                 }
             }
@@ -2735,12 +2807,12 @@ private fun BoxScopeSuspendedSessionsDock(
             Surface(
                 onClick = { app.terminal.resume() },
                 shape = RoundedCornerShape(999.dp),
-                color = Color(0xFF0D1117).copy(alpha = 0.94f),
+                color = termPillBg,
                 border = BorderStroke(
                     1.dp,
-                    if (app.terminal.hasUnreadOutput) Color(0xFF22C55E).copy(alpha = 0.8f) else TERM_BORDER,
+                    if (app.terminal.hasUnreadOutput) Color(0xFF22C55E).copy(alpha = 0.8f) else MaterialTheme.colorScheme.outlineVariant,
                 ),
-                shadowElevation = 10.dp,
+                shadowElevation = if (isDark) 6.dp else 3.dp,
             ) {
                 Row(
                     Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
@@ -2748,10 +2820,15 @@ private fun BoxScopeSuspendedSessionsDock(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-                    Icon(Icons.Outlined.Terminal, null, tint = Color(0xFF86EFAC), modifier = Modifier.size(15.dp))
+                    Icon(
+                        Icons.Outlined.Terminal,
+                        null,
+                        tint = if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D),
+                        modifier = Modifier.size(15.dp),
+                    )
                     Text(
                         if (inSessionActivity) "终端" else "终端 · $title",
-                        color = Color.White,
+                        color = pillText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -2765,7 +2842,7 @@ private fun BoxScopeSuspendedSessionsDock(
                         onClick = { app.terminal.close() },
                         modifier = Modifier.size(24.dp),
                     ) {
-                        Icon(Icons.Outlined.Close, stringResource(R.string.close), tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                        Icon(Icons.Outlined.Close, stringResource(R.string.close), tint = pillMuted, modifier = Modifier.size(14.dp))
                     }
                 }
             }

@@ -1,4 +1,5 @@
 import AudioToolbox
+import CoreImage
 import CoreMedia
 import ReplayKit
 import UIKit
@@ -23,9 +24,11 @@ final class HostRunner {
     private var announced: Set<String> = []
     private var stopping = false
 
-    func start() {
+    func start(server: String? = nil, fingerprint: String? = nil, broadcastID: String? = nil) {
         Native.initialize()
-        let s = AppSettings.load()
+        var s = AppSettings.load()
+        if let server { s.server = server }
+        if let fingerprint { s.fingerprint = fingerprint }
         guard !s.server.trimmingCharacters(in: .whitespaces).isEmpty else {
             fail(L.t("share_ext_no_server"))
             return
@@ -46,7 +49,7 @@ final class HostRunner {
             fail(L.t("share_ext_failed", "\(error)"))
             return
         }
-        live = HostLive(running: true, updated: Date().timeIntervalSince1970)
+        live = HostLive(running: true, broadcastID: broadcastID, updated: Date().timeIntervalSince1970)
         live.code = SavedHostCode.load()?.code
         video = ScreenEncoder(host: host)
         audio = AppAudioEncoder(host: host)
@@ -81,8 +84,11 @@ final class HostRunner {
         heartbeat?.cancel()
         video?.stop()
         audio?.active = false
-        let h = host
-        host = 0
+        let h = stateQueue.sync { () -> Int64 in
+            let previous = host
+            host = 0
+            return previous
+        }
         if h != 0 { Native.hostStop(h) }
         stateQueue.sync {
             live.running = false
@@ -121,6 +127,7 @@ final class HostRunner {
 
     private func update(_ f: @escaping (inout HostLive) -> Void) {
         stateQueue.async {
+            guard self.live.running else { return }
             f(&self.live)
             self.live.updated = Date().timeIntervalSince1970
             self.live.save()
@@ -129,7 +136,7 @@ final class HostRunner {
     }
 
     private func pump(_ h: Int64) {
-        while host == h {
+        while stateQueue.sync(execute: { host == h }) {
             guard let text = Native.hostPollEvent(h, 500), let e = Json.parse(text) else { continue }
             switch e.str("type") {
             case "server":
@@ -155,6 +162,23 @@ final class HostRunner {
                         $0.pairedCount = st.arr("paired")?.count ?? 0
                     }
                 }
+            case "released":
+                SavedHostCode.clear()
+                update { $0.code = nil }
+            case "pairingApproval":
+                let pending = (e.arr("list") ?? []).compactMap { $0 as? JSON }.map {
+                    HostLive.PendingApproval(id: $0.str("id") ?? "", name: $0.str("name") ?? "")
+                }
+                if !pending.isEmpty {
+                    let content = UNMutableNotificationContent()
+                    content.title = L.t("share_approval_title")
+                    content.body = pending.map { $0.name }.joined(separator: ", ")
+                    content.sound = .default
+                    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "pairing-approval", content: content, trigger: nil))
+                } else {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["pairing-approval"])
+                }
+                update { $0.pendingApprovals = pending }
             case "controllers":
                 let list = (e.arr("list") ?? []).compactMap { $0 as? JSON }.map {
                     HostLive.Viewer(id: $0.str("id") ?? "", key: $0.str("key") ?? "", name: $0.str("name") ?? "", ip: $0.str("ip") ?? "",
@@ -169,6 +193,11 @@ final class HostRunner {
                 let on = e.bool("active")
                 video?.active = on
                 update { $0.watching = on }
+            case "snapshotRequest":
+                video?.requestSnapshot(
+                    maxWidth: e.int("maxWidth") ?? 360,
+                    quality: e.int("quality") ?? 65
+                )
             case "audio":
                 let on = e.bool("active")
                 audio?.active = on
@@ -208,6 +237,9 @@ final class HostRunner {
         switch c.op {
         case "stop":
             fail(L.t("share_stopped_by_user"))
+        case "approvePairing", "rejectPairing":
+            guard let approvalID = c.approvalID, UInt64(approvalID) != nil else { return }
+            if let err = Native.hostCall(host, Json.string(["op": c.op, "id": approvalID])) { Log.warn("pairing decision: \(err)") }
         case "kickAll", "newCode", "newPairingCode", "forgetPaired":
             if c.op == "newCode" { announced.removeAll() }
             if let err = Native.hostCall(host, Json.string(["op": c.op])) { Log.warn("host \(c.op): \(err)") }
@@ -238,6 +270,8 @@ final class ScreenEncoder {
     private var lastFrameAt: Double = 0
     private var lastPts: CMTime = .invalid
     private var last: CVPixelBuffer?
+    private var pendingSnapshot: (maxWidth: Int, quality: Int)?
+    private lazy var ciContext = CIContext(options: [.cacheIntermediates: false])
     private var refinements = 0
     private var displaySize: (Int, Int) = (0, 0)
     private var refine: DispatchSourceTimer?
@@ -277,12 +311,79 @@ final class ScreenEncoder {
         }
     }
 
+    func requestSnapshot(maxWidth: Int, quality: Int) {
+        let clampedW = min(max(maxWidth, 160), 360)
+        let clampedQ = min(max(quality, 40), 80)
+        queue.async {
+            if self.paused {
+                self.sendSnapshot(data: "", width: 0, height: 0, locked: true)
+                return
+            }
+            if let existing = self.last, CACurrentMediaTime() - self.lastFrameAt < 6.0 {
+                self.emitSnapshot(from: existing, maxWidth: clampedW, quality: clampedQ, orientation: .up)
+                return
+            }
+            self.pendingSnapshot = (clampedW, clampedQ)
+        }
+    }
+
+    private func sendSnapshot(data: String, width: Int, height: Int, locked: Bool) {
+        _ = Native.hostCall(host, Json.string([
+            "op": "previewSnapshot",
+            "data": data,
+            "width": width,
+            "height": height,
+            "locked": locked,
+        ]))
+    }
+
+    private func emitSnapshot(
+        from buffer: CVPixelBuffer,
+        maxWidth: Int,
+        quality: Int,
+        orientation: CGImagePropertyOrientation
+    ) {
+        autoreleasepool {
+            var ci = CIImage(cvPixelBuffer: buffer)
+            if orientation != .up {
+                ci = ci.oriented(orientation)
+            }
+            let extent = ci.extent
+            guard extent.width > 1, extent.height > 1 else {
+                sendSnapshot(data: "", width: 0, height: 0, locked: false)
+                return
+            }
+            let scale = min(1.0, CGFloat(maxWidth) / extent.width)
+            let scaled = scale < 0.999 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+            let outRect = scaled.extent.integral
+            guard let cg = ciContext.createCGImage(scaled, from: outRect),
+                  let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: CGFloat(quality) / 100.0)
+            else {
+                sendSnapshot(data: "", width: 0, height: 0, locked: false)
+                return
+            }
+            sendSnapshot(
+                data: jpeg.base64EncodedString(),
+                width: Int(outRect.width),
+                height: Int(outRect.height),
+                locked: false
+            )
+        }
+    }
+
     func push(_ sb: CMSampleBuffer) {
-        guard active, !paused, let image = CMSampleBufferGetImageBuffer(sb) else { return }
+        guard !paused, let image = CMSampleBufferGetImageBuffer(sb) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         let orientation = (CMGetAttachment(sb, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber)
             .flatMap { CGImagePropertyOrientation(rawValue: $0.uint32Value) } ?? .up
-        queue.async { self.frame(image, pts, orientation) }
+        queue.async {
+            if let req = self.pendingSnapshot {
+                self.pendingSnapshot = nil
+                self.emitSnapshot(from: image, maxWidth: req.maxWidth, quality: req.quality, orientation: orientation)
+            }
+            guard self.active else { return }
+            self.frame(image, pts, orientation)
+        }
     }
 
     func push(_ image: CVPixelBuffer, pts: CMTime, orientation: CGImagePropertyOrientation) {

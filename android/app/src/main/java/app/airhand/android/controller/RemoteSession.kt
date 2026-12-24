@@ -10,6 +10,7 @@ import android.view.Surface
 import android.view.WindowManager
 import app.airhand.android.AirhandApp
 import app.airhand.android.core.ClipFiles
+import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
 import app.airhand.android.core.DecoderStats
 import app.airhand.android.core.DirectDiag
@@ -20,6 +21,7 @@ import app.airhand.android.core.HostHello
 import app.airhand.android.core.Native
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
+import app.airhand.android.ui.session.PowerEligibility
 import app.airhand.android.core.PathKind
 import app.airhand.android.core.PipelineStages
 import app.airhand.android.core.Preset
@@ -118,6 +120,11 @@ class RemoteSession(
 
     private val _phase = MutableStateFlow<Phase>(Phase.Connecting)
     val phase: StateFlow<Phase> = _phase.asStateFlow()
+    val canResume: Boolean
+        get() = when (phase.value) {
+            is Phase.Failed, is Phase.Ended, Phase.Closed -> false
+            else -> true
+        }
 
     private val _viewOnly = MutableStateFlow(initialViewOnly)
     val viewOnlyState: StateFlow<Boolean> = _viewOnly.asStateFlow()
@@ -127,7 +134,8 @@ class RemoteSession(
         if (monitorMode) return
         if (_viewOnly.value == on) return
         _viewOnly.value = on
-        if (on) sender.release()
+        if (on) sender.resetHeldInput()
+        syncClipboardPolicy()
     }
 
     private val _connectStage = MutableStateFlow(ConnectStage.CONNECTING)
@@ -143,6 +151,9 @@ class RemoteSession(
     val stats = MutableStateFlow<Stats?>(null)
     val decoderStats = MutableStateFlow<DecoderStats?>(null)
     val directDiag = MutableStateFlow<DirectDiag?>(null)
+    val directRetrying = MutableStateFlow(false)
+    @Volatile private var lastDirectRetryAtMs = 0L
+    @Volatile private var lastNetworkChangeMs = -5_000L
 
     /** 被控端的提示，按类别（capture / audio / permissions / other）各保留一条 */
     val notices = MutableStateFlow<Map<String, Notice>>(emptyMap())
@@ -196,14 +207,15 @@ class RemoteSession(
     /** 没能打开防窥的原因（英文技术信息，对方给的） */
     val privacyDetail = MutableStateFlow<String?>(null)
 
-    /** Windows 被控端当前是否真正处于锁屏状态（由被控端 WTS_SESSIONSTATE_LOCK 实时同步，排除 UAC） */
+    /** Windows 或 Mac 被控端当前是否处于系统锁屏状态。 */
     val hostLocked = MutableStateFlow(false)
 
     /** 正在执行一次远程解锁注入（防止连点重复输入） */
     val unlockBusy = MutableStateFlow(false)
 
     @Volatile
-    private var autoUnlockTriedThisLock = false
+    private var autoUnlockChecked = false
+    private var lockStateReceived = false
     private var unlockBusyJob: Job? = null
 
     /** 要防窥模式（开关）：首次连接按「自动开启防窥模式」设置初始化，重连时在连接选项里带上，对方就一直保持着 */
@@ -221,6 +233,11 @@ class RemoteSession(
 
     /** 本会话选择的扩展副屏规格 */
     val extendSpec = MutableStateFlow(initialExtend ?: VirtualDisplaySpec(1920, 1200))
+    val followScreen = MutableStateFlow(true)
+    val rotateExtend = MutableStateFlow(true)
+    private var oppositeOrientation = false
+    val windowPixels = MutableStateFlow<Pair<Int, Int>?>(null)
+    private var resizeExtendJob: Job? = null
 
     /** 本会话是否已按屏幕尺寸初始化过一次默认扩展副屏规格（避免每次重开菜单覆盖用户的选择） */
     private var extendSpecSeeded = initialExtend != null
@@ -234,18 +251,11 @@ class RemoteSession(
 
     val quality = MutableStateFlow(
         run {
-            val st = app.settings.value
-            val fallbackCodec = initialCodec(st.codec, VideoDecoder.decodable)
+            val codec = initialCodec(app.settings.value.codec, VideoDecoder.decodable)
             if (monitorMode) {
-                Preset.NATIVE.qualityForFps(fallbackCodec, initialExtend?.hz ?: 60, hdr = st.hdr).copy(drawCursor = true)
+                Preset.NATIVE.monitorQuality(codec, initialExtend?.hz ?: 60, hdr = app.settings.value.hdr)
             } else {
-                val saved = st.lastQuality
-                if (saved != null) {
-                    val safeCodec = if (saved.codec in VideoDecoder.decodable) saved.codec else fallbackCodec
-                    saved.copy(codec = safeCodec, drawCursor = false)
-                } else {
-                    Preset.of(st.preset).quality(fallbackCodec, hdr = st.hdr)
-                }
+                Preset.of(app.settings.value.preset).quality(codec, hdr = app.settings.value.hdr)
             }
         },
     )
@@ -273,6 +283,9 @@ class RemoteSession(
 
     @Volatile
     private var resume: String? = resume
+
+    @Volatile
+    private var reconnectCode: String? = null
 
     /** 对方的端到端加密公钥：连上时确认过的（之后重连只认它） */
     @Volatile
@@ -345,7 +358,11 @@ class RemoteSession(
     private var audioToken = 0L
     private val sender = InputSender(
         deliver = { events ->
-            if (!viewOnly) command { Commands.input(it, events) }
+            if (!viewOnly) {
+                command { Commands.input(it, events) }
+            } else if (events.length() == 1 && events.optJSONObject(0)?.optString("type") == "releaseAll") {
+                command { Commands.input(it, events) }
+            }
         },
         deliverKey = { code, down ->
             if (!viewOnly) {
@@ -387,7 +404,7 @@ class RemoteSession(
     fun start() {
         // 等的被控端上线了 / 与服务器重新连上了：叫醒等待中的连接线程
         scope.launch {
-            client.hostOnline.collect { if (it == code) signal() }
+            client.hostOnline.collect { if (it == (reconnectCode ?: code)) signal() }
         }
         if (!transferOnly) {
             scope.launch {
@@ -442,8 +459,11 @@ class RemoteSession(
             var attempts = 0
             while (!closed) {
                 connectStartedAt = SystemClock.elapsedRealtime()
-                val directTarget = directAddr
-                val serverProblem = if (directTarget != null) {
+                val directTarget = directAddr.takeIf { reconnectCode == null }
+                // The shared controller can authenticate a paired LAN peer while the
+                // broker is still connecting. Only the native controller must exist.
+                val tryLocal = !hostKey.isNullOrBlank()
+                val serverProblem = if (directTarget != null || tryLocal) {
                     var waited = 0L
                     while (!closed && client.handle() == 0L && waited < FIRST_SERVER_WAIT_MS) {
                         sleep(50)
@@ -481,7 +501,7 @@ class RemoteSession(
                     )
                 } else {
                     Commands.connect(
-                        code,
+                        reconnectCode ?: code,
                         resume,
                         settings,
                         hostKey,
@@ -520,8 +540,16 @@ class RemoteSession(
                         _phase.value = if (connectedOnce) Phase.Ended(end.first) else Phase.Failed(end.first)
                         break
                     }
+                    val handoff = end.first.kind == "hostUnresponsive" ||
+                        SystemClock.elapsedRealtime() - lastNetworkChangeMs < 5_000L
+                    if (connectedOnce && directTarget != null && handoff) {
+                        // 只使用本账号下与握手公钥一致的已保存设备，按控制码重新发现公网直连。
+                        val known = app.devices.findByHostKey(hostKey)
+                        reconnectCode = known?.code?.let(Code::parse)
+                        if (reconnectCode != null) resume = known?.resume
+                    }
                     _phase.value = Phase.Reconnecting(end.first)
-                    sleep(RETRY_MS)
+                    if (!handoff) sleep(RETRY_MS)
                     continue
                 }
                 val p = Problem.parse(r.optJSONObject("err"))
@@ -618,8 +646,10 @@ class RemoteSession(
 
     /** 会话开始（对方同意了，或者不需要同意） */
     private fun onHello() {
-        if (directAddr == null) {
-            app.devices.connected(code, grantName, grantOs, resume ?: "", hostKey)
+        if (!transferOnly && (directAddr == null || !hostKey.isNullOrBlank())) {
+            // A direct session returns an empty token. Keep any real code-based token.
+            val byCode = directAddr == null || reconnectCode != null
+            app.devices.connected(reconnectCode ?: code, grantName, grantOs, if (byCode) resume.orEmpty() else "", hostKey)
         }
         connectedOnce = true
         if (transferOnly) {
@@ -634,7 +664,8 @@ class RemoteSession(
             }
         }
         _phase.value = Phase.Live
-        if (hostLocked.value) maybeAutoUnlock()
+        // The initial lockState follows Hello, or may already have arrived.
+        if (lockStateReceived) maybeAutoUnlock()
         if (firstFrameDecoded) scheduleAudio()
         checkSettleReady()
     }
@@ -945,6 +976,9 @@ class RemoteSession(
                     platform = OsKind.fromWire(e.optString("platform")),
                     touch = e.optBoolean("touch"),
                     actions = e.optJSONArray("actions").strings().mapNotNull { SystemAction.fromWire(it) },
+                    supportsPower = if (e.has("supportsPower")) e.optBoolean("supportsPower")
+                        else OsKind.fromWire(e.optString("platform")) == OsKind.WINDOWS,
+                    supportsPreview = e.optBoolean("supportsPreview", false),
                 )
                 hello.value = h
                 displays.value = h.displays
@@ -975,9 +1009,12 @@ class RemoteSession(
                     }
                 }
                 if (curQ.codec != best || curQ.fps != targetFps) {
-                    val preset = Preset.matchClarity(curQ)
-                    val nextQ = (preset?.qualityForFps(best, targetFps, curQ.hdr) ?: curQ.copy(codec = best, fps = targetFps))
-                        .copy(drawCursor = monitorMode)
+                    val nextQ = if (monitorMode && curQ.fps != targetFps) {
+                        Preset.matchMonitor(curQ)?.monitorQuality(best, targetFps, curQ.hdr)
+                            ?: curQ.copy(codec = best, fps = targetFps)
+                    } else {
+                        curQ.copy(codec = best)
+                    }
                     setQuality(nextQ)
                 } else {
                     refreshSettings()
@@ -1024,13 +1061,12 @@ class RemoteSession(
                 val direct = e.optBoolean("direct")
                 lastPathKind = PathKind.fromWire(e.optString("pathKind"))
                     ?: if (direct) lastPathKind else PathKind.RELAY
+                if (direct) directRetrying.value = false
                 onMediaPath(direct)
             }
             "stats" -> {
                 fun parseMetric(o: JSONObject?): StageMetric? = o?.let {
-                    val p95 = it.optDouble("p95").toFloat()
-                    val p99 = if (it.has("p99")) it.optDouble("p99").toFloat() else p95
-                    StageMetric(it.optDouble("p50").toFloat(), p95, p99)
+                    StageMetric(it.optDouble("p50").toFloat(), it.optDouble("p95").toFloat())
                 }
                 val stagesObj = e.optJSONObject("stages")
                 val stages = stagesObj?.let { s ->
@@ -1038,12 +1074,8 @@ class RemoteSession(
                     val enc = parseMetric(s.optJSONObject("encodeMs"))
                     val snd = parseMetric(s.optJSONObject("sendMs"))
                     val net = parseMetric(s.optJSONObject("netMs"))
-                    val dec = parseMetric(s.optJSONObject("decodeMs"))
-                    val ren = parseMetric(s.optJSONObject("renderMs"))
-                    val freezePct = s.optDouble("freezePct", 0.0).toFloat()
-                    val freezeCount = s.optInt("freezeCount", 0)
                     if (cap != null && enc != null && snd != null) {
-                        PipelineStages(cap, enc, snd, net, dec, ren, freezePct, freezeCount)
+                        PipelineStages(cap, enc, snd, net)
                     } else null
                 }
                 val isDirect = e.optBoolean("direct")
@@ -1072,6 +1104,7 @@ class RemoteSession(
                     hostNic = e.optStringOrNull("hostNic"),
                     pathKind = pk,
                 )
+                if (isDirect) directRetrying.value = false
                 onMediaPath(isDirect)
             }
             "notice" -> {
@@ -1106,7 +1139,7 @@ class RemoteSession(
                 notices.value = m
             }
             "clipboard" -> {
-                if (monitorMode || (!transferOnly && !app.settings.value.enableClipboardSync)) return
+                if (viewOnly || monitorMode || (!transferOnly && !app.settings.value.enableClipboardSync)) return
                 val text = e.optString("text")
                 if (text.isNotEmpty()) {
                     lastSyncedClipText = text
@@ -1120,6 +1153,7 @@ class RemoteSession(
                         fullText = text,
                     )
                     scope.launch {
+                        if (viewOnly) return@launch
                         app.clipboard.write(text)
                         _clipboard.tryEmit(text)
                     }
@@ -1161,18 +1195,17 @@ class RemoteSession(
                 extendDisplay.value = e.optStringOrNull("display")
                 extendDetail.value = e.optStringOrNull("detail")
                 extendState.value = s
+                if (s == ExtendState.ON) scope.launch { scheduleExtendResize() }
             }
             "lockState" -> {
                 val locked = e.optBoolean("locked")
-                val wasLocked = hostLocked.value
+                lockStateReceived = true
                 hostLocked.value = locked
                 if (!locked) {
-                    autoUnlockTriedThisLock = false
                     unlockBusy.value = false
                     unlockBusyJob?.cancel()
-                } else if (!wasLocked) {
-                    maybeAutoUnlock()
                 }
+                maybeAutoUnlock()
             }
             "textInputFocus" -> {
                 _textInputFocus.tryEmit(e.optBoolean("active"))
@@ -1214,6 +1247,7 @@ class RemoteSession(
                     }
                 }
                 if (diag.stage == "connected" || diag.stage == "failed") {
+                    directRetrying.value = false
                     checkSettleReady()
                 }
             }
@@ -1232,7 +1266,8 @@ class RemoteSession(
     private fun resetUnlockState() {
         hostLocked.value = false
         unlockBusy.value = false
-        autoUnlockTriedThisLock = false
+        autoUnlockChecked = false
+        lockStateReceived = false
         unlockBusyJob?.cancel()
         unlockBusyJob = null
     }
@@ -1268,20 +1303,22 @@ class RemoteSession(
         return null
     }
 
-    /** 是否已为当前 Windows 主机保存了与当前公钥绑定的锁屏凭据。 */
+    /** 是否已为当前电脑保存了与当前公钥绑定的锁屏凭据。 */
     fun hasSavedUnlock(): Boolean = loadSavedUnlockSecret() != null
 
     /**
-     * 检测到 Windows 锁屏时，若用户为该设备打开了「连接时自动解锁」开关且本地保险箱存有匹配凭据，
-     * 则本次锁屏周期最多自动尝试一次（防止 PIN/密码改动后反复重试触发系统锁定）。
+     * 首次收到锁屏状态后，按该设备的「连接时自动解锁」设置尝试一次。
+     * 会话内重新锁屏由用户手动解锁。
      */
     private fun maybeAutoUnlock() {
-        if (viewOnly || closed || sid < 0 || autoUnlockTriedThisLock) return
+        if (viewOnly || closed || sid < 0 || autoUnlockChecked || phase.value !is Phase.Live || transferOnly) return
+        if (os != OsKind.WINDOWS && os != OsKind.MAC) return
+        autoUnlockChecked = true
+        if (!hostLocked.value) return
         val dev = resolveDevice() ?: return
         if (!dev.autoUnlock) return
         val secret = loadSavedUnlockSecret() ?: return
-        autoUnlockTriedThisLock = true
-        sendUnlock(secret, dev.unlockAutoSubmit, dev.unlockMethod.wire)
+        sendUnlock(secret, dev.unlockAutoSubmit, if (os == OsKind.MAC) "password" else dev.unlockMethod.wire)
     }
 
     /** 用户手动点击「一键解锁电脑」：无论自动解锁开关是否开启都立即执行一次解锁。 */
@@ -1290,7 +1327,7 @@ class RemoteSession(
         val secret = loadSavedUnlockSecret() ?: return false
         val dev = resolveDevice()
         val submit = dev?.unlockAutoSubmit ?: true
-        val method = dev?.unlockMethod?.wire ?: "auto"
+        val method = if (os == OsKind.MAC) "password" else dev?.unlockMethod?.wire ?: "auto"
         sendUnlock(secret, submit, method)
         return true
     }
@@ -1309,6 +1346,15 @@ class RemoteSession(
 
     /** 向远端 Windows 主机发送电源控制指令（lock / sleep / restart / shutdown）。 */
     fun sendPower(action: String): Boolean {
+        if (action !in setOf("lock", "sleep", "restart", "shutdown")) return false
+        if (!PowerEligibility.canSend(
+                os = os,
+                paired = saved != null,
+                live = phase.value == Phase.Live,
+                monitorMode = monitorMode,
+                viewOnly = viewOnly,
+                supportsPower = hello.value?.supportsPower == true,
+            )) return false
         val h = handle
         val s = sid
         if (h == 0L || s < 0 || closed) return false
@@ -1329,6 +1375,39 @@ class RemoteSession(
         val s = sid
         if (h == 0L || s < 0 || closed) return false
         return !Native.ctlCall(h, Commands.term(s, ctrl).toString()).contains("\"err\"")
+    }
+
+    /** 网卡变化时先验证现有通道。失效的纯直连也能走正常重连流程。 */
+    fun onNetworkChanged() {
+        if (closed) return
+        lastNetworkChangeMs = SystemClock.elapsedRealtime()
+        if (_phase.value != Phase.Live) {
+            signal()
+            return
+        }
+        command { Commands.networkChanged(it) }
+        retryDirect(auto = true)
+    }
+
+    /** 当前处于中转时，主动请求被控端跳过退避立即发起新一轮 P2P 探测与无感切换。 */
+    fun retryDirect(auto: Boolean = false) {
+        val h = handle
+        val s = sid
+        if (h == 0L || s < 0 || closed || (directAddr != null && reconnectCode == null) || _phase.value != Phase.Live) return
+        val st = stats.value
+        if (st != null && st.direct && st.pathKind != PathKind.RELAY) return
+        val now = SystemClock.elapsedRealtime()
+        val minGap = if (auto) 5_000L else 1_500L
+        if (now - lastDirectRetryAtMs < minGap) return
+        lastDirectRetryAtMs = now
+        directRetrying.value = true
+        scope.launch(Dispatchers.IO) {
+            runCatching { Native.ctlCall(h, Commands.retryDirect(s).toString()) }
+            delay(4_500L)
+            if (SystemClock.elapsedRealtime() - lastDirectRetryAtMs >= 4_400L) {
+                directRetrying.value = false
+            }
+        }
     }
 
     /** 现在能不能把手机上的文件放进对方的剪贴板（连着） */
@@ -1441,6 +1520,10 @@ class RemoteSession(
     /** 运行中屏幕旋转或分屏尺寸变化时防抖重协商（不销毁 Surface，不中断会话） */
     fun updateDisplayPref(width: Int, height: Int, dpi: Int, refreshHz: Int) {
         if (width <= 0 || height <= 0) return
+        if (windowPixels.value != (width to height)) {
+            windowPixels.value = width to height
+            scheduleExtendResize()
+        }
         val hz = refreshHz.coerceIn(30, 120)
         val prev = lastDisplayPref
         if (prev != null && prev[0] == width && prev[1] == height && prev[2] == dpi && prev[3] == hz) return
@@ -1554,9 +1637,6 @@ class RemoteSession(
 
     fun setQuality(q: Quality) {
         quality.value = q
-        if (!monitorMode) {
-            app.updateSettings { it.copy(lastQuality = q.copy(drawCursor = false)) }
-        }
         decoder.setTargetFps(if (background) 0 else q.fps)
         sendSettings()
     }
@@ -1565,8 +1645,11 @@ class RemoteSession(
     fun setFps(fps: Int) {
         val cur = quality.value
         val clamped = fps.coerceIn(1, 120)
-        val preset = Preset.matchClarity(cur)
-        val next = (preset?.qualityForFps(cur.codec, clamped, cur.hdr) ?: cur.copy(fps = clamped)).copy(drawCursor = monitorMode)
+        val next = if (monitorMode) {
+            Preset.matchMonitor(cur)?.monitorQuality(cur.codec, clamped, cur.hdr)
+        } else {
+            Preset.matchClarity(cur)?.qualityForFps(cur.codec, clamped, cur.hdr)
+        } ?: cur.copy(fps = clamped)
         setQuality(next)
     }
 
@@ -1673,6 +1756,35 @@ class RemoteSession(
         }
     }
 
+    /** 屏幕旋转、折叠或分屏时只更新本会话创建的副屏。手动模式沿用选定的长短边。 */
+    private fun scheduleExtendResize() {
+        resizeExtendJob?.cancel()
+        val (w, h) = windowPixels.value ?: return
+        if (extendWanted == null || extendState.value != ExtendState.ON) return
+        resizeExtendJob = scope.launch {
+            delay(350)
+            if (closed || _phase.value != Phase.Live ||
+                extendWanted == null || extendState.value != ExtendState.ON
+            ) return@launch
+            val current = extendSpec.value
+            val next = current.adaptedTo(w, h, followScreen.value, rotateExtend.value, oppositeOrientation)
+            if (next != current) setExtend(next)
+        }
+    }
+
+    fun chooseExtendSize(spec: VirtualDisplaySpec, follow: Boolean) {
+        resizeExtendJob?.cancel()
+        followScreen.value = follow
+        windowPixels.value?.let { (w, h) ->
+            oppositeOrientation = (w > h) != (spec.width > spec.height)
+        }
+        if (monitorMode && (extendState.value == ExtendState.FAILED || extendState.value == ExtendState.OFF)) {
+            setExtend(spec)
+        } else if (spec != extendSpec.value) {
+            setExtendSpec(spec)
+        }
+    }
+
     /** 更新本会话选中的扩展副屏规格（开启中则立即切换，未开启时仅记住选择） */
     fun setExtendSpec(spec: VirtualDisplaySpec) {
         extendSpecSeeded = true
@@ -1755,12 +1867,13 @@ class RemoteSession(
     ) {
         if (monitorMode || transferOnly) return
         scope.launch(Dispatchers.IO) {
-            command { Commands.clipboardPolicy(it, text = text, files = files) }
+            val allow = !viewOnly
+            command { Commands.clipboardPolicy(it, text = allow && text, files = allow && files) }
         }
     }
 
     fun sendClipboard(text: String) {
-        if (text.isNotEmpty()) {
+        if (!viewOnly && text.isNotEmpty()) {
             lastSyncedClipText = text
             command { Commands.clipboard(it, text) }
         }
@@ -1777,7 +1890,7 @@ class RemoteSession(
         if (text.isNullOrEmpty() || text == lastSyncedClipText) return
         lastSyncedClipText = text
         scope.launch(Dispatchers.IO) {
-            command { Commands.clipboard(it, text) }
+            if (!viewOnly) command { Commands.clipboard(it, text) }
         }
     }
 

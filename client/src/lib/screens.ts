@@ -44,11 +44,12 @@ export function placeDisplays(ds: Placed[]): Rect[] {
  * 整体等比缩放，每一块的边按缩放后的位置四舍五入到整数设备像素，相邻的两块正好接上、不留缝也不重叠。
  * 返回每一块（相对整体的左上角，设备像素）、整体的大小和缩放比例
  */
-export function layoutTiles(placed: Rect[], area: { w: number; h: number } | null, zoom = 1): { tiles: Rect[]; w: number; h: number; scale: number } {
+export function layoutTiles(placed: Rect[], area: { w: number; h: number } | null, zoom = 1, fill = false): { tiles: Rect[]; w: number; h: number; scale: number } {
   if (placed.length === 0) return { tiles: [], w: 0, h: 0, scale: 1 };
   const bw = Math.max(...placed.map((r) => r.x + r.w));
   const bh = Math.max(...placed.map((r) => r.y + r.h));
-  const scale = area && area.w > 0 && area.h > 0 ? Math.min(area.w / bw, area.h / bh) : zoom;
+  const fit = fill ? Math.max : Math.min;
+  const scale = area && area.w > 0 && area.h > 0 ? fit(area.w / bw, area.h / bh) : zoom;
   const at = (v: number) => Math.round(v * scale);
   const tiles = placed.map((r) => {
     const x = at(r.x);

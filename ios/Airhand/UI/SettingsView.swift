@@ -174,6 +174,7 @@ struct SettingsView: View {
             Button(L.t("delete"), role: .destructive) {
                 app.closeSession()
                 app.devices.clear()
+                Task { _ = await app.unlockVault.clear() }
             }
         } message: { Text(L.t("clear_devices_confirm")) }
         .sheet(isPresented: $showTips) { GestureTips(mode: .trackpad, os: .windows).presentationDetents([.large]) }

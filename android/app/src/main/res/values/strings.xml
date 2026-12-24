@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">Airhand</string>
+    <string name="app_name">AirHand</string>
 
     <!-- Common -->
     <string name="cancel">Cancel</string>
@@ -33,19 +33,40 @@
 
     <!-- Tabs -->
     <string name="tab_connect">Remote</string>
-    <string name="tab_share">Share screen</string>
+    <string name="tab_share">Share</string>
     <string name="tab_settings">Settings</string>
+    <string name="tab_home_short">Home</string>
+    <string name="tab_devices_short">Hosts</string>
+    <string name="tab_settings_short">Setup</string>
 
     <!-- Server -->
     <string name="server">Server</string>
     <string name="server_online">Online</string>
     <string name="server_offline">Offline</string>
-    <string name="server_connecting">Connecting to the server…</string>
+    <string name="server_connecting">Connecting…</string>
     <string name="server_connected">Connected to the server</string>
 
     <!-- Remote tab -->
+    <string name="tab_devices">Devices</string>
+    <string name="recent_connections">Recent connections</string>
+    <string name="connect_nearby">Find nearby</string>
+    <string name="connect_ssh_hint">Open a remote SSH terminal</string>
+    <string name="device_search">Search name, group, system or address</string>
+    <string name="device_no_match">No matching devices</string>
+    <string name="device_filter_all">All</string>
+    <string name="device_preview_setting">Preload online device previews</string>
+    <string name="device_preview_setting_desc">Silently load encrypted thumbnails for online same-account devices without waking sleeping screens</string>
+    <string name="device_refresh_previews">Refresh previews</string>
+    <string name="device_status_online">Online</string>
+    <string name="device_status_locked">Online · Locked</string>
+    <string name="device_status_offline">Offline</string>
+    <string name="device_status_probing">Checking</string>
+    <string name="device_preview_sleep_hint">Display asleep or preview unavailable</string>
+    <string name="device_filter_mobile">Mobile</string>
+    <string name="device_ungrouped">Ungrouped</string>
+    <string name="device_edit_group">Edit group</string>
     <string name="connect_title">Connect to a device</string>
-    <string name="connect_hint">Enter the 6-digit control code shown in Airhand on the other device</string>
+    <string name="connect_hint">6-digit code · Direct preferred</string>
     <string name="connect_paste">Paste code</string>
     <string name="connect_no_code_in_clipboard">There\'s no control code on the clipboard</string>
     <string name="my_devices">My devices</string>
@@ -61,15 +82,15 @@
     <!-- Share tab -->
     <string name="share_title">Share this phone</string>
     <string name="share_intro_title">Let someone help you remotely</string>
-    <string name="share_intro_body">Once you start sharing, a device that enters this phone\'s control code and pairing code in Airhand (the pairing code is only needed the first time) can see its screen, and operate it if Remote control is on. Only give the codes to people you trust.</string>
+    <string name="share_intro_body">After sharing starts, someone with both codes can see your screen and operate this phone if Remote control is on. Only give the codes to people you trust.</string>
     <string name="share_start">Start sharing screen</string>
     <string name="share_cancelled">Cancelled, sharing didn\'t start</string>
     <string name="share_your_code">Your control code</string>
     <string name="share_ready">Waiting for someone to connect</string>
-    <string name="share_code_message">Connect to my phone with Airhand, control code: %1$s</string>
-    <string name="share_codes_message">Connect to my phone with Airhand, control code: %1$s, pairing code (only needed the first time): %2$s</string>
+    <string name="share_code_message">Connect to my phone with AirHand, control code: %1$s</string>
+    <string name="share_codes_message">Connect to my phone with AirHand, control code %1$s, pairing code %2$s</string>
     <string name="share_pairing">Pairing code</string>
-    <string name="share_pairing_desc">A device connecting for the first time also needs this code. Once paired, the control code alone is enough</string>
+    <string name="share_pairing_desc">Enter this code for first pairing and each connection from another account. Paired devices can skip it after both verify the same account.</string>
     <string name="share_pairing_locked">Pairing is paused after too many wrong codes. Pick a new pairing code to allow pairing again</string>
     <string name="share_pairing_new">New pairing code</string>
     <plurals name="share_forget_paired">
@@ -79,11 +100,6 @@
     <string name="share_forget_paired_title">Forget paired devices?</string>
     <string name="share_forget_paired_text">They\'ll need the pairing code again the next time they connect. Devices connected right now stay connected.</string>
     <string name="forget">Forget</string>
-    <string name="share_paired_manage_title">Manage paired devices</string>
-    <string name="share_paired_manage_hint">Remove an individual device without forgetting others or changing your pairing code.</string>
-    <string name="share_paired_remove_one">Remove</string>
-    <string name="share_paired_forget_all">Forget all</string>
-    <string name="share_paired_unnamed">Unnamed controller</string>
     <string name="connections_channel">Connections</string>
     <string name="connected_title">%1$s connected to this phone</string>
     <string name="connected_paired_title">%1$s paired and connected to this phone</string>
@@ -93,9 +109,14 @@
     <string name="settings_paired">Paired devices</string>
     <string name="settings_paired_none">None yet (a device enters the pairing code the first time it connects)</string>
     <plurals name="settings_paired_count">
-        <item quantity="one">%1$d device connects with the control code alone · tap to manage</item>
-        <item quantity="other">%1$d devices connect with the control code alone · tap to manage</item>
+        <item quantity="one">%1$d device connects with the control code alone · tap to forget</item>
+        <item quantity="other">%1$d devices connect with the control code alone · tap to forget</item>
     </plurals>
+    <string name="share_approval_title">%1$s requests remote access</string>
+    <string name="share_pending_approvals">Waiting for your approval</string>
+    <string name="share_pending_approval_text">Another account is requesting access with a pairing code</string>
+    <string name="share_allow">Allow</string>
+    <string name="share_reject">Reject</string>
     <string name="share_viewers">Watching this phone</string>
     <string name="share_no_viewers">Nobody is connected yet</string>
     <string name="share_kick_all">Disconnect all</string>
@@ -122,13 +143,13 @@
     <string name="session_safety">Safety code %1$s</string>
     <string name="pairing_title">Enter the pairing code</string>
     <string name="pairing_label">Pairing code</string>
-    <string name="pairing_hint">The 6-digit pairing code shown on the other device (in the Airhand tray menu on a computer, under Share screen in Airhand on a phone). It remembers this phone once paired</string>
+    <string name="pairing_hint">Enter the six digits on the other device. Different accounts need the code for each connection.</string>
     <string name="perm_battery">Run in background</string>
     <string name="perm_battery_desc">Keeps the system from stopping sharing when the screen is locked or you switch apps</string>
     <string name="a11y_guide_title">Turn on remote control</string>
-    <string name="a11y_guide_steps">1. Tap “Open settings” and find “Airhand remote control” under Accessibility (maybe under “Downloaded apps” or “Installed services”)\n2. Turn it on and confirm\n3. Come back to Airhand</string>
+    <string name="a11y_guide_steps">1. Tap “Open settings” and find “AirHand remote control” under Accessibility (maybe under “Downloaded apps” or “Installed services”)\n2. Turn it on and confirm\n3. Come back to AirHand</string>
     <string name="a11y_guide_restricted">If the switch is greyed out with “Restricted setting”: tap “App info”, then ⋮ at the top right → “Allow restricted settings”, and try again.</string>
-    <string name="accessibility_label">Airhand remote control</string>
+    <string name="accessibility_label">AirHand remote control</string>
 
     <!-- 剪贴板里的文件（core/ClipFiles.kt） -->
     <string name="share_label">Send to the other device</string>
@@ -142,7 +163,7 @@
     <string name="clip_files_offered">Put on the other device\'s clipboard: paste over there</string>
     <string name="clip_files_no_target">Not connected to any device</string>
     <string name="accessibility_summary">Lets devices watching this phone operate it</string>
-    <string name="accessibility_description">When this is on, devices connected to this phone through Airhand can tap, swipe, go back and type text on it. Airhand doesn\'t read what\'s on the screen; it only performs actions while someone is controlling the phone remotely. It only works while you share the screen, and you can turn it off at any time.</string>
+    <string name="accessibility_description">When this is on, devices connected to this phone through AirHand can tap, swipe, go back and type text on it. AirHand doesn\'t read what\'s on the screen; it only performs actions while someone is controlling the phone remotely. It only works while you share the screen, and you can turn it off at any time.</string>
 
     <!-- Notification -->
     <string name="notification_channel">Screen sharing</string>
@@ -238,9 +259,9 @@
         <item quantity="one">%1$d record · last one %2$s</item>
         <item quantity="other">%1$d records · last one %2$s</item>
     </plurals>
-    <string name="crash_log_text">Recorded when Airhand crashes, stops responding or is closed by the system while you\'re using it: the app version, phone model, system version and where it went wrong, without screen content or anything you typed. Paste it into a GitHub issue to help fix the problem. It stays in the app\'s private folder and is deleted when you uninstall.</string>
+    <string name="crash_log_text">Recorded when AirHand crashes, stops responding or is closed by the system while you\'re using it: the app version, phone model, system version and where it went wrong, without screen content or anything you typed. Paste it into a GitHub issue to help fix the problem. It stays in the app\'s private folder and is deleted when you uninstall.</string>
     <string name="crash_log_cleared">Crash log cleared</string>
-    <string name="crash_log_notice">Airhand closed unexpectedly. To report it, copy the crash log in Settings → About &amp; data</string>
+    <string name="crash_log_notice">AirHand closed unexpectedly. To report it, copy the crash log in Settings → About &amp; data</string>
     <string name="crash_log_view">View</string>
 
     <!-- Updates (see core/Update.kt) -->
@@ -248,13 +269,13 @@
     <string name="update_check">Check for updates</string>
     <string name="update_idle">Not checked yet</string>
     <string name="update_checking">Checking for updates…</string>
-    <string name="update_up_to_date">Airhand is up to date (%1$s)</string>
+    <string name="update_up_to_date">AirHand is up to date (%1$s)</string>
     <string name="update_available">Version %1$s is available</string>
     <string name="update_available_pre">Pre-release %1$s is available</string>
     <string name="update_install">Update to %1$s</string>
     <string name="update_download">Download %1$s from the release page</string>
     <string name="update_downloading">Downloading %1$s… %2$d%%</string>
-    <string name="update_installing">Installing %1$s: confirm in the system dialog, then reopen Airhand</string>
+    <string name="update_installing">Installing %1$s: confirm in the system dialog, then reopen AirHand</string>
     <string name="update_continue">Continue installing</string>
     <string name="update_allow_install">Allow installation</string>
     <string name="update_failed_check">Couldn\'t check for updates: %1$s</string>
@@ -262,7 +283,7 @@
     <string name="update_retry">Tap to retry</string>
     <string name="update_notes">What\'s new</string>
     <string name="update_notes_desc">Open the release page in the browser</string>
-    <string name="update_restart_note">Installing closes Airhand: remote sessions and screen sharing end</string>
+    <string name="update_restart_note">Installing closes AirHand: remote sessions and screen sharing end</string>
     <string name="update_debug_note">Debug builds don\'t update themselves: download the new version from the release page.</string>
     <string name="update_channel">Update channel</string>
     <string name="update_channel_stable">Stable</string>
@@ -270,14 +291,14 @@
     <string name="update_channel_prerelease">Pre-release</string>
     <string name="update_channel_prerelease_desc">Also versions being tested (-rc): new features sooner, may be unstable. Switching back to stable doesn\'t downgrade</string>
     <string name="update_auto">Check automatically</string>
-    <string name="update_auto_desc">When Airhand opens, at most every 6 hours. Nothing is installed until you tap Update</string>
-    <string name="update_found">Airhand %1$s is available</string>
+    <string name="update_auto_desc">When AirHand opens, at most every 6 hours. Nothing is installed until you tap Update</string>
+    <string name="update_found">AirHand %1$s is available</string>
     <string name="update_now">Update</string>
     <string name="update_problem_network">can\'t reach GitHub (%1$s)</string>
     <string name="update_problem_corrupted">the download failed verification</string>
     <string name="update_problem_declined">installation was cancelled</string>
-    <string name="update_problem_install_permission">Allow Airhand to install unknown apps in Android settings to continue</string>
-    <string name="update_problem_conflict">the new version is signed with a different key. Uninstall Airhand first, then install it from the release page</string>
+    <string name="update_problem_install_permission">Allow AirHand to install unknown apps in Android settings to continue</string>
+    <string name="update_problem_conflict">the new version is signed with a different key. Uninstall AirHand first, then install it from the release page</string>
     <string name="update_problem_install">installation failed (%1$s)</string>
 
     <!-- Quality presets (same as the desktop console) -->
@@ -293,10 +314,11 @@
     <string name="preset_native_desc">Native resolution · 60 fps · 30 Mbps</string>
     <string name="preset_ultra">Ultra</string>
     <string name="preset_ultra_desc">Native resolution · 90 fps · 60 Mbps, for high-refresh screens</string>
-    <string name="preset_extreme">Extreme Bitrate</string>
-    <string name="preset_extreme_desc">Native resolution · 120 fps · 150 Mbps fixed, near-lossless for LAN / direct P2P</string>
+    <string name="preset_extreme">Extreme</string>
+    <string name="preset_extreme_desc">Native resolution · 120 fps · Adaptive up to 150 Mbps</string>
     <string name="quality_fps">Frame rate</string>
     <string name="quality_bitrate">Bitrate limit</string>
+    <string name="quality_custom">Custom</string>
     <string name="quality_adaptive">Adaptive bitrate</string>
     <string name="quality_adaptive_desc">Scale bitrate down when congested; turn off to lock target bitrate</string>
     <string name="codec">Video format</string>
@@ -342,7 +364,7 @@
     <string name="disconnect_text">Disconnect from “%1$s”.</string>
     <string name="latency_ms">%1$d ms</string>
     <!-- 画面走的路：直连不经过服务器，中转经过服务器 -->
-    <string name="server_direct_only">LAN Direct Only</string>
+    <string name="server_direct_only">Direct only</string>
     <string name="path_direct">Direct</string>
     <string name="path_lan">LAN Direct</string>
     <string name="path_tailscale">Tailscale Direct</string>
@@ -355,15 +377,16 @@
     <string name="hud_path_p2p">P2P UDP</string>
     <string name="hud_path_relayed">Relayed UDP</string>
     <string name="connect_mode_relay">Code</string>
-    <string name="connect_mode_direct">LAN / Tailscale</string>
-    <string name="connect_direct_addr">Host address (ip[:port] or *.ts.net)</string>
-    <string name="connect_direct_hint">Skip relay server and connect directly over LAN or Tailscale mesh</string>
+    <string name="connect_mode_direct">Direct</string>
+    <string name="connect_direct_addr">Address</string>
+    <string name="connect_direct_hint">LAN or Tailscale address</string>
     <string name="connect_direct_go">Direct connect</string>
     <string name="connect_scan_lan">Scan</string>
     <string name="connect_scanning_lan">Scanning…</string>
     <string name="connect_no_lan_hosts">No online hosts found on LAN or Tailscale</string>
     <string name="hud_codec">Codec</string>
     <string name="hud_fps">FPS</string>
+    <string name="hud_host_fps">Host encode FPS</string>
     <string name="hud_resolution">Resolution</string>
     <string name="hud_bitrate">Bitrate</string>
     <string name="hud_decoder">Decoder</string>
@@ -373,7 +396,8 @@
     <string name="hud_decode_time">Decode</string>
     <string name="hud_rtt">RTT</string>
     <string name="hud_jitter">Jitter</string>
-    <string name="hud_stall">Stalled</string>
+    <string name="hud_stall">Loss stalls</string>
+    <string name="hud_frame_gap">Frame gap P95</string>
     <string name="hud_capture">Cap</string>
     <string name="hud_encode">Enc</string>
     <string name="hud_send">Snd</string>
@@ -383,6 +407,41 @@
     <string name="hud_total">G2G</string>
     <string name="clipboard_received">Copied the remote clipboard</string>
     <string name="audio_playback_failed">Can\'t play the sound: %1$s</string>
+    <string name="vi_keyboard">Virtual keyboard</string>
+    <string name="vi_mouse">Mouse</string>
+    <string name="vi_trackpad">Touchpad</string>
+    <string name="vi_ime">System IME</string>
+    <string name="vi_main">ABC</string>
+    <string name="vi_symbols">#+=</string>
+    <string name="vi_fn">F1–F12</string>
+    <string name="vi_num">123</string>
+    <string name="vi_combos">Shortcuts</string>
+    <string name="vi_mod_hint">Tap to combine\nTap again to lock</string>
+    <string name="vi_send">Send</string>
+    <string name="vi_clear">Clear</string>
+    <string name="vi_pad_hint">Move on the screen. Scroll with two fingers.</string>
+    <string name="vi_slower">Slower</string>
+    <string name="vi_faster">Faster</string>
+    <string name="vi_reset_speed">Reset speed</string>
+    <string name="vi_back">Back</string>
+    <string name="vi_forward">Next</string>
+    <string name="vi_scroll_up">Scroll up</string>
+    <string name="vi_scroll_down">Scroll down</string>
+    <string name="vi_drag">Drag lock</string>
+    <string name="vi_release">Release</string>
+    <string name="vi_left">Left</string>
+    <string name="vi_middle">Middle button, hold to drag</string>
+    <string name="vi_options">More mouse options</string>
+    <string name="vi_right">Right</string>
+    <string name="vi_mouse_drag_handle">Drag to move the pointer</string>
+    <string name="vi_mouse_move_hint">Drag the base to move. Use the left button to click. Hold a button to drag, or the wheel to scroll. ＝ is the middle button.</string>
+    <string name="vi_mouse_close">Collapse virtual mouse</string>
+    <string name="vi_mouse_expand">Tap to restore the virtual mouse or drag to move the floating controls</string>
+    <string name="vi_mouse_exit">Close virtual mouse</string>
+    <string name="vi_wheel">Wheel</string>
+    <string name="vi_scroll_up_short">Scroll up</string>
+    <string name="vi_scroll_down_short">Scroll down</string>
+    <string name="vi_suspend">Background</string>
     <string name="menu_keyboard">Keyboard</string>
     <string name="menu_shortcuts">Shortcuts</string>
     <string name="swap_ctrl_command">Swap Ctrl and ⌘ Command</string>
@@ -420,8 +479,8 @@
     <string name="privacy_starting_mac">Turning on</string>
     <string name="privacy_on">On: the remote monitors are blank and its keyboard and mouse don\'t work. Turns off after you disconnect; if the connection drops it waits 30 seconds for you to reconnect and stays on if you do</string>
     <string name="privacy_failed">Couldn\'t turn on privacy mode (%1$s), the remote screen is back to normal. You can try again</string>
-    <string name="privacy_unavailable">Not available on the remote computer: Airhand has to be installed for all users, together with the virtual display driver</string>
-    <string name="privacy_unavailable_mac">Not available on the remote Mac: someone at that Mac has to allow Airhand in System Settings → Privacy &amp; Security → Accessibility first (it\'s needed to block its keyboard and mouse)</string>
+    <string name="privacy_unavailable">Not available on the remote computer: AirHand has to be installed for all users, together with the virtual display driver</string>
+    <string name="privacy_unavailable_mac">Not available on the remote Mac: someone at that Mac has to allow AirHand in System Settings → Privacy &amp; Security → Accessibility first (it\'s needed to block its keyboard and mouse)</string>
     <string name="privacy_not_allowed">The remote computer\'s settings don\'t allow privacy mode (privacy_mode in config.toml)</string>
     <string name="privacy_note">Someone at the remote computer can end privacy mode by disconnecting it from the network or restarting it</string>
 
@@ -432,11 +491,18 @@
     <string name="extend_on">Active on %1$s (%2$d×%3$d). Drag windows from the remote desktop onto this screen</string>
     <string name="extend_on_hz">Active on %1$s (%2$d×%3$d @ %4$d Hz). Drag windows from the remote desktop onto this screen</string>
     <string name="extend_failed">Couldn\'t start extended display (%1$s)</string>
-    <string name="extend_unavailable_windows">Not available on the remote computer: Airhand needs to be installed for all users with the virtual display driver</string>
+    <string name="extend_unavailable_windows">Not available on the remote computer: AirHand needs to be installed for all users with the virtual display driver</string>
     <string name="extend_unavailable_mac">Not available on the remote Mac</string>
     <string name="extend_unavailable_linux">Not available on the remote Linux computer: no free X11 RandR output/CRTC was found</string>
     <string name="extend_not_allowed">The remote computer\'s settings don\'t allow extended virtual displays (extend_display in config.toml)</string>
     <string name="extend_resolution">Aspect ratio &amp; resolution</string>
+    <string name="extend_follow_screen">Auto · %1$d×%2$d</string>
+    <string name="extend_manual">Manual</string>
+    <string name="extend_rotate_auto">Follow rotation</string>
+    <string name="extend_width">Width</string>
+    <string name="extend_height">Height</string>
+    <string name="extend_size_hint">Enter even dimensions from 480 to 3840</string>
+    <string name="extend_apply">Apply</string>
     <string name="extend_refresh_rate">Refresh rate</string>
     <string name="hz_value">%1$d Hz</string>
     <string name="fps_value">%1$d fps</string>
@@ -446,6 +512,7 @@
 
     <!-- Second monitor mode -->
     <string name="connect_second_monitor">Second monitor</string>
+    <string name="connect_monitor_short">2nd screen</string>
     <string name="monitor_active">Second monitor · tap to return</string>
     <string name="monitor_settings">Monitor settings</string>
     <string name="monitor_display_options">Display &amp; audio</string>
@@ -453,7 +520,7 @@
     <string name="monitor_setting_up_hint">Waiting for the remote computer to attach the virtual display and draw its first frame</string>
     <string name="monitor_unavailable_title">Second monitor unavailable</string>
     <string name="monitor_stopped">The extended virtual display was turned off on the remote computer</string>
-    <string name="monitor_unsupported_host">The remote device does not support extended virtual displays (update Airhand on the computer)</string>
+    <string name="monitor_unsupported_host">The remote device does not support extended virtual displays (update AirHand on the computer)</string>
     <string name="monitor_retry_1080p">Try 1080p 60 Hz</string>
     <string name="monitor_disconnect_text">Disconnect this second monitor from “%1$s” and remove the virtual display?</string>
     <string name="auto_privacy">Auto-enable privacy mode</string>
@@ -461,6 +528,8 @@
     <string name="adaptive_resolution">Adaptive resolution (fullscreen)</string>
     <string name="adaptive_resolution_desc">Switch the Windows host display to the closest native aspect-ratio mode without blanking the physical screen; automatically restores when disconnected</string>
     <string name="p2p_diag_copied">P2P diagnostic copied</string>
+    <string name="p2p_retry_direct">Switch to P2P Direct</string>
+    <string name="p2p_retrying_direct">Probing P2P Direct…</string>
 
     <!-- Game keys: buttons and a joystick over the picture when controlling a computer -->
     <string name="game_show">Show on the screen</string>
@@ -547,35 +616,36 @@
     <string name="game_tip_edit">Menu → Game keys → Edit layout: move buttons, change keys and sizes, add your own.</string>
 
     <!-- Shortcuts -->
-    <string name="combo_ctrl_alt_del">Ctrl + Alt + Del</string>
-    <string name="combo_alt_tab">Alt + Tab switch windows</string>
-    <string name="combo_win">Win Start menu</string>
-    <string name="combo_win_d">Win + D show desktop</string>
-    <string name="combo_win_tab">Win + Tab task view</string>
-    <string name="combo_win_desktop_left">Ctrl + Win + ← switch to the desktop on the left</string>
-    <string name="combo_win_desktop_right">Ctrl + Win + → switch to the desktop on the right</string>
-    <string name="combo_win_e">Win + E File Explorer</string>
-    <string name="combo_win_l">Win + L lock</string>
-    <string name="combo_alt_f4">Alt + F4 close window</string>
-    <string name="combo_task_manager">Ctrl + Shift + Esc Task Manager</string>
-    <string name="combo_copy">Ctrl + C copy</string>
-    <string name="combo_paste">Ctrl + V paste</string>
-    <string name="combo_undo">Ctrl + Z undo</string>
-    <string name="combo_print_screen">PrintScreen screenshot</string>
-    <string name="combo_cmd_tab">Command + Tab switch apps</string>
-    <string name="combo_spotlight">Command + Space Spotlight</string>
-    <string name="combo_mission_control">Control + ↑ Mission Control</string>
-    <string name="combo_cmd_w">Command + W close window</string>
-    <string name="combo_cmd_q">Command + Q quit app</string>
-    <string name="combo_force_quit">Command + Option + Esc force quit</string>
-    <string name="combo_lock_mac">Control + Command + Q lock screen</string>
-    <string name="combo_screenshot_mac">Command + Shift + 5 screenshot</string>
-    <string name="combo_copy_mac">Command + C copy</string>
-    <string name="combo_paste_mac">Command + V paste</string>
-    <string name="combo_undo_mac">Command + Z undo</string>
+    <string name="combo_ctrl_alt_del">Security options</string>
+    <string name="combo_alt_tab">Switch windows</string>
+    <string name="combo_win">Start menu</string>
+    <string name="combo_win_d">Show desktop</string>
+    <string name="combo_win_tab">Task view</string>
+    <string name="combo_win_desktop_left">Previous desktop</string>
+    <string name="combo_win_desktop_right">Next desktop</string>
+    <string name="combo_win_e">File Explorer</string>
+    <string name="combo_lock">Lock screen</string>
+    <string name="combo_close_window">Close window</string>
+    <string name="combo_task_manager">Task Manager</string>
+    <string name="combo_copy">Copy</string>
+    <string name="combo_paste">Paste</string>
+    <string name="combo_undo">Undo</string>
+    <string name="vi_shot">Snip</string>
+    <string name="vi_region">Capture region</string>
+    <string name="vi_win_window">Capture window</string>
+    <string name="vi_win_full">Save screen</string>
+    <string name="vi_mac_full">Capture screen</string>
+    <string name="combo_print_screen">Print screen</string>
+    <string name="combo_cmd_tab">Switch apps</string>
+    <string name="combo_spotlight">Spotlight</string>
+    <string name="combo_mission_control">Mission Control</string>
+    <string name="combo_cmd_q">Quit app</string>
+    <string name="combo_force_quit">Force quit</string>
+    <string name="combo_screenshot_mac">Screenshot tools</string>
 
     <!-- System actions (phones) -->
     <string name="action_back">Back</string>
+    <string name="notice_action_rejected">The remote phone could not perform the system action. Check its remote input permission or current system screen.</string>
     <string name="action_home">Home</string>
     <string name="action_recents">Recent apps</string>
     <string name="action_notifications">Notifications</string>
@@ -623,32 +693,35 @@
     <string name="notice_capture_failed">Screen capture failed on the other device, retrying: %1$s</string>
     <string name="notice_audio_failed">The other device can\'t capture sound: %1$s</string>
     <string name="notice_android_no_input">Remote control (the accessibility service) is off on the other phone: you can watch but not operate it</string>
-    <string name="notice_mac_no_screen_input">The other Mac hasn\'t allowed Airhand “Screen &amp; System Audio Recording” and “Accessibility”: no picture, no sound and no control</string>
-    <string name="notice_mac_no_input">The other Mac hasn\'t allowed Airhand “Accessibility”, so the keyboard and mouse can\'t be controlled</string>
-    <string name="notice_mac_awdl">The other Mac is on Wi-Fi, and AirDrop, AirPlay and similar features keep borrowing its wireless card, so the picture may stutter now and then. Plug it into Ethernet, or turn on “Pause AirDrop during remote control” in Airhand\'s menu bar menu on that Mac</string>
+    <string name="notice_mac_no_screen_input">The other Mac hasn\'t allowed AirHand “Screen &amp; System Audio Recording” and “Accessibility”: no picture, no sound and no control</string>
+    <string name="notice_mac_no_input">The other Mac hasn\'t allowed AirHand “Accessibility”, so the keyboard and mouse can\'t be controlled</string>
+    <string name="notice_mac_awdl">The other Mac is on Wi-Fi, and AirDrop, AirPlay and similar features keep borrowing its wireless card, so the picture may stutter now and then. Plug it into Ethernet, or turn on “Pause AirDrop during remote control” in AirHand\'s menu bar menu on that Mac</string>
     <string name="notice_windows_to_go">The other computer\'s Windows is marked as Windows To Go, so Windows won\'t let apps use the graphics card to encode: the picture is software-encoded, with a low frame rate. If it doesn\'t boot from a USB drive (setup tools and cloned systems often leave this mark), set PortableOperatingSystem under HKLM\\SYSTEM\\CurrentControlSet\\Control to 0 in its registry, then restart it</string>
     <string name="notice_unlock_cooldown">Auto-unlock is paused after consecutive failures to prevent Windows account lockout. Please enter your PIN or password manually on the lock screen, or retry in about %1$d min</string>
-    <string name="notice_mac_no_screen">The other Mac hasn\'t allowed Airhand “Screen &amp; System Audio Recording”: no picture and no sound</string>
+    <string name="notice_mac_no_screen">The other Mac hasn\'t allowed AirHand “Screen &amp; System Audio Recording”: no picture and no sound</string>
 
     <!-- Problems (types, see problem.rs in Rust) -->
     <string name="problem_server_unreachable">Can\'t connect to the server: %1$s</string>
     <string name="problem_cert_mismatch">The server certificate doesn\'t match the fingerprint in Settings (or the one remembered on the first connection); the connection may be intercepted. If the server really got a new certificate, save the fingerprint in Settings again</string>
-    <string name="problem_incompatible_update_app">Incompatible with the server: the server is newer, please update Airhand</string>
+    <string name="problem_incompatible_update_app">Incompatible with the server: the server is newer, please update AirHand</string>
     <string name="problem_incompatible_update_server">Incompatible with the server: the server is older, please update the server</string>
     <string name="problem_server_lost">Lost the connection to the server: %1$s</string>
     <string name="problem_not_connected">Not connected to the server yet, please try again in a moment</string>
     <string name="problem_invalid_code">The control code has 6 digits</string>
     <string name="problem_code_not_found">Control code not found, or the device is offline</string>
     <string name="problem_rate_limited">Too many attempts, please try again later</string>
+    <string name="problem_account_required">Sign in to negotiate a direct connection. Check the account service or connect to your paired device by address.</string>
+    <string name="problem_direct_required">Relay access is restricted. Select a device from the LAN or Tailscale scan, or enter its direct address.</string>
     <string name="problem_host_busy">The other device has too many connections</string>
     <string name="problem_server_timeout">The server didn\'t answer in time</string>
     <string name="problem_host_offline">The device is offline</string>
-    <string name="problem_host_key_changed">The other device\'s identity differs from the last connection: it may have reinstalled Airhand, or someone may be impersonating it. Once you\'ve confirmed it was reinstalled, enter its current pairing code to pair again</string>
-    <string name="problem_pairing_required">First connection to this device: enter its pairing code, shown in the Airhand tray menu on a computer or under Share screen in Airhand on a phone</string>
+    <string name="problem_host_key_changed">The other device\'s identity differs from the last connection: it may have reinstalled AirHand, or someone may be impersonating it. Once you\'ve confirmed it was reinstalled, enter its current pairing code to pair again</string>
+    <string name="problem_pairing_required">Enter the pairing code for this connection. Find it in the AirHand tray menu on a computer or under Share screen on a phone.</string>
     <string name="problem_pairing_failed">Wrong pairing code, check the one shown on the other device</string>
+    <string name="problem_connection_rejected">The host declined the connection or approval timed out</string>
     <string name="problem_pairing_unavailable">The other device paused pairing after too many wrong codes: ask its user to pick a new pairing code</string>
-    <string name="problem_peer_incompatible_update_app">Incompatible with the other device: it\'s newer, please update Airhand on this phone</string>
-    <string name="problem_peer_incompatible_update_peer">Incompatible with the other device: it\'s older, ask its user to update Airhand</string>
+    <string name="problem_peer_incompatible_update_app">Incompatible with the other device: it\'s newer, please update AirHand on this phone</string>
+    <string name="problem_peer_incompatible_update_peer">Incompatible with the other device: it\'s older, ask its user to update AirHand</string>
     <string name="problem_host_ended">The other side ended the session</string>
     <string name="problem_host_unresponsive">The other device stopped responding</string>
     <string name="problem_kicked">The other side disconnected you</string>
@@ -695,8 +768,12 @@
     <string name="g_four_swipe_desc">Up: Task View · Down: Desktop · Left/Right: Switch desktop</string>
 
     <!-- Windows lock-screen unlock -->
+    <string name="mac_unlock_title">Mac lock-screen unlock</string>
+    <string name="mac_unlock_desc">The Mac login password is encrypted in Android Keystore and bound to the Mac identity. The Mac needs Accessibility permission.</string>
+    <string name="mac_unlock_secret_hint">Mac login password</string>
+    <string name="mac_unlock_submit_toggle_desc">Press Return after entering the password</string>
     <string name="win_unlock_title">Windows lock-screen unlock</string>
-    <string name="win_unlock_desc">Encrypted locally with Android Keystore and bound to this PC\'s key. Works when Airhand is installed for all users (SYSTEM service) on Windows.</string>
+    <string name="win_unlock_desc">Encrypted locally with Android Keystore and bound to this PC\'s key. Works when AirHand is installed for all users (SYSTEM service) on Windows.</string>
     <string name="win_unlock_need_connect_first">Connect to this PC once to bind its encryption key before saving a PIN or password.</string>
     <string name="win_unlock_secret_label">Windows PIN or password</string>
     <string name="win_unlock_secret_hint">Enter your Windows PIN or login password</string>
@@ -725,19 +802,8 @@
     <string name="win_unlock_method_desc">Auto opens Windows Sign-in options when needed (e.g. Face/Fingerprint) and picks PIN for numeric codes or Password otherwise</string>
     <string name="cat_drop">Quick Drop</string>
     <string name="drop_single_shot">Take a photo &amp; send</string>
-    <string name="drop_burst_camera">Burst shot</string>
-    <string name="burst_camera_hint">Tap to shoot · Hold for burst</string>
-    <string name="burst_camera_count">%1$d photos</string>
-    <string name="burst_camera_shooting">Burst · %1$d</string>
-    <string name="burst_camera_send">Send (%1$d)</string>
-    <string name="burst_camera_clear">Clear</string>
-    <string name="burst_camera_switch">Switch camera</string>
-    <string name="burst_camera_limit_reached">Up to %1$d photos per burst</string>
-    <string name="burst_camera_discard_title">Discard burst photos?</string>
-    <string name="burst_camera_discard_message">%1$d captured photos haven\'t been sent yet. Discard them?</string>
-    <string name="burst_camera_discard_confirm">Discard</string>
-    <string name="burst_camera_keep_shooting">Keep shooting</string>
-    <string name="burst_camera_permission_denied">Camera permission is required for burst capture</string>
+    <string name="drop_burst_shot">Burst shot (%1$d)</string>
+    <string name="drop_burst_finish">Send burst (%1$d)</string>
     <string name="drop_gallery">Pick from gallery</string>
     <string name="drop_open_scandrop">Open ScanDrop on PC</string>
     <string name="drop_original_quality">Original quality</string>
@@ -751,7 +817,7 @@
     <string name="mute_host_audio">Mute host speakers</string>
     <string name="mute_host_audio_desc">Play audio only on this device and silence the remote Windows PC speakers (auto-restores on disconnect)</string>
     <string name="auto_show_keyboard">Auto-show keyboard on text fields</string>
-    <string name="auto_show_keyboard_desc">Automatically pop up the on-screen keyboard when clicking a text input on PC (skipped when an external keyboard is controlling remote)</string>
+    <string name="auto_show_keyboard_desc">Show the selected keyboard on remote text fields unless an external keyboard controls the remote device.</string>
 
     <string name="cat_cloud_sync">Cloud Sync (WebDAV)</string>
     <string name="webdav_not_configured">Not configured · backup &amp; reuse settings and device list</string>
@@ -830,30 +896,33 @@
     <string name="share_cfg_preview">Ready to import: %1$s</string>
 
     <!-- QR pairing, unified all-format transfer & notification bar -->
-    <string name="qr_copy_uri">Copy config code</string>
     <string name="qr_paste">Paste</string>
     <string name="qr_scan">Scan QR</string>
     <string name="qr_import_confirm">Import</string>
-    <string name="qr_use_system_camera_hint">No standalone scanner app found — scan any Airhand QR directly with your phone\'s Camera app or paste the code above</string>
-    <string name="qr_invalid">Unrecognized Airhand QR or config code</string>
+    <string name="qr_use_system_camera_hint">No standalone scanner app found — scan any AirHand QR directly with your phone\'s Camera app or paste the code above</string>
+    <string name="qr_invalid">Unrecognized AirHand QR or config code</string>
+    <string name="qr_account_room_other_account">This account room is available only to devices signed in to the same account</string>
+    <string name="qr_account_room_unavailable">Could not verify the account room. Check your connection and try again.</string>
+    <string name="qr_unavailable">Unable to generate a QR code. Copy the configuration code to share it.</string>
+    <string name="qr_account_room_hint">Scan with a device signed in to the same account</string>
     <string name="qr_import_btn">Import QR</string>
     <string name="qr_import_title">Import QR / config code</string>
     <string name="qr_import_hint">Supports sign-in, device pairing &amp; file transfer</string>
     <string name="qr_share_device">Share QR code</string>
     <string name="qr_device_title">Device QR · %1$s</string>
-    <string name="qr_device_subtitle">Scan with Airhand on another device to connect or join</string>
+    <string name="qr_device_subtitle">Scan with AirHand on another device to connect or join</string>
     <string name="qr_host_title">This device\'s pairing QR</string>
-    <string name="qr_host_subtitle">Scan with Airhand on another device to pair and connect</string>
+    <string name="qr_host_subtitle">Scan with AirHand on another device to pair and connect</string>
     <string name="qr_host_paired_subtitle">%1$d device(s) already paired — share this QR to let others join</string>
     <string name="qr_server_share">Share server QR</string>
     <string name="qr_server_import">Import server QR / code</string>
     <string name="qr_server_title">Relay server QR</string>
-    <string name="qr_server_subtitle">Scan with Airhand on another device to configure this relay server</string>
+    <string name="qr_server_subtitle">Scan with AirHand on another device to configure this relay server</string>
     <string name="qr_server_imported">Relay server imported and applied</string>
     <string name="qr_webdav_share">Share WebDAV QR</string>
     <string name="qr_webdav_import">Import WebDAV QR / code</string>
     <string name="qr_webdav_title">WebDAV sync QR</string>
-    <string name="qr_webdav_subtitle">Scan with Airhand on another device to copy this WebDAV configuration</string>
+    <string name="qr_webdav_subtitle">Scan with AirHand on another device to copy this WebDAV configuration</string>
     <string name="qr_webdav_warning">Includes your WebDAV password. Only scan with your own devices.</string>
     <string name="qr_webdav_imported">WebDAV configuration imported</string>
     <string name="qr_scandrop_url">ScanDrop server URL</string>
@@ -879,13 +948,15 @@
     <string name="transfer_enable_clip_sync_desc">Automatically sync copied text both ways during remote sessions; turn off to disable auto-sync</string>
     <string name="transfer_notif_channel">Quick file transfer</string>
     <string name="transfer_notif_channel_desc">Pinned notification bar shortcuts for sending files, images, and clipboard during remote control</string>
-    <string name="transfer_notif_title">Airhand Quick Transfer</string>
+    <string name="transfer_notif_title">AirHand Quick Transfer</string>
     <string name="transfer_notif_connected">Connected to %1$s · direct transfer ready</string>
     <string name="transfer_notif_host_connected">%1$d controller(s) connected · direct transfer ready</string>
-    <string name="transfer_notif_idle">No active remote session · tap to open Airhand</string>
+    <string name="transfer_notif_idle">No active remote session · tap to open AirHand</string>
     <string name="transfer_notif_action_file">Send File</string>
     <string name="transfer_notif_action_image">Send Image</string>
     <string name="transfer_notif_action_clip">Send Clipboard</string>
+    <string name="transfer_files">Files</string>
+    <string name="transfer_photos">Photos</string>
     <string name="transfer_no_active_session">Connect to a device first to transfer files directly</string>
     <string name="transfer_direct_badge">Direct over current remote session · no extra pairing needed</string>
     <string name="transfer_send_any_file">Send any file</string>
@@ -913,15 +984,15 @@
     <string name="scandrop_key_mismatch">End-to-end encryption key mismatch — please scan again</string>
     <string name="scandrop_sending">Sending %1$s…</string>
     <string name="scandrop_receiving">Receiving %1$s…</string>
-    <string name="scandrop_card_title">ScanDrop Direct Transfer</string>
-    <string name="scandrop_card_idle_desc">Scan the ScanDrop QR code on your computer to connect inside Airhand (server URL is saved automatically)</string>
+    <string name="scandrop_card_title">Pair devices</string>
+    <string name="scandrop_card_idle_desc">Scan the other device’s room QR or share yours to pair for file transfer.</string>
     <string name="scandrop_scan_join">Scan to connect</string>
-    <string name="scandrop_create_room">Create room</string>
-    <string name="scandrop_paste_link">Paste room or server link</string>
+    <string name="scandrop_room_loading">Loading room QR code…</string>
+    <string name="scandrop_paste_link">Paste a link</string>
     <string name="scandrop_status_connected">Connected · %1$s</string>
     <string name="scandrop_status_waiting">Room %1$s · waiting for peer…</string>
     <string name="scandrop_status_connecting">Connecting to relay…</string>
-    <string name="scandrop_room_qr_title">ScanDrop Room · %1$s</string>
+    <string name="scandrop_room_qr_title">Room · %1$s</string>
     <string name="scandrop_room_qr_subtitle">Scan with another device to join this end-to-end encrypted transfer room</string>
     <string name="scandrop_joined_notice">Connected to ScanDrop room %1$s</string>
     <string name="scandrop_share_room_qr">Share QR</string>
@@ -957,10 +1028,10 @@
     <string name="settings_clear_transfer_history">Clear transfer history</string>
     <string name="settings_clear_transfer_history_desc">%1$d record(s) stored</string>
     <string name="drop_channel_remote">Remote direct</string>
-    <string name="drop_channel_scandrop">ScanDrop room</string>
+    <string name="drop_channel_scandrop">All room devices</string>
     <string name="drop_sending_files">Sending %1$d item(s)…</string>
     <string name="drop_sending_failed">Transfer failed, check connection</string>
-    <string name="drop_scandrop_not_connected">Not in a ScanDrop room yet — scan a QR code or open Quick Drop on PC</string>
+    <string name="drop_scandrop_not_connected">No device connected</string>
     <string name="drop_scandrop_open_pc">Open PC Quick Drop</string>
     <string name="floating_handle_opacity">Floating ball &amp; menu opacity</string>
     <string name="floating_handle_opacity_desc">Adjust opacity for the floating ball, quick pill, and expanded settings panel</string>
@@ -975,9 +1046,9 @@
     <string name="theme_auto">System default</string>
     <string name="theme_light">Light</string>
     <string name="theme_dark">Dark</string>
-    <string name="scandrop_pair_entry">Pair / Room QR</string>
-    <string name="quick_transfer_bg_title">Quick transfer when not remote-controlling</string>
-    <string name="quick_transfer_bg_desc">Keep a lightweight encrypted transfer link to your paired PC while Airhand is open or sharing, without waking screens or locking Windows</string>
+    <string name="scandrop_pair_entry">Pair / QR</string>
+    <string name="quick_transfer_bg_title">Background transfer</string>
+    <string name="quick_transfer_bg_desc">Keep a lightweight encrypted transfer link to your paired PC while AirHand is open or sharing, without waking screens or locking Windows</string>
     <string name="quick_transfer_target_title">Quick transfer target PC</string>
     <string name="quick_transfer_target_auto">Auto (last used desktop)</string>
     <string name="quick_transfer_target_none">No paired computer yet</string>
@@ -986,6 +1057,8 @@
     <string name="quick_transfer_waiting_host">Waiting for %1$s to come online…</string>
     <string name="quick_transfer_standby">Standby · connects automatically on send (%1$s)</string>
     <string name="quick_transfer_connect_failed">Could not connect to target computer</string>
+    <string name="scandrop_save_failed">AirHand could not save the received file.</string>
+    <string name="scandrop_receive_failed">The file transfer failed. The partial file was removed.</string>
     <string name="transfer_notif_bg_connected">Transfer ready · %1$s (screenless)</string>
     <string name="transfer_notif_bg_standby">Standby for transfer · %1$s</string>
     <string name="drop_channel_bg_transfer">PC quick transfer</string>
@@ -994,29 +1067,29 @@
     <string name="qr_host_unified_subtitle">Scan once to pair remote control and connect ScanDrop together</string>
     <string name="qr_host_unified_paired_subtitle">%1$d paired · Scan once to pair remote control and connect ScanDrop</string>
     <string name="qr_unified_paired_notice">Paired device and joined ScanDrop room</string>
-    <string name="auth_title">Sign in to Airhand</string>
+    <string name="auth_title">Sign in to AirHand</string>
     <string name="auth_subtitle">Sign in to use remote control, file transfer, and cloud sync</string>
-    <string name="auth_invite_only_badge">Email Account · Cloud Sync</string>
+    <string name="auth_invite_only_badge">Invite-Only Private Edition</string>
     <string name="auth_tab_qr">QR Sign-In</string>
-    <string name="auth_tab_sms">Email / Sign Up</string>
-    <string name="auth_tab_sms_short">Email</string>
+    <string name="auth_tab_sms">SMS / Sign Up</string>
+    <string name="auth_tab_sms_short">SMS</string>
     <string name="auth_tab_password">Password</string>
     <string name="auth_tab_reset">Reset Password</string>
-    <string name="auth_forgot_password">Forgot password? Reset via email</string>
+    <string name="auth_forgot_password">Forgot password? Reset via SMS</string>
     <string name="auth_back_password">Back to password sign-in</string>
-    <string name="auth_qr_hint">Scan with another signed-in Airhand device to authorize</string>
+    <string name="auth_qr_hint">Scan with another signed-in AirHand device to authorize</string>
     <string name="auth_qr_scanned">Scanned (%1$s) — confirm on your signed-in device</string>
     <string name="auth_qr_expired">QR code expired — tap to refresh</string>
     <string name="auth_qr_rejected">Sign-in request was cancelled</string>
     <string name="auth_qr_remaining">Expires in %1$ds</string>
     <string name="auth_qr_refresh">Refresh QR</string>
-    <string name="auth_phone">Email Address</string>
-    <string name="auth_phone_placeholder">you@example.com</string>
-    <string name="auth_sms_code">Email Code</string>
+    <string name="auth_phone">Phone Number</string>
+    <string name="auth_phone_placeholder">Invited 11-digit Mainland China mobile</string>
+    <string name="auth_sms_code">SMS Code</string>
     <string name="auth_send_code">Send Code</string>
     <string name="auth_sending">Sending…</string>
     <string name="auth_resend_after">%1$ds</string>
-    <string name="auth_sms_sent">Verification email sent — check your inbox (and spam)</string>
+    <string name="auth_sms_sent">Verification SMS sent</string>
     <string name="auth_also_set_password">Also set an account password (recommended)</string>
     <string name="auth_password">Password</string>
     <string name="auth_new_password">New Password</string>
@@ -1025,38 +1098,42 @@
     <string name="auth_sms_submit">Sign In / Register</string>
     <string name="auth_login_btn">Sign In</string>
     <string name="auth_reset_submit">Reset &amp; Sign In</string>
-    <string name="auth_auto_register_hint">New emails register automatically on first verification</string>
+    <string name="auth_auto_register_hint">Invited numbers register automatically on first SMS sign-in</string>
     <string name="auth_scan_pc_qr">Scan to Sign In PC</string>
     <string name="auth_scan_pc_qr_desc">Scan the Windows login QR code to authorize sign-in</string>
     <string name="auth_qr_pending_after_login">PC login QR captured — sign in here first, then confirm authorization</string>
     <string name="auth_qr_scan_login_first">Please scan a Windows login QR code or sign in first</string>
     <string name="auth_qr_confirm_title">Authorize Device Sign-In</string>
     <string name="auth_qr_loading_info">Checking login QR code…</string>
-    <string name="auth_qr_confirm_body">Allow "%1$s" (%2$s) to sign in to Airhand as %3$s?</string>
+    <string name="auth_qr_confirm_body">Allow "%1$s" (%2$s) to sign in to AirHand as %3$s?</string>
     <string name="auth_qr_confirm_approve">Confirm Sign-In</string>
     <string name="auth_qr_approved_toast">Authorized device sign-in</string>
     <string name="auth_qr_rejected_toast">Cancelled sign-in request</string>
-    <string name="auth_login_required_toast">Please sign in to Airhand first</string>
-    <string name="auth_err_not_allowed">This email address is not on the allowlist</string>
+    <string name="auth_login_required_toast">Please sign in to AirHand first</string>
+    <string name="auth_err_not_allowed">This phone number is not on the invite allowlist</string>
     <string name="auth_err_user_disabled">This account has been disabled</string>
     <string name="auth_err_session_revoked">This device was signed out remotely — please sign in again</string>
     <string name="auth_err_unauthorized">Session expired — please sign in again</string>
-    <string name="auth_err_invalid_phone">Please enter a valid email address</string>
-    <string name="auth_err_invalid_credentials">Invalid email or password (or no password set yet)</string>
+    <string name="auth_err_invalid_phone">Please enter a valid 11-digit Mainland China phone number</string>
+    <string name="auth_err_invalid_credentials">Invalid phone or password (or no password set yet)</string>
     <string name="auth_err_invalid_current_password">Current password is incorrect</string>
-    <string name="auth_err_otp_expired">Verification code expired — please request a new one</string>
-    <string name="auth_err_otp_invalid">Invalid verification code</string>
+    <string name="auth_err_otp_expired">SMS code expired — please request a new one</string>
+    <string name="auth_err_otp_invalid">Invalid SMS code</string>
     <string name="auth_err_too_many_attempts">Too many failed attempts — please request a new code</string>
     <string name="auth_err_cooldown">Please wait %1$d seconds before retrying</string>
     <string name="auth_err_password_rule">Password must be 8-20 chars with upper, lower, digit &amp; symbol</string>
     <string name="auth_err_password_mismatch">Passwords do not match</string>
-    <string name="auth_err_sms_unavailable">Email delivery service is temporarily unavailable</string>
+    <string name="auth_err_sms_unavailable">SMS service is temporarily unavailable</string>
     <string name="auth_err_qr_expired">QR code expired or already used — please refresh</string>
     <string name="auth_err_captcha_required">Please complete human verification first</string>
     <string name="auth_err_captcha_failed">Human verification failed — try again</string>
     <string name="auth_err_captcha_expired">Verification expired — please try again</string>
     <string name="auth_err_rate_limited">Too many requests — please try again shortly</string>
     <string name="auth_err_network">Cannot reach auth server — check your network</string>
+    <string name="auth_err_invalid_response">Unexpected response from auth server — check your network and retry</string>
+    <string name="auth_err_account_changed">Local account state changed — please select or sign in again</string>
+    <string name="auth_err_account_not_found">Saved account session not found — please sign in again</string>
+    <string name="auth_err_storage">Failed to store login credentials safely — please try again</string>
     <string name="auth_err_generic">Action failed — please try again</string>
     <string name="auth_captcha_title">Human Verification</string>
     <string name="auth_captcha_hint">Slide right to complete the puzzle</string>
@@ -1068,19 +1145,26 @@
     <string name="auth_captcha_refresh">Refresh</string>
     <string name="auth_captcha_confirm">Verify</string>
     <string name="account_section_title">Account &amp; Security</string>
-    <string name="account_status_verified">Email account verified</string>
+    <string name="account_status_verified">Verified against invite allowlist</string>
     <string name="account_status_offline_grace">Offline grace mode · will re-verify when online</string>
     <string name="account_set_password">Set Password</string>
     <string name="account_change_password">Change Password</string>
-    <string name="account_password_set_desc">Password set — sign in with email &amp; password on any device</string>
+    <string name="account_password_set_desc">Password set — sign in with phone &amp; password on any device</string>
     <string name="account_password_unset_desc">No password set yet — set one for quick password login</string>
     <string name="account_by_current_password">Current password</string>
-    <string name="account_by_sms_verify">Reset via email</string>
+    <string name="account_by_sms_verify">Reset via SMS</string>
     <string name="account_current_password">Current Password</string>
     <string name="account_save_password">Save Password</string>
     <string name="account_password_updated">Account password updated</string>
     <string name="account_logout_btn">Sign Out</string>
     <string name="account_logout_desc">Signing out stops remote control and file transfer until you sign in again</string>
+    <string name="account_add_account">Add another account</string>
+    <string name="account_add_account_desc">Keep this account on the device and sign in to another one</string>
+    <string name="account_add_failed">Could not prepare this account for switching</string>
+    <string name="account_current">Current account</string>
+    <string name="account_switched">Switched to %1$s</string>
+    <string name="auth_saved_accounts_title">Accounts on this device</string>
+    <string name="auth_switch_account">Switch</string>
     <string name="account_sessions_title">Signed-In Devices</string>
     <string name="account_sessions_desc">View all devices signed into this account and kick others offline</string>
     <string name="account_sessions_current">This device</string>
@@ -1092,7 +1176,7 @@
     <string name="account_sessions_last_active">Last active %1$s</string>
     <string name="account_sessions_refresh">Refresh signed-in devices</string>
     <string name="account_sync_title">Account Cloud Sync</string>
-    <string name="account_sync_single_file_desc">One unified cloud profile per account, automatically shared across all your Windows and Android devices</string>
+    <string name="account_sync_single_file_desc">Signed-in devices receive account cloud changes in real time. Choose below whether to sync device lists and preferences.</string>
     <string name="account_sync_upload_overwrite">Upload &amp; Overwrite</string>
     <string name="account_sync_restore_cloud">Restore from Cloud</string>
     <string name="account_sync_ok">Account cloud sync complete</string>
@@ -1144,12 +1228,8 @@
     <string name="terminal_clear">Clear</string>
     <string name="terminal_input_hint">Type command and tap send…</string>
     <string name="terminal_send">Send</string>
-    <string name="share_perm_title">Permanent code</string>
-    <string name="share_perm_off">Not enabled (recommended for trusted devices)</string>
-    <string name="share_perm_enable">Enable</string>
-    <string name="share_perm_custom">Custom</string>
-    <string name="share_perm_disable">Disable</string>
-    <string name="share_perm_hint">Set a fixed 6-digit code. Devices connecting with it will be remembered for one-tap reconnection.</string>
-    <string name="share_perm_input_label">6-digit permanent code</string>
+    <string name="file_invitation">Incoming file</string>
+    <string name="file_accept_download">Download</string>
+    <string name="file_decline_download">Decline</string>
 </resources>
 

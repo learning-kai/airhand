@@ -13,13 +13,102 @@
 //!   注入器（[`TEXT_PIECE`]），每段之间看一眼会话是不是结束了：本机用户断开控制端之后，最多再输入一小段。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use airhand_link::host::InputSink;
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::Injector;
+
+/// 多控制端并发操作时的软性键鼠租约时长：
+/// 当前活跃控制端在最后一次键鼠输入后的 1.2 秒内享有独占操作权，避免多台设备同时抢鼠标/打字串键；
+/// 拖曳按住鼠标键时延长保护至 4 秒；空闲或断开后立即无感交接并自动释放前任修饰键。
+const ARBITER_LEASE_IDLE: Duration = Duration::from_millis(1200);
+const ARBITER_LEASE_DRAG: Duration = Duration::from_millis(4000);
+
+#[derive(Default)]
+struct ArbiterState {
+    owner: Option<u64>,
+    last_active: Option<Instant>,
+    buttons_down: u8,
+    owner_tx: Option<mpsc::Sender<Job>>,
+}
+
+struct InputArbiter {
+    state: Mutex<ArbiterState>,
+}
+
+impl InputArbiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ArbiterState::default()),
+        }
+    }
+
+    fn claim(
+        &self,
+        session_id: u64,
+        events: &[InputEvent],
+        self_tx: Option<mpsc::Sender<Job>>,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.state.lock().unwrap();
+        let prev_owner = g.owner;
+        if let Some(owner) = prev_owner
+            && owner != session_id
+        {
+            let lease = if g.buttons_down > 0 {
+                ARBITER_LEASE_DRAG
+            } else {
+                ARBITER_LEASE_IDLE
+            };
+            if g.last_active.is_some_and(|t| now.saturating_duration_since(t) < lease) {
+                return false;
+            }
+            // 切换控制权前，先让上一位控制端松开所有按住的修饰键/鼠标键，防止 Shift/Ctrl 卡住
+            if let Some(old_tx) = g.owner_tx.take() {
+                let _ = old_tx.send(Job::ReleaseAll);
+            }
+            debug!(from = owner, to = session_id, "multi-controller input lease handed off");
+            g.buttons_down = 0;
+        }
+        g.owner = Some(session_id);
+        g.last_active = Some(now);
+        if self_tx.is_some() {
+            g.owner_tx = self_tx;
+        }
+        for ev in events {
+            if let InputEvent::MouseButton { down, .. } = ev {
+                if *down {
+                    g.buttons_down = g.buttons_down.saturating_add(1);
+                } else {
+                    g.buttons_down = g.buttons_down.saturating_sub(1);
+                }
+            }
+        }
+        true
+    }
+
+    fn release_owner(&self, session_id: u64) {
+        let mut g = self.state.lock().unwrap();
+        if g.owner == Some(session_id) {
+            g.owner = None;
+            g.last_active = None;
+            g.buttons_down = 0;
+            g.owner_tx = None;
+        }
+    }
+}
+
+fn global_arbiter() -> &'static InputArbiter {
+    static ARBITER: LazyLock<InputArbiter> = LazyLock::new(InputArbiter::new);
+    &ARBITER
+}
+
+#[cfg(test)]
+static NEXT_INJECTOR_ID: AtomicU64 = AtomicU64::new(1 << 48);
 
 /// 排着还没注入完的输入最多占这么多字节（见 [`cost`]）。平时线程跟得上，排着的不到一批；
 /// 只有文字输得慢的时候才会排起来
@@ -67,6 +156,8 @@ struct Shared {
 }
 
 struct ExpressState {
+    session_id: u64,
+    arbiter: Option<&'static InputArbiter>,
     tx: Mutex<Option<mpsc::Sender<Job>>>,
     displays: RwLock<Vec<DisplayInfo>>,
     dropping: AtomicBool,
@@ -79,6 +170,12 @@ impl ExpressState {
     fn submit(&self, events: Vec<InputEvent>, displays: &[DisplayInfo]) {
         if displays.is_empty() || self.shared.closed.load(Ordering::Acquire) {
             return;
+        }
+        if let Some(arbiter) = self.arbiter {
+            let self_tx = self.tx.lock().unwrap().clone();
+            if !arbiter.claim(self.session_id, &events, self_tx, Instant::now()) {
+                return;
+            }
         }
         self.shared.activity.fetch_add(1, Ordering::Relaxed);
         let clicked = events.iter().any(|ev| {
@@ -155,12 +252,21 @@ pub struct InjectorThread {
 }
 
 impl InjectorThread {
-    pub fn new() -> Self {
-        Self::spawn(Injector::new)
+    pub fn for_session(session_id: u64) -> Self {
+        Self::spawn_for(session_id, Some(global_arbiter()), Injector::new)
     }
 
-    /// `make` 在注入线程上调用：注入器不用能在线程之间传
+    /// `make` 在注入线程上调用：注入器不用能在线程之间传（单元测试各跑各的，不共享全局多控制端仲裁器）
+    #[cfg(test)]
     fn spawn<I: Inject>(make: impl FnOnce() -> I + Send + 'static) -> Self {
+        Self::spawn_for(NEXT_INJECTOR_ID.fetch_add(1, Ordering::Relaxed), None, make)
+    }
+
+    fn spawn_for<I: Inject>(
+        session_id: u64,
+        arbiter: Option<&'static InputArbiter>,
+        make: impl FnOnce() -> I + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             queued: AtomicUsize::new(0),
@@ -180,6 +286,8 @@ impl InjectorThread {
         let (click_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             state: Arc::new(ExpressState {
+                session_id,
+                arbiter,
                 tx: Mutex::new(spawned.is_ok().then_some(tx)),
                 displays: RwLock::new(Vec::new()),
                 dropping: AtomicBool::new(false),
@@ -190,7 +298,7 @@ impl InjectorThread {
     }
 
     /// 订阅左键点击 / 触摸抬起通知（供会话在点击后异步探测文本输入框焦点）
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn click_receiver(&self) -> tokio::sync::watch::Receiver<u64> {
         self.state.click_tx.subscribe()
     }
@@ -225,6 +333,9 @@ impl InjectorThread {
     pub fn cancel(&mut self) {
         self.state.shared.closed.store(true, Ordering::Release);
         *self.state.tx.lock().unwrap() = None;
+        if let Some(arbiter) = self.state.arbiter {
+            arbiter.release_owner(self.state.session_id);
+        }
     }
 }
 
@@ -243,6 +354,9 @@ impl Drop for InjectorThread {
         // 排着的不再注入。发送端随之丢掉，线程醒来后松开所有按键、结束（不在这里等它：这里是会话的任务）
         self.state.shared.closed.store(true, Ordering::Release);
         *self.state.tx.lock().unwrap() = None;
+        if let Some(arbiter) = self.state.arbiter {
+            arbiter.release_owner(self.state.session_id);
+        }
     }
 }
 
@@ -553,5 +667,25 @@ mod tests {
         probe.permit(1);
         assert_eq!(probe.next(), Call::ReleaseAll);
         assert!(probe.ended());
+    }
+
+    #[test]
+    fn multi_controller_input_arbiter_fair_lease_and_handoff() {
+        let arbiter = InputArbiter::new();
+        let t0 = Instant::now();
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+
+        // 控制端 1 开始输入 -> 获得租约
+        assert!(arbiter.claim(1, &[key("KeyA", true)], Some(tx1.clone()), t0));
+        // 300ms 内控制端 2 并发输入 -> 礼貌抑制，不抢鼠标/不串键
+        assert!(!arbiter.claim(2, &[key("KeyB", true)], Some(tx2.clone()), t0 + Duration::from_millis(300)));
+        // 1.3s 空闲后控制端 2 接管 -> 自动释放前任修饰键
+        assert!(arbiter.claim(2, &[key("KeyB", true)], Some(tx2.clone()), t0 + Duration::from_millis(1300)));
+        assert!(matches!(rx1.try_recv(), Ok(Job::ReleaseAll)));
+
+        // 控制端 2 断开后 -> 控制端 1 0ms 立即接管
+        arbiter.release_owner(2);
+        assert!(arbiter.claim(1, &[key("KeyC", true)], Some(tx1), t0 + Duration::from_millis(1310)));
     }
 }

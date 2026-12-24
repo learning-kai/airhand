@@ -379,6 +379,19 @@ pub extern "C" fn ah_files_ready(key: i64) {
 
 // ───────────────────────────── 被控端 ─────────────────────────────
 
+/// The ReplayKit upload extension runs in its own process. Require a fresh
+/// pairing code there whenever the containing app's account lease is absent or expired.
+///
+/// # Safety
+/// `lease` is null or a NUL-terminated JSON string valid for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_broadcast_account(lease: *const c_char) {
+    use airhand_link::account_pairing;
+    account_pairing::require_account();
+    let lease = unsafe { read_str(lease) }.and_then(|text| serde_json::from_str(&text).ok());
+    account_pairing::set_active(lease);
+}
+
 /// 开始做被控端（配置见 `airhand_mobile::host::HostConfig`）。失败返回 0，原因写进 `err`
 ///
 /// # Safety

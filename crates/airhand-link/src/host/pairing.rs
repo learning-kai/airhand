@@ -8,15 +8,17 @@
 //!   用完了就暂停配对（`locked`，保存下来，重启之后也一样），本机用户换一个配对码才恢复：中间人（包括中转服务器）
 //!   一共只能猜这么几次；
 //! * 换配对码、忘掉配对过的控制端之后，之前开始的握手不能再记住控制端（代际）；
-//! * 更换控制码时配对码也换一个、配对过的控制端全部忘掉（[`Pairing::reset`]）。
+//! * 账号版更换控制码时同时轮换配对码，保留已验证的同账号设备信任。独立版使用 [`Pairing::reset`] 清空配对。
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use airhand_proto::handshake::PublicKey;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::secure::{PairingAttempt, hex, unhex32};
+use crate::secure::{PairingApproval, PairingAttempt, hex, unhex32};
+use tokio::sync::oneshot;
 
 /// 未成功和在途的配对尝试合计上限
 pub const MAX_FAILURES: u32 = 5;
@@ -36,19 +38,17 @@ pub struct Paired {
     pub name: String,
     /// 配对的时间（Unix 毫秒）
     pub since: i64,
-    /// 来源标记：`"account"` 表示同账号云同步自动互信（踢出设备后自动吊销），`None` 表示手动 6 位码配对
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    /// Account that approved this controller. Missing means legacy pairing
+    /// and is deliberately not a same-account fast path.
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 /// 要保存、要显示的配对状态
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PairingState {
-    /// 一次性临时配对码（[`airhand_proto::PAIRING_DIGITS`] 位数字，单次使用后自动换新、不记住设备）
+    /// 配对码（[`airhand_proto::PAIRING_DIGITS`] 位数字）
     pub code: String,
-    /// 永久连接码 / 固定访问密码（6 位数字，可选；使用后不换新，且会将该设备写入 `paired` 以便后续免密直连）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permanent_code: Option<String>,
     /// 有人多次输错，暂停了配对：本机用户换一个配对码才恢复
     pub locked: bool,
     pub paired: Vec<Paired>,
@@ -59,6 +59,9 @@ pub trait PairingStore: Send + Sync + 'static {
     /// 配对状态变了：保存下来，刷新界面。在配对状态的锁里调用，保存的顺序和变化的顺序一致；
     /// 不要在这里回头调用 [`Pairing`]。保存不了只能记日志：这次运行里照样有效
     fn changed(&self, state: &PairingState);
+
+    /// Pending cross-account approvals are transient and are never persisted.
+    fn approvals_changed(&self, _pending: &[PairingApproval]) {}
 }
 
 pub struct Pairing {
@@ -74,6 +77,14 @@ struct Inner {
     pending: u32,
     /// 换配对码、忘掉配对过的控制端时加一：之前开始的尝试不能再提交
     generation: u64,
+    /// Cross-account approvals waiting for a local decision.
+    approvals: HashMap<u64, (PairingApproval, oneshot::Sender<bool>)>,
+}
+
+fn clear_approvals(st: &mut Inner) {
+    for (_, (_, tx)) in st.approvals.drain() {
+        let _ = tx.send(false);
+    }
 }
 
 /// 新的配对码：[`airhand_proto::PAIRING_DIGITS`] 位随机数字
@@ -87,28 +98,12 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// 生成一个与旧配对码（以及可选的永久连接码）都不同的新 6 位随机数字
-fn new_code_excluding2(prev: &str, other: Option<&str>) -> String {
-    loop {
-        let next = new_code();
-        if next != prev && other != Some(next.as_str()) {
-            return next;
-        }
-    }
-}
-
 /// 保存过的配对状态，去掉不对的：配对码不对就没有（[`Pairing::new`] 换一个新的），公钥不对的控制端去掉
-fn sanitize(saved: Option<PairingState>) -> (Option<String>, Option<String>, bool, Vec<Paired>) {
+fn sanitize(saved: Option<PairingState>) -> (Option<String>, bool, Vec<Paired>) {
     let Some(s) = saved else {
-        return (None, None, false, Vec::new());
+        return (None, false, Vec::new());
     };
-    let permanent_code = s
-        .permanent_code
-        .as_deref()
-        .and_then(airhand_proto::parse_pairing);
-    // 若持久化数据中临时码与永久码意外相同，丢弃临时码让构造时重新生成，避免握手被误判为一次性配对
-    let code = airhand_proto::parse_pairing(&s.code)
-        .filter(|c| permanent_code.as_deref() != Some(c.as_str()));
+    let code = airhand_proto::parse_pairing(&s.code);
     let mut paired: Vec<Paired> = s
         .paired
         .into_iter()
@@ -119,25 +114,26 @@ fn sanitize(saved: Option<PairingState>) -> (Option<String>, Option<String>, boo
                 key,
                 name: p.name.chars().take(MAX_NAME).collect(),
                 since: p.since,
-                source: p.source,
+                account_id: p.account_id.filter(|id| {
+                    (1..=256).contains(&id.len()) && !id.chars().any(char::is_control)
+                }),
             })
         })
         .collect();
     let extra = paired.len().saturating_sub(MAX_PAIRED);
     paired.drain(..extra);
-    (code, permanent_code, s.locked, paired)
+    (code, s.locked, paired)
 }
 
 impl Pairing {
     /// `saved`：上次保存的。没有、或者配对码不对时生成一个新的配对码（并保存）
     pub fn new(saved: Option<PairingState>, store: impl PairingStore) -> Self {
-        let (code, permanent_code, locked, paired) = sanitize(saved);
+        let (code, locked, paired) = sanitize(saved);
         let fresh = code.is_none();
         let pairing = Self {
             state: Mutex::new(Inner {
                 saved: PairingState {
-                    code: code.unwrap_or_else(|| new_code_excluding2("", permanent_code.as_deref())),
-                    permanent_code,
+                    code: code.unwrap_or_else(new_code),
                     // 新的配对码不会是暂停的
                     locked: locked && !fresh,
                     paired,
@@ -145,6 +141,7 @@ impl Pairing {
                 failures: 0,
                 pending: 0,
                 generation: 0,
+                approvals: HashMap::new(),
             }),
             store: Box::new(store),
         };
@@ -167,97 +164,36 @@ impl Pairing {
     /// 本机用户换一个配对码：暂停的配对也随之恢复，之前开始的配对作废。配对过的控制端不受影响
     pub fn new_code(&self) {
         let mut st = self.lock();
-        st.saved.code = new_code_excluding2(&st.saved.code, st.saved.permanent_code.as_deref());
+        clear_approvals(&mut st);
+        st.saved.code = new_code();
         st.saved.locked = false;
         st.failures = 0;
         st.pending = 0;
         st.generation += 1;
         self.store.changed(&st.saved);
+        self.store.approvals_changed(&[]);
         info!("new pairing code");
     }
 
     /// 忘掉所有配对过的控制端：它们下次要重新输入配对码
     pub fn forget(&self) {
         let mut st = self.lock();
+        clear_approvals(&mut st);
         st.saved.paired.clear();
         // 已经拿到旧授权、尚未提交的配对不能在清空之后重新加入
         st.pending = 0;
         st.generation += 1;
         self.store.changed(&st.saved);
+        self.store.approvals_changed(&[]);
         info!("forgot all paired controllers");
     }
 
-    /// 忘掉指定的单个已配对控制端（按公钥匹配）：不影响其他已配对设备，也不更换当前配对码
-    pub fn forget_one(&self, key: &str) -> bool {
-        let target = key.trim().to_ascii_lowercase();
-        if target.is_empty() {
-            return false;
-        }
-        let mut st = self.lock();
-        let before = st.saved.paired.len();
-        st.saved.paired.retain(|p| p.key != target);
-        if st.saved.paired.len() == before {
-            return false;
-        }
-        // 避免尚未提交的旧配对握手把刚移除的设备重新写回
-        st.pending = 0;
-        st.generation += 1;
-        self.store.changed(&st.saved);
-        info!("forgot one paired controller");
-        true
-    }
-
-    /// 设置或关闭 6 位永久连接码（传入 `None` 或空串关闭；传入 6 位数字启用并解除锁定）
-    pub fn set_permanent_code(&self, raw: Option<&str>) -> Result<(), &'static str> {
-        let parsed = match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(s) => match airhand_proto::parse_pairing(s) {
-                Some(valid) => Some(valid),
-                None => return Err("permanent code must be 6 digits"),
-            },
-        };
-        let mut st = self.lock();
-        // 防止永久连接码与当前一次性临时码撞码（否则握手会优先命中临时码分支而不记住设备）
-        if parsed.as_deref() == Some(st.saved.code.as_str()) {
-            st.saved.code = new_code_excluding2(&st.saved.code, parsed.as_deref());
-        }
-        st.saved.permanent_code = parsed;
-        st.saved.locked = false;
-        st.failures = 0;
-        st.pending = 0;
-        st.generation += 1;
-        self.store.changed(&st.saved);
-        info!(enabled = st.saved.permanent_code.is_some(), "updated permanent pairing code");
-        Ok(())
-    }
-
-    /// 随机生成一个新的 6 位永久连接码（与当前临时码、旧永久码均不相同）
-    pub fn new_permanent_code(&self) {
-        let mut st = self.lock();
-        let next = loop {
-            let candidate = new_code();
-            if candidate != st.saved.code
-                && st.saved.permanent_code.as_deref() != Some(candidate.as_str())
-            {
-                break candidate;
-            }
-        };
-        st.saved.permanent_code = Some(next);
-        st.saved.locked = false;
-        st.failures = 0;
-        st.pending = 0;
-        st.generation += 1;
-        self.store.changed(&st.saved);
-        info!("generated new permanent pairing code");
-    }
-
-    /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉（永久连接码一并清除，避免旧码继续可用）
+    /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉
     pub fn reset(&self) {
         let mut st = self.lock();
-        let next = new_code_excluding2(&st.saved.code, None);
+        clear_approvals(&mut st);
         st.saved = PairingState {
-            code: next,
-            permanent_code: None,
+            code: new_code(),
             locked: false,
             paired: Vec::new(),
         };
@@ -265,6 +201,7 @@ impl Pairing {
         st.pending = 0;
         st.generation += 1;
         self.store.changed(&st.saved);
+        self.store.approvals_changed(&[]);
         info!("new pairing code, forgot all paired controllers");
     }
 
@@ -278,7 +215,6 @@ impl Pairing {
         Some(Box::new(Attempt {
             pairing: self,
             code: st.saved.code.clone(),
-            permanent_code: st.saved.permanent_code.clone(),
             generation: st.generation,
             completed: false,
         }))
@@ -290,6 +226,81 @@ impl Pairing {
         self.lock().saved.paired.iter().any(|p| p.key == k)
     }
 
+    /// A known controller may skip the pairing code only when its pairing was
+    /// approved by the currently supplied account identity.
+    pub fn is_known_for_account(&self, key: &PublicKey, account_id: Option<&str>) -> bool {
+        let k = hex(key);
+        let Some(account_id) = account_id else {
+            return false;
+        };
+        self.lock()
+            .saved
+            .paired
+            .iter()
+            .any(|p| p.key == k && p.account_id.as_deref() == Some(account_id))
+    }
+
+    /// Wait for one local decision. Dropping this future clears its UI entry.
+    pub async fn approve(&self, request: PairingApproval) -> bool {
+        let id = request.id;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.lock();
+            if st.approvals.len() >= MAX_FAILURES as usize || st.approvals.contains_key(&id) {
+                return false;
+            }
+            st.approvals.insert(id, (request, tx));
+            self.publish_approvals(&st);
+        }
+        struct Pending<'a>(&'a Pairing, u64);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.cancel_approval(self.1);
+            }
+        }
+        let _pending = Pending(self, id);
+        matches!(
+            tokio::time::timeout(crate::secure::APPROVAL_TIMEOUT, rx).await,
+            Ok(Ok(true))
+        )
+    }
+
+    fn publish_approvals(&self, st: &Inner) {
+        let mut pending: Vec<_> = st.approvals.values().map(|(r, _)| r.clone()).collect();
+        pending.sort_by_key(|r| r.id);
+        self.store.approvals_changed(&pending);
+    }
+
+    /// Rotate guest credentials while retaining account-bound device trust.
+    pub fn rotate_shared_code(&self) {
+        let mut st = self.lock();
+        clear_approvals(&mut st);
+        st.saved.code = new_code();
+        st.saved.locked = false;
+        st.saved.paired.retain(|p| p.account_id.is_some());
+        st.failures = 0;
+        st.pending = 0;
+        st.generation += 1;
+        self.store.changed(&st.saved);
+        self.store.approvals_changed(&[]);
+    }
+
+    /// Resolve a pending approval from the platform UI.
+    pub fn decide_approval(&self, id: u64, approved: bool) {
+        let mut st = self.lock();
+        if let Some((_, tx)) = st.approvals.remove(&id) {
+            let _ = tx.send(approved);
+            self.publish_approvals(&st);
+        }
+    }
+
+    pub fn cancel_approval(&self, id: u64) {
+        let mut st = self.lock();
+        if st.approvals.remove(&id).is_some() {
+            self.publish_approvals(&st);
+        }
+    }
+
     #[cfg(test)]
     fn pending(&self) -> u32 {
         self.lock().pending
@@ -299,7 +310,6 @@ impl Pairing {
 struct Attempt<'a> {
     pairing: &'a Pairing,
     code: String,
-    permanent_code: Option<String>,
     generation: u64,
     completed: bool,
 }
@@ -309,51 +319,38 @@ impl PairingAttempt for Attempt<'_> {
         &self.code
     }
 
-    fn permanent_code(&self) -> Option<&str> {
-        self.permanent_code.as_deref()
+    fn complete(self: Box<Self>, key: PublicKey, name: &str) -> bool {
+        self.complete_for_account(key, name, None, true)
     }
 
-    fn complete(mut self: Box<Self>, key: PublicKey, name: &str) -> bool {
+    fn complete_for_account(
+        mut self: Box<Self>,
+        key: PublicKey,
+        name: &str,
+        account_id: Option<&str>,
+        remember: bool,
+    ) -> bool {
         let mut st = self.pairing.lock();
         if st.generation != self.generation || st.saved.locked {
             return false;
         }
         st.pending -= 1;
         self.completed = true;
-        // 6 位一次性控制码仅限本次会话有效：不写入永久已配对列表，
-        // 握手通过后立即轮换新码并递增代际，断开后同一设备再次连接仍需输入新码。
-        let _ = (key, name);
-        st.failures = 0;
-        st.saved.code = new_code_excluding2(&st.saved.code, st.saved.permanent_code.as_deref());
-        st.pending = 0;
-        st.generation += 1;
-        self.pairing.store.changed(&st.saved);
-        info!("one-time pairing succeeded; rotated code without persisting controller");
-        true
-    }
-
-    fn complete_permanent(mut self: Box<Self>, key: PublicKey, name: &str) -> bool {
-        let mut st = self.pairing.lock();
-        if st.generation != self.generation || st.saved.locked || st.saved.permanent_code.is_none() {
-            return false;
+        if remember {
+            let k = hex(&key);
+            let paired = &mut st.saved.paired;
+            paired.retain(|p| p.key != k || p.account_id.as_deref() != account_id);
+            paired.push(Paired {
+                key: k,
+                name: name.chars().take(MAX_NAME).collect(),
+                since: now_ms(),
+                account_id: account_id.map(str::to_owned),
+            });
+            let extra = paired.len().saturating_sub(MAX_PAIRED);
+            paired.drain(..extra);
+            self.pairing.store.changed(&st.saved);
         }
-        st.pending -= 1;
-        self.completed = true;
-        // 永久连接码：保持固定不变，并将该控制端写入已配对列表，后续可直接免密连接（也可在已配对列表里单独删除）
-        let k = hex(&key);
-        let paired = &mut st.saved.paired;
-        paired.retain(|p| p.key != k);
-        paired.push(Paired {
-            key: k,
-            name: name.chars().take(MAX_NAME).collect(),
-            since: now_ms(),
-            source: None,
-        });
-        let extra = paired.len().saturating_sub(MAX_PAIRED);
-        paired.drain(..extra);
         st.failures = 0;
-        self.pairing.store.changed(&st.saved);
-        info!("permanent pairing succeeded; persisted paired controller");
         true
     }
 }
@@ -418,20 +415,19 @@ mod tests {
         let good = hex(&key());
         let saved = PairingState {
             code: "482 913".into(),
-            permanent_code: None,
             locked: true,
             paired: vec![
                 Paired {
                     key: good.to_ascii_uppercase(),
                     name: "x".repeat(100),
                     since: 1,
-                    source: None,
+                    account_id: None,
                 },
                 Paired {
                     key: "not a key".into(),
                     name: "bad".into(),
                     since: 2,
-                    source: None,
+                    account_id: None,
                 },
             ],
         };
@@ -459,6 +455,18 @@ mod tests {
     }
 
     #[test]
+    fn completed_pairing_is_revocable_and_persisted() {
+        let store = Saved::default();
+        let pairing = Pairing::new(None, store.clone());
+        let key = key();
+        assert!(pairing.begin().unwrap().complete(key, "LAN controller"));
+        assert!(pairing.is_known(&key));
+        assert_eq!(store.last().paired[0].name, "LAN controller");
+        pairing.forget();
+        assert!(!pairing.is_known(&key));
+    }
+
+    #[test]
     fn wrong_codes_pause_pairing_until_a_new_code() {
         let store = Saved::default();
         let p = Pairing::new(None, store.clone());
@@ -476,22 +484,20 @@ mod tests {
         assert!(!p.state().locked);
         assert!(!store.last().locked);
 
-        // 换配对码、忘掉配对过的、更换控制码之后，之前开始的尝试全部作废
+        // 换配对码、忘掉配对过的、更换控制码之后，之前开始的尝试不能再记住控制端
         let stale = p.begin().unwrap();
         p.new_code();
         let k = key();
         assert!(!stale.complete(k, "stale"));
         assert!(!p.is_known(&k));
-        let before = p.state().code;
         assert!(p.begin().unwrap().complete(k, "PC"));
-        // 一次性控制码不写入永久已配对列表，但立刻轮换新码
-        assert!(!p.is_known(&k));
-        assert!(store.last().paired.is_empty());
-        assert_ne!(p.state().code, before);
+        assert!(p.is_known(&k));
+        assert_eq!(store.last().paired[0].name, "PC");
         let stale = p.begin().unwrap();
         p.forget();
         assert!(!stale.complete(k, "stale"));
         assert!(!p.is_known(&k));
+        assert!(p.begin().unwrap().complete(k, "PC"));
         let code = p.state().code;
         let stale = p.begin().unwrap();
         p.reset();
@@ -502,174 +508,85 @@ mod tests {
         assert!(store.last().paired.is_empty());
     }
 
-    /// 已保存的配对列表在加载时自动限制数量上限（丢弃最早条目）
+    /// 再配对一次不会重复记；记太多了忘掉最早的
     #[test]
-    fn paired_controllers_loaded_from_state_are_bounded() {
+    fn paired_controllers_are_deduplicated_and_bounded() {
+        let p = Pairing::new(None, Saved::default());
         let first = key();
-        let mut entries = vec![Paired {
-            key: hex(&first),
-            name: "first".into(),
-            since: 1,
-            source: None,
-        }];
-        for i in 0..MAX_PAIRED {
-            entries.push(Paired {
-                key: hex(&key()),
-                name: format!("d{i}"),
-                since: (i + 2) as i64,
-                source: None,
-            });
+        assert!(p.begin().unwrap().complete(first, "a"));
+        assert!(p.begin().unwrap().complete(first, "b"));
+        assert_eq!(p.state().paired.len(), 1);
+        assert_eq!(p.state().paired[0].name, "b");
+        for _ in 0..MAX_PAIRED {
+            assert!(p.begin().unwrap().complete(key(), "x"));
         }
-        let p = Pairing::new(
-            Some(PairingState {
-                code: "123456".into(),
-                permanent_code: None,
-                locked: false,
-                paired: entries,
-            }),
-            Saved::default(),
-        );
         assert_eq!(p.state().paired.len(), MAX_PAIRED);
         assert!(!p.is_known(&first));
     }
-
-    /// 一次性控制码严格单次有效：握手成功后立即换新码且不记住该设备，并发旧码和断开后重连均被拒绝
     #[test]
-    fn pairing_code_is_single_use_and_rotates_on_success() {
-        let store = Saved::default();
-        let p = Pairing::new(None, store.clone());
-        let first_code = p.state().code;
-
-        let a1 = p.begin().unwrap();
-        let a2 = p.begin().unwrap();
-        assert_eq!(a1.code(), first_code);
-        assert_eq!(a2.code(), first_code);
-
-        let k1 = key();
-        let k2 = key();
-        assert!(a1.complete(k1, "FirstPC"));
-        // 关键：一次性控制码不加入已配对列表，断开后再次连接必须重新输入新码
-        assert!(!p.is_known(&k1));
-        assert!(p.state().paired.is_empty());
-
-        // 成功后配对码已立即轮换并保存
-        let rotated_code = p.state().code;
-        assert_ne!(rotated_code, first_code);
-        assert_eq!(store.last().code, rotated_code);
-        assert_eq!(p.pending(), 0);
-
-        // 之前拿着旧码并发开始的第二次尝试不能再成功
-        assert!(!a2.complete(k2, "SecondPC"));
-        assert!(!p.is_known(&k2));
-
-        // 同一设备或新设备必须使用轮换后的新码，成功后再次轮换且仍不持久化
-        let a3 = p.begin().unwrap();
-        assert_eq!(a3.code(), rotated_code);
-        assert!(a3.complete(k2, "SecondPC"));
-        assert!(!p.is_known(&k2));
-        assert_ne!(p.state().code, rotated_code);
-    }
-
-    /// 选择性删除单个已配对设备：仅移除目标设备，保留其余设备且不更换当前配对码
-    #[test]
-    fn forget_one_removes_only_target_and_keeps_pairing_code() {
-        let store = Saved::default();
-        let (k1, k2, k3) = (key(), key(), key());
-        let p = Pairing::new(
-            Some(PairingState {
-                code: "654321".into(),
-                permanent_code: None,
-                locked: false,
-                paired: vec![
-                    Paired { key: hex(&k1), name: "WorkPC".into(), since: 1, source: None },
-                    Paired { key: hex(&k2), name: "Phone".into(), since: 2, source: None },
-                    Paired { key: hex(&k3), name: "Laptop".into(), since: 3, source: None },
-                ],
-            }),
-            store.clone(),
+    fn account_pairings_survive_guest_rotation_and_remain_separate() {
+        let pairing = Pairing::new(None, Saved::default());
+        let controller = key();
+        assert!(
+            pairing
+                .begin()
+                .unwrap()
+                .complete_for_account(controller, "PC", Some("a"), true)
         );
-        assert_eq!(p.state().paired.len(), 3);
-
-        let code_before = p.state().code;
-        let stale = p.begin().unwrap();
-        let saves_before = store.count();
-
-        // 大小写和首尾空白兼容，仅删除 k2
-        let k2_hex = format!("  {}  ", hex(&k2).to_ascii_uppercase());
-        assert!(p.forget_one(&k2_hex));
-        assert_eq!(store.count(), saves_before + 1);
-        assert!(p.is_known(&k1));
-        assert!(!p.is_known(&k2));
-        assert!(p.is_known(&k3));
-        assert_eq!(p.state().paired.len(), 2);
-        // 配对码保持不变
-        assert_eq!(p.state().code, code_before);
-        // 删除前开始的在途握手全部作废
-        assert!(!stale.complete(k2, "Phone"));
-        assert!(!p.is_known(&k2));
-
-        // 再次删除或删除不存在的 key 返回 false 且不触发额外保存
-        assert!(!p.forget_one(&hex(&k2)));
-        assert!(!p.forget_one(""));
-        assert!(!p.forget_one("not-a-key"));
-        assert_eq!(store.count(), saves_before + 1);
-    }
-
-    /// 永久连接码：固定不变、成功后将设备写入已配对列表，并可随时自定义或关闭
-    #[test]
-    fn permanent_code_persists_paired_device_and_stays_fixed() {
-        let store = Saved::default();
-        let p = Pairing::new(None, store.clone());
-        assert!(p.state().permanent_code.is_none());
-
-        assert!(p.set_permanent_code(Some("12345")).is_err());
-        assert!(p.set_permanent_code(Some("886622")).is_ok());
-        assert_eq!(p.state().permanent_code.as_deref(), Some("886622"));
-
-        let k1 = key();
-        let temp_before = p.state().code;
-        let a1 = p.begin().unwrap();
-        assert_eq!(a1.permanent_code(), Some("886622"));
-        assert!(a1.complete_permanent(k1, "FriendPC"));
-        // 永久连接码不变、临时码不变、设备已持久化到已配对列表
-        assert_eq!(p.state().permanent_code.as_deref(), Some("886622"));
-        assert_eq!(p.state().code, temp_before);
-        assert!(p.is_known(&k1));
-        assert_eq!(p.state().paired.len(), 1);
-        assert_eq!(p.state().paired[0].name, "FriendPC");
-
-        // 关闭永久连接码后，已配对的设备依然有效（可单独删除），但新设备无法再用旧永久码
-        assert!(p.set_permanent_code(None).is_ok());
-        assert!(p.state().permanent_code.is_none());
-        assert!(p.is_known(&k1));
-        assert!(p.forget_one(&hex(&k1)));
-        assert!(!p.is_known(&k1));
-    }
-
-    #[test]
-    fn permanent_code_never_collides_with_temp_code() {
-        let store = Saved::default();
-        let p = Pairing::new(None, store.clone());
-        let initial_temp = p.state().code.clone();
-
-        // 将永久码设为与当前临时码相同：临时码必须立即轮换，避免握手误判
-        p.set_permanent_code(Some(&initial_temp)).unwrap();
-        let st = p.state();
-        assert_eq!(st.permanent_code.as_deref(), Some(initial_temp.as_str()));
-        assert_ne!(st.code, initial_temp);
-
-        // 从外部损坏/手动编辑的配置加载撞码状态时，也必须自动错开
-        let p2 = Pairing::new(
-            Some(PairingState {
-                code: "123456".into(),
-                permanent_code: Some("123456".into()),
-                locked: false,
-                paired: vec![],
-            }),
-            Saved::default(),
+        assert!(
+            pairing
+                .begin()
+                .unwrap()
+                .complete_for_account(controller, "PC", Some("b"), true)
         );
-        let st2 = p2.state();
-        assert_eq!(st2.permanent_code.as_deref(), Some("123456"));
-        assert_ne!(st2.code, "123456");
+        assert!(pairing.is_known_for_account(&controller, Some("a")));
+        assert!(pairing.is_known_for_account(&controller, Some("b")));
+        assert!(!pairing.is_known_for_account(&controller, Some("c")));
+        let stale = pairing.begin().unwrap();
+        pairing.rotate_shared_code();
+        assert!(!stale.complete(key(), "old PIN"));
+        assert_eq!(pairing.state().paired.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_approvals_are_cancelled_on_drop_timeout_and_code_change() {
+        #[derive(Clone, Default)]
+        struct PendingStore(Arc<Mutex<Vec<u64>>>);
+        impl PairingStore for PendingStore {
+            fn changed(&self, _: &PairingState) {}
+            fn approvals_changed(&self, pending: &[PairingApproval]) {
+                *self.0.lock().unwrap() = pending.iter().map(|r| r.id).collect();
+            }
+        }
+        let store = PendingStore::default();
+        let pairing = Arc::new(Pairing::new(None, store.clone()));
+        let begin = |id| {
+            let pairing = pairing.clone();
+            tokio::spawn(async move {
+                pairing
+                    .approve(PairingApproval {
+                        id,
+                        name: "PC".into(),
+                    })
+                    .await
+            })
+        };
+        let approved = begin(1);
+        tokio::task::yield_now().await;
+        assert_eq!(*store.0.lock().unwrap(), [1]);
+        pairing.decide_approval(1, true);
+        assert!(approved.await.unwrap());
+        let cancelled = begin(2);
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert!(store.0.lock().unwrap().is_empty());
+        let changed = begin(3);
+        tokio::task::yield_now().await;
+        pairing.new_code();
+        assert!(!changed.await.unwrap());
+        let expired = begin(4);
+        assert!(!expired.await.unwrap());
+        assert!(store.0.lock().unwrap().is_empty());
     }
 }

@@ -13,12 +13,14 @@ import type {
   Codec,
   Command,
   ConnectOptions,
+  DevicePresence,
   FileEntry,
   FileError,
   Problem,
   ServerState,
   SessionEvent,
   SessionInfo,
+  WatchedDevice,
 } from "./api";
 import { FILE_ERRORS, type LocalFiles } from "./files";
 
@@ -71,6 +73,7 @@ type Incoming =
   | { type: "server"; state: ServerState }
   | { type: "event"; ch: number; event: SessionEvent }
   | { type: "hostOnline"; code: number }
+  | ({ type: "devicePresence" } & DevicePresence)
   /** 被控端要这里复制的文件（见 files.ts）：列出目录 */
   | { type: "fileList"; req: number; path: string[] }
   /** 读一块（二进制地答 `3 | req | 错误 | 数据`） */
@@ -113,12 +116,14 @@ export class ConsoleLink {
   private nextCh = 1;
   private nextView = 1;
   private pending = new Map<number, Pending>();
-  private openWaiters: (() => void)[] = [];
+  private openWaiters = new Set<() => void>();
+  private waitingViews = new Map<number, () => void>();
   private chans = new Map<number, Chan>();
   private views = new Map<number, ViewOutput>();
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
   private onlineListeners = new Set<(code: number) => void>();
+  private presenceListeners = new Set<(p: DevicePresence) => void>();
   /** 到控制端服务的往返时间（毫秒，平滑后） */
   private rtt: number | null = null;
   /** 这里复制的文件（最新的在后面，见 files.ts） */
@@ -174,16 +179,34 @@ export class ConsoleLink {
     this.reopen();
   }
 
-  private whenOpen(): Promise<void> {
+  private whenOpen(viewId?: number): Promise<void> {
     if (this.connected) return Promise.resolve();
-    return new Promise((resolve) => this.openWaiters.push(resolve));
+    if (viewId === undefined) return new Promise(resolve => this.openWaiters.add(resolve));
+    if (!this.views.has(viewId)) return Promise.reject(LOST);
+    // The UI can accept a direct address before the local console has started.
+    // Wait for the local socket only, even if the remote relay stays offline.
+    this.waitingViews.get(viewId)?.();
+    return new Promise((resolve, reject) => {
+      const finish = (ready: boolean) => {
+        clearTimeout(timer);
+        this.openWaiters.delete(open);
+        this.waitingViews.delete(viewId);
+        if (ready) resolve();
+        else reject(LOST);
+      };
+      const open = () => finish(true);
+      const cancel = () => finish(false);
+      const timer = setTimeout(cancel, RECONNECT_MAX_MS);
+      this.waitingViews.set(viewId, cancel);
+      this.openWaiters.add(open);
+    });
   }
 
   private post(m: ToWorker, transfer: Transferable[] = []) {
     this.worker.postMessage(m, transfer);
   }
 
-  private call<T>(cmd: string, args: object = {}): Promise<T> {
+  private call<T>(cmd: string, args: object = {}, timeout = CALL_TIMEOUT_MS): Promise<T> {
     if (!this.connected) return Promise.reject(LOST);
     if (this.pending.size >= MAX_PENDING) {
       this.post({ t: "close", reason: "too many pending calls" });
@@ -196,10 +219,14 @@ export class ConsoleLink {
         reject(LOST);
         // 回复丢了（不应该发生）：断开重来，免得那边留下没人管的会话
         this.post({ t: "close", reason: "command timeout" });
-      }, CALL_TIMEOUT_MS);
+      }, timeout);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.post({ t: "send", text: JSON.stringify({ id, cmd, ...args }) });
     });
+  }
+
+  protected nativeCall<T>(cmd: string, args: object = {}): Promise<T> {
+    return this.call<T>(cmd, args);
   }
 
   /** 不要回复的命令 */
@@ -212,6 +239,10 @@ export class ConsoleLink {
   private setStatus(s: ServerState) {
     this.status = s;
     for (const l of this.statusListeners) l(s);
+  }
+
+  resumeConsole() {
+    if (this.connected) void this.call("ping", {}, 4000).catch(() => {});
   }
 
   private async ping() {
@@ -233,9 +264,8 @@ export class ConsoleLink {
       case "open": {
         this.connected = true;
         this.retries = 0;
-        const waiters = this.openWaiters;
-        this.openWaiters = [];
-        for (const w of waiters) w();
+        for (const wake of this.openWaiters) wake();
+        this.openWaiters.clear();
         return;
       }
       case "closed":
@@ -296,6 +326,11 @@ export class ConsoleLink {
         return;
       case "hostOnline":
         for (const l of this.onlineListeners) l(msg.code);
+        return;
+      case "devicePresence":
+        for (const l of this.presenceListeners) {
+          l({ generation: msg.generation, online: msg.online, offline: msg.offline });
+        }
         return;
       case "fileList":
         void this.answerList(msg.req, msg.path);
@@ -384,6 +419,16 @@ export class ConsoleLink {
     return () => void this.onlineListeners.delete(cb);
   }
 
+  async watchDevices(generation: number, devices: WatchedDevice[]): Promise<void> {
+    if (!this.connected) return;
+    await this.call<void>("watchDevices", { generation, devices });
+  }
+
+  onDevicePresence(cb: (p: DevicePresence) => void): () => void {
+    this.presenceListeners.add(cb);
+    return () => void this.presenceListeners.delete(cb);
+  }
+
   view(canvas: HTMLCanvasElement, out: ViewOutput): MediaView {
     const id = this.nextView++;
     const offscreen = canvas.transferControlToOffscreen();
@@ -404,6 +449,7 @@ export class ConsoleLink {
       },
       setLayout: (stream, area, enhance) => this.post({ t: "layout", id, stream, area, enhance }),
       dispose: () => {
+        this.waitingViews.get(id)?.();
         this.views.delete(id);
         this.post({ t: "drop", id });
       },
@@ -417,21 +463,7 @@ export class ConsoleLink {
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
   ): Promise<SessionInfo> {
-    const ch = this.nextCh++;
-    const chan: Chan = { sid: null, onEvent };
-    this.chans.set(ch, chan);
-    // 先告诉 Worker 这个 ch 的画面画在哪里：会话的第一批数据可能比 connect 的回复先到
-    this.post({ t: "bind", ch, id: view.id });
-    try {
-      // connect 命令是控制码、ch、剪贴板开关加上 ConnectOptions 的字段（和 Android 一样）
-      const info = await this.call<SessionInfo>("connect", { ...opts, code, ch, clipboard });
-      chan.sid = info.sid;
-      if (this.chans.get(ch) === chan) this.post({ t: "sid", ch, sid: info.sid });
-      return info;
-    } catch (e) {
-      this.unbind(ch);
-      throw e;
-    }
+    return this.connectView({ code }, opts, view, onEvent, clipboard);
   }
 
   async connectDirect(
@@ -441,12 +473,26 @@ export class ConsoleLink {
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
   ): Promise<SessionInfo> {
+    return this.connectView({ addr }, opts, view, onEvent, clipboard);
+  }
+
+  private async connectView(
+    target: { addr: string } | { code: string },
+    opts: ConnectOptions,
+    view: MediaView,
+    onEvent: (ev: SessionEvent) => void,
+    clipboard: boolean,
+  ): Promise<SessionInfo> {
+    if (!this.connected) await this.whenOpen(view.id);
+    if (!this.views.has(view.id)) throw LOST;
     const ch = this.nextCh++;
     const chan: Chan = { sid: null, onEvent };
     this.chans.set(ch, chan);
+    // 先绑定画面，第一批媒体数据可能比连接回复更早到达。
     this.post({ t: "bind", ch, id: view.id });
     try {
-      const info = await this.call<SessionInfo>("connectDirect", { ...opts, addr, ch, clipboard });
+      const cmd = "addr" in target ? "connectDirect" : "connect";
+      const info = await this.call<SessionInfo>(cmd, { ...opts, ...target, ch, clipboard }, opts.pairing ? 70_000 : CALL_TIMEOUT_MS);
       chan.sid = info.sid;
       if (this.chans.get(ch) === chan) this.post({ t: "sid", ch, sid: info.sid });
       return info;
@@ -463,17 +509,18 @@ export class ConsoleLink {
     });
   }
 
-  async checkPresence(targets: { code: number; resume: import("./api").ResumeToken }[]): Promise<number[]> {
-    if (targets.length === 0) return [];
-    return await this.call<number[]>("checkPresence", { targets });
-  }
-
   // ───────────────────────── 剪贴板里的文件（见 files.ts） ─────────────────────────
 
   async offerFiles(sid: number, files: LocalFiles): Promise<void> {
     this.local.push(files);
     while (this.local.length > KEEP_LOCAL) this.local.shift();
     await this.call<void>("offerFiles", { sid, items: files.items() });
+  }
+
+  async offerDropFiles(sid: number, files: LocalFiles): Promise<void> {
+    this.local.push(files);
+    while (this.local.length > KEEP_LOCAL) this.local.shift();
+    await this.call<void>("offerDropFiles", { sid, items: files.items() });
   }
 
   async remoteList(sid: number, clip: number, path: string[], recursive: boolean): Promise<FileEntry[]> {

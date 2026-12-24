@@ -20,11 +20,7 @@ static ANDROID_PHYSICAL_NET_HANDLE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
 pub fn set_android_physical_network(handle: u64) {
-    let prev = ANDROID_PHYSICAL_NET_HANDLE.swap(handle, Ordering::AcqRel);
-    if prev != handle {
-        #[cfg(feature = "client")]
-        crate::net::notify_network_changed();
-    }
+    ANDROID_PHYSICAL_NET_HANDLE.store(handle, Ordering::Release);
 }
 
 #[cfg(target_os = "android")]
@@ -71,8 +67,48 @@ pub fn bind_socket_to_android_physical<S: std::os::fd::AsRawFd>(sock: &S) {
 pub const BUFFER: usize = 8 << 20;
 /// 减到这么小还设不上就算了，用系统的
 const MIN_BUFFER: usize = 256 << 10;
-/// DiffServ Expedited Forwarding（DSCP 46 << 2 = 0xB8）：提示 Wi-Fi WMM（AC_VO/AC_VI）与路由器低延迟优先转发实时交互帧与输入包
-const DSCP_EF: u32 = 46 << 2;
+
+/// Android `ConnectivityManager.LinkProperties` 注入的真实活动网卡地址（绕开 Android 11+ SELinux 禁止 `getifaddrs` 的限制）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AndroidLinkAddr {
+    pub ip: std::net::IpAddr,
+    pub prefix_len: u8,
+    pub is_p2p: bool,
+    pub name: String,
+}
+
+static ANDROID_LINK_INFO: std::sync::LazyLock<
+    std::sync::RwLock<(
+        Vec<AndroidLinkAddr>,
+        Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+    )>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// 更新由 Android `ConnectivityManager.LinkProperties` 采集的物理/Mesh 网卡地址与 IPv4 默认网关表。
+pub fn set_android_link_info(
+    addrs: Vec<AndroidLinkAddr>,
+    gateways: Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+) {
+    if let Ok(mut guard) = ANDROID_LINK_INFO.write() {
+        *guard = (addrs, gateways);
+    }
+}
+
+/// 读取 Android 注入的活动网卡地址列表（非 Android 平台默认为空）。
+pub fn android_link_addrs() -> Vec<AndroidLinkAddr> {
+    ANDROID_LINK_INFO
+        .read()
+        .map(|g| g.0.clone())
+        .unwrap_or_default()
+}
+
+/// 读取 Android 注入的物理局域网 `(lan_ip, gateway_ip)` 列表，供 UPnP / NAT-PMP / PCP 在 Wi-Fi 平板/手机上直达家用路由器。
+pub fn android_lan_gateways() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    ANDROID_LINK_INFO
+        .read()
+        .map(|g| g.1.clone())
+        .unwrap_or_default()
+}
 
 /// 绑定一个 UDP socket，收发缓冲区尽量调大到 [`BUFFER`]。`dual`：IPv6 的 socket 同时收发 IPv4（关掉 `IPV6_V6ONLY`）
 pub fn bind(addr: SocketAddr, dual: bool) -> io::Result<UdpSocket> {
@@ -83,7 +119,7 @@ pub fn bind(addr: SocketAddr, dual: bool) -> io::Result<UdpSocket> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterfaceRoute {
     pub ip: std::net::IpAddr,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
     pub index: u32,
 }
 
@@ -173,7 +209,7 @@ pub fn bind_physical_dual(routes: PhysicalRoutes, peer: SocketAddr) -> io::Resul
             return Ok(sock);
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let any6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
         let dual = bind_configured(any6, true, |s| {
@@ -220,7 +256,7 @@ pub fn bind_physical_dual(routes: PhysicalRoutes, peer: SocketAddr) -> io::Resul
     #[cfg(target_os = "android")]
     {
         // Android 通过 android_setsocknetwork 将双栈 [::]:0 直接绑定到底层物理网络，
-        // 避免按未含网关表的 if_addrs 单栈绑定导致 IPv6 P2P 失效或在 rebind 时触发地址族不匹配。
+        // 避免按未含网关表的 if_addrs 单栈绑定导致 IPv6 P2P 失效。
         let _ = routes;
         let any6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
         if let Ok(sock) = bind(any6, true) {
@@ -233,6 +269,15 @@ pub fn bind_physical_dual(routes: PhysicalRoutes, peer: SocketAddr) -> io::Resul
         };
         return bind(any, false);
     }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "android")))]
+    {
+        // Linux 等非 Windows/Apple/Android 平台保持双栈 [::]:0，避免单栈绑定导致 IPv6 P2P 失效。
+        let _ = (routes, peer);
+        let any6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
+        if let Ok(sock) = bind(any6, true) {
+            return Ok(sock);
+        }
+    }
     #[cfg(not(target_os = "android"))]
     if let Some(primary) = routes.for_peer(peer) {
         bind_interface(primary)
@@ -244,7 +289,7 @@ pub fn bind_physical_dual(routes: PhysicalRoutes, peer: SocketAddr) -> io::Resul
 #[cfg(feature = "client")]
 pub fn bind_interface(route: InterfaceRoute) -> io::Result<UdpSocket> {
     let addr = SocketAddr::new(route.ip, 0);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     return bind_configured(addr, false, |s| {
         use std::os::fd::AsRawFd;
         let (level, option) = if addr.is_ipv4() {
@@ -267,7 +312,7 @@ pub fn bind_interface(route: InterfaceRoute) -> io::Result<UdpSocket> {
         }
         Ok(())
     });
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
     return bind(addr, false);
     #[cfg(windows)]
     bind_configured(addr, false, |s| {
@@ -310,7 +355,7 @@ pub fn bind_lightweight(route: Option<InterfaceRoute>) -> io::Result<UdpSocket> 
             use std::os::fd::AsRawFd;
             bind_android_physical_fd(s.as_raw_fd());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use std::os::fd::AsRawFd;
             let (level, option) = if addr.is_ipv4() {
@@ -403,7 +448,6 @@ fn bind_configured_inner(
     }
     enlarge(|n| s.set_recv_buffer_size(n));
     enlarge(|n| s.set_send_buffer_size(n));
-    apply_dscp_ef(&s, addr.is_ipv6(), dual);
     s.bind(&addr.into())?;
     let (recv, send) = (
         s.recv_buffer_size().unwrap_or(0),
@@ -428,20 +472,6 @@ pub fn enlarge_socket(s: &UdpSocket) {
     let sock = socket2::SockRef::from(s);
     enlarge(|n| sock.set_recv_buffer_size(n));
     enlarge(|n| sock.set_send_buffer_size(n));
-    if let Ok(local) = s.local_addr() {
-        apply_dscp_ef(&sock, local.is_ipv6(), false);
-    }
-}
-
-/// 尽力标记 DSCP EF（0xB8）；受权限或平台限制失败时静默忽略，不阻断建连
-fn apply_dscp_ef(s: &Socket, is_v6: bool, dual: bool) {
-    if !is_v6 || dual {
-        let _ = s.set_tos_v4(DSCP_EF);
-    }
-    #[cfg(unix)]
-    if is_v6 {
-        let _ = s.set_tclass_v6(DSCP_EF);
-    }
 }
 
 /// 从 [`BUFFER`] 开始试，设不上就减半

@@ -5,7 +5,9 @@ use airhand_proto::handshake::{
 use airhand_proto::media::VideoHeader;
 use airhand_proto::minicbor::{Decode, Encode};
 use airhand_proto::session::*;
-use airhand_proto::signal::{ClientHello, ClientMsg, ServerHello};
+use airhand_proto::signal::{
+    ClientHello, ClientMsg, DevicePresence, ServerHello, ServerMsg, WatchedDevice,
+};
 use airhand_proto::{Role, SESSION_VERSION, SessionHeader, SessionLane, framing};
 
 fn hex(b: &[u8]) -> String {
@@ -37,6 +39,8 @@ fn signal_and_handshake_layout() {
     );
     golden(
         ClientMsg::Connect {
+            assist_lookup: None,
+            relay_token: None,
             req_id: 7,
             code: 123456,
             resume: None,
@@ -49,10 +53,29 @@ fn signal_and_handshake_layout() {
         "8204815007070707070707070707070707070707",
     );
     golden(
+        ClientMsg::WatchDevices {
+            generation: 9,
+            devices: vec![WatchedDevice {
+                code: 123456,
+                resume: [7; 16],
+            }],
+        },
+        "8205820981821a0001e2405007070707070707070707070707070707",
+    );
+    golden(
+        ServerMsg::DevicePresence(DevicePresence {
+            generation: 9,
+            online: vec![123456],
+            offline: vec![],
+        }),
+        "8206818309811a0001e24080",
+    );
+    golden(
         HandshakeInit {
             pattern: Pattern::Known,
             pake: None,
             noise: vec![1, 2, 3],
+            proof: None,
         },
         "a200000243010203",
     );
@@ -69,6 +92,8 @@ fn signal_and_handshake_layout() {
             display: None,
             mute_host_audio: false,
             extend: None,
+            account_id: None,
+            account_proof: None,
         },
         "8601625043615785181e190fa0190438f500f580",
     );
@@ -86,6 +111,8 @@ fn signal_and_handshake_layout() {
             display: None,
             mute_host_audio: false,
             extend: None,
+            account_id: None,
+            account_proof: None,
         },
         "8701625043615785181e190fa0190438f500f580f5",
     );
@@ -93,6 +120,7 @@ fn signal_and_handshake_layout() {
         HostVerdict {
             version: SESSION_VERSION,
             refused: None,
+            account_proof: None,
         },
         "8101",
     );
@@ -100,6 +128,7 @@ fn signal_and_handshake_layout() {
         HostVerdict {
             version: SESSION_VERSION,
             refused: Some(Refusal::PairingRequired),
+            account_proof: None,
         },
         "820101",
     );
@@ -108,10 +137,7 @@ fn signal_and_handshake_layout() {
 
 #[test]
 fn session_messages_layout() {
-    golden(
-        HostDatagram::Pong { t: 99, host_us: 0 },
-        "8200811863",
-    );
+    golden(HostDatagram::Pong { t: 99, host_us: 0 }, "8200811863");
     golden(HostDatagram::Probe { t: 7 }, "82018107");
     golden(ControllerDatagram::Ping { t: 5 }, "82008105");
     golden(ControllerDatagram::Echo { t: 7 }, "82028107");

@@ -2,19 +2,41 @@ package app.airhand.android.core
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
 import okhttp3.Dns
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.SocketFactory
+
+internal data class PhysicalRoute(
+    val handle: Long,
+    val score: Int,
+    val captive: Boolean,
+    val cellular: Boolean,
+)
+
+internal fun choosePhysicalRoute(routes: Collection<PhysicalRoute>, current: Long?): Long? {
+    val best = routes.minWithOrNull(
+        compareBy<PhysicalRoute> { it.captive }.thenByDescending { it.score }.thenBy { it.handle },
+    ) ?: return null
+    val active = routes.firstOrNull { it.handle == current } ?: return best.handle
+    // A change in VALIDATED alone is worth 15. Prefer a working local network
+    // over cellular even where the system's internet check is unavailable.
+    if (active.captive != best.captive || active.cellular != best.cellular) return best.handle
+    return if (best.score - active.score >= 20) best.handle else active.handle
+}
 
 /**
  * 底层物理网络直连选路器（Android）：
@@ -29,31 +51,36 @@ import javax.net.SocketFactory
  */
 object DirectNetwork {
     private const val TAG = "airhand"
-    /** 仅当候选物理网络评分严格高出当前活跃网络 >= 20 分时才主动切换，避免双 Wi-Fi 或 VALIDATED 抖动触发误 rebind */
-    private const val SWITCH_HYSTERESIS = 20
 
     @Volatile
     private var cm: ConnectivityManager? = null
 
     private val candidates = ConcurrentHashMap<Network, NetworkCapabilities>()
+    private val vpnNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
 
     @Volatile
     private var bestNetwork: Network? = null
+
+    @Volatile
+    private var lastNativeHandle = 0L
+
+    @Volatile
+    private var lastLinkInfoJson = ""
 
     fun install(context: Context, onPhysicalChanged: (() -> Unit)? = null) {
         val manager = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
         cm = manager
-        refreshSnapshot(manager, notify = false, onPhysicalChanged = null)
+        refreshSnapshot(manager)
 
-        val req = NetworkRequest.Builder()
+        val physReq = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
         runCatching {
             manager.registerNetworkCallback(
-                req,
+                physReq,
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         manager.getNetworkCapabilities(network)?.let { candidates[network] = it }
@@ -65,6 +92,10 @@ object DirectNetwork {
                         recompute(manager, onPhysicalChanged)
                     }
 
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                        syncLinkInfo(manager, onPhysicalChanged)
+                    }
+
                     override fun onLost(network: Network) {
                         candidates.remove(network)
                         recompute(manager, onPhysicalChanged)
@@ -74,23 +105,65 @@ object DirectNetwork {
         }.onFailure {
             Log.w(TAG, "registerNetworkCallback(NOT_VPN) failed: $it")
         }
+
+        val vpnReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        runCatching {
+            manager.registerNetworkCallback(
+                vpnReq,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        manager.getNetworkCapabilities(network)?.let { vpnNetworks[network] = it }
+                        recompute(manager, onPhysicalChanged)
+                    }
+
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        vpnNetworks[network] = caps
+                        recompute(manager, onPhysicalChanged)
+                    }
+
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                        syncLinkInfo(manager, onPhysicalChanged)
+                    }
+
+                    override fun onLost(network: Network) {
+                        vpnNetworks.remove(network)
+                        recompute(manager, onPhysicalChanged)
+                    }
+                },
+            )
+        }.onFailure {
+            Log.w(TAG, "registerNetworkCallback(VPN) failed: $it")
+        }
     }
 
-    private fun refreshSnapshot(
-        manager: ConnectivityManager,
-        notify: Boolean,
-        onPhysicalChanged: (() -> Unit)?,
-    ) {
+    @Synchronized
+    private fun refreshSnapshot(manager: ConnectivityManager) {
         runCatching {
+            val seen = LinkedHashSet<Network>()
+            manager.activeNetwork?.let { seen.add(it) }
             @Suppress("DEPRECATION")
-            for (net in manager.allNetworks) {
+            for (net in manager.allNetworks) seen.add(net)
+            for (net in seen) {
                 val caps = manager.getNetworkCapabilities(net) ?: continue
-                if (isUsablePhysical(caps)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnNetworks[net] = caps
+                } else if (isUsablePhysical(caps)) {
                     candidates[net] = caps
                 }
             }
         }
-        recompute(manager, if (notify) onPhysicalChanged else null)
+        recompute(manager, null)
+    }
+
+    @Synchronized
+    private fun syncLinkInfo(manager: ConnectivityManager, onLinkChanged: (() -> Unit)? = null) {
+        if (pushLinkInfoLocked(manager)) {
+            onLinkChanged?.invoke()
+        }
     }
 
     private fun isUsablePhysical(caps: NetworkCapabilities): Boolean {
@@ -116,62 +189,161 @@ object DirectNetwork {
         return s
     }
 
+    @Synchronized
     private fun recompute(manager: ConnectivityManager, onPhysicalChanged: (() -> Unit)?) {
-        val prevNet = bestNetwork
-        var prevScore: Int? = null
-        if (prevNet != null && candidates.containsKey(prevNet)) {
-            val prevCaps = runCatching { manager.getNetworkCapabilities(prevNet) }.getOrNull() ?: candidates[prevNet]
-            if (prevCaps != null && isUsablePhysical(prevCaps)) {
-                prevScore = score(prevCaps)
+        val routes = candidates.mapNotNull { (network, caps) ->
+            if (!isUsablePhysical(caps)) return@mapNotNull null
+            network to PhysicalRoute(
+                network.networkHandle,
+                score(caps),
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+            )
+        }
+        val prevPhysicalHandle = bestNetwork?.networkHandle ?: 0L
+        val nextPhysicalHandle = choosePhysicalRoute(routes.map { it.second }, prevPhysicalHandle) ?: 0L
+        bestNetwork = routes.firstOrNull { it.second.handle == nextPhysicalHandle }?.first
+
+        // 仅在存在活动 VPN（如 Clash/sing-box/Tailscale）时绑定 android_setsocknetwork，
+        // 无 VPN 时保持 0（系统默认路由），彻底避免平板休眠唤醒/Wi-Fi 漫游后 socket 钉死过期 netId 退回中继。
+        val activeCaps = runCatching { manager.getNetworkCapabilities(manager.activeNetwork) }.getOrNull()
+        val hasActiveVpn = vpnNetworks.isNotEmpty() ||
+            (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+        val nextNativeHandle = if (hasActiveVpn) nextPhysicalHandle else 0L
+
+        val addressesChanged = pushLinkInfoLocked(manager)
+
+        val prevNativeHandle = lastNativeHandle
+        if (prevNativeHandle != nextNativeHandle) {
+            lastNativeHandle = nextNativeHandle
+            runCatching { Native.setPhysicalNetwork(nextNativeHandle) }
+            Log.i(
+                TAG,
+                "Android physical direct network handle: $prevNativeHandle -> $nextNativeHandle " +
+                    "(vpn=$hasActiveVpn, physical=$nextPhysicalHandle)",
+            )
+            onPhysicalChanged?.invoke()
+        } else if (nextPhysicalHandle != 0L && (prevPhysicalHandle != nextPhysicalHandle || addressesChanged)) {
+            Log.i(TAG, "Android physical route switched: $prevPhysicalHandle -> $nextPhysicalHandle")
+            onPhysicalChanged?.invoke()
+        }
+    }
+
+    private fun pushLinkInfoLocked(manager: ConnectivityManager): Boolean {
+        val addrsJson = JSONArray()
+        val gatewaysJson = JSONArray()
+        val seenIps = HashSet<String>()
+
+        val physNet = bestNetwork ?: manager.activeNetwork?.takeIf { net ->
+            val caps = runCatching { manager.getNetworkCapabilities(net) }.getOrNull()
+            caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        if (physNet != null) {
+            val lp = runCatching { manager.getLinkProperties(physNet) }.getOrNull()
+            if (lp != null) {
+                val ifaceName = lp.interfaceName?.takeIf { it.isNotBlank() } ?: "wlan0"
+                var firstPrivateV4: String? = null
+                for (la in lp.linkAddresses) {
+                    val addr = la.address ?: continue
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+                        addr.isAnyLocalAddress || addr.isMulticastAddress || isFakeIp(addr)
+                    ) {
+                        continue
+                    }
+                    val ipStr = (addr.hostAddress ?: continue).substringBefore('%')
+                    if (!seenIps.add(ipStr)) continue
+                    addrsJson.put(
+                        JSONObject()
+                            .put("ip", ipStr)
+                            .put("prefix", la.prefixLength)
+                            .put("p2p", false)
+                            .put("name", ifaceName),
+                    )
+                    if (addr is Inet4Address && firstPrivateV4 == null && isPrivateLanV4(addr)) {
+                        firstPrivateV4 = ipStr
+                    }
+                }
+                if (firstPrivateV4 != null) {
+                    for (route in lp.routes) {
+                        val gw = route.gateway as? Inet4Address ?: continue
+                        if (!route.isDefaultRoute) continue
+                        if (gw.isAnyLocalAddress || gw.isLoopbackAddress || isFakeIp(gw)) continue
+                        val gwStr = gw.hostAddress ?: continue
+                        gatewaysJson.put(
+                            JSONObject()
+                                .put("lan", firstPrivateV4)
+                                .put("gw", gwStr),
+                        )
+                        break
+                    }
+                }
             }
         }
-        var chosen: Network? = null
-        var bestScore = Int.MIN_VALUE
-        var bestHandle = Long.MAX_VALUE
-        for ((net, caps) in candidates.entries) {
-            val fresh = runCatching { manager.getNetworkCapabilities(net) }.getOrNull() ?: caps
-            if (!isUsablePhysical(fresh)) continue
-            val sc = score(fresh)
-            val h = net.networkHandle
-            if (sc > bestScore || (sc == bestScore && h < bestHandle)) {
-                bestScore = sc
-                bestHandle = h
-                chosen = net
+
+        val vpnSet = LinkedHashSet<Network>(vpnNetworks.keys)
+        manager.activeNetwork?.let { net ->
+            val caps = runCatching { manager.getNetworkCapabilities(net) }.getOrNull()
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) vpnSet.add(net)
+        }
+        for (vpnNet in vpnSet) {
+            val lp = runCatching { manager.getLinkProperties(vpnNet) }.getOrNull() ?: continue
+            val ifaceName = lp.interfaceName?.takeIf { it.isNotBlank() } ?: "tailscale0"
+            for (la in lp.linkAddresses) {
+                val addr = la.address ?: continue
+                if (!isTailscaleAddress(addr)) continue
+                val ipStr = (addr.hostAddress ?: continue).substringBefore('%')
+                if (!seenIps.add(ipStr)) continue
+                addrsJson.put(
+                    JSONObject()
+                        .put("ip", ipStr)
+                        .put("prefix", la.prefixLength)
+                        .put("p2p", true)
+                        .put("name", ifaceName),
+                )
             }
         }
-        // 滞回防抖：当前正在使用的物理网络若仍可用，仅在出现明显更优传输类型（分差 >= 20，如蜂窝→Wi-Fi 或认证门户降权）时才切换，
-        // 防止双 Wi-Fi 或国内网络 VALIDATED 抖动导致句柄反复横跳、触发 QUIC 误 rebind 断连。
-        if (prevNet != null && prevScore != null && chosen != null && chosen != prevNet) {
-            if (bestScore < prevScore + SWITCH_HYSTERESIS) {
-                chosen = prevNet
-            }
+
+        val payload = JSONObject()
+            .put("addrs", addrsJson)
+            .put("gateways", gatewaysJson)
+            .toString()
+        if (payload == lastLinkInfoJson) return false
+        lastLinkInfoJson = payload
+        runCatching { Native.setAndroidLinkInfo(payload) }
+        Log.i(TAG, "Android link info synced: addrs=${addrsJson.length()}, gateways=${gatewaysJson.length()}")
+        return true
+    }
+
+    private fun isPrivateLanV4(addr: Inet4Address): Boolean {
+        val b = addr.address
+        val b0 = b[0].toInt() and 0xFF
+        val b1 = b[1].toInt() and 0xFF
+        return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+    }
+
+    private fun isTailscaleAddress(addr: InetAddress): Boolean {
+        val b = addr.address
+        if (b.size == 4) {
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            return b0 == 100 && (b1 and 0xC0) == 64
         }
-        val prevHandle = prevNet?.networkHandle ?: 0L
-        val nextHandle = chosen?.networkHandle ?: 0L
-        bestNetwork = chosen
-        runCatching { Native.setPhysicalNetwork(nextHandle) }
-        if (prevHandle != nextHandle) {
-            Log.i(TAG, "Android physical direct network handle: $prevHandle -> $nextHandle")
-            if (prevHandle != 0L && nextHandle != 0L) {
-                onPhysicalChanged?.invoke()
-            }
+        if (b.size == 16) {
+            return (b[0].toInt() and 0xFF) == 0xFD &&
+                (b[1].toInt() and 0xFF) == 0x7A &&
+                (b[2].toInt() and 0xFF) == 0x11 &&
+                (b[3].toInt() and 0xFF) == 0x5C &&
+                (b[4].toInt() and 0xFF) == 0xA1 &&
+                (b[5].toInt() and 0xFF) == 0xE0
         }
+        return false
     }
 
     /** 当前最优非 VPN 物理网络（若未知则实时回查一次） */
     fun current(): Network? {
         bestNetwork?.let { return it }
-        val manager = cm ?: return null
-        return runCatching {
-            @Suppress("DEPRECATION")
-            manager.allNetworks
-                .mapNotNull { n -> manager.getNetworkCapabilities(n)?.takeIf(::isUsablePhysical)?.let { n to score(it) } }
-                .maxByOrNull { it.second }
-                ?.first
-        }.getOrNull()?.also {
-            bestNetwork = it
-            runCatching { Native.setPhysicalNetwork(it.networkHandle) }
-        }
+        refreshSnapshot(cm ?: return null)
+        return bestNetwork
     }
 
     private fun isFakeIp(addr: InetAddress): Boolean {

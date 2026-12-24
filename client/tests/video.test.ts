@@ -2,6 +2,40 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { VideoPlayer } from "../src/lib/video.ts";
 
+test("requests one fresh keyframe when the decoder has stopped producing output", () => {
+  const originalDecoder = globalThis.VideoDecoder;
+  const originalChunk = globalThis.EncodedVideoChunk;
+  let resets = 0;
+  let requests = 0;
+  globalThis.VideoDecoder = class {
+    state = "configured";
+    decodeQueueSize = 0;
+    configure() {}
+    decode() {}
+    close() { this.state = "closed"; resets++; }
+  } as unknown as typeof VideoDecoder;
+  globalThis.EncodedVideoChunk = class {} as unknown as typeof EncodedVideoChunk;
+  const player = new VideoPlayer({
+    canvas: { width: 16, height: 16 } as OffscreenCanvas,
+    ctx: {} as OffscreenCanvasRenderingContext2D,
+    sync: { onVideo: (_ts: number, now: number) => now } as any,
+    requestKeyframe() { requests++; }, unsupported() {}, recovered() {}, resized() {},
+  });
+  try {
+    player.push({ key: true, codec: "av1", seq: 1, width: 16, height: 16, captureUs: 0 }, new Uint8Array(1));
+    player.recoverStalledDecoder(performance.now() + 1000);
+    assert.equal(requests, 0);
+    player.recoverStalledDecoder(performance.now() + 2100);
+    player.recoverStalledDecoder(performance.now() + 3100);
+    assert.equal(requests, 1);
+    assert.equal(resets, 1);
+  } finally {
+    player.dispose();
+    globalThis.VideoDecoder = originalDecoder;
+    globalThis.EncodedVideoChunk = originalChunk;
+  }
+});
+
 test("decoder configure errors recover; late output is closed without drawing", () => {
   const previous = (globalThis as any).VideoDecoder;
   const chunks = (globalThis as any).EncodedVideoChunk;
@@ -114,14 +148,26 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
     assert.deepEqual([canvas.width, canvas.height], [2560, 1440]);
     assert.deepEqual(draws.at(-1)!.slice(1), [0, 0, 2560, 1440, "high"]);
 
-    // 要缩小：交给浏览器
+    // 缩小也在显卡上完成，开关锐化时直接重画同一帧。
     enhanceWorks = true;
-    const calls = enhanced.length;
     player.setLayout({ w: 1000, h: 600 }, "high");
-    assert.equal(enhanced.length, calls);
-    assert.deepEqual([canvas.width, canvas.height], [1280, 720]);
+    assert.deepEqual(enhanced.at(-1), [3, 1000, 562, "high"]);
+    assert.deepEqual([canvas.width, canvas.height], [1000, 562]);
+    assert.deepEqual(draws.at(-1)!.slice(0, 3), [enhancedCanvas, 0, 0]);
+    player.setLayout({ w: 1000, h: 600 }, "off");
+    assert.deepEqual(enhanced.at(-1), [3, 1000, 562, "off"]);
+    player.setLayout({ w: 1000, h: 600, fixed: true }, "off");
+    assert.deepEqual(enhanced.at(-1), [3, 1000, 600, "off"]);
+    assert.deepEqual(sizes, [[1280, 720]], "重采样不改变解码尺寸");
 
-    // 关掉：回到画面的大小
+    // 缺少 WebGL2 时仍要画到目标大小，不能再用 CSS 缩小。
+    enhanceWorks = false;
+    player.setLayout({ w: 640, h: 360 }, "low");
+    assert.deepEqual(draws.at(-1)!.slice(1), [0, 0, 640, 360, "high"]);
+    assert.equal(ctx.imageSmoothingEnabled, true);
+    enhanceWorks = true;
+
+    // 回到原尺寸
     player.setLayout(null, "off");
     assert.deepEqual([canvas.width, canvas.height], [1280, 720]);
     assert.deepEqual(draws.at(-1)!.length, 4);
@@ -147,5 +193,43 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
     player.dispose();
     (globalThis as any).VideoDecoder = previous;
     (globalThis as any).EncodedVideoChunk = chunks;
+  }
+});
+
+test("a stalled desktop decoder skips obsolete draws, preserves reference decoding and presents the last frame", () => {
+  const originalDecoder = globalThis.VideoDecoder;
+  const originalChunk = globalThis.EncodedVideoChunk;
+  const drawn: number[] = [], decoded: number[] = [], closed: number[] = [];
+  let output!: (frame: VideoFrame) => void;
+  (globalThis as any).VideoDecoder = class {
+    state = "configured"; decodeQueueSize = 0;
+    constructor(options: VideoDecoderInit) { output = options.output; }
+    configure() {} close() { this.state = "closed"; }
+    decode(chunk: EncodedVideoChunk) { decoded.push(chunk.timestamp); }
+  };
+  (globalThis as any).EncodedVideoChunk = class {
+    timestamp: number;
+    constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp; }
+  };
+  const player = new VideoPlayer({
+    canvas: { width: 16, height: 16 } as OffscreenCanvas,
+    ctx: { drawImage(frame: VideoFrame) { drawn.push(frame.timestamp); } } as OffscreenCanvasRenderingContext2D,
+    sync: { enabled: false, onVideo: (_ts: number, now: number) => now } as any,
+    requestKeyframe() { assert.fail("decoded references remain valid"); },
+    resized() {}, recovered() {}, unsupported() { assert.fail("codec unexpectedly rejected"); },
+  });
+  try {
+    for (let seq = 1; seq <= 8; seq++) {
+      player.push({ codec: "av1", key: seq === 1, seq, width: 16, height: 16, captureUs: seq * 16_667 }, new Uint8Array([0]));
+    }
+    assert.equal(decoded.length, 8);
+    for (const ts of decoded) output({ timestamp: ts, displayWidth: 16, displayHeight: 16, close() { closed.push(ts); } } as VideoFrame);
+    assert.deepEqual(drawn, [decoded[0], ...decoded.slice(-2)]);
+    player.dispose();
+    assert.deepEqual([...closed].sort((a,b) => a-b), decoded);
+  } finally {
+    player.dispose();
+    globalThis.VideoDecoder = originalDecoder;
+    globalThis.EncodedVideoChunk = originalChunk;
   }
 });

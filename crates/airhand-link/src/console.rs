@@ -36,9 +36,11 @@
 //!
 //! 见 [`crate::files`]。桌面版的本机剪贴板由本服务自己同步；网页版的文件在浏览器里，内容也经这条 WebSocket：
 //!
-//! * 控制台复制了文件（粘贴时、拖到画面上）：`offerFiles`（只有选中的那几项）。被控端来取时服务问控制台：
+//! * 控制台复制了文件（粘贴时）：`offerFiles`（只有选中的那几项）。被控端来取时服务问控制台：
 //!   `{"type": "fileList", "req", "path"}` 答 `fileListed`；`{"type": "fileRead", "req", "path", "offset", "len"}`
 //!   答二进制的 `3u8 | req | 错误 | 数据`（比 `len` 短就是到末尾了）。错误是 `FileError` 的编号，没有错误是 `u32::MAX`；
+//! * 控制台把文件拖到远程画面：`offerDropFiles`（浏览器文件对象）或桌面 Tauri 的 `offerDropPaths`
+//!   （原生路径），被控端直接接收并安全落盘。
 //! * 被控端复制了文件（`SessionEvent::ClipboardFiles`），控制台要下载：`remoteList` 答 `{"entries", "error"}`；
 //!   `remoteRead`（不带 id，带 `req`）答二进制的 `FILE_CHANNEL | req | 错误 | 数据`；读完了 `remoteClose`。
 //!
@@ -46,6 +48,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
@@ -67,6 +70,8 @@ use crate::net::Report;
 use crate::secure::Identity;
 use crate::{LinkConfig, Problem, ServerState};
 use airhand_proto::files::{FileEntry, FileError};
+use airhand_proto::session::{UnlockMethod, UnlockSecret};
+use airhand_proto::signal::{DevicePresence, WatchedDevice};
 use std::collections::HashMap;
 
 /// 控制台发来的单条消息上限（剪贴板文本最多 1 MiB，JSON 转义后可能变大）
@@ -107,8 +112,30 @@ pub enum WsMessage {
     Close,
 }
 
-/// 一个控制台用到的、由宿主（桌面版 / 网页版）给的东西
+pub type UnlockVault = Arc<dyn Fn(&str, UnlockVaultRequest) -> Result<Option<UnlockCredential>> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlockOptions {
+    pub method: UnlockMethod,
+    pub auto_unlock: bool,
+    pub submit: bool,
+}
+
+pub struct UnlockCredential {
+    pub secret: UnlockSecret,
+    pub options: UnlockOptions,
+}
+
+pub enum UnlockVaultRequest {
+    Read,
+    Save { secret: Option<UnlockSecret>, options: UnlockOptions },
+    Forget,
+}
+
+/// 一个控制台用到的、由宿主提供的设置。
 pub struct Setup {
+    pub unlock_vault: Option<UnlockVault>,
     pub link: Arc<LinkConfig>,
     /// 本机的身份（端到端加密，见 [`crate::controller`] 的"端到端加密"）
     pub identity: Identity,
@@ -119,6 +146,8 @@ pub struct Setup {
     /// 桌面版：本服务同步这台电脑的剪贴板，每个会话一个（[`Frontend::Desktop`]）。
     /// `None`：控制台自己同步（浏览器，[`Frontend::Browser`]）
     pub clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
+    /// 仅桌面 Tauri 控制台可开启原生文件路径拖放，WebSocket 网页与移动端必须为 false。
+    pub local_drop_paths: bool,
     /// 每个会话从开始连接到结束（连不上、断开）一直拿着它返回的东西，例如 macOS 桌面版在远程控制期间暂停 AWDL
     /// （客户端的 `awdl.rs`）。`None`：没有要做的
     pub session: Option<fn() -> SessionGuard>,
@@ -183,16 +212,16 @@ fn file_message(req: u32, r: Result<&[u8], FileError>) -> Bytes {
 
 /// 控制台 → 服务的命令
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PresenceTargetArg {
-    pub code: u32,
-    pub resume: airhand_proto::signal::ResumeToken,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Call {
     AppInfo,
+    WatchDevices {
+        generation: u32,
+        devices: Vec<WatchedDevice>,
+    },
+    UnlockSaved { sid: u32, #[serde(default)] manual: bool },
+    UnlockConfigured { sid: u32 },
+    ConfigureUnlock { sid: u32, secret: Option<UnlockSecret>, options: Option<UnlockOptions> },
     /// 连接被控端：`code`、`ch`、`clipboard`（桌面版：开始时是否同步剪贴板），加上 [`ConnectOptions`] 的字段
     /// （重连凭证、记下的对方公钥、配对码、开始时的画质和声音，和 Android 一样）
     Connect {
@@ -219,16 +248,22 @@ pub enum Call {
         #[serde(default)]
         hints: Vec<String>,
     },
-    /// 批量查询已保存设备的跨网在线状态（基于 resume token 防撞库）
-    CheckPresence {
-        targets: Vec<PresenceTargetArg>,
-    },
     /// 测量控制台到这里的往返时间
     Ping,
     /// 控制台这边复制了文件（用户选中的那几项）：公告给被控端（见模块说明的"剪贴板里的文件"）
     OfferFiles {
         sid: u32,
         items: Vec<FileEntry>,
+    },
+    /// 浏览器把文件拖到远程画面，直接写入被控端的下载目录。
+    OfferDropFiles {
+        sid: u32,
+        items: Vec<FileEntry>,
+    },
+    /// 桌面 Tauri 控制台的受信任原生拖放路径。
+    OfferDropPaths {
+        sid: u32,
+        paths: Vec<PathBuf>,
     },
     /// 回答服务的 `fileList`
     FileListed {
@@ -299,6 +334,7 @@ pub enum Out<'a> {
     HostOnline {
         code: u32,
     },
+    DevicePresence(&'a DevicePresence),
     /// 被控端要控制台这边复制的文件：列出目录（答 `fileListed`）
     FileList {
         req: u32,
@@ -394,6 +430,8 @@ where
         out,
         info: setup.info,
         clipboard: setup.clipboard,
+        local_drop_paths: setup.local_drop_paths,
+        unlock_vault: setup.unlock_vault,
         session: setup.session,
         tasks: JoinSet::new(),
     };
@@ -580,6 +618,7 @@ where
 }
 
 struct Console {
+    unlock_vault: Option<UnlockVault>,
     svc: Arc<ControllerService>,
     /// 控制台这边复制的文件：被控端来取时问控制台
     local: Arc<LocalLink>,
@@ -588,6 +627,7 @@ struct Console {
     out: Outbox,
     info: Value,
     clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
+    local_drop_paths: bool,
     session: Option<fn() -> SessionGuard>,
     /// 进行中的 `connect`；控制台关闭时一起中止
     tasks: JoinSet<()>,
@@ -737,6 +777,54 @@ impl Console {
         };
         let result = match req.call {
             Call::AppInfo => Ok(self.info.clone()),
+            Call::WatchDevices {
+                generation,
+                devices,
+            } => {
+                let out = self.out.clone();
+                self.svc
+                    .watch_devices(generation, devices, move |snapshot| {
+                        let _ = out.json(&Out::DevicePresence(snapshot));
+                    })
+                    .map(|()| Value::Null)
+            }
+            Call::UnlockSaved { sid, .. } | Call::UnlockConfigured { sid } | Call::ConfigureUnlock { sid, .. } => {
+                let Some(vault) = self.unlock_vault.clone() else { self.out.reply(req.id, Err(Problem::failed("credential vault unavailable"))); return; };
+                let Some(key) = self.svc.session_host_key(sid) else { self.out.reply(req.id,Err(Problem::NoSession)); return; };
+                let action = req.call;
+                let svc = self.svc.clone(); let out = self.out.clone();
+                self.tasks.spawn(async move {
+                    let unlock = match &action { Call::UnlockSaved { manual, .. } => Some(*manual), _ => None };
+                    let op = match action {
+                        Call::ConfigureUnlock { secret, options: Some(options), .. } => UnlockVaultRequest::Save { secret, options },
+                        Call::ConfigureUnlock { .. } => UnlockVaultRequest::Forget,
+                        _ => UnlockVaultRequest::Read,
+                    };
+                    let expected_key = key.clone();
+                    let value = tokio::task::spawn_blocking(move || vault(&key, op)).await;
+                    if svc.session_host_key(sid).as_deref() != Some(expected_key.as_str()) {
+                        out.reply(req.id, Err(Problem::NoSession));
+                        return;
+                    }
+                    let result = match value {
+                        Ok(Ok(value)) => match (unlock, value) {
+                            (Some(manual), Some(credential)) if manual || credential.options.auto_unlock => {
+                                svc.command(Command::Unlock {
+                                    sid,
+                                    secret: credential.secret,
+                                    submit: credential.options.submit,
+                                    method: credential.options.method,
+                                }).map(|_| Value::Bool(true))
+                            }
+                            (Some(_), _) => Ok(Value::Bool(false)),
+                            (None, value) => Ok(serde_json::json!(value.map(|credential| credential.options))),
+                        },
+                        _ => Err(Problem::failed("operating system credential store unavailable")),
+                    };
+                    out.reply(req.id,result);
+                });
+                return;
+            }
             Call::Connect {
                 code,
                 ch,
@@ -822,25 +910,6 @@ impl Console {
                 });
                 return;
             }
-            Call::CheckPresence { targets } => {
-                while self.tasks.try_join_next().is_some() {}
-                let parsed: Vec<airhand_proto::signal::PresenceTarget> = targets
-                    .into_iter()
-                    .map(|t| airhand_proto::signal::PresenceTarget {
-                        code: t.code,
-                        resume: t.resume,
-                    })
-                    .collect();
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc.check_presence(parsed).await;
-                    out.reply(
-                        req.id,
-                        r.and_then(|online| serde_json::to_value(online).map_err(Problem::failed)),
-                    );
-                });
-                return;
-            }
             Call::Ping => Ok(Value::Null),
             Call::OfferFiles { sid, items } => {
                 let files = ConsoleFiles {
@@ -850,6 +919,33 @@ impl Console {
                 };
                 self.svc
                     .offer_files(sid, Arc::new(files))
+                    .map(|()| Value::Null)
+            }
+            Call::OfferDropFiles { sid, items } => {
+                let hint = airhand_proto::files::DropHint::default();
+                let files = ConsoleFiles {
+                    link: self.local.clone(),
+                    items,
+                    known: Mutex::default(),
+                };
+                self.svc
+                    .offer_drop_files(sid, Arc::new(files), hint)
+                    .map(|()| Value::Null)
+            }
+            Call::OfferDropPaths { sid, paths } => {
+                if !self.local_drop_paths {
+                    return self.out.reply(
+                        req.id,
+                        Err(Problem::failed("native file drops are unavailable on this console")),
+                    );
+                }
+                let provider = crate::files::LocalFs::new(&paths);
+                self.svc
+                    .offer_drop_files(
+                        sid,
+                        Arc::new(provider),
+                        airhand_proto::files::DropHint::default(),
+                    )
                     .map(|()| Value::Null)
             }
             Call::FileListed {
@@ -1314,6 +1410,8 @@ mod tests {
             info: json!({ "version": "1" }),
             report: None,
             clipboard: None,
+            local_drop_paths: false,
+            unlock_vault: None,
             session: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
@@ -1397,6 +1495,8 @@ mod tests {
             info: json!({}),
             report: None,
             clipboard: None,
+            local_drop_paths: false,
+            unlock_vault: None,
             session: Some(guard),
         };
         let served = tokio::spawn(serve(pipe, setup));

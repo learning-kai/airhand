@@ -21,10 +21,10 @@ mod birthday;
 pub mod controller;
 mod disco;
 pub mod host;
-mod interfaces;
+pub(crate) mod interfaces;
 pub mod select;
-mod socket;
-mod stun;
+pub(crate) mod socket;
+pub(crate) mod stun;
 pub(crate) mod tls;
 mod upnp;
 
@@ -40,6 +40,12 @@ pub use crate::paths::Paths;
 pub use host::{DirectHub, HostLink};
 pub use socket::Punch;
 pub(crate) use socket::{bind_relay, bind_system_route};
+pub(crate) use upnp::{
+    cached_map_udp as cached_upnp_map_udp, spawn_prefetch as spawn_upnp_prefetch,
+};
+
+/// 控制端在中转态主动唤醒被控端立即发起新一轮 P2P 探测的哨兵轮次号（兼容旧版被控端，不会与 `round == 0` 零中转绑定或 `1..` 正常轮次冲突）。
+pub(crate) const RETRY_DIRECT_ROUND: u32 = u32::MAX;
 
 /// 媒体传输实际走的路径类型（按对端 IP 语义分类，不改变线上协议）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -60,7 +66,7 @@ const PUBLIC_V6: SocketAddr = SocketAddr::new(
 );
 /// Tailscale MagicDNS（UDP connect 仅查内核路由表不发包；Android 11+ getifaddrs 受 SELinux 限制时仍能自动发现本机 100.x / fd7a:: 地址）
 pub(crate) const TAILSCALE_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)), 53);
-const TAILSCALE_V6: SocketAddr = SocketAddr::new(
+pub(crate) const TAILSCALE_V6: SocketAddr = SocketAddr::new(
     IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x0053)),
     53,
 );
@@ -107,10 +113,32 @@ pub fn classify_peer(addr: SocketAddr) -> PathKind {
     }
 }
 
-/// 查询系统路由表判断本机当前是否存在 Tailscale 隧道路由（无实际 UDP 发包）。
+/// 查询系统路由表或活动接口判断本机当前是否存在 Tailscale 隧道路由（无实际 UDP 发包）。
 pub(crate) fn has_tailscale_route() -> bool {
     route_ip(TAILSCALE_V4).is_some_and(is_tailscale_ip)
         || route_ip(TAILSCALE_V6).is_some_and(is_tailscale_ip)
+        || interfaces::enumerate_sync().is_some_and(|ifaces| {
+            ifaces
+                .iter()
+                .any(|i| i.is_oper_up() && is_tailscale_ip(i.ip().to_canonical()))
+        })
+}
+
+/// 判断本机是否存在多个物理局域网私网 IPv4 子网（例如网线 + Wi-Fi 热点 / USB 共享网络）。
+pub(super) fn has_multi_lan_subnets() -> bool {
+    interfaces::enumerate_sync().is_some_and(|ifaces| interfaces::has_multi_lan_subnets(&ifaces))
+}
+
+pub(super) fn is_private_lan_v4(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !crate::nic::is_fake_ip(IpAddr::V4(v4))
+        }
+        IpAddr::V6(_) => false,
+    }
 }
 
 /// 枚举本机可用于直接连接的局域网与 Tailscale 地址（`ip:port` 字符串，按局域网 IPv4 → Tailscale 排序并去重）。
@@ -119,10 +147,19 @@ pub fn local_direct_addrs(port: u16) -> Vec<String> {
         return Vec::new();
     }
     let mut addrs = Vec::new();
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+    if let Some(ifaces) = interfaces::enumerate_sync() {
         for a in interfaces::private_lan_v4s(&ifaces, port, 8) {
             if !addrs.contains(&a) {
                 addrs.push(a);
+            }
+        }
+        for iface in ifaces.into_iter().filter(|i| i.is_oper_up() && i.is_p2p()) {
+            let ip = iface.ip().to_canonical();
+            if is_tailscale_ip(ip) {
+                let addr = SocketAddr::new(ip, port);
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
             }
         }
     }
@@ -150,6 +187,7 @@ pub fn local_direct_addrs(port: u16) -> Vec<String> {
 pub(crate) struct Gathered {
     pub addrs: Vec<SocketAddr>,
     pub hard_symmetric: bool,
+    interfaces: Vec<if_addrs::Interface>,
 }
 
 /// 控制端每轮 P2P 打洞的本地诊断快照（通过 `SessionEvent::DirectDiag` 呈现给界面，不改变任何线上协议）
@@ -201,33 +239,28 @@ pub(crate) async fn candidates(
         return Gathered {
             addrs: vec![observed],
             hard_symmetric: false,
+            interfaces: Vec::new(),
         };
     };
     let relay_addr = canonical(relay.remote_address());
     let is_loopback = relay_addr.ip().is_loopback() || observed.ip().is_loopback();
 
     let bound = !local.ip().is_unspecified();
-    let upnp_addr = if bound || is_loopback {
-        None
+    let upnp_allowed = !is_loopback && (!bound || is_private_lan_v4(local.ip()));
+    let upnp_addr = if upnp_allowed {
+        upnp::cached_map_udp_refresh(local.port(), round > 1)
     } else {
-        upnp::cached_map_udp(local.port())
+        None
     };
-    // 指定网卡时，STUN 与中转复用已绑定的 socket。UPnP 走 0ms 缓存 + 后台预热，绝不阻塞首轮候选发送。
-    let (stun_res, ifaces) = if bound {
-        let stun = if is_loopback {
-            stun::ProbeResult::default()
-        } else {
-            stun::probe(punch, endpoint, observed, relay_addr).await
-        };
-        (stun, None)
-    } else if is_loopback {
+    // 首轮复用后台预热 STUN 缓存（0ms）；重试轮次（round > 1）强制刷新 STUN，及时捕获切网/NAT 变化/新 IPv6。
+    let (stun_res, ifaces) = if is_loopback {
         (
             stun::ProbeResult::default(),
             interfaces::enumerate().await,
         )
     } else {
         tokio::join!(
-            stun::probe(punch, endpoint, observed, relay_addr),
+            stun::probe_with_refresh(punch, endpoint, observed, relay_addr, round > 1),
             interfaces::enumerate(),
         )
     };
@@ -244,16 +277,31 @@ pub(crate) async fn candidates(
         }
     };
 
-    // 1. 公网 IPv6 最高优先级（无 NAT，跨运营商也能秒通）
+    // Reserve space for actual local interfaces even when many public addresses are offered.
+    if bound {
+        push_unique(local);
+    } else if let Some(ifaces) = &ifaces {
+        for lan in interfaces::private_lan_v4s(ifaces, local.port(), 2) {
+            push_unique(lan);
+        }
+    }
+
+    // 1. 公网 IPv6 最高优先级（无 NAT，跨运营商也能秒通；同时兜底物理网卡直采以防 TUN 遮蔽 route_ip）
     for a in &stun_res.public_v6 {
         push_unique(*a);
     }
-    if !bound
-        && local.is_ipv6()
-        && let Some(IpAddr::V6(v6)) = route_ip_physical(PUBLIC_V6)
-        && stun::is_global_v6(v6)
-    {
-        push_unique(SocketAddr::new(IpAddr::V6(v6), local.port()));
+    if local.is_ipv6() && !is_loopback {
+        if let Some(ifaces) = &ifaces {
+            for v6 in interfaces::global_v6s(ifaces, local.port(), 2) {
+                push_unique(v6);
+            }
+        }
+        if !bound
+            && let Some(IpAddr::V6(v6)) = route_ip_physical(PUBLIC_V6)
+            && stun::is_global_v6(v6)
+        {
+            push_unique(SocketAddr::new(IpAddr::V6(v6), local.port()));
+        }
     }
     if let SocketAddr::V6(v6) = observed
         && stun::is_global_v6(*v6.ip())
@@ -274,11 +322,6 @@ pub(crate) async fn candidates(
     if !observed_looks_proxied {
         push_unique(observed);
     }
-    if let Some(ifaces) = &ifaces {
-        for lan in interfaces::private_lan_v4s(ifaces, local.port(), 2) {
-            push_unique(lan);
-        }
-    }
     for a in &stun_res.public_v4 {
         push_unique(*a);
     }
@@ -286,7 +329,8 @@ pub(crate) async fn candidates(
         push_unique(observed);
     }
 
-    // 3. Tailscale Mesh 隧道地址（Android 11+ 无 getifaddrs 权限及代理 TUN / 物理网卡绑定时通过独立 mesh_port 发现）
+    // 3. Tailscale Mesh 与次物理局域网（多网卡热点/USB 共享）地址：
+    //    主 socket 绑定单一默认网关物理网卡时，经未绑定系统路由的辅助 `mesh_port` 承接 Tailscale 及次网段局域网直连。
     let ts_port = if punch.bypasses_system_route() || bound {
         mesh_port
     } else {
@@ -307,12 +351,31 @@ pub(crate) async fn candidates(
         {
             push_unique(SocketAddr::new(IpAddr::V6(v6), ts_port));
         }
+        if let Some(ifaces) = &ifaces {
+            for iface in ifaces.iter().filter(|i| i.is_oper_up()) {
+                let ip = iface.ip().to_canonical();
+                if is_tailscale_ip(ip) && (ip.is_ipv4() || local.is_ipv6() || mesh_port.is_some()) {
+                    push_unique(SocketAddr::new(ip, ts_port));
+                }
+            }
+        }
+        if (punch.bypasses_system_route() || bound)
+            && let Some(mp) = mesh_port
+            && let Some(ifaces) = &ifaces
+        {
+            let primary_ip = if bound {
+                Some(local.ip())
+            } else {
+                route_ip_physical(PUBLIC_V4)
+            };
+            for lan in interfaces::secondary_lan_v4s(ifaces, primary_ip, mp, 2) {
+                push_unique(lan);
+            }
+        }
     }
 
     // 4. 底层物理路由出口地址（Android 下经 android_setsocknetwork 绕过 VPN TUN 恢复真实 Wi-Fi LAN & 5G IPv6）
-    if bound {
-        push_unique(local);
-    } else {
+    if !bound {
         for to in [relay_addr, PUBLIC_V4, PUBLIC_V6] {
             if to.is_ipv6() && local.is_ipv4() {
                 continue;
@@ -326,8 +389,8 @@ pub(crate) async fn candidates(
     // 5. 活动网卡补全（为 NAT 预测候选保留少量槽位，同时优先保留公网 IPv6 / Tailscale / 物理 LAN）
     let reserve = stun_res.predicted_v4.len().min(12);
     out.truncate(MAX_DIRECT_ADDRS.saturating_sub(reserve));
-    if let Some(ifaces) = ifaces {
-        interfaces::append_with_reserve(&mut out, local, round, &ifaces, reserve);
+    if !bound && let Some(ifaces) = &ifaces {
+        interfaces::append_with_reserve(&mut out, local, round, ifaces, reserve);
     }
 
     // 6. 附加对称 NAT / 多出口 IP 池预测候选到剩余槽位
@@ -345,6 +408,7 @@ pub(crate) async fn candidates(
     Gathered {
         addrs: out,
         hard_symmetric: stun_res.hard_symmetric,
+        interfaces: ifaces.unwrap_or_default(),
     }
 }
 
@@ -430,7 +494,7 @@ pub(crate) fn spawn_prefetch(punch: Punch, endpoint: Endpoint, relay_addr: Socke
         return;
     }
     if let Ok(local) = endpoint.local_addr()
-        && local.ip().is_unspecified()
+        && (local.ip().is_unspecified() || is_private_lan_v4(local.ip()))
         && local.port() != 0
     {
         upnp::spawn_prefetch(local.port());

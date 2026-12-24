@@ -557,6 +557,14 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                     if ctrl.stop.load(Ordering::Acquire) {
                         return;
                     }
+                    // Apply a pending encoder/resolution change as soon as
+                    // possible. Re-encode the latest frame and let the
+                    // encoded-frame window below pace its new keyframe.
+                    if ctrl.settings_ver.load(Ordering::Acquire) != ver
+                        || ctrl.force_key.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
                     if stats_since.elapsed() >= Duration::from_secs(1) {
                         let actual_fps = stats_frames as f32 / stats_since.elapsed().as_secs_f32().max(0.001);
                         let _ = out.send(&HostMsg::Stats(HostStats {

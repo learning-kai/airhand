@@ -591,8 +591,8 @@ impl VideoCore {
     }
 
     /// 缺着的帧到这个时候还是停着，就报告（再报）等不到了：从开始缺着（上次报告）、帧流上最后一次有数据的时刻
-    /// 里晚的那个算起。仅在没有活跃读取中的可靠帧流、非「中转→直连」首帧跨路交接、且确实在等 FEC 缺帧时，
-    /// 才使用更短的 [`fec_loss_wait`] 立刻触发恢复，避免误掐断大帧或中转在途尾帧。
+    /// 里晚的那个算起。仅在没有活跃读取中的可靠帧流、且确实在等 FEC 缺帧时才使用更短的 [`fec_loss_wait`] 立刻触发恢复，
+    /// 避免“大帧还在帧流上稳定到达 + 后续小 FEC 帧先到”被误判丢包而强行掐断大帧。
     fn lost_due(&self) -> Option<Instant> {
         let since = self.waiting?;
         let from = match self.lost_at {
@@ -1703,11 +1703,9 @@ mod tests {
         let mut m = VideoCore::new(o);
         m.rtt_ms = 30.0;
         let t0 = Instant::now();
-        // 第 1 帧经中转可靠流到达（direct = false）
         m.push(false, frame(&mut s, 1, true, None), 1).unwrap();
         assert_eq!(drain(&mut m, t0), [Got::F(1)]);
 
-        // 主机此时切到直连：第 2 帧仍在中转在途（尚无 progress），第 3 帧走直连 VIDEO_FEC 抢先抵达
         let fec3 = VideoHeader {
             seq: 3,
             stream: 0,
@@ -1724,11 +1722,9 @@ mod tests {
         m.receive_fec(true, fec3.to_vec(), 3).unwrap();
         assert!(drain(&mut m, t0).is_empty());
 
-        // 超过 fec_loss_wait(30ms)=24ms 后仍等待中转尾帧，绝不提前误报 Lost
         let t1 = t0 + fec_loss_wait(30.0) + Duration::from_millis(20);
         assert!(drain(&mut m, t1).is_empty());
 
-        // 中转尾帧第 2 帧在 45ms 后抵达：按序无缝交出 [2, 3]
         m.push(false, frame(&mut s, 2, false, Some(1)), 2).unwrap();
         assert_eq!(drain(&mut m, t1), [Got::F(2), Got::F(3)]);
     }

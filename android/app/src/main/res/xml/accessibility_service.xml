@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 只用来执行远程操作：点击 / 滑动（手势）、返回 / 主页等全局操作、往输入框里输入文字。
-     不监听任何界面事件（accessibilityEventTypes 只是必填项，onAccessibilityEvent 什么也不做）。 -->
+<!-- 只执行远程操作并判断输入焦点，不读取输入框内容。 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/accessibility_description"
     android:summary="@string/accessibility_summary"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeViewFocused|typeViewClicked|typeViewTextSelectionChanged|typeWindowStateChanged|typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagInputMethodEditor"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="1000" />
+    android:notificationTimeout="80" />

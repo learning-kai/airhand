@@ -38,14 +38,51 @@ struct Inbox {
     format_warned: bool,
 }
 
+unsafe extern "C" {
+    fn ah_mac_mute_output_open() -> *mut std::ffi::c_void;
+    fn ah_mac_mute_output_close(handle: *mut std::ffi::c_void);
+}
+
+struct HostMuteGuard(*mut std::ffi::c_void);
+
+unsafe impl Send for HostMuteGuard {}
+
+impl HostMuteGuard {
+    fn activate() -> Option<Self> {
+        let ptr = unsafe { ah_mac_mute_output_open() };
+        if ptr.is_null() {
+            tracing::warn!("macOS host output mute guard unavailable for current default output device");
+            None
+        } else {
+            tracing::info!("muted macOS host audio output while remote audio streams");
+            Some(Self(ptr))
+        }
+    }
+}
+
+impl Drop for HostMuteGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ah_mac_mute_output_close(self.0) };
+            self.0 = std::ptr::null_mut();
+            tracing::info!("restored macOS host audio output mute state");
+        }
+    }
+}
+
 pub struct Loopback {
     _stream: sck::Stream,
+    _mute_guard: Option<HostMuteGuard>,
     inbox: Arc<Mutex<Inbox>>,
 }
 
 impl Loopback {
-    pub fn open_with_mute(_mute_host: bool) -> Result<Self> {
-        Self::open()
+    pub fn open_with_mute(mute_host: bool) -> Result<Self> {
+        let mut loopback = Self::open()?;
+        if mute_host {
+            loopback._mute_guard = HostMuteGuard::activate();
+        }
+        Ok(loopback)
     }
 
     pub fn open() -> Result<Self> {
@@ -87,6 +124,7 @@ impl Loopback {
         tracing::info!("audio capture opened (ScreenCaptureKit)");
         Ok(Self {
             _stream: stream,
+            _mute_guard: None,
             inbox,
         })
     }

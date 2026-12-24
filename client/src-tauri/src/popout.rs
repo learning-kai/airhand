@@ -42,7 +42,7 @@ pub fn on_new_window(
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank()))
         // 和控制台共用 WebView 的环境（Windows）、配置（macOS）、关联的 webview（Linux），界面才能访问它
         .window_features(features)
-        .title("Airhand")
+        .title("AirHand")
         .min_inner_size(480.0, 300.0)
         .visible(false)
         .disable_drag_drop_handler()

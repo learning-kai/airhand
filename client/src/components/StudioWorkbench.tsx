@@ -4,14 +4,22 @@ import { api, type DiscoveredHost, type PowerAction, type SavedDevice } from "..
 import {
   fmtCode,
   forgetDevice,
-  openDirectSession,
+  nativeMonitorSpec,
   openHostQrModal,
   openSession,
   renameDevice,
   restoreDevice,
   sendDevicePower,
+  setDeviceGroup,
 } from "../lib/actions";
 import { bestCodec } from "../lib/codec";
+import {
+  acquirePreviewQueue,
+  enqueueDevicePreview,
+  noteLanDiscoveredHosts,
+  scheduleDevicePreviews,
+  useDevicePreview,
+} from "../lib/devicePreview";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
@@ -32,6 +40,7 @@ import {
   IconDrop,
   IconEye,
   IconFolder,
+  IconKey,
   IconLock,
   IconMonitor,
   IconMoon,
@@ -42,6 +51,7 @@ import {
   IconTerminal,
   IconWarn,
 } from "./Icons";
+import { DeviceUnlockDialog } from "./DeviceControlDialogs";
 import { RemoteExplorerModal } from "./RemoteExplorerModal";
 import { RemoteTerminalModal } from "./RemoteTerminalModal";
 import { targetFromDevice, type RemoteTarget } from "../lib/remoteTools";
@@ -75,18 +85,15 @@ export function StudioWorkbench() {
   const rawDevices = useStore((s) => s.devices);
 
   const selfCode = tray?.hostCode != null ? String(tray.hostCode).padStart(6, "0") : null;
-  const { suggestion: clipHint, dismiss: dismissClipHint } = useClipboardSense([selfCode, tray?.pairing, tray?.permanentPairing], !draft?.busy, tray?.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []));
+  const { suggestion: clipHint, dismiss: dismissClipHint } = useClipboardSense([selfCode, tray?.pairing], !draft?.busy, tray?.directAddrs?.length ? tray.directAddrs : (app?.directAddrs ?? []));
   const devices = selfCode ? rawDevices.filter((d) => d.code !== selfCode) : rawDevices;
 
   // Host Access Card state
   const [revealPairing, setRevealPairing] = useState(false);
-  const [revealPermanent, setRevealPermanent] = useState(false);
-  const [editingPermanent, setEditingPermanent] = useState(false);
-  const [permanentDraft, setPermanentDraft] = useState("");
-  const [copiedPermanent, setCopiedPermanent] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const quickInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Quick Connect & Filter state
   const [quickInput, setQuickInput] = useState("");
@@ -97,6 +104,7 @@ export function StudioWorkbench() {
   >(null);
   const [quickNotice, setQuickNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [osFilter, setOsFilter] = useState<OsFilter>("all");
+  const [groupFilter, setGroupFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [pinnedCodes, setPinnedCodes] = useState<string[]>(() => {
     try {
@@ -125,51 +133,25 @@ export function StudioWorkbench() {
   const [editing, setEditing] = useState<string | null>(null);
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
   const [confirmPower, setConfirmPower] = useState<{ device: SavedDevice; action: PowerAction } | null>(null);
+  const [unlockDevice, setUnlockDevice] = useState<SavedDevice | null>(null);
   const [powerNotice, setPowerNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [powerBusy, setPowerBusy] = useState(false);
   const [explorerTarget, setExplorerTarget] = useState<RemoteTarget | null>(null);
   const [terminalTarget, setTerminalTarget] = useState<{ target: RemoteTarget; cwd?: string } | null>(null);
+  const account = useStore((s) => s.account);
 
-  // LAN Discovery state (synced with global store.lanHosts so openSession fast-paths LAN too)
+  // LAN Discovery state + WatchDevices 实时在线状态与加密缩略图预览队列
   const [scanningLan, setScanningLan] = useState(false);
-  const lanHosts = useStore((s) => s.lanHosts);
+  const [lanHosts, setLanHosts] = useState<DiscoveredHost[]>([]);
   const [lanCollapsed, setLanCollapsed] = useState(false);
-  const [onlineCodes, setOnlineCodes] = useState<Set<number>>(() => new Set());
   const [lastWebCode, setLastWebCode] = useState<string | null>(() =>
     api.kind === "web" ? (loadLastWebSession()?.code ?? null) : null,
   );
 
-  // 跨网实时在线状态订阅（基于 resume token 防撞库 + 监听 HostOnline 实时推送）
+  useEffect(() => acquirePreviewQueue(), []);
   useEffect(() => {
-    if (server.state !== "connected" || !api.checkPresence) return;
-    const targets = devices
-      .filter((d) => Array.isArray(d.resume) && d.resume.length === 16)
-      .map((d) => ({ code: Number(d.code.replace(/\D/g, "")), resume: d.resume! }))
-      .filter((t) => Number.isFinite(t.code) && t.code > 0)
-      .slice(0, 32);
-    if (targets.length === 0) return;
-    let alive = true;
-    void api
-      .checkPresence(targets)
-      .then((online) => {
-        if (!alive) return;
-        setOnlineCodes(new Set(online));
-      })
-      .catch(() => {});
-    const unsub = api.onHostOnline((code) => {
-      if (!alive) return;
-      setOnlineCodes((prev) => {
-        if (prev.has(code)) return prev;
-        const next = new Set(prev);
-        next.add(code);
-        return next;
-      });
-    });
-    return () => {
-      alive = false;
-      unsub();
-    };
-  }, [server.state, devices]);
+    scheduleDevicePreviews(devices);
+  }, [devices, server.state]);
 
   useEffect(() => {
     if (api.kind !== "desktop" || !api.discoverLan) return;
@@ -179,7 +161,8 @@ export function StudioWorkbench() {
         if (!alive) return;
         const selfHost = (app?.hostname ?? "").toLowerCase();
         const list = selfHost ? found.filter((h) => h.hostName.toLowerCase() !== selfHost) : found;
-        store.setLanHosts(list);
+        setLanHosts(list);
+        noteLanDiscoveredHosts(list);
       })
       .catch(() => {});
     return () => {
@@ -205,6 +188,29 @@ export function StudioWorkbench() {
     return () => clearTimeout(timer);
   }, [quickNotice]);
 
+  // 键盘优先直觉热键：/ 聚焦搜索，Ctrl/Cmd+K 聚焦快速连接（严格避开终端、输入框和弹窗，绝不劫持终端 Ctrl+K）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el?.isContentEditable;
+      const inTerminal = !!el?.closest(".xterm, .terminal-body, .ssh-terminal");
+      const hasModal = document.querySelector(".modal-backdrop") !== null;
+      if (inField || inTerminal || hasModal) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        quickInputRef.current?.focus();
+        quickInputRef.current?.select();
+      } else if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const online = server.state === "connected";
   const busy = draft?.busy ?? false;
   const preset = draft?.preset ?? DEFAULT_PRESET;
@@ -223,7 +229,7 @@ export function StudioWorkbench() {
     const lanEp = findLanEndpointForDevice(d);
     if (!online && lanEp) {
       setPendingRetry({ kind: "direct", addr: lanEp });
-      void openDirectSession(lanEp, q);
+      void openSession(lanEp, q, { hostKey: d.hostKey });
       return;
     }
     setPendingRetry({ kind: "relay", code: d.code, viewOnly: false, quality: q });
@@ -235,11 +241,24 @@ export function StudioWorkbench() {
     const lanEp = findLanEndpointForDevice(d);
     if (!online && lanEp) {
       setPendingRetry({ kind: "direct", addr: lanEp });
-      void openDirectSession(lanEp, q);
+      void openSession(lanEp, q, { hostKey: d.hostKey, viewOnly: true });
       return;
     }
     setPendingRetry({ kind: "relay", code: d.code, viewOnly: true, quality: q });
     void openSession(d.code, q, { viewOnly: true });
+  };
+  const openDeviceExtend = (d: SavedDevice) => {
+    const q = d.quality ?? presetSettings(preset, codec);
+    setPairingInput("");
+    const lanEp = findLanEndpointForDevice(d);
+    const extend = nativeMonitorSpec();
+    if (!online && lanEp) {
+      setPendingRetry({ kind: "direct", addr: lanEp });
+      void openSession(lanEp, q, { hostKey: d.hostKey, extend });
+      return;
+    }
+    setPendingRetry({ kind: "relay", code: d.code, viewOnly: false, quality: q });
+    void openSession(d.code, q, { extend });
   };
 
   const shareDevice = (d: SavedDevice) => {
@@ -308,7 +327,7 @@ export function StudioWorkbench() {
 
     if (parsed.kind === "direct") {
       setPendingRetry({ kind: "direct", addr: parsed.addr });
-      void openDirectSession(parsed.addr, presetSettings(preset, codec), {
+      void openSession(parsed.addr, presetSettings(preset, codec), {
         pairing: effectivePairing,
       });
       return;
@@ -321,7 +340,7 @@ export function StudioWorkbench() {
       if (lanEp) {
         setQuickNotice({ ok: true, text: t("wb.lanFastMatch", { name: deviceTitle(saved!) }) });
         setPendingRetry({ kind: "direct", addr: lanEp });
-        void openDirectSession(lanEp, presetSettings(preset, codec), { pairing: effectivePairing });
+        void openSession(lanEp, presetSettings(preset, codec), { hostKey: saved?.hostKey, pairing: effectivePairing });
         return;
       }
       setQuickNotice({ ok: false, text: t("wb.offlineNeedLan") });
@@ -340,7 +359,7 @@ export function StudioWorkbench() {
     if (!pairing || busy) return;
     setQuickNotice(null);
     if (pendingRetry?.kind === "direct") {
-      void openDirectSession(pendingRetry.addr, presetSettings(preset, codec), { pairing });
+      void openSession(pendingRetry.addr, presetSettings(preset, codec), { pairing });
       return;
     }
     if (pendingRetry?.kind === "relay") {
@@ -363,9 +382,10 @@ export function StudioWorkbench() {
       const found = await api.discoverLan(800);
       const selfHost = (app?.hostname ?? "").toLowerCase();
       const list = selfHost ? found.filter((h) => h.hostName.toLowerCase() !== selfHost) : found;
-      store.setLanHosts(list);
+      setLanHosts(list);
+      noteLanDiscoveredHosts(list);
       if (list.length === 0) {
-        setQuickNotice({ ok: true, text: "未在当前局域网发现其他 Airhand 主机" });
+        setQuickNotice({ ok: true, text: "未在当前局域网发现其他 AirHand 主机" });
       }
     } catch (e) {
       setQuickNotice({ ok: false, text: errorText(e) });
@@ -398,9 +418,14 @@ export function StudioWorkbench() {
 
   const openMap = new Map(sessions.map((s) => [s.code, s]));
   const lanByName = new Map(lanHosts.map((h) => [h.hostName.toLowerCase(), h]));
+  const groups = Array.from(new Set(devices.map((d) => (d.group ?? "").trim()).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, "zh-CN"),
+  );
+  const activeGroup = groupFilter === "all" || groups.includes(groupFilter) ? groupFilter : "all";
   const filtered = devices
     .filter((d) => {
       if (!matchDevice(d, search)) return false;
+      if (activeGroup !== "all" && (d.group ?? "").trim() !== activeGroup) return false;
       if (osFilter === "all") return true;
       const k = osKey(d.os);
       if (osFilter === "mobile") return k === "android" || k === "ios";
@@ -426,6 +451,39 @@ export function StudioWorkbench() {
 
   return (
     <div className="desk-main">
+      {app !== null && !app.server?.trim() && !app.activeServer?.trim() && (
+        <div
+          className="studio-card-subtle studio-row-b"
+          style={{ padding: "10px 14px", borderColor: "var(--studio-relay-bd)", gap: 12 }}
+          role="status"
+        >
+          <div className="studio-row" style={{ gap: 8, minWidth: 0 }}>
+            <IconWarn size={15} />
+            <span className="studio-sm">
+              尚未配置中转服务器：配置后即可用 6 位码跨网远控；同一 Wi-Fi 下也可直接点「局域网发现」免服务器直连。
+            </span>
+          </div>
+          <div className="studio-row" style={{ gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="studio-btn studio-btn-primary studio-btn-xs"
+              onClick={() => store.setNavPage("settings")}
+            >
+              去配置服务器
+            </button>
+            {api.kind === "desktop" && (
+              <button
+                type="button"
+                className="studio-btn studio-btn-xs"
+                disabled={scanningLan}
+                onClick={() => void scanLan()}
+              >
+                {scanningLan ? "扫描中..." : "局域网发现"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {clipHint && (
         <div
           className="studio-card-subtle studio-row-b"
@@ -448,7 +506,7 @@ export function StudioWorkbench() {
                 dismissClipHint();
                 if (target.kind === "direct") {
                   setPendingRetry({ kind: "direct", addr: target.addr });
-                  void openDirectSession(target.addr, presetSettings(preset, codec), { pairing: target.pairing });
+                  void openSession(target.addr, presetSettings(preset, codec), { pairing: target.pairing });
                 } else {
                   setPendingRetry({ kind: "relay", code: target.code });
                   void openSession(target.code, presetSettings(preset, codec), { pairing: target.pairing });
@@ -566,131 +624,6 @@ export function StudioWorkbench() {
                     <IconRefresh size={12} />
                   </button>
                 </div>
-              </div>
-
-              <div className="studio-vsep" />
-              <div className="studio-col" style={{ gap: 3 }}>
-                <span className="studio-cap">永久连接码（长期免密配对）</span>
-                {editingPermanent ? (
-                  <form
-                    className="studio-row"
-                    style={{ gap: 4 }}
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const digits = permanentDraft.replace(/\D/g, "");
-                      if (digits.length !== 6) {
-                        setQuickNotice({ ok: false, text: "永久连接码需为 6 位数字" });
-                        return;
-                      }
-                      void api.tray?.setPermanentPairing?.(digits).then(() => {
-                        setEditingPermanent(false);
-                        setRevealPermanent(true);
-                        setQuickNotice({ ok: true, text: "永久连接码已更新" });
-                      });
-                    }}
-                  >
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      className="input mono"
-                      style={{ width: 76, height: 24, fontSize: 13, padding: "2px 6px" }}
-                      placeholder="6位数字"
-                      value={permanentDraft}
-                      onChange={(e) => setPermanentDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      autoFocus
-                    />
-                    <button type="submit" className="studio-btn studio-btn-primary studio-btn-xs">
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => setEditingPermanent(false)}
-                    >
-                      取消
-                    </button>
-                  </form>
-                ) : tray.permanentPairing ? (
-                  <div className="studio-row">
-                    <span className="mono fw-600" style={{ fontSize: 14, minWidth: 62 }}>
-                      {revealPermanent ? formatCode6(tray.permanentPairing) : "••• •••"}
-                    </span>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => setRevealPermanent((v) => !v)}
-                      title={revealPermanent ? "隐藏永久连接码" : "显示永久连接码"}
-                    >
-                      <IconEye size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => {
-                        const code = tray.permanentPairing;
-                        if (!code) return;
-                        void navigator.clipboard.writeText(code).catch(() => {});
-                        setCopiedPermanent(true);
-                        window.setTimeout(() => setCopiedPermanent(false), 1600);
-                      }}
-                      title="复制永久连接码"
-                    >
-                      {copiedPermanent ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => {
-                        setPermanentDraft(tray.permanentPairing ?? "");
-                        setEditingPermanent(true);
-                      }}
-                      title="自定义 6 位永久连接码"
-                    >
-                      修改
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => void api.tray?.setPermanentPairing?.("random")}
-                      title="随机换一个永久连接码"
-                    >
-                      <IconRefresh size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => void api.tray?.setPermanentPairing?.(null)}
-                      title="关闭永久连接码（不影响已配对设备）"
-                    >
-                      关闭
-                    </button>
-                  </div>
-                ) : (
-                  <div className="studio-row">
-                    <span className="studio-xs studio-t2">未开启</span>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-primary studio-btn-xs"
-                      onClick={() => {
-                        setRevealPermanent(true);
-                        void api.tray?.setPermanentPairing?.("random");
-                      }}
-                    >
-                      一键开启
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-btn studio-btn-xs"
-                      onClick={() => {
-                        setPermanentDraft("");
-                        setEditingPermanent(true);
-                      }}
-                    >
-                      自定义
-                    </button>
-                  </div>
-                )}
               </div>
             </>
           )}
@@ -810,14 +743,17 @@ export function StudioWorkbench() {
             ))}
           </div>
           <input
+            ref={searchInputRef}
             className="studio-input"
-            style={{ width: 138, height: 28 }}
-            placeholder={t("wb.searchPlaceholder")}
+            style={{ width: 146, height: 28 }}
+            placeholder={`${t("wb.searchPlaceholder")}  /`}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setSearch("");
-              else if (e.key === "Enter" && filtered.length > 0 && !busy) {
+              if (e.key === "Escape") {
+                setSearch("");
+                e.currentTarget.blur();
+              } else if (e.key === "Enter" && filtered.length > 0 && !busy) {
                 e.preventDefault();
                 openDevice(filtered[0]);
               }
@@ -845,6 +781,35 @@ export function StudioWorkbench() {
           </div>
         </div>
       </div>
+
+      {groups.length > 0 && (
+        <div className="studio-group-bar" role="tablist" aria-label="设备分组筛选">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeGroup === "all"}
+            className={`studio-group-pill ${activeGroup === "all" ? "active" : ""}`}
+            onClick={() => setGroupFilter("all")}
+          >
+            全部分组 <span className="mono">{devices.length}</span>
+          </button>
+          {groups.map((g) => {
+            const count = devices.filter((d) => (d.group ?? "").trim() === g).length;
+            return (
+              <button
+                key={g}
+                type="button"
+                role="tab"
+                aria-selected={activeGroup === g}
+                className={`studio-group-pill ${activeGroup === g ? "active" : ""}`}
+                onClick={() => setGroupFilter(g)}
+              >
+                {g} <span className="mono">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Inline Pairing / Error / Notice Banners */}
       {(needsPairing || draft?.error || quickNotice || powerNotice || removed) && (
@@ -960,7 +925,7 @@ export function StudioWorkbench() {
                         setQuickMode("direct");
                         setPairingInput("");
                         setPendingRetry({ kind: "direct", addr: ep });
-                        void openDirectSession(ep, presetSettings(preset, codec));
+                        void openSession(ep, presetSettings(preset, codec), { hostKey: h.hostKey });
                       }}
                     >
                       直连控屏
@@ -1035,7 +1000,6 @@ export function StudioWorkbench() {
                       pinned={pinnedCodes.includes(d.code)}
                       onTogglePin={() => togglePin(d.code)}
                       lanHost={matchedLan}
-                      relayOnline={onlineCodes.has(Number(d.code.replace(/\D/g, "")))}
                       session={openMap.get(d.code)}
                       selected={selectedDevice?.code === d.code}
                       disabled={busy || (!online && !matchedLan)}
@@ -1143,6 +1107,12 @@ export function StudioWorkbench() {
               powerBusy={powerBusy}
               onOpen={() => openDevice(selectedDevice)}
               onViewOnly={() => openDeviceViewOnly(selectedDevice)}
+              onExtend={() => openDeviceExtend(selectedDevice)}
+              onUnlock={
+                api.savedDeviceUnlock && selectedDevice.hostKey
+                  ? () => setUnlockDevice(selectedDevice)
+                  : undefined
+              }
               onExplorer={() => setExplorerTarget(targetFromDevice(selectedDevice))}
               onTerminal={() => setTerminalTarget({ target: targetFromDevice(selectedDevice) })}
               onPower={(action) => requestPower(selectedDevice, action)}
@@ -1208,6 +1178,31 @@ export function StudioWorkbench() {
           </div>
         </div>
       )}
+      {unlockDevice && unlockDevice.hostKey && api.savedDeviceUnlock && (
+        <DeviceUnlockDialog
+          device={deviceTitle(unlockDevice)}
+          windows={osKey(unlockDevice.os) === "win"}
+          load={() =>
+            api.savedDeviceUnlock!(
+              unlockDevice.code,
+              unlockDevice.hostKey!,
+              false,
+              account?.loggedIn ? account.userId : undefined,
+            )
+          }
+          save={async (password, options) => {
+            await api.savedDeviceUnlock!(
+              unlockDevice.code,
+              unlockDevice.hostKey!,
+              true,
+              account?.loggedIn ? account.userId : undefined,
+              password,
+              options,
+            );
+          }}
+          close={() => setUnlockDevice(null)}
+        />
+      )}
     </div>
   );
 }
@@ -1217,7 +1212,6 @@ function StudioDeviceCard({
   pinned,
   onTogglePin,
   lanHost,
-  relayOnline,
   session,
   selected,
   disabled,
@@ -1229,7 +1223,6 @@ function StudioDeviceCard({
   pinned?: boolean;
   onTogglePin?: () => void;
   lanHost?: DiscoveredHost;
-  relayOnline?: boolean;
   session: RemoteSession | undefined;
   selected: boolean;
   disabled: boolean;
@@ -1239,12 +1232,16 @@ function StudioDeviceCard({
 }) {
   const t = useT();
   useSession(session);
+  const preview = useDevicePreview(d);
   const title = deviceTitle(d);
   const kind = inferDeviceKind(d.os, title);
   const live = session?.state === "live";
+  const isOnline = live || !!lanHost || preview.status === "online" || preview.status === "locked";
+  const isLocked = preview.status === "locked";
+  const thumbUrl = preview.imageUrl || getDeviceThumbnail(d.code);
   const off = disabled && !session;
   const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
-  const ledCol = live ? "var(--studio-p2p)" : "var(--studio-lan)";
+  const ledCol = live || isOnline ? "var(--studio-p2p)" : preview.status === "offline" ? "var(--ink-3)" : "var(--studio-lan)";
 
   return (
     <div
@@ -1281,25 +1278,26 @@ function StudioDeviceCard({
             {pinned ? "★" : "☆"}
           </button>
         )}
-        {getDeviceThumbnail(d.code) ? (
+        {thumbUrl ? (
           <img
-            src={getDeviceThumbnail(d.code)!}
+            src={thumbUrl}
             alt={title}
-            style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.92 }}
+            style={{ width: "100%", height: "100%", objectFit: "cover", opacity: isLocked ? 0.68 : 0.94 }}
           />
         ) : (
-          <DeviceArtwork kind={kind} live={true} ledColor={ledCol} className="studio-hw-art" />
+          <DeviceArtwork kind={kind} live={preview.status !== "offline"} ledColor={ledCol} className="studio-hw-art" />
         )}
         <span
-          className={`studio-pill ${live || lanHost || relayOnline ? "pill-p2p" : ""}`}
+          className={`studio-pill ${isOnline ? "pill-p2p" : ""}`}
           style={{ position: "absolute", top: 6, right: 6, height: 18, fontSize: 9.5 }}
         >
           <span
             className="studio-led"
             style={{
-              background:
-                live || lanHost || relayOnline
-                  ? "var(--studio-p2p)"
+              background: isOnline
+                ? "var(--studio-p2p)"
+                : preview.status === "offline"
+                  ? "var(--ink-3)"
                   : "var(--studio-lan)",
             }}
           />
@@ -1308,19 +1306,24 @@ function StudioDeviceCard({
               ? "控屏中"
               : lanHost
                 ? t("lan.directBadge")
-                : relayOnline
-                  ? t("lan.online")
-                  : fmtCode(d.code)}
+                : isLocked
+                  ? "已锁屏"
+                  : preview.status === "online"
+                    ? t("lan.online")
+                    : preview.status === "offline"
+                      ? "离线"
+                      : fmtCode(d.code)}
           </span>
         </span>
       </div>
 
       <div className="studio-col" style={{ gap: 3 }}>
-        <div className="studio-row-b">
+        <div className="studio-row-b" style={{ gap: 6 }}>
           <span className="fw-600 studio-sm truncate">{title}</span>
+          {d.group?.trim() && <span className="studio-group-tag">{d.group.trim()}</span>}
         </div>
         <div className="mono studio-xs studio-t3 truncate">
-          {d.os || "Airhand Host"} · {relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en")}
+          {d.os || "AirHand Host"} · {relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en")}
         </div>
         <div className="studio-row" style={{ marginTop: 4, gap: 5 }}>
           <button
@@ -1375,6 +1378,8 @@ function StudioInspector({
   powerBusy,
   onOpen,
   onViewOnly,
+  onExtend,
+  onUnlock,
   onExplorer,
   onTerminal,
   onPower,
@@ -1389,6 +1394,8 @@ function StudioInspector({
   powerBusy: boolean;
   onOpen: () => void;
   onViewOnly: () => void;
+  onExtend: () => void;
+  onUnlock?: () => void;
   onExplorer: () => void;
   onTerminal: () => void;
   onPower: (action: PowerAction) => void;
@@ -1398,9 +1405,12 @@ function StudioInspector({
 }) {
   const t = useT();
   useSession(session);
+  const preview = useDevicePreview(d);
   const title = deviceTitle(d);
   const kind = inferDeviceKind(d.os, title);
   const live = session?.state === "live";
+  const isOnline = live || preview.status === "online" || preview.status === "locked";
+  const thumbUrl = preview.imageUrl || getDeviceThumbnail(d.code);
   const off = disabled && !session;
   const isWin = osKey(d.os) === "win";
   const isDesktop = osKey(d.os) !== "android" && osKey(d.os) !== "ios";
@@ -1409,30 +1419,88 @@ function StudioInspector({
     ? live
       ? "实时会话中"
       : sessionStateText(session)
-    : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
+    : preview.status === "locked"
+      ? "在线（已锁屏）"
+      : preview.status === "online"
+        ? "在线"
+        : preview.status === "offline"
+          ? "离线"
+          : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
+
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [editingGroup, setEditingGroup] = useState(false);
+  const [groupDraft, setGroupDraft] = useState(d.group ?? "");
+
+  useEffect(() => {
+    setEditingGroup(false);
+    setGroupDraft(d.group ?? "");
+  }, [d.code, d.group]);
 
   const finish = (value: string | null) => {
     if (value !== null) renameDevice(d.code, value);
     onEdit(false);
   };
 
+  const saveGroup = (val: string) => {
+    const trimmed = val.trim();
+    setDeviceGroup(d.code, trimmed || null);
+    setEditingGroup(false);
+  };
+
+  const copyDeviceCode = async () => {
+    try {
+      await navigator.clipboard.writeText(fmtCode(d.code));
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1400);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <aside className="studio-card studio-col studio-inspector" style={{ gap: 11 }} aria-label="设备详情检查器">
       <div className="studio-row-b">
         <span className="studio-cap">设备详情检查器</span>
-        <span className={`studio-pill ${live ? "pill-p2p" : "pill-lan"}`}>
-          <span className="studio-led" style={{ background: live ? "var(--studio-p2p)" : "var(--studio-lan)" }} />
-          <span>{live ? "控屏中" : "已保存"}</span>
-        </span>
+        <div className="studio-row" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="studio-btn studio-btn-xs"
+            title="刷新实时画面预览"
+            onClick={() => enqueueDevicePreview(d, true)}
+          >
+            <IconRefresh size={11} />
+          </button>
+          <span className={`studio-pill ${isOnline ? "pill-p2p" : "pill-lan"}`}>
+            <span
+              className="studio-led"
+              style={{
+                background: isOnline
+                  ? "var(--studio-p2p)"
+                  : preview.status === "offline"
+                    ? "var(--ink-3)"
+                    : "var(--studio-lan)",
+              }}
+            />
+            <span>{live ? "控屏中" : preview.status === "locked" ? "已锁屏" : isOnline ? "在线" : preview.status === "offline" ? "离线" : "已保存"}</span>
+          </span>
+        </div>
       </div>
 
-      <div className="studio-hw-plate" style={{ height: 136 }}>
-        <DeviceArtwork
-          kind={kind}
-          live={true}
-          ledColor={live ? "var(--studio-p2p)" : "var(--studio-lan)"}
-          className="studio-hw-art-lg"
-        />
+      <div className="studio-hw-plate" style={{ height: 136, overflow: "hidden" }}>
+        {thumbUrl ? (
+          <img
+            src={thumbUrl}
+            alt={title}
+            style={{ width: "100%", height: "100%", objectFit: "cover" }}
+          />
+        ) : (
+          <DeviceArtwork
+            kind={kind}
+            live={preview.status !== "offline"}
+            ledColor={isOnline ? "var(--studio-p2p)" : "var(--studio-lan)"}
+            className="studio-hw-art-lg"
+          />
+        )}
       </div>
 
       <div className="studio-row-b">
@@ -1455,7 +1523,7 @@ function StudioInspector({
               <div className="truncate" style={{ fontSize: 14.5, fontWeight: 700 }}>
                 {title}
               </div>
-              <div className="studio-xs studio-t2 truncate">{d.os || "Airhand Host"}</div>
+              <div className="studio-xs studio-t2 truncate">{d.os || "AirHand Host"}</div>
             </div>
             <button type="button" className="studio-btn studio-btn-xs" onClick={() => onEdit(true)}>
               <IconPencil size={11} />
@@ -1468,7 +1536,15 @@ function StudioInspector({
       <div className="studio-card-subtle studio-col" style={{ gap: 5 }}>
         <div className="studio-row-b studio-xs">
           <span className="studio-t3">设备控制码</span>
-          <span className="mono fw-600">{fmtCode(d.code)}</span>
+          <button
+            type="button"
+            className="studio-inline-copy mono fw-600"
+            title="点击复制控制码"
+            onClick={() => void copyDeviceCode()}
+          >
+            <span>{fmtCode(d.code)}</span>
+            {copiedCode ? <IconCheck size={11} /> : <IconCopy size={11} />}
+          </button>
         </div>
         <div className="studio-row-b studio-xs">
           <span className="studio-t3">最近状态</span>
@@ -1477,6 +1553,38 @@ function StudioInspector({
         <div className="studio-row-b studio-xs">
           <span className="studio-t3">画质策略</span>
           <span className="mono">{d.quality ? (p ? presetName(p) : t("connect.customQuality")) : presetName(DEFAULT_PRESET)}</span>
+        </div>
+        <div className="studio-row-b studio-xs" style={{ gap: 8 }}>
+          <span className="studio-t3">所属分组</span>
+          {editingGroup ? (
+            <input
+              className="studio-input"
+              style={{ height: 22, width: 132, fontSize: 11.5, padding: "0 6px" }}
+              autoFocus
+              placeholder="输入分组名，留空清除"
+              maxLength={24}
+              value={groupDraft}
+              onChange={(e) => setGroupDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") saveGroup(groupDraft);
+                else if (e.key === "Escape") {
+                  setGroupDraft(d.group ?? "");
+                  setEditingGroup(false);
+                }
+              }}
+              onBlur={() => saveGroup(groupDraft)}
+            />
+          ) : (
+            <button
+              type="button"
+              className="studio-inline-copy"
+              title="点击设置或修改设备分组"
+              onClick={() => setEditingGroup(true)}
+            >
+              <span>{d.group?.trim() || "未分组"}</span>
+              <IconPencil size={10} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -1508,7 +1616,17 @@ function StudioInspector({
               <IconTerminal size={12} />
               <span>远程终端</span>
             </button>
+            <button type="button" className="studio-btn studio-btn-xs" disabled={off} onClick={onExtend}>
+              <IconMonitor size={12} />
+              <span>扩展屏</span>
+            </button>
           </>
+        )}
+        {onUnlock && (
+          <button type="button" className="studio-btn studio-btn-xs" onClick={onUnlock}>
+            <IconKey size={12} />
+            <span>自动解锁</span>
+          </button>
         )}
         <button type="button" className="studio-btn studio-btn-xs" onClick={onShare}>
           <IconQr size={12} />

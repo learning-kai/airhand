@@ -149,6 +149,13 @@ export const IconShieldOff = (p: P) =>
 export const IconExpand = (p: P) => base(p, <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />);
 export const IconShrink = (p: P) => base(p, <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />);
 export const IconPower = (p: P) => base(p, <path d="M12 3v8M6.4 6.6a8 8 0 1 0 11.2 0" />);
+export const IconRotatePhone = (p: P) => base(p, <>
+  <rect x="7.5" y="3.5" width="9" height="17" rx="2" transform="rotate(-42 12 12)" />
+  <path d="M15 2a8 8 0 0 1 7 7m0 0V5m0 4h-4M9 22a8 8 0 0 1-7-7m0 0v4m0-4h4" />
+</>);
+export const IconDisconnect = (p: P) => base(p,
+  <path d="m9 6 2-2a6 6 0 0 1 9 8l-2 2M6 10l-2 2a6 6 0 0 0 9 8l2-2M2 2l20 20" />);
+export const IconKey = (p: P) => base(p, <path d="M14 3.5a5.5 5.5 0 1 1-3.8 9.5L7 16.2V19H4v2H2.5v-4l6.6-6.6A5.5 5.5 0 0 1 14 3.5ZM15.5 7.5h.01" />);
 export const IconRefresh = (p: P) =>
   base(p, <path d="M20 11a8 8 0 0 0-14.6-4.5M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5M20 20v-4h-4" />);
 export const IconChevron = (p: P) => base(p, <path d="M6 9l6 6 6-6" />);
@@ -316,6 +323,18 @@ export const IconEye = (p: P) =>
     </>,
   );
 
+/** 隐藏密码 */
+export const IconEyeOff = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M3 3l18 18" />
+      <path d="M10.58 10.58a2.8 2.8 0 0 0 2.84 2.84" />
+      <path d="M9.36 5.36A9.8 9.8 0 0 1 12 5c6 0 9.5 7 9.5 7a17.2 17.2 0 0 1-3.17 4.21" />
+      <path d="M6.61 6.61A16.8 16.8 0 0 0 2.5 12s3.5 7 9.5 7c1.6 0 3.04-.4 4.3-1.06" />
+    </>,
+  );
+
 /** 外链 / 打开系统设置 */
 export const IconExternal = (p: P) =>
   base(p, <path d="M14 4.5h5.5V10M19.5 4.5L11 13M16.5 13.5v4a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h4" />);
@@ -357,6 +376,28 @@ export const IconTerminal = (p: P) =>
       <rect x="3" y="4.5" width="18" height="15" rx="2.2" />
       <path d="M7.5 9.5l3 2.5-3 2.5M12.5 14.5h4" />
     </>,
+  );
+
+/** 列表视图 */
+export const IconList = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M8 6.5h12M8 12h12M8 17.5h12" />
+      <circle cx="4.5" cy="6.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="17.5" r="1" fill="currentColor" stroke="none" />
+    </>,
+  );
+
+/** 收藏 / 置顶星标 */
+export const IconStar = ({ filled, ...rest }: P & { filled?: boolean }) =>
+  base(
+    rest,
+    <path
+      d="M12 3.8l2.5 5.1 5.6.8-4.1 4 1 5.6L12 16.6l-5 2.7 1-5.6-4.1-4 5.6-.8z"
+      fill={filled ? "currentColor" : "none"}
+    />,
   );
 
 // 窗口按钮：细线图标（10×10），与 Windows 11 的标题栏按钮一致

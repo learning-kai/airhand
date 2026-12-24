@@ -63,7 +63,7 @@ const AUTO_LOCK_AFTER_MS = 300;
  * 鼠标移动（不急的输入）两批之间至少隔这么久（毫秒）。前沿节流：离上一批已经超过这么久就马上发（同一个任务里的一起发），
  * 否则等到那个时候再发合并好的。指针事件的频率不超过 1000 / MOVE_INTERVAL_MS 时每一下都不用等
  */
-const MOVE_INTERVAL_MS = 4;
+const MOVE_INTERVAL_MS = 8;
 /** 锁定时按住 Esc 这么久就解除锁定（见文件开头） */
 const ESC_HOLD_MS = 1000;
 /**
@@ -91,9 +91,12 @@ export function isLockShortcut(e: KeyboardEvent): boolean {
   return e.code === "KeyM" && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey;
 }
 
-/** 进入 / 退出全屏的本机快捷键：Ctrl+Alt+Shift+F（与 Ctrl+Alt+Shift+M 同级，绕过远端键盘捕获） */
+/** 切换全屏的快捷键：F11 或 Ctrl+Alt+F */
 export function isFullscreenShortcut(e: KeyboardEvent): boolean {
-  return e.code === "KeyF" && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey;
+  return (
+    (e.code === "F11" && !e.ctrlKey && !e.altKey && !e.metaKey) ||
+    (e.code === "KeyF" && e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey)
+  );
 }
 
 type Lockable = HTMLElement & { requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void };
@@ -360,27 +363,14 @@ export class RemoteInput {
     this.onModeChange?.();
   }
 
-  /** 处于沉浸全屏（主窗口或弹出窗口） */
-  private isImmersive(): boolean {
-    if (!this.doc) return false;
-    return (
-      this.doc.fullscreenElement !== null ||
-      this.doc.querySelector(".app.immersive, .popout.immersive") !== null
-    );
-  }
-
-  /** 锁定或全屏时按下了 Esc：开始计时，按住够久先解除锁定；未锁定时退出全屏 */
+  /** 锁定时按下了 Esc：开始计时，按住够久就解除 */
   private holdEsc() {
     this.cancelEscHold();
     this.escHeld = true;
     this.escTimer = setTimeout(() => {
       this.escTimer = undefined;
       // 这期间可能已经解除了（例如游戏打开菜单，光标出现了）
-      if (this.relative) {
-        this.release();
-      } else if (this.isImmersive()) {
-        this.doc?.defaultView?.dispatchEvent(new CustomEvent("airhand:exit-fullscreen"));
-      }
+      if (this.relative) this.release();
     }, ESC_HOLD_MS);
   }
   private cancelEscHold() {
@@ -573,7 +563,12 @@ export class RemoteInput {
       if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
       if (paste) {
         this.pressed.add(code);
-        setTimeout(() => this.enqueue([{ type: "key", code, down: true }], true), 0);
+        const generation = this.generation;
+        setTimeout(() => {
+          if (generation === this.generation && this._interactive && this.pressed.has(code)) {
+            this.enqueue([{ type: "key", code: this.outgoingCode(code), down: true }], true);
+          }
+        }, 0);
         return;
       }
       if (isLockShortcut(e)) {
@@ -581,13 +576,8 @@ export class RemoteInput {
         this.swallowed.add(code);
         return;
       }
-      if (isFullscreenShortcut(e)) {
-        if (!e.repeat) this.doc?.defaultView?.dispatchEvent(new CustomEvent("airhand:toggle-fullscreen"));
-        this.swallowed.add(code);
-        return;
-      }
-      // 锁定或全屏时的 Esc（全屏时浏览器与键盘锁定会截留 Esc）：短按照常发给对方，长按够久解除锁定或退出全屏
-      if (code === "Escape" && (this.escHeld || this.locked || this.isImmersive())) {
+      // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
+      if (code === "Escape" && (this.escHeld || this.locked)) {
         if (e.repeat) return;
         this.holdEsc();
       }
@@ -602,7 +592,11 @@ export class RemoteInput {
       const code = physicalCode(e);
       if (!code) return;
       if (this.swallowed.delete(code)) return;
-      if (code === "Escape") this.cancelEscHold();
+      if (code === "Escape") {
+        this.cancelEscHold();
+        // 关闭本地菜单后焦点已回到画面，配对的按下事件由菜单处理。
+        if (!this.pressed.has(code)) return;
+      }
       if (IS_MAC && code === "CapsLock") return this.tapCaps();
       this.pressed.delete(code);
       const events: InputEvent[] = [];

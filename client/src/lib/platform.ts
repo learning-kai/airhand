@@ -1,4 +1,5 @@
 // 本机（控制台所在的电脑）是什么系统：决定窗口按钮怎么画。
+import { IOS } from "./ios";
 import { api } from "./api";
 
 export type Os = "mac" | "win" | "linux";
@@ -15,5 +16,5 @@ export const NATIVE_WINDOW_BUTTONS = api.frame !== null && OS === "mac";
 
 /** 给 <html> 加上系统的 class（样式里区分，例如 Linux 的无边框窗口要自己画边框） */
 export function markPlatform() {
-  document.documentElement.classList.add(api.frame ? `os-${OS}` : "os-web");
+  document.documentElement.classList.add(IOS ? "os-ios" : api.frame ? `os-${OS}` : "os-web");
 }

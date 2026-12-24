@@ -14,7 +14,7 @@ use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -49,18 +49,19 @@ impl std::fmt::Debug for DiscoSession {
     }
 }
 
-/// 注销 Disco 会话的 RAII 守卫：离开作用域自动清理并恢复零开销路径（跨 socket rebind 依然有效）
+/// 注销 Disco 会话的 RAII 守卫：离开作用域自动清理并恢复零开销路径
 pub(crate) struct DiscoGuard {
-    punch: Punch,
+    socket: Arc<PunchSocket>,
     id: u64,
 }
 
 impl Drop for DiscoGuard {
     fn drop(&mut self) {
-        let sock = self.punch.socket();
-        let mut sessions = sock.disco_sessions.lock().unwrap();
+        let mut sessions = self.socket.disco_sessions.lock().unwrap();
         sessions.retain(|s| s.id != self.id);
-        sock.disco_active.store(sessions.len(), Ordering::Relaxed);
+        self.socket
+            .disco_active
+            .store(sessions.len(), Ordering::Relaxed);
     }
 }
 
@@ -95,6 +96,11 @@ impl PunchSocket {
             map.retain(|_, seen| now.duration_since(*seen) < MASK_PEER_TTL);
         }
         map.insert(peer, now);
+    }
+
+    fn forget_masked(&self, peer: SocketAddr) {
+        let peer = crate::obfs::canonical_addr(peer);
+        self.masked_peers.lock().unwrap().remove(&peer);
     }
 
     fn should_mask(&self, dest: SocketAddr) -> bool {
@@ -424,62 +430,9 @@ impl AsyncUdpSocket for PunchSocket {
 
 /// 从连中转（或 Birthday 胜出）的 socket 发打洞包 / Disco Ping-Pong / 同 socket 双栈 STUN 探测包
 #[derive(Clone, Debug)]
-pub struct Punch(Arc<RwLock<Arc<PunchSocket>>>);
+pub struct Punch(Arc<PunchSocket>);
 
 impl Punch {
-    fn from_socket(socket: Arc<PunchSocket>) -> Self {
-        Self(Arc::new(RwLock::new(socket)))
-    }
-
-    fn socket(&self) -> Arc<PunchSocket> {
-        self.0.read().unwrap().clone()
-    }
-
-    /// 网卡切换导致 `endpoint.rebind_abstract` 更换底层 UDP socket 时，原子切换到新 socket 并迁移活跃的
-    /// Disco 会话、STUN 等待器与已学习伪装对端，避免热切换后打洞句柄永久指向失效旧端口。
-    pub(crate) fn replace(&self, next: Punch) {
-        let new_sock = next.socket();
-        let mut guard = self.0.write().unwrap();
-        let old_sock = Arc::clone(&*guard);
-        if Arc::ptr_eq(&old_sock, &new_sock) {
-            return;
-        }
-        {
-            let mut old_sessions = old_sock.disco_sessions.lock().unwrap();
-            if !old_sessions.is_empty() {
-                let mut new_sessions = new_sock.disco_sessions.lock().unwrap();
-                new_sessions.append(&mut old_sessions);
-                new_sock
-                    .disco_active
-                    .store(new_sessions.len(), Ordering::Relaxed);
-                old_sock.disco_active.store(0, Ordering::Relaxed);
-            }
-        }
-        {
-            let mut old_waiters = old_sock.stun_waiters.lock().unwrap();
-            if !old_waiters.is_empty() {
-                let mut new_waiters = new_sock.stun_waiters.lock().unwrap();
-                for (tx_id, tx) in old_waiters.drain() {
-                    new_waiters.insert(tx_id, tx);
-                }
-                new_sock
-                    .stun_active
-                    .store(new_waiters.len(), Ordering::Relaxed);
-                old_sock.stun_active.store(0, Ordering::Relaxed);
-            }
-        }
-        {
-            let old_masked = old_sock.masked_peers.lock().unwrap();
-            if !old_masked.is_empty() {
-                let mut new_masked = new_sock.masked_peers.lock().unwrap();
-                for (&peer, &seen) in old_masked.iter() {
-                    new_masked.entry(peer).or_insert(seen);
-                }
-            }
-        }
-        *guard = new_sock;
-    }
-
     /// 往 `to` 发兼容旧版的 4 字节打洞包
     #[allow(dead_code)]
     pub(crate) fn send(&self, to: SocketAddr) {
@@ -534,15 +487,14 @@ impl Punch {
 
     /// 往 `to` 发原始 UDP 载荷（用于 Disco、打洞包和同 socket RFC 5389 STUN 探测）
     pub(crate) fn send_raw(&self, to: SocketAddr, contents: &[u8]) {
-        let sock = self.socket();
         // 双栈的 socket 只认 IPv6 的地址（IPv4 写成映射地址），quinn 自己发的包也是这样
-        let to = match (to, sock.local_addr()) {
+        let to = match (to, self.0.local_addr()) {
             (SocketAddr::V4(v4), Ok(SocketAddr::V6(_))) => {
                 SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
             }
             _ => to,
         };
-        let _ = sock.try_send(&Transmit {
+        let _ = self.0.try_send(&Transmit {
             destination: to,
             ecn: None,
             contents,
@@ -553,12 +505,17 @@ impl Punch {
 
     /// 为指定 P2P 对端地址开启 QUIC Long Header DPI 伪装（收到 Disco 确认或已知本端处于校园网 DPI 时调用）
     pub(crate) fn enable_mask_for(&self, peer: SocketAddr) {
-        self.socket().remember_masked(peer);
+        self.0.remember_masked(peer);
+    }
+
+    /// 取消对指定 P2P 对端的 Long Header 伪装（用于兼容仅放行标准明文 QUIC 的严格企业防火墙回退）
+    pub(crate) fn disable_mask_for(&self, peer: SocketAddr) {
+        self.0.forget_masked(peer);
     }
 
     /// 连中转时是否触发了 DPI 伪装回退（为 true 说明当前出口网络明确拦截明文 QUIC Initial）
     pub(crate) fn relay_is_masked(&self) -> bool {
-        self.socket().relay_masked.is_some()
+        self.0.relay_masked.is_some()
     }
 
     /// 注册一轮 Disco 双向探测会话；返回实时事件流与 RAII 注销守卫
@@ -572,8 +529,7 @@ impl Punch {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         {
-            let sock = self.socket();
-            let mut sessions = sock.disco_sessions.lock().unwrap();
+            let mut sessions = self.0.disco_sessions.lock().unwrap();
             sessions.push(DiscoSession {
                 id,
                 host_cert,
@@ -581,12 +537,12 @@ impl Punch {
                 is_host,
                 tx,
             });
-            sock.disco_active.store(sessions.len(), Ordering::Relaxed);
+            self.0.disco_active.store(sessions.len(), Ordering::Relaxed);
         }
         (
             rx,
             DiscoGuard {
-                punch: self.clone(),
+                socket: self.0.clone(),
                 id,
             },
         )
@@ -595,19 +551,17 @@ impl Punch {
     /// 注册一个 STUN 事务 ID 等待反射结果
     pub(crate) fn register_stun(&self, tx_id: [u8; 12]) -> oneshot::Receiver<SocketAddr> {
         let (tx, rx) = oneshot::channel();
-        let sock = self.socket();
-        let mut waiters = sock.stun_waiters.lock().unwrap();
+        let mut waiters = self.0.stun_waiters.lock().unwrap();
         waiters.insert(tx_id, tx);
-        sock.stun_active.store(waiters.len(), Ordering::Relaxed);
+        self.0.stun_active.store(waiters.len(), Ordering::Relaxed);
         rx
     }
 
     /// 清理超时的 STUN 事务 ID
     pub(crate) fn unregister_stun(&self, tx_id: &[u8; 12]) {
-        let sock = self.socket();
-        let mut waiters = sock.stun_waiters.lock().unwrap();
+        let mut waiters = self.0.stun_waiters.lock().unwrap();
         if waiters.remove(tx_id).is_some() {
-            sock.stun_active.store(waiters.len(), Ordering::Relaxed);
+            self.0.stun_active.store(waiters.len(), Ordering::Relaxed);
         }
     }
 
@@ -617,14 +571,14 @@ impl Punch {
         if crate::udp::android_physical_network() != 0 {
             return true;
         }
-        self.socket().bypasses_system_route
+        self.0.bypasses_system_route
     }
 
     /// 测试用：这个 socket 只往 `addr` 发包（`None`：恢复正常），发给别处的悄悄丢掉。
     /// 让被控端只能和中转说话，就模拟出直连突然断了
     #[cfg(feature = "test-hooks")]
     pub fn only_to(&self, addr: Option<SocketAddr>) {
-        *self.socket().only_to.lock().unwrap() = addr;
+        *self.0.only_to.lock().unwrap() = addr;
     }
 }
 
@@ -715,7 +669,7 @@ fn wrap_socket(
         #[cfg(feature = "test-hooks")]
         only_to: Default::default(),
     });
-    Ok((socket.clone(), Punch::from_socket(socket), runtime))
+    Ok((socket.clone(), Punch(socket), runtime))
 }
 
 #[cfg(test)]
@@ -734,5 +688,5 @@ pub(crate) fn wrap_async_for_test(
         #[cfg(feature = "test-hooks")]
         only_to: Default::default(),
     });
-    (socket.clone(), Punch::from_socket(socket))
+    (socket.clone(), Punch(socket))
 }

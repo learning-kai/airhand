@@ -42,6 +42,7 @@ void ah_files_close(int64_t file);
 void ah_files_ready(int64_t key);
 
 // ── 被控端 ──
+void ah_broadcast_account(const char *lease);
 int64_t ah_host_start(const char *cfg, char **err);
 void ah_host_stop(int64_t h);
 char *ah_host_poll_event(int64_t h, int32_t timeout_ms);

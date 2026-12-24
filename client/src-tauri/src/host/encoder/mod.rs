@@ -39,6 +39,7 @@ use super::capture::{Frame, GpuFrame};
 /// 硬件编码器普遍支持的最大分辨率（同时也是 OpenH264 Level 5.2 的上限）
 const MAX_LONG: u32 = 3840;
 const MAX_SHORT: u32 = 2160;
+const MIN_SIDE: u32 = 64;
 
 /// 缩放时每条至少这么多行：太小的画面分条不划算
 const MIN_STRIPE_ROWS: u32 = 128;
@@ -159,7 +160,7 @@ fn crop_only((src_w, src_h): (u32, u32), (w, h): (u32, u32)) -> bool {
     src_w >= w && src_h >= h && src_w - w <= 1 && src_h - h <= 1
 }
 
-/// 根据短边上限计算输出分辨率（偶数、不超过编码器上限）。`max_short = 0` 表示不限制。
+/// 根据短边上限计算基础分辨率（偶数、不超过编码器上限）。`max_short = 0` 表示不限制。
 pub fn target_size(src_w: u32, src_h: u32, max_short: u16) -> (u32, u32) {
     let (mut w, mut h) = (src_w as f64, src_h as f64);
     let short = w.min(h);
@@ -176,8 +177,23 @@ pub fn target_size(src_w: u32, src_h: u32, max_short: u16) -> (u32, u32) {
     let f = (max_w as f64 / w).min(max_h as f64 / h).min(1.0);
     w *= f;
     h *= f;
-    let even = |v: f64| ((v.round() as u32) & !1).max(64);
+    let even = |v: f64| ((v.round() as u32) & !1).max(MIN_SIDE);
     (even(w), even(h))
+}
+
+/// 部分 Windows 硬解码器播放高度不是 8 的倍数的 AV1 时，画面顶部会发绿（#114）。
+/// 只在本来就要缩放时对齐，不为此缩放原图（包括仅裁掉奇数宽高的 1 像素）。
+fn codec_size(codec: Codec, src: (u32, u32), max_short: u16) -> (u32, u32) {
+    let (src_w, src_h) = src;
+    let (w, h) = target_size(src_w, src_h, max_short);
+    let aligned_h = h / 8 * 8;
+    if codec != Codec::AV1 || aligned_h == h || crop_only(src, (w, h)) {
+        return (w, h);
+    }
+    // 竖屏也对齐高度而不是短边。按原图比例取最接近的偶数宽度，不超过原来的上限。
+    let width = src_w as f64 * aligned_h as f64 / src_h as f64;
+    let aligned_w = (width / 2.0).round() as u32 * 2;
+    (aligned_w.clamp(MIN_SIDE, w), aligned_h)
 }
 
 /// 被控端支持的编码格式（H.264 永远可用，其余取决于是否有硬件编码器）。
@@ -187,7 +203,7 @@ pub fn available_codecs() -> Vec<Codec> {
         .get_or_init(|| {
             #[allow(unused_mut)]
             let mut list = vec![Codec::H264];
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            #[cfg(any(windows, target_os = "macos"))]
             for c in [Codec::H265, Codec::AV1] {
                 if has_hardware(c) {
                     list.push(c);
@@ -333,7 +349,7 @@ impl Encoder {
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let (src_w, src_h) = (frame.width, frame.height);
-        let (w, h) = target_size(src_w, src_h, s.max_short);
+        let size = |codec| codec_size(codec, (src_w, src_h), s.max_short);
         let gpu = frame.gpu.as_ref().filter(|_| allow_gpu);
         let want_hdr = hdr_allowed && s.hdr && frame_has_hdr(frame);
         #[allow(unused_mut)]
@@ -349,7 +365,7 @@ impl Encoder {
                 if codec != Codec::H264 && !available_codecs().contains(&codec) {
                     continue;
                 }
-                match hardware_encoder(codec, (w, h), s.fps, kbps, gpu, want_hdr) {
+                match hardware_encoder(codec, size(codec), s.fps, kbps, gpu, want_hdr) {
                     Ok(e) => {
                         inner = Some(e);
                         break;
@@ -364,13 +380,14 @@ impl Encoder {
         let inner = match inner {
             Some(e) => e,
             None => {
+                let (w, h) = size(Codec::H264);
                 Box::new(software::OpenH264Encoder::new(w, h, s.fps, kbps).context("OpenH264")?)
             }
         };
         let gpu = gpu.is_some() && inner.takes_gpu();
         let i = inner.info();
         let took_ms = started.elapsed().as_millis() as u64;
-        info!(encoder = %i.name, hw = i.hardware, gpu, hdr = want_hdr, codec = ?i.codec, src_w, src_h, w, h, kbps, took_ms, "encoder created");
+        info!(encoder = %i.name, hw = i.hardware, gpu, hdr = want_hdr, codec = ?i.codec, src_w, src_h, w = i.width, h = i.height, kbps, took_ms, "encoder created");
         Ok(Self {
             inner,
             resizers: (0..resize_threads()).map(|_| fir::Resizer::new()).collect(),

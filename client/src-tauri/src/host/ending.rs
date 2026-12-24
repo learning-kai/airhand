@@ -15,7 +15,7 @@
 //!
 //! * 还有别的会话（还有人在控制）：不锁屏。断开的这个打开了防窥模式（别人都没开）的话退出防窥
 //!   （[`virtual_display::release_privacy`]；还有断线的在等重连时等它们）；
-//! * 一个会话都没有了：**先锁屏**（托盘菜单里的"结束远程后锁屏"，默认关，可按需开启，见 [`lock_on_end`]），等锁屏界面出来，
+//! * 一个会话都没有了：**先锁屏**（托盘菜单里的"结束远程后锁屏"，默认开，见 [`lock_on_end`]），等锁屏界面出来，
 //!   **再退出防窥模式**。
 //!   反过来的话，本机的显示器恢复之后、锁屏之前，那一下本机的桌面就露出来了。
 //!
@@ -367,6 +367,11 @@ mod imp {
     }
 
     /// 发起锁屏，成没成
+    pub(crate) fn request_lock_immediate() -> bool {
+        request()
+    }
+
+    /// 发起锁屏，成没成
     fn request() -> bool {
         unsafe {
             let lib = libc::dlopen(
@@ -391,6 +396,11 @@ mod imp {
             r == 0
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn lock_screen_immediate() -> bool {
+    imp::request_lock_immediate()
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

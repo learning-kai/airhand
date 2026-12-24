@@ -52,8 +52,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const RETRANSMIT_AT: Duration = Duration::from_millis(250);
 /// 一级国内 STUN 超过该时长仍未凑齐 2 个公网 IPv4 反射时，再按需启动二级全球/443 STUN
 const FALLBACK_DELAY: Duration = Duration::from_millis(250);
-/// 收到足够多的 IPv4 反射后，若本机支持双栈但尚未收到 IPv6 反射，最多再额外等这么久（免去纯 IPv4 网络每次白等 1s）
-const EARLY_EXIT_V6_GRACE: Duration = Duration::from_millis(120);
+/// 收到足够多的 IPv4 反射后，若本机支持双栈但尚未收到 IPv6 反射，最多再额外等这么久
+/// （350ms 足够覆盖移动 5G/家用路由 AAAA DNS 解析 + IPv6 STUN RTT；纯 IPv4 机器不进入此等待，仍 ~20ms 秒退）
+const EARLY_EXIT_V6_GRACE: Duration = Duration::from_millis(350);
 const STUN_CACHE_TTL: Duration = Duration::from_secs(30);
 
 static STUN_CACHE: LazyLock<Mutex<HashMap<u16, (Instant, Vec<SocketAddr>)>>> =
@@ -61,11 +62,11 @@ static STUN_CACHE: LazyLock<Mutex<HashMap<u16, (Instant, Vec<SocketAddr>)>>> =
 static STUN_IN_FLIGHT: LazyLock<Mutex<HashMap<u16, std::sync::Arc<tokio::sync::Notify>>>> =
     LazyLock::new(Mutex::default);
 
-const MAX_PORT_PREDICTIONS: usize = 8;
+const MAX_PORT_PREDICTIONS: usize = 10;
 const MAX_POOL_PREDICTIONS: usize = 12;
 
 #[derive(Debug, Default, Clone)]
-pub(super) struct ProbeResult {
+pub(crate) struct ProbeResult {
     /// STUN 反射出的公网 IPv6 地址（无 NAT，直连首选）
     pub public_v6: Vec<SocketAddr>,
     /// STUN 反射出的真实外网 IPv4 地址
@@ -77,7 +78,7 @@ pub(super) struct ProbeResult {
 }
 
 /// 构造 20 字节 RFC 5389 STUN Binding Request
-pub(super) fn build_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+pub(crate) fn build_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
     let mut pkt = [0u8; 20];
     pkt[0] = 0x00;
     pkt[1] = 0x01; // Binding Request
@@ -311,14 +312,26 @@ pub(super) fn spawn_prefetch(punch: Punch, endpoint: Endpoint, relay_addr: Socke
 
 /// 通过连中转的同一个 QUIC UDP socket 并行执行双栈 STUN 探测并预测 NAT 候选。
 /// 自动过滤代理 Fake-IP，优先零 DNS 并发直发 + 复用正在进行中的后台预热探测，30s 缓存命中 0ms 返回。
-pub(super) async fn probe(
+pub(crate) async fn probe(
     punch: &Punch,
     endpoint: &Endpoint,
     observed: SocketAddr,
     relay_addr: SocketAddr,
 ) -> ProbeResult {
+    probe_with_refresh(punch, endpoint, observed, relay_addr, false).await
+}
+
+/// 同 [`probe`]；当 `force_refresh` 为 true（重试轮次 `round > 1`）时跳过 30s 缓存强制重新探测，
+/// 及时捕获网络切换、NAT 映射变更或新恢复的公网 IPv6。
+pub(crate) async fn probe_with_refresh(
+    punch: &Punch,
+    endpoint: &Endpoint,
+    observed: SocketAddr,
+    relay_addr: SocketAddr,
+    force_refresh: bool,
+) -> ProbeResult {
     let port = endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
-    if port != 0 {
+    if port != 0 && !force_refresh {
         if let Some((at, mapped)) = STUN_CACHE.lock().unwrap().get(&port).cloned()
             && at.elapsed() < STUN_CACHE_TTL
         {
@@ -348,9 +361,32 @@ pub(super) async fn probe(
         v4 = ?result.public_v4,
         predicted = ?result.predicted_v4,
         hard_symmetric = result.hard_symmetric,
+        force_refresh,
         "STUN dual-stack probe finished"
     );
     result
+}
+
+/// 判断本机物理网络是否具备公网单播 IPv6（`2000::/3`）：
+/// 除检查默认路由外，额外检查物理网卡列表，防止 Clash/Mihomo TUN 接管 `::/0` 导致误判为无 IPv6 而跳过双栈 STUN。
+async fn has_global_v6_connectivity() -> bool {
+    if super::route_ip_physical(super::PUBLIC_V6)
+        .is_some_and(|ip| matches!(ip, IpAddr::V6(v6) if is_global_v6(v6)))
+    {
+        return true;
+    }
+    tokio::task::spawn_blocking(|| {
+        super::interfaces::enumerate_sync().is_some_and(|ifaces| {
+            ifaces.iter().any(|i| {
+                i.is_oper_up()
+                    && !i.is_p2p()
+                    && !super::interfaces::is_junk_virtual_iface(&i.name)
+                    && matches!(i.ip().to_canonical(), IpAddr::V6(v6) if is_global_v6(v6))
+            })
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn probe_raw(
@@ -362,8 +398,7 @@ async fn probe_raw(
         .local_addr()
         .map(|a| a.is_ipv6())
         .unwrap_or(false)
-        && super::route_ip_physical(super::PUBLIC_V6)
-            .is_some_and(|ip| matches!(ip, IpAddr::V6(v6) if is_global_v6(v6)));
+        && has_global_v6_connectivity().await;
 
     // 1. 零 DNS 立即扇出：t=0ms 直接并发探测中转同机 STUN 与国内字面量 IPv4 STUN，绝不等待慢 DNS！
     let mut targets: Vec<SocketAddr> = Vec::new();
@@ -404,7 +439,8 @@ async fn probe_raw(
 
     loop {
         let mut stop_at = early_deadline.map_or(hard_deadline, |e| e.min(hard_deadline));
-        if !fallback_started && v4_hits < 2 {
+        let need_fallback = v4_hits < 2 || (allow_v6 && v6_hits == 0);
+        if !fallback_started && need_fallback {
             stop_at = stop_at.min(fallback_at);
         }
         enum Step {
@@ -431,8 +467,26 @@ async fn probe_raw(
                         spawn_probe_task(&mut probe_tasks, punch, a);
                     }
                 }
-                if v4_hits >= 2 && (!allow_v6 || !has_v6_target || v6_hits >= 1) {
+                if v4_hits >= 2 && (!allow_v6 || v6_hits >= 1) {
                     break;
+                }
+                if allow_v6 && !has_v6_target && !fallback_started {
+                    // 一级国内 STUN 未解析出 AAAA 记录时，立即启动二级双栈 STUN（Cloudflare/Nextcloud）补采公网 IPv6
+                    fallback_started = true;
+                    let (fb_targets, _, fb_has_v6) =
+                        resolve_targets(FALLBACK_STUN_SERVERS, true).await;
+                    if fb_has_v6 {
+                        has_v6_target = true;
+                    }
+                    for a in fb_targets {
+                        if (v4_hits < 2 || a.is_ipv6()) && !targets.contains(&a) {
+                            targets.push(a);
+                            spawn_probe_task(&mut probe_tasks, punch, a);
+                        }
+                    }
+                    if v4_hits >= 2 && !has_v6_target {
+                        break;
+                    }
                 }
             }
             Step::Probe(Some(res)) => {
@@ -447,7 +501,10 @@ async fn probe_raw(
                     }
                     mapped.push(addr);
                     if v4_hits >= 2 {
-                        if !allow_v6 || v6_hits >= 1 || (primary_dns_done && !has_v6_target) {
+                        if !allow_v6
+                            || v6_hits >= 1
+                            || (primary_dns_done && fallback_started && !has_v6_target)
+                        {
                             break;
                         }
                         if early_deadline.is_none() {
@@ -459,7 +516,8 @@ async fn probe_raw(
             }
             Step::Probe(None) | Step::Timeout => {
                 let now = tokio::time::Instant::now();
-                if !fallback_started && v4_hits < 2 && now < hard_deadline {
+                let need_fallback = v4_hits < 2 || (allow_v6 && v6_hits == 0);
+                if !fallback_started && need_fallback && now < hard_deadline {
                     fallback_started = true;
                     let (fb_targets, _, fb_has_v6) =
                         resolve_targets(FALLBACK_STUN_SERVERS, allow_v6).await;
@@ -468,7 +526,7 @@ async fn probe_raw(
                     }
                     let mut spawned = 0usize;
                     for a in fb_targets {
-                        if !targets.contains(&a) {
+                        if (v4_hits < 2 || a.is_ipv6()) && !targets.contains(&a) {
                             targets.push(a);
                             spawn_probe_task(&mut probe_tasks, punch, a);
                             spawned += 1;
@@ -476,6 +534,11 @@ async fn probe_raw(
                     }
                     if spawned == 0 && probe_tasks.is_empty() {
                         break;
+                    }
+                    if v4_hits >= 2 && allow_v6 && v6_hits == 0 && spawned > 0 {
+                        early_deadline = Some(
+                            (tokio::time::Instant::now() + EARLY_EXIT_V6_GRACE).min(hard_deadline),
+                        );
                     }
                     continue;
                 }
@@ -538,18 +601,20 @@ pub(super) fn classify_and_predict(mapped: &[SocketAddr], observed: SocketAddr) 
             .min()
             .unwrap_or(1);
 
-        if (1..=16).contains(&min_diff) {
+        if (1..=64).contains(&min_diff) {
             let min_p = *sorted.first().unwrap();
             let max_p = *sorted.last().unwrap();
             let guesses = [
                 max_p.checked_add(min_diff),
                 max_p.checked_add(min_diff.saturating_mul(2)),
+                max_p.checked_add(min_diff.saturating_mul(3)),
                 max_p.checked_add(1),
                 max_p.checked_add(2),
                 max_p.checked_add(3),
                 max_p.checked_add(4),
                 min_p.checked_sub(min_diff),
                 min_p.checked_sub(1),
+                min_p.checked_sub(2),
             ];
             let mut added = 0usize;
             for p in guesses.into_iter().flatten() {
@@ -565,7 +630,10 @@ pub(super) fn classify_and_predict(mapped: &[SocketAddr], observed: SocketAddr) 
                     added += 1;
                 }
             }
-        } else if min_diff > 16 {
+            if min_diff > 16 {
+                out.hard_symmetric = true;
+            }
+        } else if min_diff > 64 {
             out.hard_symmetric = true;
         }
     }
@@ -639,7 +707,7 @@ pub(super) fn looks_hard_symmetric(addrs: &[SocketAddr]) -> bool {
     })
 }
 
-pub(super) fn is_global_v6(ip: Ipv6Addr) -> bool {
+pub(crate) fn is_global_v6(ip: Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     // 2000::/3 全球单播公网 IPv6
     (seg0 & 0xe000) == 0x2000
@@ -731,6 +799,15 @@ mod tests {
         ];
         let res3 = classify_and_predict(&hard, "198.51.100.9:41877".parse().unwrap());
         assert!(res3.hard_symmetric);
+
+        // Medium stride NAT4 (+24 stride): predicts next ports AND flags hard_symmetric for early Birthday
+        let stride24 = vec![
+            "198.51.100.55:42000".parse().unwrap(),
+            "198.51.100.55:42024".parse().unwrap(),
+        ];
+        let res4 = classify_and_predict(&stride24, "198.51.100.55:42000".parse().unwrap());
+        assert!(res4.predicted_v4.contains(&"198.51.100.55:42048".parse().unwrap()));
+        assert!(res4.hard_symmetric);
     }
 
     #[test]

@@ -166,7 +166,7 @@ sealed interface UpdateState {
 
 /** 选版本（纯函数，单元测试见 UpdateCheckTest） */
 object UpdateCheck {
-    /** 发布里的 APK 叫 `Airhand_<版本>_android.apk`（见 release.yml） */
+    /** 发布里的 APK 叫 `Yunshu_<版本>_android.apk`（见 release.yml） */
     const val ASSET_SUFFIX = "android.apk"
 
     /** `sha256:<64 位十六进制>` → 小写十六进制 */
@@ -184,10 +184,8 @@ object UpdateCheck {
         current: AppVersion,
         repo: String,
         suffix: String = ASSET_SUFFIX,
-        useApiAssetUrl: Boolean = false,
     ): UpdateRelease? {
         val download = "https://github.com/$repo/releases/download/"
-        val apiAssets = "https://api.github.com/repos/$repo/releases/assets/"
         val pages = "https://github.com/$repo/releases/"
         var best: Pair<AppVersion, UpdateRelease>? = null
         for (i in 0 until releases.length()) {
@@ -198,25 +196,23 @@ object UpdateCheck {
             val pre = r.optBoolean("prerelease") || v.prerelease
             if ((channel == UpdateChannel.STABLE && pre) || v <= current) continue
             if (best != null && v <= best.first) continue
-            val name = "Airhand_${v}_$suffix"
             val assets = r.optJSONArray("assets") ?: JSONArray()
             fun asset(n: String): JSONObject? = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }
                 .firstOrNull { it.optString("name") == n && it.optString("browser_download_url").startsWith(download) }
-            fun assetDownloadUrl(a: JSONObject): String {
-                val apiUrl = a.optString("url")
-                return if (useApiAssetUrl && apiUrl.startsWith(apiAssets)) apiUrl else a.optString("browser_download_url")
-            }
-            val apk = asset(name) ?: continue
+            val (name, apk) = listOf("Airhand", "Yunshu").firstNotNullOfOrNull { prefix ->
+                val candidate = "${prefix}_${v}_$suffix"
+                asset(candidate)?.let { candidate to it }
+            } ?: continue
             val html = r.optString("html_url")
             best = v to UpdateRelease(
                 version = v.toString(),
                 prerelease = pre,
                 page = if (html.startsWith(pages)) html else "https://github.com/$repo/releases/tag/$tag",
                 assetName = name,
-                url = assetDownloadUrl(apk),
+                url = apk.optString("browser_download_url"),
                 size = apk.optLong("size"),
                 sha256 = digest(apk.optStringOrNull("digest")),
-                sums = asset("SHA256SUMS.txt")?.let(::assetDownloadUrl),
+                sums = asset("SHA256SUMS.txt")?.optString("browser_download_url"),
             )
         }
         return best?.second
@@ -310,7 +306,6 @@ class Updater(context: Context, private val settings: SettingsStore) {
                         channel,
                         CURRENT,
                         repo,
-                        useApiAssetUrl = BuildConfig.UPDATE_TOKEN.isNotBlank(),
                     )
                 }
                 Log.i(TAG, if (found != null) "version ${found.version} is available" else "Airhand is up to date (${channel.id})")
@@ -421,30 +416,9 @@ class Updater(context: Context, private val settings: SettingsStore) {
         c.connectTimeout = 20_000
         // 一分钟收不到数据算断了（下载不限总时长）
         c.readTimeout = 60_000
-        val isApiAsset = url.startsWith("https://api.github.com/") && accept == null
-        c.instanceFollowRedirects = !isApiAsset
+        c.instanceFollowRedirects = true
         c.setRequestProperty("User-Agent", "Airhand/${BuildConfig.VERSION_NAME} (android)")
-        val effectiveAccept = accept ?: if (isApiAsset) "application/octet-stream" else null
-        effectiveAccept?.let { c.setRequestProperty("Accept", it) }
-        val tok = BuildConfig.UPDATE_TOKEN.trim()
-        if (tok.isNotEmpty() && url.startsWith("https://api.github.com/")) {
-            c.setRequestProperty("Authorization", "Bearer $tok")
-        }
-        if (isApiAsset) {
-            val code = c.responseCode
-            if (code in 301..308) {
-                val loc = c.getHeaderField("Location")
-                c.disconnect()
-                if (!loc.isNullOrBlank()) {
-                    val redir = URL(loc).openConnection() as HttpURLConnection
-                    redir.connectTimeout = 20_000
-                    redir.readTimeout = 60_000
-                    redir.instanceFollowRedirects = true
-                    redir.setRequestProperty("User-Agent", "Airhand/${BuildConfig.VERSION_NAME} (android)")
-                    return redir
-                }
-            }
-        }
+        accept?.let { c.setRequestProperty("Accept", it) }
         return c
     }
 

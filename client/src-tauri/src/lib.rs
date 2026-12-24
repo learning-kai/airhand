@@ -1,8 +1,7 @@
 //! Airhand 客户端：同一个二进制既是被控端也是控制端。
 //!
 //! * 启动后默认是**被控端**：只有托盘图标，没有任何窗口；
-//! * 托盘菜单可切换为**控制端**：打开现代化控制台，可同时控制多台电脑。Windows 上打开控制台时被控端照常运行，
-//!   macOS / Linux 上被控端暂停、关掉控制台再恢复（见 [`status::HOST_WITH_CONSOLE`]）；
+//! * 托盘菜单可切换为**控制端**：打开现代化控制台，可同时控制多台电脑。控制台打开期间桌面被控服务照常运行；
 //! * Windows 需要安装：为所有用户安装时被控端作为系统服务运行（见 `winsvc`），托盘只负责显示和操作；
 //!   仅为当前用户安装时（见 `winsvc::user`）没有系统服务，和调试构建直接运行时一样，被控端在本进程里运行。
 //!   macOS / Linux 的被控端一直在本进程里运行；
@@ -19,52 +18,96 @@
 mod i18n;
 #[cfg(target_os = "macos")]
 mod awdl;
+#[cfg(not(target_os = "ios"))]
 mod clipboard;
+#[cfg(not(target_os = "ios"))]
 mod clipfiles;
 mod config;
 mod console;
+#[cfg(any(windows, target_os = "macos", target_os = "ios"))]
+mod unlock_vault;
 mod devices;
 mod drop_sink;
+#[cfg(not(target_os = "ios"))]
 #[cfg(test)]
 mod e2e;
+#[cfg(not(target_os = "ios"))]
 mod ephemeral;
+#[cfg(not(target_os = "ios"))]
 mod fullscreen;
+#[cfg(not(target_os = "ios"))]
 pub mod host;
 #[cfg(target_os = "macos")]
 mod login_item;
+#[cfg(not(target_os = "ios"))]
 mod pointer;
+#[cfg(not(target_os = "ios"))]
 mod popout;
 mod scandrop;
+#[cfg(not(target_os = "ios"))]
 mod single_instance;
+mod ssh;
 pub mod status;
 mod sysinfo;
+#[cfg(not(target_os = "ios"))]
 mod tray;
 #[cfg(target_os = "macos")]
 mod uninstall;
 mod account;
+#[cfg(not(target_os = "ios"))]
 mod update;
 mod webdav;
+#[cfg(not(target_os = "ios"))]
+mod window_size;
 #[cfg(windows)]
 mod winsvc;
 
+#[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "ios"))]
 use std::time::Duration;
 
 use airhand_link::secure::Identity;
 use airhand_link::{Problem, ServerState};
 use serde::Serialize;
+#[cfg(not(target_os = "ios"))]
 use tauri::webview::{PermissionKind, PermissionResponse};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+#[cfg(windows)]
+use tauri::Listener;
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(target_os = "ios"))]
+use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing::{info, warn};
 
+#[cfg(not(target_os = "ios"))]
 use host::{HostCmd, HostCode, HostService};
 use i18n::Lang;
-use status::{HostStatus, Mode, StatusHub};
+use status::{Mode, StatusHub};
+#[cfg(not(target_os = "ios"))]
+use status::HostStatus;
+
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+pub use ios::run;
+#[cfg(target_os = "ios")]
+use ios::{activate_authenticated_services, current_host_code_str, deactivate_authenticated_services};
+mod update_channel;
 
 const CONSOLE: &str = "main";
 
+/// Keep account transitions, device persistence, and sync result application in one identity scope.
+static ACCOUNT_SYNC_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static ACCOUNT_VERIFY_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static LANGUAGE_SAVE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LANGUAGE_PREFERENCE_REVISION: AtomicU64 = AtomicU64::new(0);
+static LANGUAGE_EVENT_REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(target_os = "ios"))]
 /// 正在退出（或卸载）：关掉控制台时不再切回被控端（见 [`on_console_destroyed`]）
 static EXITING: AtomicBool = AtomicBool::new(false);
 
@@ -72,33 +115,45 @@ pub struct AppState {
     hub: StatusHub,
     services: Mutex<Services>,
     /// 本机的控制码：本进程里的被控端停下再启动（macOS / Linux 打开、关掉控制台）时接着用它
+    #[cfg(not(target_os = "ios"))]
     host_code: HostCode,
+    #[cfg(not(target_os = "ios"))]
     console_opening: AtomicBool,
+    #[cfg(not(target_os = "ios"))]
+    console_size: std::sync::OnceLock<Mutex<window_size::WindowSize>>,
+    #[cfg(not(target_os = "ios"))]
     webview_dirs: Mutex<Vec<PathBuf>>,
     /// Windows 安装版：被控端在系统服务里运行（托盘只负责显示和操作），切换模式不影响它
     #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(not(target_os = "ios"))]
     service_mode: bool,
     /// 控制台连过来的 WebSocket 地址（第一次要的时候开始监听，见 [`console`]）
     console: tokio::sync::OnceCell<String>,
     /// 自动更新（启动时开始；这个构建没有更新源时没有，见 [`update`]）
+    #[cfg(not(target_os = "ios"))]
     updater: std::sync::OnceLock<update::Updater>,
     /// 中转服务器配置代数：每次在控制台里保存新服务器时加 1，触发控制台 WebSocket 热重连
     server_gen: tokio::sync::watch::Sender<u64>,
     /// 从托盘菜单点击"中转服务器设置…"打开控制台时自动展开服务器面板
+    #[cfg(not(target_os = "ios"))]
     open_server_panel: AtomicBool,
     /// 从托盘菜单点击"本机配对二维码…"打开控制台时自动弹出本机配对二维码
+    #[cfg(not(target_os = "ios"))]
     open_host_qr: AtomicBool,
     /// 单实例锁：退出开始时立即释放，避免清理临时目录期间阻塞升级后刚拉起的新实例
+    #[cfg(windows)]
     single_instance: Mutex<Option<single_instance::Guard>>,
 }
 
 #[derive(Default)]
 struct Services {
+    #[cfg(not(target_os = "ios"))]
     host: Option<Hosting>,
     /// 控制端模式：控制台的身份（端到端加密）。控制端服务每个控制台连接一个，在 [`console`] 里
     controller: Option<Identity>,
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 被控端在哪里运行
 enum Hosting {
     /// 本进程里
@@ -108,21 +163,17 @@ enum Hosting {
     Service(winsvc::ipc::AgentLink),
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 托盘菜单里对配对的操作
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum PairingCmd {
     /// 换一个配对码（暂停了的配对随之恢复）
     NewCode,
     /// 忘掉所有配对过的控制端
     Forget,
-    /// 忘掉指定的单个已配对控制端
-    ForgetOne(String),
-    /// 设置或关闭 6 位永久连接码
-    SetPermanent(Option<String>),
-    /// 随机生成新的 6 位永久连接码
-    NewPermanent,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Hosting {
     fn send(&self, cmd: HostCmd) {
         match self {
@@ -130,12 +181,24 @@ impl Hosting {
             #[cfg(windows)]
             Hosting::Service(link) => link.send(match cmd {
                 HostCmd::KickAll => winsvc::ipc::ToAgent::KickAll,
-                HostCmd::NewCode => winsvc::ipc::ToAgent::NewCode,
+                HostCmd::NewCode | HostCmd::GuestDisconnected => winsvc::ipc::ToAgent::NewCode,
             }),
         }
     }
 
     /// 托盘菜单里切换"结束远程后锁屏"（见 `host::ending`）。`hub`：本进程里的被控端用的状态（就是托盘的）
+    fn decide_pairing(&self, id: u64, approved: bool) {
+        match self {
+            Hosting::InProcess(host) => host.gate().decide_pairing(id, approved),
+            #[cfg(windows)]
+            Hosting::Service(link) => link.send(if approved {
+                winsvc::ipc::ToAgent::ApprovePairing { id }
+            } else {
+                winsvc::ipc::ToAgent::RejectPairing { id }
+            }),
+        }
+    }
+
     fn set_lock_on_end(&self, hub: &StatusHub, on: bool) {
         match self {
             Hosting::InProcess(_) => {
@@ -145,28 +208,6 @@ impl Hosting {
             }
             #[cfg(windows)]
             Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetLockOnEnd { on }),
-        }
-    }
-
-    fn set_allow_remote_fs(&self, hub: &StatusHub, on: bool) {
-        match self {
-            Hosting::InProcess(_) => {
-                let hub = hub.clone();
-                std::thread::spawn(move || host::set_allow_remote_fs(&hub, on));
-            }
-            #[cfg(windows)]
-            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetAllowRemoteFs { on }),
-        }
-    }
-
-    fn set_allow_remote_term(&self, hub: &StatusHub, on: bool) {
-        match self {
-            Hosting::InProcess(_) => {
-                let hub = hub.clone();
-                std::thread::spawn(move || host::set_allow_remote_term(&hub, on));
-            }
-            #[cfg(windows)]
-            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetAllowRemoteTerm { on }),
         }
     }
 
@@ -192,24 +233,12 @@ impl Hosting {
                 std::thread::spawn(move || match cmd {
                     PairingCmd::NewCode => gate.new_pairing_code(),
                     PairingCmd::Forget => gate.forget_paired(),
-                    PairingCmd::ForgetOne(key) => {
-                        gate.forget_paired_one(&key);
-                    }
-                    PairingCmd::SetPermanent(code) => {
-                        let _ = gate.set_permanent_pairing_code(code.as_deref());
-                    }
-                    PairingCmd::NewPermanent => gate.new_permanent_pairing_code(),
                 });
             }
             #[cfg(windows)]
             Hosting::Service(link) => link.send(match cmd {
                 PairingCmd::NewCode => winsvc::ipc::ToAgent::NewPairingCode,
                 PairingCmd::Forget => winsvc::ipc::ToAgent::ForgetPaired,
-                PairingCmd::ForgetOne(key) => winsvc::ipc::ToAgent::ForgetPairedOne { key },
-                PairingCmd::SetPermanent(code) => {
-                    winsvc::ipc::ToAgent::SetPermanentPairingCode { code }
-                }
-                PairingCmd::NewPermanent => winsvc::ipc::ToAgent::NewPermanentPairingCode,
             }),
         }
     }
@@ -245,8 +274,8 @@ impl Hosting {
 
 // ───────────────────────────── 模式切换 ─────────────────────────────
 
-/// 切换后台服务（不涉及窗口）。Windows 上被控端一直运行（系统服务里，或者本进程里，见
-/// [`status::HOST_WITH_CONSOLE`]），只启停控制端；macOS / Linux 上本进程里的被控端和控制端轮流运行。
+#[cfg(not(target_os = "ios"))]
+/// 切换控制台身份。被控服务独立运行，开关控制台不会中断传入会话。
 fn switch_services(app: &AppHandle, mode: Mode) {
     let state = app.state::<AppState>();
     if !account::is_authenticated_local() {
@@ -263,30 +292,14 @@ fn switch_services(app: &AppHandle, mode: Mode) {
     let current = state.hub.borrow().mode;
     if current != mode {
         info!(?mode, "switching mode");
-        // 被控端跟着模式启停（打开控制台时停下）
-        let host_follows = !status::HOST_WITH_CONSOLE;
+        // Switching the console must not disconnect a peer already controlling this host.
         let mut sv = state.services.lock().unwrap();
-        // 先停止旧服务（Drop 即中止并断开连接），再启动新服务
         sv.controller = None;
-        if host_follows {
-            sv.host = None;
-        }
         state.hub.send_modify(|s| {
             s.mode = mode;
             s.controller = ServerState::Connecting;
-            if host_follows {
-                s.host = HostStatus::default();
-            }
         });
         match mode {
-            Mode::Host if host_follows => {
-                sv.host = Some(Hosting::InProcess(HostService::start(
-                    state.hub.clone(),
-                    state.host_code.clone(),
-                )));
-                #[cfg(target_os = "macos")]
-                host::macos::request_permissions();
-            }
             Mode::Host => {}
             Mode::Controller => {
                 // 控制台的身份（端到端加密）：第一次用时生成，记进 config.toml。
@@ -316,6 +329,7 @@ fn save_controller_key(sv: &Services, key: String) {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 fn set_mode(app: &AppHandle, mode: Mode) {
     switch_services(app, mode);
     match mode {
@@ -340,27 +354,45 @@ fn show_in_dock(app: &AppHandle, visible: bool) {
     let _ = app.set_activation_policy(policy);
 }
 
+#[cfg(not(target_os = "ios"))]
+/// 控制台按登录用户保存的文件。Windows 为所有用户安装时，config.toml 由服务维护，且所有账户共用。
+fn user_file(_app: &AppHandle, name: &str) -> Result<PathBuf, Problem> {
+    #[cfg(windows)]
+    {
+        let dir = _app.path().app_local_data_dir().map_err(Problem::failed)?;
+        Ok(dir.join(name))
+    }
+    #[cfg(not(windows))]
+    config::path()
+        .map(|p| p.with_file_name(name))
+        .ok_or_else(|| Problem::failed("no configuration directory"))
+}
+
+#[cfg(not(target_os = "ios"))]
 fn open_console(app: &AppHandle) {
     #[cfg(target_os = "macos")]
-    show_in_dock(app, true);
+    {
+        show_in_dock(app, true);
+        let _ = app.show();
+    }
+    // 托盘双击可能请求打开两次。正在建窗或等首帧时，既不能再建一个，也不能提前显示空窗口。
+    let opening = &app.state::<AppState>().console_opening;
+    if opening.swap(true, Ordering::AcqRel) {
+        return;
+    }
     if let Some(w) = app.get_webview_window(CONSOLE) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        return;
-    }
-    // 双击后的松键也会请求打开控制台；前一次还在异步建窗时不再创建。
-    if app
-        .state::<AppState>()
-        .console_opening
-        .swap(true, Ordering::AcqRel)
-    {
+        opening.store(false, Ordering::Release);
         return;
     }
     let app = app.clone();
     // Windows 上在主线程同步创建 WebView2 可能死锁，放到异步任务中创建
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
+        let size = window_size::initial(&app);
+        let min = window_size::MIN.cast::<f64>();
         let builder =
             WebviewWindowBuilder::new(&app, CONSOLE, WebviewUrl::App("index.html".into()))
                 // 把对方的一个显示器放到单独的窗口里（见 popout）
@@ -385,11 +417,11 @@ fn open_console(app: &AppHandle) {
                 i18n::current().code(),
                 current_theme_mode()
             ))
-            .inner_size(1360.0, 860.0)
-            .min_inner_size(820.0, 560.0)
+            .inner_size(size.width, size.height)
+            .min_inner_size(min.width, min.height)
+            .prevent_overflow()
             .center()
             .incognito(true)
-            .disable_drag_drop_handler()
             .theme(tauri_window_theme(&current_theme_mode()));
         // 无边框：标题栏就是控制台顶部的标签栏（拖动、双击最大化、窗口按钮都由界面处理）。
         // macOS 保留系统的红绿灯按钮，叠在标签栏左侧（垂直居中于 40px 高的标签栏）
@@ -399,12 +431,37 @@ fn open_console(app: &AppHandle) {
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
         #[cfg(windows)]
-        let builder = builder.additional_browser_args("--no-proxy-server");
+        let builder = {
+            let builder = builder.additional_browser_args("--no-proxy-server");
+            if let Some(icon) = app.default_window_icon() {
+                builder.icon(icon.clone()).expect("valid bundled Windows application icon")
+            } else {
+                builder
+            }
+        };
         #[cfg(not(target_os = "macos"))]
         let builder = builder.decorations(false);
+        // WebView2 的导航完成、React 挂载都可能早于实际绘制。先监听再建窗，避免漏掉首帧出现白/空窗。
+        #[cfg(windows)]
+        let (builder, painted, listener) = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let id = app.once("console-painted", move |_| {
+                let _ = tx.send(());
+            });
+            (builder.visible(false), rx, id)
+        };
         let built = builder.build();
+        #[cfg(windows)]
+        {
+            if built.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), painted).await;
+            }
+            app.unlisten(listener);
+        }
         match built {
             Ok(w) => {
+                #[cfg(windows)]
+                let _ = w.show();
                 let _ = w.set_focus();
             }
             Err(e) => warn!("can't open the console: {e}"),
@@ -415,41 +472,88 @@ fn open_console(app: &AppHandle) {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 fn console_title() -> String {
-    tr!("Airhand 控制台", "Airhand Console")
+    tr!("AirHand控制台", "AirHand Console")
 }
 
 /// 切换界面语言（托盘菜单或控制台），记进配置文件：选过一次之后不再跟随系统语言。
 fn set_lang(app: &AppHandle, lang: Lang) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = set_user_lang(&app, lang).await {
+            warn!("can't save the UI language: {error}");
+        }
+    });
+}
+
+async fn set_user_lang(app: &AppHandle, lang: Lang) -> Result<LanguageChange, Problem> {
+    let _save_guard = LANGUAGE_SAVE_GATE.lock().await;
     let state = app.state::<AppState>();
+    LANGUAGE_PREFERENCE_REVISION.fetch_add(1, Ordering::AcqRel);
+    let change = set_lang_state(app, &state, lang);
+    save_language_async(&state, lang).await?;
+    Ok(change)
+}
+
+async fn set_synced_lang(
+    app: &AppHandle,
+    lang: Lang,
+    expected_revision: u64,
+) -> Result<(), Problem> {
+    let _save_guard = LANGUAGE_SAVE_GATE.lock().await;
+    if LANGUAGE_PREFERENCE_REVISION.load(Ordering::Acquire) != expected_revision {
+        return Ok(());
+    }
+    let state = app.state::<AppState>();
+    set_lang_state(app, &state, lang);
+    save_language_async(&state, lang).await
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanguageChange {
+    lang: Lang,
+    revision: u64,
+}
+
+fn set_lang_state(app: &AppHandle, state: &AppState, lang: Lang) -> LanguageChange {
     if i18n::set(lang) {
         info!(?lang, "switching UI language");
     }
-    // 选的和现在的一样也记下：可能只是碰巧和系统语言一样，用户选的是它
-    save_language(&state, lang);
+    let change = LanguageChange {
+        lang,
+        revision: LANGUAGE_EVENT_REVISION.fetch_add(1, Ordering::AcqRel) + 1,
+    };
+    #[cfg(not(target_os = "ios"))]
+    if let Some(window) = app.get_webview_window(CONSOLE) {
+        let _ = window.set_title(&console_title());
+    }
+    let _ = app.emit_to(CONSOLE, "lang-changed", change);
+    let _ = app.emit_to(scandrop::WINDOW_LABEL, "lang-changed", change);
     // 总是通知状态循环刷新托盘菜单：勾选项被点击时系统会自动翻转勾选状态，需要重建菜单恢复
     state.hub.send_modify(|_| {});
+    change
 }
 
-/// 把选的界面语言记进 config.toml。Windows 安装版：配置文件由服务里的被控端维护，经命名管道交给它写
-/// （它也换成这个语言：它写进配置文件的说明按这个语言写）
-fn save_language(state: &AppState, lang: Lang) {
+async fn save_language_async(state: &AppState, lang: Lang) -> Result<(), Problem> {
     #[cfg(windows)]
     if state.service_mode {
         if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
             link.send(winsvc::ipc::ToAgent::SetLanguage { lang });
         }
-        return;
+        return Ok(());
     }
     #[cfg(not(windows))]
     let _ = state;
-    std::thread::spawn(move || {
-        if let Err(e) = config::save_language(lang) {
-            warn!("can't save the UI language: {e:#}");
-        }
-    });
+
+    let result = tauri::async_runtime::spawn_blocking(move || config::save_language(lang))
+        .await
+        .map_err(|error| Problem::failed(error.to_string()))?;
+    result.map_err(|error| Problem::failed(format!("{error:#}")))
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 换更新通道 / 打开、关掉自动检查更新（托盘菜单、控制台），马上生效，记进 config.toml
 fn set_update_prefs(app: &AppHandle, channel: Option<update::Channel>, auto_check: Option<bool>) {
     let state = app.state::<AppState>();
@@ -470,6 +574,7 @@ fn set_update_prefs(app: &AppHandle, channel: Option<update::Channel>, auto_chec
     state.hub.send_modify(|_| {});
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 把更新的设置记进 config.toml。Windows 安装版：配置文件由服务里的被控端维护，经命名管道交给它写
 fn save_update_prefs(state: &AppState, channel: update::Channel, check: bool) {
     #[cfg(windows)]
@@ -488,7 +593,10 @@ fn save_update_prefs(state: &AppState, channel: update::Channel, check: bool) {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 fn on_console_destroyed(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || window_size::save(&handle));
     // 关闭控制台 = 回到默认的被控端模式。退出、卸载时关掉的不算：不要再启动被控端
     //（卸载时它连上服务器会把控制码写回配置文件）
     if !EXITING.load(Ordering::Acquire) {
@@ -509,46 +617,30 @@ fn on_console_destroyed(app: &AppHandle) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn activate_authenticated_services(app: &AppHandle) {
+    scandrop::refresh_account_room();
     if !account::is_authenticated_local() {
         return;
     }
     let state = app.state::<AppState>();
     let console_open = app.get_webview_window(CONSOLE).is_some();
     let mode = if console_open { Mode::Controller } else { Mode::Host };
-    let need_host = {
-        let sv = state.services.lock().unwrap();
-        sv.host.is_none() && (status::HOST_WITH_CONSOLE || mode == Mode::Host)
-    };
-    if need_host {
-        let hosting = if state.service_mode {
-            #[cfg(windows)]
-            {
+    {
+        let mut services = state.services.lock().unwrap();
+        if services.host.is_none() {
+            services.host = Some(if state.service_mode {
                 start_service_link(app, &state.hub)
-            }
-            #[cfg(not(windows))]
-            {
-                Hosting::InProcess(HostService::start(
-                    state.hub.clone(),
-                    state.host_code.clone(),
-                ))
-            }
-        } else {
-            Hosting::InProcess(HostService::start(
-                state.hub.clone(),
-                state.host_code.clone(),
-            ))
-        };
-        state.services.lock().unwrap().host = Some(hosting);
-    }
-    if console_open {
-        let mut sv = state.services.lock().unwrap();
-        if sv.controller.is_none() {
+            } else {
+                Hosting::InProcess(HostService::start(state.hub.clone(), state.host_code.clone()))
+            });
+        }
+        if console_open && services.controller.is_none() {
             let (identity, new_key) = config::controller_identity();
             if let Some(key) = new_key {
-                save_controller_key(&sv, key);
+                save_controller_key(&services, key);
             }
-            sv.controller = Some(identity);
+            services.controller = Some(identity);
         }
     }
     state.hub.send_modify(|s| {
@@ -559,6 +651,7 @@ pub(crate) fn activate_authenticated_services(app: &AppHandle) {
     let _ = app.emit_to(CONSOLE, "auth-changed", &st);
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn deactivate_authenticated_services(app: &AppHandle, auth_state: &account::AccountState) {
     let state = app.state::<AppState>();
     let (old_host, old_ctrl) = {
@@ -583,11 +676,28 @@ pub(crate) fn deactivate_authenticated_services(app: &AppHandle, auth_state: &ac
     open_console(app);
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn on_menu(app: &AppHandle, id: &str) {
     if !account::is_authenticated_local()
         && !matches!(id, "quit" | "lang_zh" | "lang_en")
     {
         open_console(app);
+        return;
+    }
+    if let Some(raw) = id.strip_prefix("approve_pairing:")
+        && let Ok(id) = raw.parse::<u64>()
+    {
+        if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
+            h.decide_pairing(id, true);
+        }
+        return;
+    }
+    if let Some(raw) = id.strip_prefix("reject_pairing:")
+        && let Ok(id) = raw.parse::<u64>()
+    {
+        if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
+            h.decide_pairing(id, false);
+        }
         return;
     }
     match id {
@@ -673,22 +783,6 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
                 h.set_lock_on_end(&state.hub, !current);
             }
             // 勾选项被点击时系统会自动翻转勾选状态：先按原来的设置重建菜单，改好了（被控端确认后）再刷新
-            state.hub.send_modify(|_| {});
-        }
-        "allow_remote_fs" => {
-            let state = app.state::<AppState>();
-            let current = state.hub.borrow().host.allow_remote_fs;
-            if let (Some(current), Some(h)) = (current, &state.services.lock().unwrap().host) {
-                h.set_allow_remote_fs(&state.hub, !current);
-            }
-            state.hub.send_modify(|_| {});
-        }
-        "allow_remote_term" => {
-            let state = app.state::<AppState>();
-            let current = state.hub.borrow().host.allow_remote_term;
-            if let (Some(current), Some(h)) = (current, &state.services.lock().unwrap().host) {
-                h.set_allow_remote_term(&state.hub, !current);
-            }
             state.hub.send_modify(|_| {});
         }
         #[cfg(windows)]
@@ -853,12 +947,14 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn on_tray_left_click(app: &AppHandle) {
     set_mode(app, Mode::Controller);
 }
 
 // ───────────────────────────── 托盘与控制台同源同步 / 配置文本分享 ─────────────────────────────
 
+#[cfg(not(target_os = "ios"))]
 /// 托盘与控制台共享的单一状态快照（与 `tray::refresh` 完全同源于 `AppState.hub`）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -868,15 +964,12 @@ struct TraySnapshot {
     host_server: ServerState,
     host_code: Option<u32>,
     pairing: Option<String>,
-    permanent_pairing: Option<String>,
     pairing_locked: bool,
     paired: usize,
-    paired_devices: Vec<airhand_link::host::Paired>,
     controller_count: usize,
     controller_names: Vec<String>,
+    pending_approvals: Vec<status::PendingApproval>,
     lock_on_end: Option<bool>,
-    allow_remote_fs: Option<bool>,
-    allow_remote_term: Option<bool>,
     prevent_sleep: Option<bool>,
     autostart: Option<bool>,
     service_mode: bool,
@@ -891,6 +984,7 @@ struct TraySnapshot {
     direct_addrs: Vec<String>,
 }
 
+#[cfg(not(target_os = "ios"))]
 fn build_tray_snapshot(st: &status::AppStatus) -> TraySnapshot {
     #[cfg(windows)]
     let autostart = st.user_autostart.or_else(|| st.service.map(|s| s.autostart));
@@ -926,15 +1020,12 @@ fn build_tray_snapshot(st: &status::AppStatus) -> TraySnapshot {
         host_server: st.host.server.clone(),
         host_code: st.host.code,
         pairing: st.host.pairing.clone(),
-        permanent_pairing: st.host.permanent_pairing.clone(),
         pairing_locked: st.host.pairing_locked,
         paired: st.host.paired,
-        paired_devices: st.host.paired_devices.clone(),
         controller_count: st.host.controllers.len(),
         controller_names,
+        pending_approvals: st.host.pending_approvals.clone(),
         lock_on_end: st.host.lock_on_end,
-        allow_remote_fs: st.host.allow_remote_fs,
-        allow_remote_term: st.host.allow_remote_term,
         prevent_sleep: st.host.prevent_sleep,
         autostart,
         service_mode: st.service.is_some(),
@@ -950,6 +1041,7 @@ fn build_tray_snapshot(st: &status::AppStatus) -> TraySnapshot {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn tray_state(app: AppHandle) -> TraySnapshot {
     let st = app.state::<AppState>().hub.borrow().clone();
@@ -959,6 +1051,7 @@ async fn tray_state(app: AppHandle) -> TraySnapshot {
         .unwrap_or_else(|_| build_tray_snapshot(&fallback))
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 控制台复用的托盘动作分发器：与右键托盘共用 `on_menu`，仅允许显式白名单动作 ID
 #[tauri::command]
 async fn tray_action(app: AppHandle, action: String) -> Result<(), Problem> {
@@ -974,8 +1067,6 @@ async fn tray_action(app: AppHandle, action: String) -> Result<(), Problem> {
         "forget_paired",
         "kick_all",
         "lock_on_end",
-        "allow_remote_fs",
-        "allow_remote_term",
         "prevent_sleep",
         "autostart",
         "start_service",
@@ -985,7 +1076,10 @@ async fn tray_action(app: AppHandle, action: String) -> Result<(), Problem> {
         "to_host",
         "quit",
     ];
-    if !ALLOWED.contains(&action.as_str()) {
+    if !ALLOWED.contains(&action.as_str())
+        && !action.starts_with("approve_pairing:")
+        && !action.starts_with("reject_pairing:")
+    {
         return Err(Problem::failed(format!("unsupported tray action: {action}")));
     }
     let a = app.clone();
@@ -996,48 +1090,7 @@ async fn tray_action(app: AppHandle, action: String) -> Result<(), Problem> {
     Ok(())
 }
 
-/// 选择性删除单个已配对控制端（按公钥匹配，不影响其他已配对设备与当前配对码）
-#[tauri::command]
-async fn tray_forget_paired_one(app: AppHandle, key: String) -> Result<(), Problem> {
-    let clean = key.trim().to_ascii_lowercase();
-    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Problem::failed("invalid paired device key"));
-    }
-    let a = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Some(h) = &a.state::<AppState>().services.lock().unwrap().host {
-            h.pairing(PairingCmd::ForgetOne(clean));
-        }
-    })
-    .await
-    .map_err(Problem::failed)?;
-    Ok(())
-}
-
-/// 设置、随机生成或关闭 6 位永久连接码（`code = None` 关闭；`code = Some("random")` 随机生成；6 位数字则自定义）
-#[tauri::command]
-async fn tray_set_permanent_pairing(app: AppHandle, code: Option<String>) -> Result<(), Problem> {
-    let cmd = match code.as_deref().map(str::trim) {
-        None | Some("") => PairingCmd::SetPermanent(None),
-        Some("random") => PairingCmd::NewPermanent,
-        Some(raw) => {
-            let Some(valid) = airhand_proto::parse_pairing(raw) else {
-                return Err(Problem::failed("permanent code must be 6 digits"));
-            };
-            PairingCmd::SetPermanent(Some(valid))
-        }
-    };
-    let a = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Some(h) = &a.state::<AppState>().services.lock().unwrap().host {
-            h.pairing(cmd);
-        }
-    })
-    .await
-    .map_err(Problem::failed)?;
-    Ok(())
-}
-
+#[cfg(not(target_os = "ios"))]
 /// 导出可安全分享给朋友的紧凑配置文本（Default-Deny 严格白名单：仅服务器列表/指纹与 ScanDrop 公共地址）
 #[tauri::command]
 fn export_share_config() -> Result<String, Problem> {
@@ -1084,6 +1137,7 @@ fn export_share_config() -> Result<String, Problem> {
     payload.encode().map_err(Problem::failed)
 }
 
+#[cfg(not(target_os = "ios"))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareImportResult {
@@ -1092,6 +1146,7 @@ struct ShareImportResult {
     scandrop_updated: bool,
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 校验并安全导入分享配置文本：先全量校验再合并，绝不触碰本机控制码、配对密钥、设备列表或 WebDAV 账密
 #[tauri::command]
 async fn import_share_config(
@@ -1322,6 +1377,7 @@ async fn save_servers(
         .map_err(|e| Problem::failed(format!("{e:#}")))?;
 
     if mem_changed || saved_changed {
+        #[cfg(not(target_os = "ios"))]
         if let Some(Hosting::InProcess(h)) = &state.services.lock().unwrap().host {
             h.reload_server();
         }
@@ -1379,6 +1435,7 @@ async fn save_server(
         .map_err(|e| Problem::failed(format!("{e:#}")))?;
 
     if mem_changed || saved_changed {
+        #[cfg(not(target_os = "ios"))]
         if let Some(Hosting::InProcess(h)) = &state.services.lock().unwrap().host {
             h.reload_server();
         }
@@ -1387,18 +1444,21 @@ async fn save_server(
     Ok(app_info())
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 读取并消费"从托盘菜单请求打开中转服务器设置面板"的标记
 #[tauri::command]
 fn take_open_server_panel(state: tauri::State<'_, AppState>) -> bool {
     state.open_server_panel.swap(false, Ordering::AcqRel)
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 读取并消费"从托盘菜单请求打开本机配对二维码"的标记
 #[tauri::command]
 fn take_open_host_qr(state: tauri::State<'_, AppState>) -> bool {
     state.open_host_qr.swap(false, Ordering::AcqRel)
 }
 
+#[cfg(not(target_os = "ios"))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostShareInfo {
@@ -1413,6 +1473,7 @@ struct HostShareInfo {
     sd_key: Option<String>,
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 本机作为被控端的配对信息（一码双联：自动附带本机活跃 ScanDrop 房间与密钥，扫码一次同时配对远控与文件快传）
 #[tauri::command]
 async fn host_share_info(state: tauri::State<'_, AppState>) -> Result<HostShareInfo, Problem> {
@@ -1459,16 +1520,14 @@ async fn host_share_info(state: tauri::State<'_, AppState>) -> Result<HostShareI
 async fn scandrop_join_room(
     room_id: String,
     key_b64: String,
+    account_room: Option<bool>,
 ) -> Result<scandrop::ScanDropSnapshot, Problem> {
     if !account::is_authenticated_local() {
         return Err(Problem::failed("AUTH:unauthorized"));
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        scandrop::join_room_with_credentials(&room_id, &key_b64)
-    })
-    .await
-    .map_err(Problem::failed)?
-    .map_err(|e| Problem::failed(format!("{e:#}")))
+    scandrop::join_room_from_invite(&room_id, &key_b64, account_room.unwrap_or(false))
+        .await
+        .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
 #[tauri::command]
@@ -1489,9 +1548,26 @@ async fn peer_direct_hints() -> Vec<String> {
 
 /// 我的设备（配置文件里本账户的）
 #[tauri::command]
-async fn devices_load(state: tauri::State<'_, AppState>) -> Result<Vec<devices::Device>, Problem> {
+async fn devices_load(
+    state: tauri::State<'_, AppState>,
+    expected_user_id: Option<String>,
+) -> Result<Vec<devices::Device>, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    if config::auth_required() && expected_user_id.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Some(expected_user_id) = expected_user_id.as_deref() {
+        let current = account::load_state();
+        if !current.logged_in || current.user_id != expected_user_id {
+            return Ok(Vec::new());
+        }
+    }
     let self_code = current_host_code_str(&state);
-    let mut list = tauri::async_runtime::spawn_blocking(devices::load)
+    let account_user_id = expected_user_id.clone();
+    let mut list = tauri::async_runtime::spawn_blocking(move || match account_user_id {
+        Some(user_id) => devices::load_for_account(&user_id),
+        None => devices::load(),
+    })
         .await
         .unwrap_or_default();
     if let Some(sc) = self_code {
@@ -1506,7 +1582,40 @@ async fn devices_load(state: tauri::State<'_, AppState>) -> Result<Vec<devices::
 async fn devices_save(
     state: tauri::State<'_, AppState>,
     devices: Vec<devices::Device>,
+    expected_user_id: Option<String>,
 ) -> Result<(), Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    if config::auth_required() && expected_user_id.is_none() {
+        return Ok(());
+    }
+    if let Some(expected_user_id) = expected_user_id.as_deref() {
+        let current = account::load_state();
+        if !current.logged_in || current.user_id != expected_user_id {
+            return Ok(());
+        }
+    }
+    devices_save_inner(state, devices, expected_user_id).await
+}
+
+async fn devices_save_inner(
+    state: tauri::State<'_, AppState>,
+    devices: Vec<devices::Device>,
+    account_user_id: Option<String>,
+) -> Result<(), Problem> {
+    if let Some(user_id) = account_user_id {
+        let incoming = devices.clone();
+        let diff_devices = incoming.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let previous = devices::load_for_account(&user_id);
+            webdav::note_devices_diff(&previous, &diff_devices);
+            devices::save_for_account(&user_id, &incoming)
+        })
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|error| Problem::failed(format!("{error:#}")))?;
+        return Ok(());
+    }
+
     let incoming = devices.clone();
     let list = tauri::async_runtime::spawn_blocking(move || {
         let prev = devices::load();
@@ -1537,9 +1646,11 @@ async fn devices_save(
         .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 控制台切换界面语言
 static THEME_MODE: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn current_theme_mode() -> String {
     THEME_MODE
         .get_or_init(|| Mutex::new("auto".to_string()))
@@ -1548,6 +1659,7 @@ pub(crate) fn current_theme_mode() -> String {
         .clone()
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn tauri_window_theme(mode: &str) -> Option<tauri::Theme> {
     match mode {
         "light" => Some(tauri::Theme::Light),
@@ -1556,6 +1668,7 @@ pub(crate) fn tauri_window_theme(mode: &str) -> Option<tauri::Theme> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn set_theme_mode(app: AppHandle, window: tauri::WebviewWindow, mode: String) {
     let normalized = match mode.trim() {
@@ -1595,8 +1708,11 @@ async fn set_theme_mode(app: AppHandle, window: tauri::WebviewWindow, mode: Stri
 }
 
 #[tauri::command]
-fn set_language(app: AppHandle, lang: Lang) {
-    set_lang(&app, lang);
+async fn set_language(
+    app: AppHandle,
+    lang: Lang,
+) -> Result<LanguageChange, Problem> {
+    set_user_lang(&app, lang).await
 }
 
 /// 控制台和控制端服务之间的 WebSocket 地址：会话、画面、声音都走它，不走 Tauri 的 IPC（见 [`console`]）
@@ -1610,6 +1726,7 @@ async fn console_url(app: AppHandle, state: tauri::State<'_, AppState>) -> Resul
         .map_err(Problem::failed)
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 读取本机剪贴板文本（用于"粘贴到远端"）
 #[tauri::command]
 async fn clipboard_text() -> Result<String, Problem> {
@@ -1619,24 +1736,28 @@ async fn clipboard_text() -> Result<String, Problem> {
         .map_err(|_| Problem::NoClipboardText)
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 控制台窗口进入 / 退出全屏（各系统要额外处理的地方见 [`fullscreen`]）
 #[tauri::command]
 fn set_fullscreen(window: tauri::WebviewWindow, on: bool) -> Result<(), Problem> {
     fullscreen::set(&window, on).map_err(Problem::failed)
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 控制台窗口是不是全屏（包括 macOS 上自己铺满屏幕的全屏，见 [`fullscreen`]）
 #[tauri::command]
-fn window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, Problem> {
+fn window_fullscreen(window: tauri::Window) -> Result<bool, Problem> {
     fullscreen::is_on(&window).map_err(Problem::failed)
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 把系统指针移到控制台网页里的 (x, y)（物理像素）。移不了时返回错误，界面改为持续滚动（见 [`pointer`]）
 #[tauri::command]
 fn warp_pointer(window: tauri::WebviewWindow, x: f64, y: f64) -> Result<(), Problem> {
     pointer::warp(&window, x, y).map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 弹出窗口进入 / 退出全屏（控制台调用，按 label 找窗口，见 [`popout`]）
 #[tauri::command]
 fn popout_set_fullscreen(app: AppHandle, label: String, on: bool) -> Result<(), Problem> {
@@ -1646,6 +1767,7 @@ fn popout_set_fullscreen(app: AppHandle, label: String, on: bool) -> Result<(), 
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 弹出窗口是不是全屏（已经关掉了的算不是）
 #[tauri::command]
 fn popout_fullscreen(app: AppHandle, label: String) -> Result<bool, Problem> {
@@ -1655,6 +1777,7 @@ fn popout_fullscreen(app: AppHandle, label: String) -> Result<bool, Problem> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 把弹出窗口拿到前面（最小化了的先还原）
 #[tauri::command]
 fn popout_focus(app: AppHandle, label: String) -> Result<(), Problem> {
@@ -1665,6 +1788,7 @@ fn popout_focus(app: AppHandle, label: String) -> Result<(), Problem> {
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 关掉弹出窗口
 #[tauri::command]
 fn popout_close(app: AppHandle, label: String) -> Result<(), Problem> {
@@ -1674,12 +1798,14 @@ fn popout_close(app: AppHandle, label: String) -> Result<(), Problem> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 自动更新的状态（控制台的设置里显示；之后的变化是 `update-changed` 事件）
 #[tauri::command]
 fn update_status(state: tauri::State<'_, AppState>) -> update::UpdateStatus {
     state.hub.borrow().update.clone()
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 马上检查更新
 #[tauri::command]
 fn update_check(state: tauri::State<'_, AppState>) {
@@ -1688,6 +1814,7 @@ fn update_check(state: tauri::State<'_, AppState>) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 下载、安装找到的新版本（这一份不能自己装时打开发布页面）
 #[tauri::command]
 fn update_install(state: tauri::State<'_, AppState>) {
@@ -1696,6 +1823,7 @@ fn update_install(state: tauri::State<'_, AppState>) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 在浏览器里打开发布页面（新版本的更新说明）
 #[tauri::command]
 fn update_open_page(state: tauri::State<'_, AppState>) {
@@ -1704,16 +1832,19 @@ fn update_open_page(state: tauri::State<'_, AppState>) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 fn update_set_channel(app: AppHandle, channel: update::Channel) {
     set_update_prefs(&app, Some(channel), None);
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 fn update_set_auto_check(app: AppHandle, on: bool) {
     set_update_prefs(&app, None, Some(on));
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn switch_to_host(app: AppHandle) -> Result<(), Problem> {
     let a = app.clone();
@@ -1721,6 +1852,7 @@ async fn switch_to_host(app: AppHandle) -> Result<(), Problem> {
         .map_err(Problem::failed)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn current_host_code_str(state: &AppState) -> Option<String> {
     let live = {
         let st = state.hub.borrow();
@@ -1736,24 +1868,69 @@ async fn auth_state() -> account::AccountState {
         .unwrap_or_else(|_| account::AccountState::logged_out(None))
 }
 
+fn account_services_active(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let services = state.services.lock().unwrap();
+    #[cfg(not(target_os = "ios"))]
+    { services.host.is_some() }
+    #[cfg(target_os = "ios")]
+    { services.controller.is_some() }
+}
+
+fn start_account_verification(app: &AppHandle) {
+    if !config::auth_required() {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            // A login can happen after launch. An expired token must also stop running services.
+            if account_services_active(&handle) || account::load_session().is_some() {
+                auth_verify(handle.clone()).await;
+            }
+            tokio::select! {
+                _ = ACCOUNT_VERIFY_NOW.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_secs(40)) => {},
+            }
+        }
+    });
+}
+
+fn activate_after_account_login(app: &AppHandle, state: &account::AccountState, previous_user: &str) {
+    if state.logged_in && !previous_user.is_empty() && previous_user != state.user_id {
+        deactivate_authenticated_services(app, state);
+    }
+    activate_authenticated_services(app);
+}
+
 #[tauri::command]
 async fn auth_verify(app: AppHandle) -> account::AccountState {
-    let st = tauri::async_runtime::spawn_blocking(account::verify_session)
-        .await
-        .unwrap_or_else(|_| account::AccountState::logged_out(None));
-    if st.enabled {
-        let app_c = app.clone();
-        let st_c = st.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            if st_c.logged_in {
-                activate_authenticated_services(&app_c);
-            } else {
-                deactivate_authenticated_services(&app_c, &st_c);
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = account::verify_session();
+        if !st.enabled {
+            return st;
+        }
+        let current = account::load_state();
+        if st.logged_in != current.logged_in || st.user_id != current.user_id {
+            return current;
+        }
+        let active = account_services_active(&app);
+        if st.logged_in && !active {
+            activate_authenticated_services(&app);
+        } else if !st.logged_in && active {
+            deactivate_authenticated_services(&app, &st);
+        } else if st.logged_in {
+            // Do not bump server_gen or interrupt a healthy connection on routine refresh.
+            if !st.offline_grace {
+                scandrop::refresh_account_room();
             }
-        })
-        .await;
-    }
-    st
+            let _ = app.emit_to(CONSOLE, "auth-changed", &st);
+        }
+        st
+    })
+    .await
+    .unwrap_or_else(|_| account::AccountState::logged_out(None))
 }
 
 #[tauri::command]
@@ -1795,6 +1972,8 @@ async fn auth_verify_sms(
     password: Option<String>,
     captcha_token: String,
 ) -> Result<account::AccountState, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let previous_user = account::load_state().user_id;
     let st = tauri::async_runtime::spawn_blocking(move || {
         account::verify_sms(&phone, &code, password.as_deref(), &captcha_token)
     })
@@ -1802,7 +1981,11 @@ async fn auth_verify_sms(
     .map_err(Problem::failed)?
     .map_err(|e| Problem::failed(format!("{e:#}")))?;
     let app_c = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || activate_authenticated_services(&app_c)).await;
+    let state_for_activation = st.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        activate_after_account_login(&app_c, &state_for_activation, &previous_user)
+    })
+    .await;
     Ok(st)
 }
 
@@ -1813,6 +1996,8 @@ async fn auth_login_password(
     password: String,
     captcha_token: String,
 ) -> Result<account::AccountState, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let previous_user = account::load_state().user_id;
     let st = tauri::async_runtime::spawn_blocking(move || {
         account::login_password(&phone, &password, &captcha_token)
     })
@@ -1820,7 +2005,11 @@ async fn auth_login_password(
     .map_err(Problem::failed)?
     .map_err(|e| Problem::failed(format!("{e:#}")))?;
     let app_c = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || activate_authenticated_services(&app_c)).await;
+    let state_for_activation = st.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        activate_after_account_login(&app_c, &state_for_activation, &previous_user)
+    })
+    .await;
     Ok(st)
 }
 
@@ -1832,6 +2021,8 @@ async fn auth_reset_password(
     password: String,
     captcha_token: String,
 ) -> Result<account::AccountState, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let previous_user = account::load_state().user_id;
     let st = tauri::async_runtime::spawn_blocking(move || {
         account::reset_password(&phone, &code, &password, &captcha_token)
     })
@@ -1839,7 +2030,11 @@ async fn auth_reset_password(
     .map_err(Problem::failed)?
     .map_err(|e| Problem::failed(format!("{e:#}")))?;
     let app_c = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || activate_authenticated_services(&app_c)).await;
+    let state_for_activation = st.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        activate_after_account_login(&app_c, &state_for_activation, &previous_user)
+    })
+    .await;
     Ok(st)
 }
 
@@ -1885,18 +2080,49 @@ async fn auth_qr_create(device_name: Option<String>) -> Result<account::QrCreate
 }
 
 #[tauri::command]
+fn auth_qr_cancel(qr_id: String) {
+    account::qr_cancel(&qr_id);
+}
+
+#[tauri::command]
+async fn auth_qr_scan(qr_id: String) -> Result<account::QrScanResult, Problem> {
+    tauri::async_runtime::spawn_blocking(move || account::qr_scan(&qr_id))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+async fn auth_qr_confirm(qr_id: String, approve: bool) -> Result<String, Problem> {
+    tauri::async_runtime::spawn_blocking(move || account::qr_confirm(&qr_id, approve))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
 async fn auth_qr_poll(
     app: AppHandle,
     qr_id: String,
-    poll_secret: String,
 ) -> Result<account::QrPollResult, Problem> {
-    let res = tauri::async_runtime::spawn_blocking(move || account::qr_poll(&qr_id, &poll_secret))
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let previous_user = account::load_state().user_id;
+    let res = tauri::async_runtime::spawn_blocking(move || account::qr_poll(&qr_id))
         .await
         .map_err(Problem::failed)?
         .map_err(|e| Problem::failed(format!("{e:#}")))?;
     if res.status == "approved" {
+        // Return the verified account state to the WebView immediately. On iOS,
+        // controller identity and Keychain work can block while the native
+        // login flow is waiting for this IPC call to finish. The session has
+        // already been written by `account::qr_poll`, so service activation is
+        // safe to continue in the blocking pool after the response is sent.
         let app_c = app.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || activate_authenticated_services(&app_c)).await;
+        if let Some(state) = res.account.clone() {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                activate_after_account_login(&app_c, &state, &previous_user)
+            });
+        }
     }
     Ok(res)
 }
@@ -1951,6 +2177,7 @@ async fn auth_revoke_other_sessions(app: AppHandle) -> Result<account::SessionLi
 
 #[tauri::command]
 async fn auth_logout(app: AppHandle) -> account::AccountState {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
     let st = tauri::async_runtime::spawn_blocking(account::logout)
         .await
         .unwrap_or_else(|_| account::AccountState::logged_out(None));
@@ -1960,7 +2187,31 @@ async fn auth_logout(app: AppHandle) -> account::AccountState {
     st
 }
 
+#[tauri::command]
+async fn auth_switch_saved_account(
+    app: AppHandle,
+    user_id: String,
+) -> Result<account::AccountState, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let state = tauri::async_runtime::spawn_blocking(move || account::switch_saved_account(&user_id))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|error| Problem::failed(format!("{error:#}")))?;
+    let app_handle = app.clone();
+    let state_for_restart = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        deactivate_authenticated_services(&app_handle, &state_for_restart);
+        activate_authenticated_services(&app_handle);
+    })
+    .await
+    .map_err(Problem::failed)?;
+    Ok(state)
+}
+
 fn check_sync_auth_revoke(app: &AppHandle, err_msg: &str) {
+    if account::is_authenticated_local() {
+        return;
+    }
     if err_msg.contains("AUTH:not_allowed")
         || err_msg.contains("AUTH:user_disabled")
         || err_msg.contains("AUTH:session_revoked")
@@ -1971,26 +2222,39 @@ fn check_sync_auth_revoke(app: &AppHandle, err_msg: &str) {
     }
 }
 
-#[tauri::command]
-async fn webdav_load_config() -> webdav::WebDavConfig {
-    tauri::async_runtime::spawn_blocking(webdav::load_config)
-        .await
-        .unwrap_or_default()
+fn sync_config_for(expected_user_id: Option<&str>) -> Result<webdav::WebDavConfig, Problem> {
+    webdav::ensure_current_account_scope(expected_user_id).map_err(Problem::failed)?;
+    let cfg = webdav::load_config();
+    if cfg.account_scope.as_deref() != expected_user_id {
+        return Err(Problem::failed("AUTH:account_changed"));
+    }
+    Ok(cfg)
 }
 
 #[tauri::command]
-async fn webdav_save_config(mut config: webdav::WebDavConfig) -> Result<webdav::WebDavConfig, Problem> {
+async fn webdav_load_config(expected_user_id: Option<String>) -> Result<webdav::WebDavConfig, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    tauri::async_runtime::spawn_blocking(move || sync_config_for(expected_user_id.as_deref()))
+        .await
+        .map_err(Problem::failed)?
+}
+
+#[tauri::command]
+async fn webdav_save_config(
+    mut config: webdav::WebDavConfig,
+    expected_user_id: Option<String>,
+) -> Result<webdav::WebDavConfig, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let existing = sync_config_for(expected_user_id.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let existing = webdav::load_config();
-        if config.profile_id.trim().is_empty() {
-            config.profile_id = existing.profile_id;
-        }
-        if config.deleted_devices.is_empty() {
-            config.deleted_devices = existing.deleted_devices;
-        }
-        if config.cached_peer_direct_addrs.is_empty() {
-            config.cached_peer_direct_addrs = existing.cached_peer_direct_addrs;
-        }
+        // A settings panel may have stayed open while a background sync finished.
+        // Only preferences belong to that panel, never identity or sync metadata.
+        config.account_scope = existing.account_scope;
+        config.profile_id = existing.profile_id;
+        config.deleted_devices = existing.deleted_devices;
+        config.cached_peer_direct_addrs = existing.cached_peer_direct_addrs;
+        config.last_sync_at = existing.last_sync_at;
+        config.last_sync_status = existing.last_sync_status;
         webdav::save_config(&config)?;
         Ok::<_, anyhow::Error>(webdav::load_config())
     })
@@ -2000,16 +2264,18 @@ async fn webdav_save_config(mut config: webdav::WebDavConfig) -> Result<webdav::
 }
 
 #[tauri::command]
-async fn webdav_test(app: AppHandle, config: webdav::WebDavConfig) -> Result<webdav::WebDavTestResult, Problem> {
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        let mut cfg = config;
-        if cfg.profile_id.trim().is_empty() {
-            cfg.profile_id = webdav::load_config().profile_id;
-        }
-        webdav::test_connection(&cfg)
-    })
+async fn webdav_test(
+    app: AppHandle,
+    mut config: webdav::WebDavConfig,
+    expected_user_id: Option<String>,
+) -> Result<webdav::WebDavTestResult, Problem> {
+    let existing = webdav_load_config(expected_user_id.clone()).await?;
+    config.account_scope = existing.account_scope;
+    config.profile_id = existing.profile_id;
+    let res = tauri::async_runtime::spawn_blocking(move || webdav::test_connection(&config))
     .await
     .map_err(Problem::failed)?;
+    webdav::ensure_current_account_scope(expected_user_id.as_deref()).map_err(Problem::failed)?;
     res.map_err(|e| {
         let msg = format!("{e:#}");
         check_sync_auth_revoke(&app, &msg);
@@ -2022,29 +2288,43 @@ async fn webdav_backup(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     frontend: webdav::FrontendPrefs,
+    expected_user_id: Option<String>,
 ) -> Result<webdav::SyncActionResult, Problem> {
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let cfg = sync_config_for(expected_user_id.as_deref())?;
     let host_code = current_host_code_str(&state);
+    let account_scope = cfg.account_scope.clone();
+    let devices_scope = account_scope.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let cfg = webdav::load_config();
-        let local_devices = devices::load();
-        webdav::backup_now(&cfg, &local_devices, host_code, &frontend)
+        webdav::with_sync_lock(|| {
+            let local_devices = match devices_scope.as_deref() {
+                Some(user_id) => devices::load_for_account(user_id),
+                None => devices::load(),
+            };
+            webdav::backup_now(&cfg, &local_devices, host_code, &frontend)
+        })
     })
     .await
     .map_err(Problem::failed)?;
-    res.map_err(|e| {
+    let result = res.map_err(|e| {
         let msg = format!("{e:#}");
         check_sync_auth_revoke(&app, &msg);
         Problem::failed(msg)
-    })
+    })?;
+    webdav::ensure_current_account_scope(account_scope.as_deref())
+        .map_err(|error| Problem::failed(format!("{error:#}")))?;
+    Ok(result)
 }
 
 async fn apply_webdav_result(
     app: &AppHandle,
     state: &tauri::State<'_, AppState>,
     res: &webdav::SyncActionResult,
-) {
+    account_user_id: Option<&str>,
+    language_revision: u64,
+) -> Result<(), Problem> {
     if let Some(devs) = &res.applied_devices {
-        let _ = devices_save(state.clone(), devs.clone()).await;
+        devices_save_inner(state.clone(), devs.clone(), account_user_id.map(str::to_owned)).await?;
     }
     if let Some(srv) = &res.applied_server
         && !config::addresses_locked()
@@ -2076,14 +2356,14 @@ async fn apply_webdav_result(
                 local_active.clone()
             };
             if merged != local_profiles || next_active != local_active {
-                let _ = save_servers(state.clone(), merged, next_active).await;
+                save_servers(state.clone(), merged, next_active).await?;
             }
         } else if !srv.server.trim().is_empty() {
             let (cur_srv, cur_fp) = config::server_config();
             let norm_srv = airhand_link::invite::normalize_addr(&srv.server).unwrap_or_default();
             let norm_fp = airhand_link::invite::normalize_fingerprint(&srv.fingerprint).unwrap_or_default();
             if !norm_srv.is_empty() && (norm_srv != cur_srv || norm_fp != cur_fp) {
-                let _ = save_server(state.clone(), norm_srv, norm_fp).await;
+                save_server(state.clone(), norm_srv, norm_fp).await?;
             }
         }
     }
@@ -2095,27 +2375,33 @@ async fn apply_webdav_result(
                 _ => None,
             };
             if let Some(l) = lang {
-                set_lang(app, l);
+                set_synced_lang(app, l, language_revision).await?;
             }
         }
+        #[cfg(not(target_os = "ios"))]
         if let Some(lock_on_end) = desk.get("lockOnEnd").and_then(|v| v.as_bool()) {
             if let Some(h) = &state.services.lock().unwrap().host {
                 h.set_lock_on_end(&state.hub, lock_on_end);
             }
         }
+        #[cfg(not(target_os = "ios"))]
         if let Some(prevent_sleep) = desk.get("preventSleep").and_then(|v| v.as_bool()) {
             if let Some(h) = &state.services.lock().unwrap().host {
                 h.set_prevent_sleep(&state.hub, prevent_sleep);
             }
         }
-        let chan = desk
-            .get("updateChannel")
-            .and_then(|v| serde_json::from_value::<update::Channel>(v.clone()).ok());
-        let auto_check = desk.get("checkUpdates").and_then(|v| v.as_bool());
-        if chan.is_some() || auto_check.is_some() {
-            set_update_prefs(app, chan, auto_check);
+        #[cfg(not(target_os = "ios"))]
+        {
+            let chan = desk
+                .get("updateChannel")
+                .and_then(|v| serde_json::from_value::<update::Channel>(v.clone()).ok());
+            let auto_check = desk.get("checkUpdates").and_then(|v| v.as_bool());
+            if chan.is_some() || auto_check.is_some() {
+                set_update_prefs(app, chan, auto_check);
+            }
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2124,12 +2410,22 @@ async fn webdav_restore(
     state: tauri::State<'_, AppState>,
     selection: webdav::SyncSelection,
     frontend: webdav::FrontendPrefs,
+    expected_user_id: Option<String>,
 ) -> Result<webdav::SyncActionResult, Problem> {
+    let language_revision = LANGUAGE_PREFERENCE_REVISION.load(Ordering::Acquire);
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let cfg = sync_config_for(expected_user_id.as_deref())?;
     let host_code = current_host_code_str(&state);
+    let account_scope = cfg.account_scope.clone();
+    let devices_scope = account_scope.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let cfg = webdav::load_config();
-        let local_devices = devices::load();
-        webdav::pull_or_sync(&cfg, &selection, &local_devices, host_code, &frontend, false)
+        webdav::with_sync_lock(|| {
+            let local_devices = match devices_scope.as_deref() {
+                Some(user_id) => devices::load_for_account(user_id),
+                None => devices::load(),
+            };
+            webdav::pull_or_sync(&cfg, &selection, &local_devices, host_code, &frontend, false)
+        })
     })
     .await
     .map_err(Problem::failed)?
@@ -2138,7 +2434,16 @@ async fn webdav_restore(
         check_sync_auth_revoke(&app, &msg);
         Problem::failed(msg)
     })?;
-    apply_webdav_result(&app, &state, &res).await;
+    webdav::ensure_current_account_scope(account_scope.as_deref())
+        .map_err(|error| Problem::failed(format!("{error:#}")))?;
+    apply_webdav_result(
+        &app,
+        &state,
+        &res,
+        account_scope.as_deref(),
+        language_revision,
+    )
+    .await?;
     Ok(res)
 }
 
@@ -2148,12 +2453,22 @@ async fn webdav_sync(
     state: tauri::State<'_, AppState>,
     selection: webdav::SyncSelection,
     frontend: webdav::FrontendPrefs,
+    expected_user_id: Option<String>,
 ) -> Result<webdav::SyncActionResult, Problem> {
+    let language_revision = LANGUAGE_PREFERENCE_REVISION.load(Ordering::Acquire);
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let cfg = sync_config_for(expected_user_id.as_deref())?;
     let host_code = current_host_code_str(&state);
+    let account_scope = cfg.account_scope.clone();
+    let devices_scope = account_scope.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let cfg = webdav::load_config();
-        let local_devices = devices::load();
-        webdav::pull_or_sync(&cfg, &selection, &local_devices, host_code, &frontend, true)
+        webdav::with_sync_lock(|| {
+            let local_devices = match devices_scope.as_deref() {
+                Some(user_id) => devices::load_for_account(user_id),
+                None => devices::load(),
+            };
+            webdav::pull_or_sync(&cfg, &selection, &local_devices, host_code, &frontend, true)
+        })
     })
     .await
     .map_err(Problem::failed)?
@@ -2162,13 +2477,95 @@ async fn webdav_sync(
         check_sync_auth_revoke(&app, &msg);
         Problem::failed(msg)
     })?;
-    apply_webdav_result(&app, &state, &res).await;
+    webdav::ensure_current_account_scope(account_scope.as_deref())
+        .map_err(|error| Problem::failed(format!("{error:#}")))?;
+    apply_webdav_result(
+        &app,
+        &state,
+        &res,
+        account_scope.as_deref(),
+        language_revision,
+    )
+    .await?;
     Ok(res)
+}
+
+#[tauri::command]
+async fn webdav_pull_remote(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    frontend: webdav::FrontendPrefs,
+    expected_user_id: Option<String>,
+) -> Result<webdav::SyncActionResult, Problem> {
+    let language_revision = LANGUAGE_PREFERENCE_REVISION.load(Ordering::Acquire);
+    let _scope_guard = ACCOUNT_SYNC_GATE.lock().await;
+    let cfg = sync_config_for(expected_user_id.as_deref())?;
+    let host_code = current_host_code_str(&state);
+    let account_scope = cfg.account_scope.clone();
+    let devices_scope = account_scope.clone();
+    let selection = webdav::SyncSelection {
+        source_profile: webdav::SOURCE_ALL.to_owned(),
+        sync_devices: cfg.sync_devices,
+        sync_server: false,
+        sync_settings: cfg.sync_settings,
+        backup_file: None,
+    };
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        webdav::with_sync_lock(|| {
+            let local_devices = match devices_scope.as_deref() {
+                Some(user_id) => devices::load_for_account(user_id),
+                None => devices::load(),
+            };
+            webdav::pull_remote_changes(&cfg, &selection, &local_devices, host_code, &frontend)
+        })
+    })
+    .await
+    .map_err(Problem::failed)?
+    .map_err(|error| {
+        let message = format!("{error:#}");
+        check_sync_auth_revoke(&app, &message);
+        Problem::failed(message)
+    })?;
+    webdav::ensure_current_account_scope(account_scope.as_deref())
+        .map_err(|error| Problem::failed(format!("{error:#}")))?;
+    apply_webdav_result(
+        &app,
+        &state,
+        &res,
+        account_scope.as_deref(),
+        language_revision,
+    )
+    .await?;
+    Ok(res)
+}
+
+#[tauri::command]
+async fn webdav_watch(
+    app: AppHandle,
+    revision: Option<String>,
+    expected_user_id: Option<String>,
+) -> Result<webdav::RepoWatchSnapshot, Problem> {
+    // Capture the authenticated account, then release the gate for the long poll.
+    let cfg = webdav_load_config(expected_user_id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        webdav::watch_account_repo(&cfg, revision.as_deref())
+    })
+    .await
+    .map_err(Problem::failed)?
+    .map_err(|error| {
+        let message = format!("{error:#}");
+        check_sync_auth_revoke(&app, &message);
+        Problem::failed(message)
+    })
 }
 
 // ───────────────────────────── 入口 ─────────────────────────────
 
+#[cfg(not(target_os = "ios"))]
 pub fn run() {
+    if config::auth_required() {
+        airhand_link::account_pairing::require_account();
+    }
     // Windows：系统服务（--agent）以登录用户身份拉起的轻量 ConPTY 代理子进程（见 host::term::pty_helper_cli）
     #[cfg(windows)]
     if let Some(code) = host::term::pty_helper_cli() {
@@ -2186,6 +2583,11 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     if let Some(code) = host::virtual_display::cli() {
         std::process::exit(code);
+    }
+    if config::auth_required() {
+        airhand_link::account_pairing::register_refresher(Some(std::sync::Arc::new(|| {
+            let _ = account::verify_session();
+        })));
     }
     init_logging();
     // Windows：为所有用户安装的 Airhand 由系统服务运行被控端；仅为当前用户安装的（没有系统服务）和调试构建直接运行时
@@ -2283,6 +2685,7 @@ pub fn run() {
             services: Mutex::default(),
             host_code: HostCode::default(),
             console_opening: AtomicBool::new(false),
+            console_size: Default::default(),
             webview_dirs: Mutex::default(),
             service_mode,
             console: Default::default(),
@@ -2290,6 +2693,7 @@ pub fn run() {
             server_gen: tokio::sync::watch::Sender::new(0),
             open_server_panel: AtomicBool::new(false),
             open_host_qr: AtomicBool::new(false),
+            #[cfg(windows)]
             single_instance: Mutex::new(None),
         })
         // 控制台的麦克风（把本机的麦克风发给对方，见 client/src/lib/mic.ts）：用户在连接里打开了才会用到，
@@ -2305,7 +2709,6 @@ pub fn run() {
             clipboard_text,
             set_fullscreen,
             window_fullscreen,
-            set_ime_ascii_mode,
             warp_pointer,
             popout_set_fullscreen,
             popout_fullscreen,
@@ -2313,6 +2716,8 @@ pub fn run() {
             popout_close,
             switch_to_host,
             devices_load,
+            #[cfg(any(windows, target_os = "macos"))]
+            unlock_vault::saved_device_unlock,
             devices_save,
             save_server,
             save_servers,
@@ -2329,6 +2734,7 @@ pub fn run() {
             update_set_channel,
             update_set_auto_check,
             scandrop_state,
+            scandrop_decide_download,
             scandrop_ensure_room,
             scandrop_join_room,
             peer_direct_hints,
@@ -2343,10 +2749,14 @@ pub fn run() {
             auth_set_password,
             auth_qr_create,
             auth_qr_poll,
+            auth_qr_cancel,
+            auth_qr_scan,
+            auth_qr_confirm,
             auth_sessions,
             auth_revoke_session,
             auth_revoke_other_sessions,
             auth_logout,
+            auth_switch_saved_account,
             scandrop_set_compact,
             scandrop_open_window,
             scandrop_close_window,
@@ -2372,20 +2782,35 @@ pub fn run() {
             scandrop_p2p_binary,
             webdav_load_config,
             webdav_save_config,
+            ssh::ssh_connect,
+            ssh::ssh_input,
+            ssh::ssh_resize,
+            ssh::ssh_close,
+            ssh::ssh_sftp,
+            ssh::ssh_exec_quick,
+            ssh::ssh_power,
+            ssh::ssh_classify_network,
+            ssh::ssh_discover_tailscale,
+            ssh::ssh_probe_targets,
+            ssh::ssh_list_hosts,
+            ssh::ssh_save_host,
+            ssh::ssh_delete_host,
+            ssh::ssh_import_hosts,
             webdav_test,
             webdav_backup,
             webdav_restore,
             webdav_sync,
+            webdav_pull_remote,
+            webdav_watch,
             tray_state,
             tray_action,
-            tray_forget_paired_one,
-            tray_set_permanent_pairing,
             export_share_config,
             import_share_config,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             scandrop::register_app(&handle);
+            scandrop::refresh_account_room();
             if tray::available() {
                 tray::create(&handle)?;
             }
@@ -2406,37 +2831,10 @@ pub fn run() {
                     Hosting::InProcess(HostService::start(hub.clone(), code))
                 };
                 app.state::<AppState>().services.lock().unwrap().host = Some(hosting);
-                if config::auth_required() {
-                    let verify_handle = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let mut first = true;
-                        loop {
-                            if !first {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                            }
-                            first = false;
-                            if !account::is_authenticated_local() {
-                                continue;
-                            }
-                            let verified = tauri::async_runtime::spawn_blocking(account::verify_session)
-                                .await
-                                .unwrap_or_else(|_| account::AccountState::logged_out(None));
-                            if verified.enabled && !verified.logged_in {
-                                let vh = verify_handle.clone();
-                                let v_c = verified.clone();
-                                let _ = tauri::async_runtime::spawn_blocking(move || {
-                                    deactivate_authenticated_services(&vh, &v_c);
-                                })
-                                .await;
-                            } else {
-                                let _ = verify_handle.emit_to(CONSOLE, "auth-changed", &verified);
-                            }
-                        }
-                    });
-                }
             } else {
                 open_console(&handle);
             }
+            start_account_verification(&handle);
             register_drop_hooks(&handle);
             drop_sink::spawn_temp_cleanup();
             let drop_cfg = config::drop_settings();
@@ -2457,18 +2855,13 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             {
-                // 直接进入控制端时用不到被控端的权限，切回被控端时再请求
-                if !dev_controller {
-                    host::macos::request_permissions();
-                }
                 watch_permissions(hub.clone());
                 login_item_startup(hub.clone());
             }
 
-            // 状态（或界面语言）变化 → 刷新托盘 / 通知控制台
+            // 状态变化时刷新托盘；语言事件在更新语言状态时直接发送
             let mut rx = hub.subscribe();
             tauri::async_runtime::spawn(async move {
-                let mut lang = None;
                 let mut update = None;
                 let mut last_tray: Option<TraySnapshot> = None;
                 loop {
@@ -2483,19 +2876,17 @@ pub fn run() {
                             prev.controller_count != tray_snap.controller_count
                                 || prev.controller_names != tray_snap.controller_names
                         });
+                        let new_approval = tray_snap.pending_approvals.iter().any(|request| {
+                            last_tray.as_ref().is_none_or(|last| {
+                                !last.pending_approvals.iter().any(|r| r.id == request.id)
+                            })
+                        });
+                        if new_approval { open_console(&handle); }
                         let _ = handle.emit_to(CONSOLE, "tray-state", &tray_snap);
                         last_tray = Some(tray_snap);
                         if controllers_changed {
                             scandrop::notify_records_changed();
                         }
-                    }
-                    let cur = i18n::current();
-                    if lang.replace(cur) != Some(cur) {
-                        if let Some(w) = handle.get_webview_window(CONSOLE) {
-                            let _ = w.set_title(&console_title());
-                        }
-                        let _ = handle.emit_to(CONSOLE, "lang-changed", cur);
-                        let _ = handle.emit_to(scandrop::WINDOW_LABEL, "lang-changed", cur);
                     }
                     if update.as_ref() != Some(&st.update) {
                         let _ = handle.emit_to(CONSOLE, "update-changed", &st.update);
@@ -2509,15 +2900,29 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == CONSOLE && matches!(event, WindowEvent::Destroyed) {
-                on_console_destroyed(window.app_handle());
+            match event {
+                WindowEvent::Resized(size) if window.label() == CONSOLE => {
+                    window_size::resized(window, *size);
+                }
+                WindowEvent::Destroyed => {
+                    scandrop::release_p2p_window(window.app_handle(), window.label());
+                    if window.label() == CONSOLE {
+                        on_console_destroyed(window.app_handle());
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())
         .expect("can't initialize Tauri");
     // 单实例一直占到进程退出（或 RunEvent::Exit 开头立即释放，避免清理临时目录阻塞升级重启）。
     // 仅为当前用户安装时，如果运行中别的用户为所有用户安装了 Airhand，watch_service_installed 会提前从 AppState 取出释放
-    *app.state::<AppState>().single_instance.lock().unwrap() = Some(instance);
+    #[cfg(not(windows))]
+    let mut instance = Some(instance);
+    #[cfg(windows)]
+    {
+        *app.state::<AppState>().single_instance.lock().unwrap() = Some(instance);
+    }
     #[cfg(windows)]
     if user_install {
         watch_service_installed(app.handle().clone());
@@ -2531,16 +2936,25 @@ pub fn run() {
         app
     };
 
-    app.run(|app, event| match event {
+    app.run(move |app, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Ready if !login_item::launched_at_login() => set_mode(app, Mode::Controller),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => set_mode(app, Mode::Controller),
         // 托盘程序：关闭所有窗口时不退出
         RunEvent::ExitRequested {
             code: None, api, ..
         } => api.prevent_exit(),
         RunEvent::Exit => {
+            window_size::save(app);
             EXITING.store(true, Ordering::Release);
             let state = app.state::<AppState>();
             // 先释放单实例互斥量，再清理 WebView2 临时目录（最多耗时数秒），防止升级后拉起的新实例误判重复退出
-            let _ = state.single_instance.lock().unwrap().take();
+            #[cfg(windows)]
+            drop(state.single_instance.lock().unwrap().take());
+            // The Mach port belongs to this event loop thread.
+            #[cfg(not(windows))]
+            drop(instance.take());
             {
                 let mut sv = state.services.lock().unwrap();
                 sv.host = None;
@@ -2578,6 +2992,7 @@ pub fn run() {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 /// Windows 安装版：被控端在系统服务里运行。打开 Airhand 时服务没有运行就启动它；服务停止后托盘也退出。
 #[cfg(windows)]
 fn start_service_link(app: &AppHandle, hub: &StatusHub) -> Hosting {
@@ -2648,6 +3063,7 @@ fn watch_service_installed(app: AppHandle) {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 #[cfg(not(windows))]
 fn start_service_link(_app: &AppHandle, _hub: &StatusHub) -> Hosting {
     unreachable!("the host only runs as a service on Windows")
@@ -2785,7 +3201,8 @@ fn init_logging() {
 /// 信号处理函数里只做一件事：往管道里写一个字节（异步信号安全），由单独的线程读到后通知事件循环退出。
 #[cfg(target_os = "linux")]
 fn exit_on_signals(app: AppHandle) {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    #[cfg(not(target_os = "ios"))]
+use std::sync::atomic::{AtomicI32, Ordering};
     static PIPE: AtomicI32 = AtomicI32::new(-1);
 
     extern "C" fn on_signal(_: libc::c_int) {
@@ -2825,6 +3242,7 @@ fn exit_on_signals(app: AppHandle) {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn enable_dpi_awareness() {
     #[cfg(windows)]
     unsafe {
@@ -2836,8 +3254,10 @@ pub(crate) fn enable_dpi_awareness() {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 static DROP_APP: std::sync::OnceLock<Mutex<Option<AppHandle>>> = std::sync::OnceLock::new();
 
+#[cfg(not(target_os = "ios"))]
 fn register_drop_hooks(app: &AppHandle) {
     *DROP_APP.get_or_init(Mutex::default).lock().unwrap() = Some(app.clone());
     drop_sink::set_hooks(drop_sink::PlatformHooks {
@@ -2848,6 +3268,7 @@ fn register_drop_hooks(app: &AppHandle) {
     });
 }
 
+#[cfg(not(target_os = "ios"))]
 fn hook_mark_text_synced(hash: u64) {
     #[cfg(windows)]
     if let Some(app) = DROP_APP.get().and_then(|m| m.lock().unwrap().clone())
@@ -2859,6 +3280,7 @@ fn hook_mark_text_synced(hash: u64) {
     crate::clipboard::mark_hash_synced(hash);
 }
 
+#[cfg(not(target_os = "ios"))]
 fn hook_inject_paste() {
     #[cfg(windows)]
     if let Some(app) = DROP_APP.get().and_then(|m| m.lock().unwrap().clone())
@@ -2870,6 +3292,7 @@ fn hook_inject_paste() {
     host::input::inject_paste();
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 查询当前已连上本机被控端的远控控制端数量与首个设备名（供独立传文件悬浮窗显示与直传分流）
 pub(crate) fn remote_controllers_summary() -> (usize, Option<String>) {
     let Some(app) = DROP_APP.get().and_then(|m| m.lock().unwrap().clone()) else {
@@ -2889,6 +3312,7 @@ pub(crate) fn remote_controllers_summary() -> (usize, Option<String>) {
     (count, name)
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 通过当前活跃远控会话向已连接控制端直接推送文件（无需额外扫描 ScanDrop 二维码）
 pub(crate) fn push_to_remote_controllers_files(paths: Vec<PathBuf>) -> bool {
     if paths.is_empty() {
@@ -2910,6 +3334,7 @@ pub(crate) fn push_to_remote_controllers_files(paths: Vec<PathBuf>) -> bool {
         .is_some_and(|h| h.push_files(paths))
 }
 
+#[cfg(not(target_os = "ios"))]
 /// 通过当前活跃远控会话向已连接控制端直接推送文本
 pub(crate) fn push_to_remote_controllers_text(text: String) -> bool {
     if text.is_empty() {
@@ -2931,6 +3356,7 @@ pub(crate) fn push_to_remote_controllers_text(text: String) -> bool {
         .is_some_and(|h| h.push_text(text))
 }
 
+#[cfg(not(target_os = "ios"))]
 fn register_scandrop_hotkey(app: &AppHandle, hotkey: &str) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let gs = app.global_shortcut();
@@ -3004,17 +3430,27 @@ async fn apply_drop_settings(
         .map_err(|e| format!("{e:#}"))?;
     }
 
+    #[cfg(not(target_os = "ios"))]
     if scandrop_float_enabled {
         register_scandrop_hotkey(app, &scandrop_hotkey);
     } else {
         register_scandrop_hotkey(app, "");
     }
+    #[cfg(target_os = "ios")]
+    let _ = app;
     if relay_changed {
         scandrop::start_or_refresh_room();
     } else {
         scandrop::notify_records_changed();
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn scandrop_decide_download(id: String, accept: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if accept { scandrop::accept_incoming_transfer(&id) } else { scandrop::decline_incoming_transfer(&id) }
+    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3031,11 +3467,10 @@ async fn scandrop_ensure_room() -> scandrop::ScanDropSnapshot {
             .await
             .unwrap_or_else(|_| scandrop::current_snapshot());
     }
-    tauri::async_runtime::spawn_blocking(scandrop::ensure_room_and_snapshot)
-        .await
-        .unwrap_or_else(|_| scandrop::ensure_room_and_snapshot())
+    scandrop::ensure_room_and_snapshot().await
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_set_compact(app: AppHandle, compact: bool) -> Result<(), String> {
     let app_c = app.clone();
@@ -3045,6 +3480,7 @@ async fn scandrop_set_compact(app: AppHandle, compact: bool) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_open_window(app: AppHandle) -> Result<(), String> {
     if !account::is_authenticated_local() {
@@ -3054,12 +3490,14 @@ async fn scandrop_open_window(app: AppHandle) -> Result<(), String> {
     scandrop::open_or_focus(&app).map_err(|e| format!("{e:#}"))
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_close_window(app: AppHandle) -> Result<(), String> {
     scandrop::close_window(&app);
     Ok(())
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_set_float_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
     let cur = config::drop_settings();
@@ -3089,16 +3527,19 @@ async fn scandrop_save_settings(
     res
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_set_auto_send(on: bool) {
     let _ = tauri::async_runtime::spawn_blocking(move || scandrop::set_auto_send_on_join(on)).await;
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_refresh_clipboard() {
     scandrop::refresh_clipboard_preview();
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_send_clipboard() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(scandrop::send_clipboard_now)
@@ -3185,6 +3626,7 @@ async fn scandrop_send_blob(request: tauri::ipc::Request<'_>) -> Result<(), Stri
         .map_err(|e| format!("{e:#}"))
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_send_files(paths: Vec<String>) -> Result<(), String> {
     let bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
@@ -3207,7 +3649,9 @@ async fn scandrop_remove_record(id: u64) {
 #[tauri::command]
 async fn scandrop_refresh() -> scandrop::ScanDropSnapshot {
     tauri::async_runtime::spawn_blocking(|| {
-        scandrop::start_or_refresh_room();
+        if account::is_authenticated_local() {
+            scandrop::start_or_refresh_room();
+        }
         scandrop::current_snapshot()
     })
     .await
@@ -3236,6 +3680,7 @@ fn shell_open_windows(target: &str) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_open_folder(path: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -3252,20 +3697,32 @@ async fn scandrop_open_folder(path: String) {
         }
         #[cfg(not(windows))]
         {
-            let target = if p.is_file() {
-                p.parent().map(PathBuf::from).unwrap_or(p)
-            } else {
-                p
-            };
             #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&target).spawn();
+            {
+                if p.is_file() {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(&p)
+                        .spawn();
+                } else {
+                    let _ = std::process::Command::new("/usr/bin/open").arg(&p).spawn();
+                }
+            }
             #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+            {
+                let target = if p.is_file() {
+                    p.parent().map(PathBuf::from).unwrap_or(p)
+                } else {
+                    p
+                };
+                let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+            }
         }
     })
     .await;
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_open_file(path: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -3282,13 +3739,14 @@ async fn scandrop_open_file(path: String) {
             shell_open_windows(s);
         }
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&p).spawn();
+        let _ = std::process::Command::new("/usr/bin/open").arg(&p).spawn();
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&p).spawn();
     })
     .await;
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_open_url(url: String) {
     if !drop_sink::is_pure_url(&url) {
@@ -3299,13 +3757,14 @@ async fn scandrop_open_url(url: String) {
         #[cfg(windows)]
         shell_open_windows(&trimmed);
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&trimmed).spawn();
+        let _ = std::process::Command::new("/usr/bin/open").arg(&trimmed).spawn();
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&trimmed).spawn();
     })
     .await;
 }
 
+#[cfg(not(target_os = "ios"))]
 #[tauri::command]
 async fn scandrop_copy_record(id: u64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -3339,8 +3798,8 @@ async fn scandrop_copy_record(id: u64) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn scandrop_p2p_attach(on_out: tauri::ipc::Channel<tauri::ipc::Response>) {
-    scandrop::attach_p2p_channel(on_out);
+async fn scandrop_p2p_attach(window: tauri::WebviewWindow, on_out: tauri::ipc::Channel<tauri::ipc::Response>) -> bool {
+    scandrop::attach_p2p_channel(window.label(), on_out)
 }
 
 #[tauri::command]
@@ -3377,93 +3836,4 @@ async fn scandrop_p2p_binary(request: tauri::ipc::Request<'_>) -> Result<(), Str
     let owned = bytes.to_vec();
     let _ = tauri::async_runtime::spawn_blocking(move || scandrop::handle_p2p_binary(&owned)).await;
     Ok(())
-}
-
-
-/// 切换本机输入法到英文 ASCII 模式（Windows IMM32 / macOS Carbon TIS），
-/// 防止远程控屏时本机中文输入法抢占快捷键或乱打拼音。
-#[tauri::command]
-fn set_ime_ascii_mode(ascii: bool) -> bool {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        use windows::Win32::System::LibraryLoader::{
-            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        use windows::core::{s, w};
-
-        type ImmGetContextFn = unsafe extern "system" fn(isize) -> isize;
-        type ImmGetConvFn = unsafe extern "system" fn(isize, *mut u32, *mut u32) -> i32;
-        type ImmSetConvFn = unsafe extern "system" fn(isize, u32, u32) -> i32;
-        type ImmReleaseContextFn = unsafe extern "system" fn(isize, isize) -> i32;
-
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return false;
-            }
-            let Ok(lib) = LoadLibraryExW(w!("imm32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
-                return false;
-            };
-            let (Some(p_get), Some(p_get_conv), Some(p_set_conv), Some(p_rel)) = (
-                GetProcAddress(lib, s!("ImmGetContext")),
-                GetProcAddress(lib, s!("ImmGetConversionStatus")),
-                GetProcAddress(lib, s!("ImmSetConversionStatus")),
-                GetProcAddress(lib, s!("ImmReleaseContext")),
-            ) else {
-                return false;
-            };
-            let imm_get: ImmGetContextFn = std::mem::transmute(p_get);
-            let imm_get_conv: ImmGetConvFn = std::mem::transmute(p_get_conv);
-            let imm_set_conv: ImmSetConvFn = std::mem::transmute(p_set_conv);
-            let imm_rel: ImmReleaseContextFn = std::mem::transmute(p_rel);
-
-            let himc = imm_get(hwnd.0 as isize);
-            if himc == 0 {
-                return false;
-            }
-            let (mut conv, mut sent) = (0u32, 0u32);
-            let ok = if imm_get_conv(himc, &mut conv, &mut sent) != 0 {
-                const IME_CMODE_NATIVE: u32 = 0x0001;
-                let next = if ascii {
-                    conv & !IME_CMODE_NATIVE
-                } else {
-                    conv | IME_CMODE_NATIVE
-                };
-                imm_set_conv(himc, next, sent) != 0
-            } else {
-                false
-            };
-            let _ = imm_rel(hwnd.0 as isize, himc);
-            let _ = std::ptr::null::<c_void>();
-            ok
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if !ascii {
-            return false;
-        }
-        #[link(name = "Carbon", kind = "framework")]
-        unsafe extern "C" {
-            fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *mut std::ffi::c_void;
-            fn TISSelectInputSource(source: *mut std::ffi::c_void) -> i32;
-            fn CFRelease(cf: *mut std::ffi::c_void);
-        }
-        unsafe {
-            let src = TISCopyCurrentASCIICapableKeyboardInputSource();
-            if src.is_null() {
-                return false;
-            }
-            let status = TISSelectInputSource(src);
-            CFRelease(src);
-            status == 0
-        }
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = ascii;
-        false
-    }
 }

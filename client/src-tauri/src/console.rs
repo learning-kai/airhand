@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::{info, warn};
 
 use crate::status::{self, Mode};
-use crate::{AppState, clipboard, config};
+use crate::{AppState, config};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -132,7 +132,15 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         identity,
         info,
         report,
-        clipboard: Some(|| Box::new(clipboard::ClipSync::new())),
+        #[cfg(not(target_os = "ios"))]
+        clipboard: Some(|| Box::new(crate::clipboard::ClipSync::new())),
+        #[cfg(target_os = "ios")]
+        clipboard: Some(|| Box::new(crate::ios::IosClipSync::new())),
+        local_drop_paths: !cfg!(target_os = "ios"),
+        #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
+        unlock_vault: crate::unlock_vault::for_console(),
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+        unlock_vault: None,
         session: session_guard(),
     };
     tokio::select! {
@@ -153,7 +161,9 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
 fn session_guard() -> Option<fn() -> console::SessionGuard> {
     #[cfg(target_os = "macos")]
     return Some(|| Box::new(crate::awdl::session()));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    return Some(crate::ios::session_guard);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     None
 }
 
@@ -216,6 +226,7 @@ mod tests {
         // 别的网页、不带 Origin 的（不是浏览器）
         assert!(!gate.allows(&req("/0123abcd", Some("https://evil.example"))));
         assert!(!gate.allows(&req("/0123abcd", Some("null"))));
+        assert!(!gate.allows(&req("/wrong-token", Some("null"))));
         assert!(!gate.allows(&req("/0123abcd", None)));
         // 发布版没有开发服务器
         let release = Gate {

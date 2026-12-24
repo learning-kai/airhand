@@ -105,6 +105,14 @@ pub enum FsReq {
         #[n(1)]
         to: String,
     },
+    /// 请求主屏低分辨率 JPEG 预览缩略图（仅已认证同账号/已配对会话可用，绝不唤醒熄屏或触发锁屏）
+    #[n(7)]
+    Snapshot {
+        #[n(0)]
+        max_width: u16,
+        #[n(1)]
+        quality: u8,
+    },
 }
 
 /// 被控端 → 控制端：远端文件请求响应
@@ -156,6 +164,20 @@ pub enum FsResp {
     Err {
         #[n(0)]
         message: String,
+    },
+    /// 主屏缩略图响应（`data` 为 JPEG 字节；锁屏/防窥/熄屏时 `data` 为空）
+    #[n(5)]
+    Snapshot {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        #[serde(with = "serde_b64")]
+        data: Vec<u8>,
+        #[n(1)]
+        width: u16,
+        #[n(2)]
+        height: u16,
+        #[n(3)]
+        #[serde(default)]
+        locked: bool,
     },
 }
 
@@ -374,5 +396,31 @@ mod tests {
         assert_eq!(minicbor::decode::<TermHost>(&cbor2).unwrap(), ev);
         let json2 = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<TermHost>(&json2).unwrap(), ev);
+
+        let snap_req = FsReq::Snapshot {
+            max_width: 480,
+            quality: 68,
+        };
+        let snap_req_cbor = minicbor::to_vec(&snap_req).unwrap();
+        assert_eq!(minicbor::decode::<FsReq>(&snap_req_cbor).unwrap(), snap_req);
+        let snap_req_json = serde_json::to_string(&snap_req).unwrap();
+        assert_eq!(serde_json::from_str::<FsReq>(&snap_req_json).unwrap(), snap_req);
+
+        let snap_resp = FsResp::Snapshot {
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+            width: 480,
+            height: 270,
+            locked: false,
+        };
+        let snap_resp_cbor = minicbor::to_vec(&snap_resp).unwrap();
+        assert_eq!(
+            minicbor::decode::<FsResp>(&snap_resp_cbor).unwrap(),
+            snap_resp
+        );
+        let snap_resp_json = serde_json::to_string(&snap_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FsResp>(&snap_resp_json).unwrap(),
+            snap_resp
+        );
     }
 }

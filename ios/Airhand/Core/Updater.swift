@@ -86,7 +86,7 @@ struct UpdateRelease: Equatable {
 
 /// 选版本（纯函数，测试见 Tests/UpdateTests.swift）
 enum UpdateCheck {
-    /// 发布里的 IPA 叫 `Airhand_<版本>_ios-unsigned.ipa`（见 release.yml）
+    /// 发布里的 IPA 叫 `Yunshu_<版本>_ios-unsigned.ipa`（见 release.yml）
     static let assetSuffix = "ios-unsigned.ipa"
 
     /// 从 GitHub API 回答的发布列表里挑出这个通道上比 `current` 新、有 IPA 的最新版本。文件必须在 `repo` 的下载地址下面
@@ -99,9 +99,11 @@ enum UpdateCheck {
             let pre = r.bool("prerelease") || v.prerelease
             if (channel == .stable && pre) || v <= current { continue }
             if let b = best, v <= b.0 { continue }
-            let name = "Airhand_\(v)_\(suffix)"
             let assets = (r["assets"] as? [JSON]) ?? []
-            guard assets.contains(where: { $0.str("name") == name && ($0.str("browser_download_url") ?? "").hasPrefix(download) }) else { continue }
+            let names = ["Airhand_\(v)_\(suffix)", "Yunshu_\(v)_\(suffix)"]
+            guard names.contains(where: { name in
+                assets.contains(where: { $0.str("name") == name && ($0.str("browser_download_url") ?? "").hasPrefix(download) })
+            }) else { continue }
             let html = r.str("html_url") ?? ""
             best = (v, UpdateRelease(version: v.description, prerelease: pre,
                                      page: html.hasPrefix(pages) ? html : "https://github.com/\(repo)/releases/tag/\(tag)"))

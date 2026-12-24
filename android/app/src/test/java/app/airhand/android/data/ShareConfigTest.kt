@@ -1,6 +1,7 @@
 package app.airhand.android.data
 
 import app.airhand.android.BuildConfig
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,6 +9,27 @@ import org.junit.Test
 import java.nio.charset.StandardCharsets
 
 class ShareConfigTest {
+    @Test
+    fun legacyVirtualMousePreferenceFallsBackToAutomaticGestures() {
+        assertEquals(TouchMode.AUTO, Settings.parse(JSONObject().put("touchMode", "virtual_mouse")).touchMode)
+    }
+
+    @Test
+    fun keyboardPreferenceSurvivesDisablingAndOlderConfigurations() {
+        for (enabled in listOf(true, false)) {
+            val legacy = Settings.parse(JSONObject().put("autoShowKeyboard", enabled))
+            assertEquals(enabled, legacy.autoShowKeyboard)
+            assertFalse(legacy.autoUseVirtualKeyboard)
+            val saved = Settings.parse(legacy.copy(autoUseVirtualKeyboard = true).toJson())
+            assertEquals(enabled, saved.autoShowKeyboard)
+            assertTrue(saved.autoUseVirtualKeyboard)
+            val oldPrefs = ShareConfig.SharedPrefs(autoShowKeyboard = !enabled)
+            val restored = ShareConfig.applyTo(saved, ShareConfig.Payload(emptyList(), null, oldPrefs))
+            assertEquals(!enabled, restored.autoShowKeyboard)
+            assertTrue(restored.autoUseVirtualKeyboard)
+        }
+    }
+
     @Test
     fun exportNeverLeaksSecretsAndRoundTripsCleanly() {
         val fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -23,6 +45,7 @@ class ShareConfigTest {
             webdavPassword = "super_secret_password_123",
             preset = "hd",
             audio = false,
+            autoUseVirtualKeyboard = true,
             floatingHandleAutoHide = true,
             tabletAutoPip = true,
             trackpadSensitivity = 135,
@@ -60,6 +83,7 @@ class ShareConfigTest {
         }
         assertEquals("hd", merged.preset)
         assertEquals(false, merged.audio)
+        assertTrue(merged.autoUseVirtualKeyboard)
         assertEquals(135, merged.trackpadSensitivity)
         // Friend's private state untouched
         assertEquals("11223344".repeat(8), merged.identity)

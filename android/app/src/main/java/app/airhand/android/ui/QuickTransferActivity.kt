@@ -108,7 +108,7 @@ class QuickTransferActivity : ComponentActivity() {
                 finish()
                 return
             }
-            if (session != null) {
+            if (session != null && !dropReady) {
                 session.sendClipboard(text)
                 TransferHistory.record(
                     kind = TransferHistory.Kind.TEXT,
@@ -122,7 +122,7 @@ class QuickTransferActivity : ComponentActivity() {
                 finish()
                 return
             }
-            if (bgAuto) {
+            if (bgAuto && !dropReady) {
                 val target = app.backgroundTransfer.resolveTarget()
                 if (app.backgroundTransfer.liveSession() == null && target != null) {
                     val label = target.title().ifBlank { Code.format(target.code) }
@@ -184,7 +184,7 @@ class QuickTransferActivity : ComponentActivity() {
             SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         } else null
 
-        if (session == null && !bgAuto && !HostService.canOfferFiles() && app.scandrop.canSend()) {
+        if (app.scandrop.canSend()) {
             app.scandrop.sendUris(applicationContext, uris) { sent ->
                 ioScope.launch(Dispatchers.Main) {
                     Toast.makeText(

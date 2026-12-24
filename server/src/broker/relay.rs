@@ -12,7 +12,7 @@
 //! 两端的控制通道一直没都到的会话由 [`Broker::janitor`] 清掉。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_proto::files::{self, reset};
@@ -23,7 +23,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
 use rand::Rng;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::{debug, info};
@@ -32,62 +32,94 @@ use super::limits::SlotGuard;
 use super::{Broker, HANDSHAKE_TIMEOUT};
 
 /// 两端的控制通道最多等这么久
-const PENDING_TTL: Duration = Duration::from_secs(20);
+// Allow the bounded local approval prompt to finish before expiring unstarted sessions.
+const PENDING_TTL: Duration = Duration::from_secs(65);
+
+/// Media may start while the original QUIC sockets negotiate a direct
+/// path. One shared allowance covers both directions and all media lanes,
+/// including datagrams served from the hot peer cache.
+const ASSIST_WINDOW: Duration = Duration::from_secs(12);
+const ASSIST_BYTES: u64 = 6 * 1024 * 1024;
+
+struct AssistBudget {
+    started: OnceLock<Instant>,
+    remaining: AtomicU64,
+}
+
+impl AssistBudget {
+    fn new() -> Self {
+        Self {
+            started: OnceLock::new(),
+            remaining: AtomicU64::new(ASSIST_BYTES),
+        }
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        self.started.get_or_init(Instant::now).elapsed() < ASSIST_WINDOW
+            && self.remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes as u64)
+            }).is_ok()
+    }
+}
+
+/// Only the two persistent ordered streams survive the window. They carry
+/// duplicate control frames and clipboard text even after P2P takes over.
+/// Pace them instead of resetting a healthy direct session on a burst.
+struct AssistLane {
+    budget: Arc<AssistBudget>,
+    lane: SessionLane,
+    ready: Instant,
+}
+
+impl AssistLane {
+    async fn allow(&mut self, bytes: usize) -> bool {
+        let rate = match self.lane {
+            SessionLane::Video(_) => return self.budget.take(bytes),
+            SessionLane::File => return false,
+            SessionLane::Control => 32 * 1024,
+            SessionLane::Bulk => 8 * 1024,
+        };
+        let now = Instant::now();
+        if self.ready > now {
+            tokio::time::sleep_until(self.ready.into()).await;
+        }
+        self.ready = self.ready.max(now - Duration::from_secs(1))
+            + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        true
+    }
+}
 
 /// 一个会话：从服务器批准开始，到任何一端的控制通道结束为止
 pub(super) struct Session {
     /// 两端的连接（编号和连接）
-    pub(super) host: (u64, quinn::Connection),
-    pub(super) ctrl: (u64, quinn::Connection),
-    pub(super) created: Instant,
+    host: (u64, quinn::Connection),
+    ctrl: (u64, quinn::Connection),
+    created: Instant,
     /// 每一端开过哪些通道（第 i 位是 i 号通道），`[被控端, 控制端]`
     opened: [u8; 2],
     /// 每一端同时开着几条帧流（见模块说明），`[被控端, 控制端]`
-    pub(super) frames: [u16; 2],
+    frames: [u16; 2],
     /// 每一端同时开着几条文件流
-    pub(super) files: [u16; 2],
-    /// 这个会话的视频流/FEC一共转发了多少字节
-    pub(super) video_bytes: Arc<AtomicU64>,
+    files: [u16; 2],
     /// 这个会话的文件流一共转发了多少字节（会话结束时记进日志）
-    pub(super) file_bytes: Arc<AtomicU64>,
-    /// 这个会话的音频数据报一共转发了多少字节
-    pub(super) audio_bytes: Arc<AtomicU64>,
-    /// 这个会话的控制/输入/大块通道一共转发了多少字节
-    pub(super) ctrl_bytes: Arc<AtomicU64>,
-    /// 客户端上报的直连路径类型：0=Relay/未直连, 1=P2p, 2=Lan, 3=Tailscale
-    pub(super) direct_path: AtomicU8,
-    /// 客户端上报的直连 RTT（毫秒）
-    pub(super) direct_rtt_ms: AtomicU32,
-    /// 客户端上报的直连丢包率（百分之一百分点，如 25 = 0.25%）
-    pub(super) direct_loss_x100: AtomicU16,
-    /// 客户端上报的直连累计总字节数（tx + rx）
-    pub(super) direct_bytes: AtomicU64,
+    file_bytes: Arc<AtomicU64>,
     /// 会话结束时告诉所有转发任务
     ended: watch::Sender<bool>,
     /// 被控端的一个会话槽位，会话结束时归还
     _slot: SlotGuard,
     label: String,
-    pub(super) host_code: u32,
-    pub(super) host_name: String,
-    pub(super) host_os: String,
-    pub(super) ctrl_name: String,
-    pub(super) ctrl_os: String,
+    assist: Option<Arc<AssistBudget>>,
 }
 
 const CONTROL: u8 = 1 << SessionLane::Control.number();
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         host: (u64, quinn::Connection),
         ctrl: (u64, quinn::Connection),
         slot: SlotGuard,
         label: String,
-        host_code: u32,
-        host_name: String,
-        host_os: String,
-        ctrl_name: String,
-        ctrl_os: String,
+        assisted: bool,
     ) -> Self {
         Self {
             host,
@@ -96,27 +128,16 @@ impl Session {
             opened: [0; 2],
             frames: [0; 2],
             files: [0; 2],
-            video_bytes: Arc::default(),
             file_bytes: Arc::default(),
-            audio_bytes: Arc::default(),
-            ctrl_bytes: Arc::default(),
-            direct_path: AtomicU8::new(0),
-            direct_rtt_ms: AtomicU32::new(0),
-            direct_loss_x100: AtomicU16::new(0),
-            direct_bytes: AtomicU64::new(0),
             ended: watch::Sender::new(false),
             _slot: slot,
             label,
-            host_code,
-            host_name,
-            host_os,
-            ctrl_name,
-            ctrl_os,
+            assist: assisted.then(|| Arc::new(AssistBudget::new())),
         }
     }
 
     /// 两端的控制通道都到了
-    pub(super) fn started(&self) -> bool {
+    fn started(&self) -> bool {
         self.opened.iter().all(|o| o & CONTROL != 0)
     }
 
@@ -144,8 +165,6 @@ fn reject_with(mut recv: RecvStream, code: u32) {
 pub(super) struct Budget {
     /// 还能转发多少（`None`：不限）
     left: Option<u64>,
-    /// 接收方取消时立即叫停源流（文件流用）
-    stop_on_cancel: bool,
     /// 这个会话的、整个服务器的
     counted: [Arc<AtomicU64>; 2],
 }
@@ -169,12 +188,10 @@ async fn pipe(
     mut tx: SendStream,
     mut ended: watch::Receiver<bool>,
     mut budget: Option<Budget>,
+    mut assist: Option<AssistLane>,
 ) {
     // 文件接收方可能在发送方等额度时取消，不能等下一次写入才叫停源流。
-    let stopped = budget
-        .as_ref()
-        .is_some_and(|b| b.stop_on_cancel)
-        .then(|| tx.stopped());
+    let stopped = budget.is_some().then(|| tx.stopped());
     let copy = async {
         let mut chunks = [const { Bytes::new() }; 16];
         loop {
@@ -186,6 +203,11 @@ async fn pipe(
                 Err(_) => return Err(Stop::Other),
             };
             let batch = &mut chunks[..n];
+            if let Some(limit) = &mut assist
+                && !limit.allow(batch.iter().map(Bytes::len).sum()).await
+            {
+                return Err(Stop::OverLimit);
+            }
             if let Some(b) = &mut budget {
                 let n = batch.iter().map(|chunk| chunk.len() as u64).sum();
                 if let Some(left) = &mut b.left {
@@ -243,7 +265,6 @@ impl Broker {
             }
         };
         sessions.insert(id, s);
-        self.sessions_started.fetch_add(1, Ordering::Relaxed);
         id
     }
 
@@ -251,7 +272,6 @@ impl Broker {
     pub(super) fn end_session(&self, id: u64) {
         let s = self.sessions.lock().remove(&id);
         if let Some(s) = s {
-            self.sessions_ended.fetch_add(1, Ordering::Relaxed);
             s.ended.send_replace(true);
             let file_bytes = s.file_bytes.load(Ordering::Relaxed);
             if file_bytes > 0 {
@@ -265,34 +285,6 @@ impl Broker {
             } else {
                 info!(session_id = id, "{}: session ended", s.label);
             }
-        }
-    }
-
-    /// 更新客户端上报的会话直连遥测（仅允许该会话两端的连接上报）
-    pub(super) fn record_direct_telemetry(
-        &self,
-        conn_id: u64,
-        session_id: u64,
-        path_kind: u8,
-        direct_rtt_ms: u32,
-        direct_loss_pct_x100: u16,
-        direct_bytes: u64,
-    ) {
-        let sessions = self.sessions.lock();
-        let Some(s) = sessions.get(&session_id) else {
-            return;
-        };
-        if s.host.0 != conn_id && s.ctrl.0 != conn_id {
-            return;
-        }
-        s.direct_path.store(path_kind.min(3), Ordering::Relaxed);
-        s.direct_rtt_ms.store(direct_rtt_ms, Ordering::Relaxed);
-        s.direct_loss_x100
-            .store(direct_loss_pct_x100.min(10_000), Ordering::Relaxed);
-        let prev = s.direct_bytes.swap(direct_bytes, Ordering::Relaxed);
-        if direct_bytes > prev {
-            self.direct_bytes
-                .fetch_add(direct_bytes - prev, Ordering::Relaxed);
         }
     }
 
@@ -340,16 +332,8 @@ impl Broker {
     }
 
     #[inline]
-    fn forward_datagram(
-        &self,
-        to: &quinn::Connection,
-        d: Bytes,
-        video_bytes: &AtomicU64,
-        audio_bytes: &AtomicU64,
-        ctrl_bytes: &AtomicU64,
-    ) {
+    fn forward_datagram(to: &quinn::Connection, d: Bytes) {
         let kind = datagram::kind(&d);
-        let len = d.len() as u64;
         if !Self::should_forward_datagram(kind, d.len(), to.datagram_send_buffer_space()) {
             debug!(
                 len = d.len(),
@@ -358,58 +342,36 @@ impl Broker {
             );
             return;
         }
-        if to.send_datagram(d).is_ok() {
-            match kind {
-                Some(datagram::VIDEO_FEC) => {
-                    video_bytes.fetch_add(len, Ordering::Relaxed);
-                    self.video_bytes.fetch_add(len, Ordering::Relaxed);
-                }
-                Some(datagram::AUDIO) => {
-                    audio_bytes.fetch_add(len, Ordering::Relaxed);
-                    self.audio_bytes.fetch_add(len, Ordering::Relaxed);
-                }
-                _ => {
-                    ctrl_bytes.fetch_add(len, Ordering::Relaxed);
-                    self.ctrl_bytes.fetch_add(len, Ordering::Relaxed);
-                }
-            }
-        }
+        let _ = to.send_datagram(d);
     }
 
     pub(super) async fn relay_datagrams(self: Arc<Self>, conn: quinn::Connection, conn_id: u64) {
-        type DatagramPeer = (
-            quinn::Connection,
-            watch::Receiver<bool>,
-            Arc<AtomicU64>,
-            Arc<AtomicU64>,
-            Arc<AtomicU64>,
-        );
-        let mut peers: HashMap<u64, DatagramPeer> = HashMap::new();
+        struct Target {
+            conn: quinn::Connection,
+            ended: watch::Receiver<bool>,
+            assist: Option<Arc<AssistBudget>>,
+        }
+        let mut peers = HashMap::<u64, Target>::new();
         let live = |ended: &watch::Receiver<bool>| matches!(ended.has_changed(), Ok(false));
         while let Ok(d) = conn.read_datagram().await {
             let Some(session_id) = datagram::session(&d) else {
                 continue;
             };
-            if let Some((to, ended, vb, ab, cb)) = peers.get(&session_id)
-                && live(ended)
-            {
-                self.forward_datagram(to, d, vb, ab, cb);
-                continue;
+            if !peers.get(&session_id).is_some_and(|t| live(&t.ended)) {
+                peers.retain(|_, t| live(&t.ended));
+                let found = self.sessions.lock().get(&session_id).and_then(|s| {
+                    Some(Target {
+                        conn: s.peer_of(conn_id)?.clone(),
+                        ended: s.ended.subscribe(),
+                        assist: s.assist.clone(),
+                    })
+                });
+                let Some(target) = found else { continue };
+                peers.insert(session_id, target);
             }
-            peers.retain(|_, (_, ended, _, _, _)| live(ended));
-            let found = self.sessions.lock().get(&session_id).and_then(|s| {
-                let to = s.peer_of(conn_id)?.clone();
-                Some((
-                    to,
-                    s.ended.subscribe(),
-                    s.video_bytes.clone(),
-                    s.audio_bytes.clone(),
-                    s.ctrl_bytes.clone(),
-                ))
-            });
-            if let Some((to, ended, vb, ab, cb)) = found {
-                self.forward_datagram(&to, d, &vb, &ab, &cb);
-                peers.insert(session_id, (to, ended, vb, ab, cb));
+            let target = &peers[&session_id];
+            if target.assist.as_ref().is_none_or(|a| a.take(d.len())) {
+                Self::forward_datagram(&target.conn, d);
             }
         }
     }
@@ -501,6 +463,9 @@ impl Broker {
                     Role::Controller if s.ctrl.0 == conn_id => 1,
                     _ => return None,
                 };
+                if file && s.assist.is_some() {
+                    return Some(Err("P2P bootstrap does not relay files"));
+                }
                 if file {
                     // 文件流：另外数，上限小得多
                     if s.files[side] >= MAX_FILE_STREAMS {
@@ -520,27 +485,19 @@ impl Broker {
                     s.opened[side] |= bit;
                 }
                 let peer = s.peer_of(conn_id).expect("one of the two ends").clone();
-                let budget = Some(match lane {
-                    SessionLane::File => Budget {
-                        left: file_budget.flatten(),
-                        stop_on_cancel: true,
-                        counted: [s.file_bytes.clone(), self.file_bytes.clone()],
-                    },
-                    SessionLane::Video(_) => Budget {
-                        left: None,
-                        stop_on_cancel: false,
-                        counted: [s.video_bytes.clone(), self.video_bytes.clone()],
-                    },
-                    SessionLane::Control | SessionLane::Bulk => Budget {
-                        left: None,
-                        stop_on_cancel: false,
-                        counted: [s.ctrl_bytes.clone(), self.ctrl_bytes.clone()],
-                    },
+                let budget = file_budget.map(|left| Budget {
+                    left,
+                    counted: [s.file_bytes.clone(), self.file_bytes.clone()],
                 });
-                Some(Ok((peer, s.ended.subscribe(), side, budget)))
+                let assist = s.assist.clone().map(|budget| AssistLane {
+                    lane,
+                    budget,
+                    ready: Instant::now(),
+                });
+                Some(Ok((peer, s.ended.subscribe(), side, budget, assist)))
             })
         };
-        let (peer, ended, side, budget) = match found {
+        let (peer, ended, side, budget, assist) = match found {
             Some(Ok(found)) => found,
             Some(Err(why)) => {
                 reject(recv);
@@ -559,7 +516,7 @@ impl Broker {
         };
         let piped = match timeout(HANDSHAKE_TIMEOUT, open).await {
             Ok(Ok(send)) => {
-                pipe(recv, send, ended, budget).await;
+                pipe(recv, send, ended, budget, assist).await;
                 Ok(())
             }
             r => {
@@ -573,5 +530,24 @@ impl Broker {
             SessionLane::Bulk => {}
         }
         piped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assisted_media_is_bounded_across_streams_datagrams_and_time() {
+        let mut budget = AssistBudget::new();
+        assert!(budget.started.get().is_none(), "local approval does not consume media time");
+        assert!(budget.take(ASSIST_BYTES as usize - 1));
+        assert!(budget.started.get().is_some());
+        assert!(!budget.take(2));
+        assert!(budget.take(1));
+        assert!(!budget.take(1));
+        budget.remaining.store(100, Ordering::Relaxed);
+        budget.started = OnceLock::from(Instant::now() - ASSIST_WINDOW);
+        assert!(!budget.take(1));
     }
 }

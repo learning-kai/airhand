@@ -53,6 +53,8 @@ pub(crate) struct Phone {
     broadcasts: Option<broadcast::Receiver<Encoded>>,
     /// 控制端确认了握手时在列表里显示的（[`Platform::confirmed`]）
     publish: Option<(std::net::IpAddr, Admitted)>,
+    /// 轻量静默探测/传文件会话：不订阅视频音频、不打扰本机用户弹窗
+    transfer_only: bool,
 }
 
 impl Phone {
@@ -61,6 +63,11 @@ impl Phone {
         if let Some(f) = &senders.files {
             shared.files.lock().unwrap().insert(id, f.clone());
         }
+        shared
+            .action_feedback
+            .lock()
+            .unwrap()
+            .insert(id, senders.out.clone());
         Self {
             shared,
             id,
@@ -74,6 +81,7 @@ impl Phone {
             audio: senders.audio,
             broadcasts: None,
             publish: None,
+            transfer_only: false,
         }
     }
 }
@@ -82,10 +90,13 @@ impl Phone {
 impl Drop for Phone {
     fn drop(&mut self) {
         self.shared.files.lock().unwrap().remove(&self.id);
+        self.shared.action_feedback.lock().unwrap().remove(&self.id);
         self.shared.video.remove(self.id);
         self.shared.audio.unsubscribe(self.id);
-        self.shared
-            .event(json!({ "type": "input", "events": [InputEvent::ReleaseAll] }));
+        if !self.transfer_only {
+            self.shared
+                .event(json!({ "type": "input", "events": [InputEvent::ReleaseAll] }));
+        }
     }
 }
 
@@ -125,7 +136,11 @@ impl Acks for VideoAcks {
     }
 
     fn lost_with_hint(&self, stream: u8, decoded: u32, unreliable: bool) -> bool {
-        stream == 0 && self.shared.video.lost_with_hint(self.id, decoded, unreliable)
+        stream == 0
+            && self
+                .shared
+                .video
+                .lost_with_hint(self.id, decoded, unreliable)
     }
 
     /// 该观看者的帧流停顿报告交给自己的码率控制。
@@ -170,12 +185,17 @@ impl Platform for Phone {
 
     /// 控制端确认了握手：这时才在列表里显示它（Kotlin 随之提醒本机用户）。会话这时已经开始了（看得到画面）
     fn confirmed(&mut self) {
+        if self.transfer_only {
+            let _ = self.publish.take();
+            return;
+        }
         if let Some((ip, admitted)) = self.publish.take() {
             self.shared.admitted(self.id, ip, &admitted);
         }
     }
 
     async fn start(&mut self, start: Start) -> Result<()> {
+        self.transfer_only = start.caps & airhand_proto::session::CAP_TRANSFER_ONLY != 0;
         let sh = &self.shared;
         // 先订阅再读现在的状态：之后的变化都会收到，之前的都在 Hello 里
         self.broadcasts = Some(sh.broadcast.subscribe());
@@ -185,19 +205,40 @@ impl Platform for Phone {
                 hostname: info.hostname.clone(),
                 os: info.os.clone(),
                 version: info.version.clone(),
-                displays: info.displays.clone(),
+                displays: if self.transfer_only {
+                    Vec::new()
+                } else {
+                    info.displays.clone()
+                },
                 current_display: 0,
-                codecs: info.codecs.clone(),
+                codecs: if self.transfer_only {
+                    Vec::new()
+                } else {
+                    info.codecs.clone()
+                },
                 platform: info.platform,
-                touch: info.touch,
-                actions: info.actions.clone(),
+                touch: !self.transfer_only && info.touch,
+                actions: if self.transfer_only {
+                    Vec::new()
+                } else {
+                    info.actions.clone()
+                },
                 // 只有一块屏幕：一路画面
-                shown: vec![0],
-                streams: 1,
+                shown: if self.transfer_only {
+                    Vec::new()
+                } else {
+                    vec![0]
+                },
+                streams: if self.transfer_only { 0 } else { 1 },
                 caps: airhand_proto::session::CAP_INPUT_DATAGRAM
                     | airhand_proto::session::CAP_VIDEO_FEC
-                    | airhand_proto::session::CAP_DIRECT_SINGLE_CRYPTO,
+                    | airhand_proto::session::CAP_DIRECT_SINGLE_CRYPTO
+                    | airhand_proto::session::CAP_TRANSFER_ONLY
+                    | airhand_proto::session::CAP_SCREEN_PREVIEW,
             }))?;
+            if self.transfer_only {
+                return Ok(());
+            }
             // iOS 本来就只能看（系统不允许注入触摸），不是缺了什么权限
             if !info.input && info.platform != airhand_proto::session::Platform::Ios {
                 self.out
@@ -228,7 +269,11 @@ impl Platform for Phone {
         let sh = &self.shared;
         match req {
             // 晚到太久的输入已经换成了"释放所有按键"
-            Request::Input(events) => sh.event(json!({ "type": "input", "events": events })),
+            Request::Input(events) => {
+                sh.event(
+                    json!({ "type": "input", "session": self.id.to_string(), "events": events }),
+                );
+            }
             Request::Settings(s) => sh.video.set_settings(self.id, s),
             Request::Keyframe(Some((0, after))) => sh.video.request_keyframe(self.id, Some(after)),
             Request::Keyframe(None) => sh.video.request_keyframe(self.id, None),
@@ -257,14 +302,60 @@ impl Platform for Phone {
             | Request::Extend(_)
             | Request::ClipboardPolicy { .. }
             | Request::Power(_) => {}
-            Request::Fs { req_id, .. } => {
-                let _ = self.out.send(&HostMsg::Fs {
-                    req_id,
-                    resp: airhand_proto::remote::FsResp::Err {
-                        message: "remote file explorer is only supported on desktop hosts".into(),
-                    },
-                });
-            }
+            Request::Fs { req_id, req } => match req {
+                airhand_proto::remote::FsReq::Snapshot { max_width, quality } => {
+                    let sh = self.shared.clone();
+                    let out = self.out.clone();
+                    tokio::spawn(async move {
+                        let cached = sh
+                            .preview_snapshot
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .filter(|s| s.at.elapsed() < std::time::Duration::from_secs(8));
+                        let snap = if let Some(hit) = cached {
+                            Some(hit)
+                        } else {
+                            let notified = sh.preview_notify.notified();
+                            sh.event(json!({
+                                "type": "snapshotRequest",
+                                "maxWidth": max_width.clamp(160, 640),
+                                "quality": quality.clamp(40, 85),
+                            }));
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(1600),
+                                notified,
+                            )
+                            .await;
+                            sh.preview_snapshot.lock().unwrap().clone()
+                        };
+                        let resp = match snap {
+                            Some(s) => airhand_proto::remote::FsResp::Snapshot {
+                                data: s.jpeg,
+                                width: s.width,
+                                height: s.height,
+                                locked: s.locked,
+                            },
+                            None => airhand_proto::remote::FsResp::Snapshot {
+                                data: Vec::new(),
+                                width: 0,
+                                height: 0,
+                                locked: false,
+                            },
+                        };
+                        let _ = out.send(&HostMsg::Fs { req_id, resp });
+                    });
+                }
+                _ => {
+                    let _ = self.out.send(&HostMsg::Fs {
+                        req_id,
+                        resp: airhand_proto::remote::FsResp::Err {
+                            message: "remote file explorer is only supported on desktop hosts"
+                                .into(),
+                        },
+                    });
+                }
+            },
             Request::Term(ctrl) => {
                 let term_id = match ctrl {
                     airhand_proto::remote::TermCtrl::Open { term_id, .. }
@@ -430,6 +521,8 @@ mod tests {
                 name: "PC".into(),
                 os: "Windows".into(),
                 safety: "482-913".into(),
+                account_id: None,
+                rotate_control_code_after_session: false,
                 admission: airhand_link::host::Admission::Paired,
                 settings: Default::default(),
                 audio: false,

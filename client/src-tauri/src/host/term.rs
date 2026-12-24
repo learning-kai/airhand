@@ -22,6 +22,8 @@ trait TermInstance: Send {
     fn write_input(&mut self, data: &[u8]) -> Result<(), String>;
     fn resize(&mut self, cols: u16, rows: u16);
     fn kill(&mut self);
+    fn process_key(&self) -> Option<usize> { None }
+    fn registered(&mut self) {}
 }
 
 #[derive(Default)]
@@ -72,8 +74,11 @@ impl TermManager {
             }
             TermCtrl::Close { term_id } => {
                 // 先递增代际使任何在途异步 open 作废，再关闭已打开实例
-                self.generations.lock().unwrap().remove(&term_id);
-                let removed = self.terms.lock().unwrap().remove(&term_id);
+                let removed = {
+                    let mut generations = self.generations.lock().unwrap();
+                    generations.remove(&term_id);
+                    self.terms.lock().unwrap().remove(&term_id)
+                };
                 if let Some(mut inst) = removed {
                     inst.kill();
                 }
@@ -96,20 +101,24 @@ impl TermManager {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         // 清理已存在的同 ID 终端，限制单会话最大并发终端数
-        {
+        let old = {
+            let mut generations = self.generations.lock().unwrap();
             let mut map = self.terms.lock().unwrap();
-            if let Some(mut old) = map.remove(&term_id) {
-                old.kill();
-            }
-            if map.len() >= MAX_TERMS_PER_SESSION {
+            let old = map.remove(&term_id);
+            if !generations.contains_key(&term_id) && map.len() + generations.len() >= MAX_TERMS_PER_SESSION {
+                drop(map);
+                drop(generations);
+                if let Some(mut old) = old { old.kill(); }
                 let _ = out.send(&HostMsg::Term(TermHost::Error {
                     term_id,
                     message: "too many open terminals".into(),
                 }));
                 return;
             }
-        }
-        self.generations.lock().unwrap().insert(term_id, open_gen);
+            generations.insert(term_id, open_gen);
+            old
+        };
+        if let Some(mut old) = old { old.kill(); }
 
         let terms = self.terms.clone();
         let generations = self.generations.clone();
@@ -144,33 +153,36 @@ impl TermManager {
                     terms.clone(),
                 ) {
                     Ok((mut inst, shell_label)) => {
-                        let still_current = generations
-                            .lock()
-                            .unwrap()
-                            .get(&term_id)
-                            .copied()
-                            == Some(open_gen);
-                        if !still_current {
+                        let mut current = generations.lock().unwrap();
+                        if current.get(&term_id).copied() != Some(open_gen) {
+                            drop(current);
                             inst.kill();
                             return;
                         }
-                        terms.lock().unwrap().insert(term_id, inst);
+                        let mut registry = terms.lock().unwrap();
+                        current.remove(&term_id);
+                        let instance = registry.entry(term_id).or_insert(inst);
                         info!(term_id, shell = %shell_label, cwd = %cwd_str, "remote terminal opened");
                         let _ = out_bg.send(&HostMsg::Term(TermHost::Opened {
                             term_id,
                             shell: shell_label,
                             cwd: cwd_str,
                         }));
+                        instance.registered();
+                        drop(registry);
+                        drop(current);
                     }
                     Err(message) => {
-                        let still_current = generations
-                            .lock()
-                            .unwrap()
-                            .get(&term_id)
-                            .copied()
-                            == Some(open_gen);
+                        let still_current = {
+                            let mut current = generations.lock().unwrap();
+                            if current.get(&term_id).copied() == Some(open_gen) {
+                                current.remove(&term_id);
+                                true
+                            } else {
+                                false
+                            }
+                        };
                         if still_current {
-                            generations.lock().unwrap().remove(&term_id);
                             warn!(term_id, %message, "failed to open remote terminal");
                             let _ = out_bg.send(&HostMsg::Term(TermHost::Error {
                                 term_id,
@@ -181,7 +193,11 @@ impl TermManager {
                 }
             });
         if let Err(e) = spawn_res {
-            self.generations.lock().unwrap().remove(&term_id);
+            let mut generations = self.generations.lock().unwrap();
+            if generations.get(&term_id).copied() == Some(open_gen) {
+                generations.remove(&term_id);
+            }
+            drop(generations);
             let _ = out.send(&HostMsg::Term(TermHost::Error {
                 term_id,
                 message: format!("spawn term-open thread: {e}"),
@@ -236,27 +252,341 @@ fn spawn_terminal(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_terminal(
     term_id: u32,
-    _cols: u16,
-    _rows: u16,
+    cols: u16,
+    rows: u16,
     cwd: &PathBuf,
     shell: Option<&str>,
     _elevated: bool,
     out: Outbox,
     registry: Arc<Mutex<HashMap<u32, Box<dyn TermInstance>>>>,
 ) -> Result<(Box<dyn TermInstance>, String), String> {
-    spawn_piped_shell(term_id, cwd, shell, out, registry)
+    spawn_unix_pty(term_id, cols, rows, cwd, shell, out, registry)
 }
 
-// ───────────────────────────── 跨平台管道回退终端 ─────────────────────────────
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct UnixPtyTerm {
+    writer: Arc<Mutex<Option<std::fs::File>>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    process_key: usize,
+    registered: Option<std::sync::mpsc::Sender<()>>,
+}
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl TermInstance for UnixPtyTerm {
+    fn process_key(&self) -> Option<usize> { Some(self.process_key) }
+    fn registered(&mut self) {
+        if let Some(ready) = self.registered.take() {
+            let _ = ready.send(());
+        }
+    }
+
+    fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut writer = self.writer.lock().unwrap();
+        let Some(writer) = writer.as_mut() else {
+            return Err("terminal closed".into());
+        };
+        writer
+            .write_all(data)
+            .and_then(|_| writer.flush())
+            .map_err(|error| format!("write to terminal: {error}"))
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        let writer = self.writer.lock().unwrap();
+        if let Some(writer) = writer.as_ref() {
+            set_unix_pty_size(writer, cols, rows);
+        }
+    }
+
+    fn kill(&mut self) {
+        self.writer.lock().unwrap().take();
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for UnixPtyTerm {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_unix_pty_size(master: &std::fs::File, cols: u16, rows: u16) {
+    use std::os::fd::AsRawFd;
+
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size);
+    }
+}
+
+/// Open a real Unix pseudo-terminal. `login_tty` on macOS and `setsid` plus
+/// `TIOCSCTTY` on Linux give the shell a controlling terminal, which preserves
+/// job control, interactive prompts, Ctrl+C and terminal resize events.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_unix_pty(cols: u16, rows: u16) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let mut size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let result = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    for fd in [master_fd, slave_fd] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((master, slave))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_unix_controlling_tty(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe {
+        command.pre_exec(|| {
+            #[cfg(target_os = "macos")]
+            let result = libc::login_tty(0);
+            #[cfg(target_os = "linux")]
+            let result = {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0)
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let result = libc::setsid();
+
+            if result == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn installed_unix_shell(name: &str) -> Option<PathBuf> {
+    use std::path::Path;
+
+    let path = Path::new(name.trim());
+    let shell = path.file_name()?.to_str()?;
+    if !matches!(shell, "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh") {
+        return None;
+    }
+    ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(shell))
+        .find(|candidate| (path == Path::new(shell) || path == candidate) && candidate.is_file())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn spawn_unix_pty(
+    term_id: u32,
+    cols: u16,
+    rows: u16,
+    cwd: &PathBuf,
+    shell: Option<&str>,
+    out: Outbox,
+    registry: Arc<Mutex<HashMap<u32, Box<dyn TermInstance>>>>,
+) -> Result<(Box<dyn TermInstance>, String), String> {
+    use std::process::{Command, Stdio};
+
+    let program = shell.and_then(installed_unix_shell)
+        .or_else(|| std::env::var("SHELL").ok().and_then(|s| installed_unix_shell(&s)))
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                PathBuf::from("/bin/zsh")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PathBuf::from("/bin/sh")
+            }
+        });
+    let label = program.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.display().to_string());
+    let (master, slave) =
+        open_unix_pty(cols, rows).map_err(|error| format!("open PTY: {error}"))?;
+    let stdin = slave
+        .try_clone()
+        .map_err(|error| format!("duplicate PTY stdin: {error}"))?;
+    let stdout = slave
+        .try_clone()
+        .map_err(|error| format!("duplicate PTY stdout: {error}"))?;
+    let mut command = Command::new(&program);
+    #[cfg(target_os = "macos")]
+    command.args(["-l", "-i"]);
+    #[cfg(not(target_os = "macos"))]
+    command.args(["-i"]);
+    command
+        .current_dir(cwd)
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(slave))
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor");
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("LANG").is_none() {
+            command.env("LANG", "en_US.UTF-8");
+        }
+        if std::env::var_os("LC_CTYPE").is_none() {
+            command.env("LC_CTYPE", "en_US.UTF-8");
+        }
+    }
+
+    set_unix_controlling_tty(&mut command);
+
+    let reader = master
+        .try_clone()
+        .map_err(|error| format!("duplicate PTY reader: {error}"))?;
+    let child = command
+        .spawn()
+        .map_err(|error| format!("spawn terminal {}: {error}", program.display()))?;
+    let writer = Arc::new(Mutex::new(Some(master)));
+    let child = Arc::new(Mutex::new(Some(child)));
+
+    std::thread::Builder::new()
+        .name(format!("airhand-term-pty-{term_id}"))
+        .spawn({
+            let writer = writer.clone();
+            let out = out.clone();
+            move || {
+                use std::io::ErrorKind;
+
+                let mut reader = reader;
+                let mut query_responder = VtQueryResponder::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            let replies = query_responder.feed(&buffer[..count]);
+                            if !replies.is_empty()
+                                && let Ok(mut writer) = writer.lock()
+                                && let Some(writer) = writer.as_mut()
+                            {
+                                let _ = writer.write_all(&replies);
+                                let _ = writer.flush();
+                            }
+                            send_output(&out, term_id, buffer[..count].to_vec());
+                        }
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        // Unix PTY masters report EIO when the last slave closes.
+                        Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                        Err(error) => {
+                            warn!(term_id, %error, "PTY output reader failed");
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|error| {
+            if let Some(mut process) = child.lock().unwrap().take() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+            format!("start PTY output reader: {error}")
+        })?;
+
+    let wait_child = child.clone();
+    let process_key = Arc::as_ptr(&child) as usize;
+    let (registered, ready) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("airhand-term-wait-{term_id}"))
+        .spawn(move || {
+            // Even a shell which exits during startup must be registered before it is removed.
+            if ready.recv().is_err() { return; }
+            loop {
+                let code = {
+                    let mut slot = wait_child.lock().unwrap();
+                    match slot.as_mut() {
+                        Some(process) => match process.try_wait() {
+                            Ok(Some(status)) => {
+                                slot.take();
+                                Some(status.code())
+                            }
+                            Ok(None) => None,
+                            Err(_) => {
+                                slot.take();
+                                Some(None)
+                            }
+                        },
+                        None => return,
+                    }
+                };
+                if let Some(code) = code {
+                    let mut registry = registry.lock().unwrap();
+                    let is_current = registry.get(&term_id).and_then(|term| term.process_key())
+                        == Some(process_key);
+                    if is_current {
+                        registry.remove(&term_id);
+                    }
+                    drop(registry);
+                    if is_current {
+                        let _ = out.send(&HostMsg::Term(TermHost::Exited { term_id, code }));
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        })
+        .map_err(|error| {
+            if let Some(mut process) = child.lock().unwrap().take() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+            format!("start PTY process monitor: {error}")
+        })?;
+
+    Ok((Box::new(UnixPtyTerm { writer, child, process_key, registered: Some(registered) }), label))
+}
+
+// ───────────────────────────── Windows 管道回退终端 ─────────────────────────────
+
+#[cfg(windows)]
 struct PipedTerm {
     stdin: Option<std::process::ChildStdin>,
     child: Arc<Mutex<Option<std::process::Child>>>,
 }
 
+#[cfg(windows)]
 impl TermInstance for PipedTerm {
     fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
         let Some(stdin) = self.stdin.as_mut() else {
@@ -285,6 +615,7 @@ impl TermInstance for PipedTerm {
     }
 }
 
+#[cfg(windows)]
 fn spawn_piped_shell(
     term_id: u32,
     cwd: &PathBuf,
@@ -295,8 +626,15 @@ fn spawn_piped_shell(
     use std::process::{Command, Stdio};
 
     #[cfg(windows)]
-    let (program, args, label): (String, Vec<&str>, String) = match shell.map(str::to_lowercase).as_deref() {
-        Some("cmd") => ("cmd.exe".into(), vec!["/K", "chcp 65001 >nul"], "cmd.exe".into()),
+    let (program, args, label): (String, Vec<&str>, String) = match shell
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("cmd") => (
+            "cmd.exe".into(),
+            vec!["/K", "chcp 65001 >nul"],
+            "cmd.exe".into(),
+        ),
         _ => (
             "powershell.exe".into(),
             vec![
@@ -314,35 +652,11 @@ fn spawn_piped_shell(
 
     #[cfg(not(windows))]
     let (program, args, label): (String, Vec<&str>, String) = {
-        const ALLOWED_SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ash", "ksh"];
-        const TRUSTED_BIN_DIRS: &[&str] = &["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
-        let resolve_allowed_shell = |name: &str| -> Option<String> {
-            let trimmed = name.trim();
-            if trimmed.is_empty()
-                || trimmed.contains('/')
-                || trimmed.contains('\\')
-                || trimmed.contains('\0')
-                || !ALLOWED_SHELLS.contains(&trimmed)
-            {
-                return None;
-            }
-            for dir in TRUSTED_BIN_DIRS {
-                let candidate = std::path::Path::new(dir).join(trimmed);
-                if candidate.is_file() {
-                    return Some(candidate.to_string_lossy().into_owned());
-                }
-            }
-            None
-        };
-        let requested = shell.and_then(resolve_allowed_shell);
-        let env_shell = std::env::var("SHELL").ok().and_then(|env_path| {
-            let fname = std::path::Path::new(&env_path)
-                .file_name()
-                .and_then(|n| n.to_str())?;
-            resolve_allowed_shell(fname)
-        });
-        let sh = requested
-            .or(env_shell)
+        let sh = shell
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| std::env::var("SHELL").ok())
             .unwrap_or_else(|| "/bin/sh".to_string());
         let name = std::path::Path::new(&sh)
             .file_name()
@@ -572,9 +886,8 @@ mod win_conpty {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, PSECURITY_DESCRIPTOR,
-        SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-        TOKEN_QUERY,
+        AdjustTokenPrivileges, LookupPrivilegeValueW, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED,
+        SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ,
@@ -757,12 +1070,16 @@ mod win_conpty {
     /// 为子进程准备带有 `TERM=xterm-256color` 与 `COLORTERM=truecolor` 的 Unicode 环境块
     fn local_env_with_term_defaults() -> Vec<u16> {
         let mut entries: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-        let has_term = entries
-            .iter()
-            .any(|e| e.split_once('=').map(|(k, _)| k.eq_ignore_ascii_case("TERM")).unwrap_or(false));
-        let has_colorterm = entries
-            .iter()
-            .any(|e| e.split_once('=').map(|(k, _)| k.eq_ignore_ascii_case("COLORTERM")).unwrap_or(false));
+        let has_term = entries.iter().any(|e| {
+            e.split_once('=')
+                .map(|(k, _)| k.eq_ignore_ascii_case("TERM"))
+                .unwrap_or(false)
+        });
+        let has_colorterm = entries.iter().any(|e| {
+            e.split_once('=')
+                .map(|(k, _)| k.eq_ignore_ascii_case("COLORTERM"))
+                .unwrap_or(false)
+        });
         if !has_term {
             entries.push("TERM=xterm-256color".into());
         }
@@ -901,7 +1218,8 @@ mod win_conpty {
         } else {
             None
         };
-        let env_ptr = override_env.or_else(|| local_env.as_ref().map(|v| v.as_ptr() as *const c_void));
+        let env_ptr =
+            override_env.or_else(|| local_env.as_ref().map(|v| v.as_ptr() as *const c_void));
 
         let created = unsafe {
             CreateProcessW(
@@ -1124,7 +1442,9 @@ mod win_conpty {
     }
 
     /// 为 `--pty-helper` 客户端打开一对单向命名管道（`-in` 只读，`-out` 只写），彻底避免跨令牌匿名管道继承和 `LineWriter` 缓冲干扰。
-    pub(crate) fn open_pty_helper_pipes(base: &str) -> Result<(std::fs::File, std::fs::File), String> {
+    pub(crate) fn open_pty_helper_pipes(
+        base: &str,
+    ) -> Result<(std::fs::File, std::fs::File), String> {
         let in_name = format!("{base}-in");
         let out_name = format!("{base}-out");
         let open_with_retry = |name: &str, access: u32| -> Result<std::fs::File, String> {
@@ -1343,7 +1663,10 @@ mod win_conpty {
         Ok((pipe_in, pipe_out))
     }
 
-    pub(crate) fn connect_single_pipe(handle: HANDLE, expected_pid: Option<u32>) -> Result<(), String> {
+    pub(crate) fn connect_single_pipe(
+        handle: HANDLE,
+        expected_pid: Option<u32>,
+    ) -> Result<(), String> {
         let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
@@ -1400,10 +1723,9 @@ mod win_conpty {
 
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pipe_base = format!(
-            r"\\.\pipe\airhand-pty-{}-{term_id}-{seq}",
-            unsafe { GetCurrentProcessId() }
-        );
+        let pipe_base = format!(r"\\.\pipe\airhand-pty-{}-{term_id}-{seq}", unsafe {
+            GetCurrentProcessId()
+        });
         let (pipe_in, pipe_out) = create_pty_pipe_pair(&pipe_base)?;
 
         let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
@@ -1464,7 +1786,8 @@ mod win_conpty {
             .name(format!("airhand-pty-handshake-{term_id}"))
             .spawn(move || {
                 // 立即由 File 接管句柄所有权，确保任何错误/超时路径都能自动 CloseHandle 不泄漏
-                let to_helper = unsafe { std::fs::File::from_raw_handle(pipe_in_raw as *mut c_void) };
+                let to_helper =
+                    unsafe { std::fs::File::from_raw_handle(pipe_in_raw as *mut c_void) };
                 let mut from_helper =
                     unsafe { std::fs::File::from_raw_handle(pipe_out_raw as *mut c_void) };
                 let res = (|| -> Result<(std::fs::File, std::fs::File, String), String> {
@@ -1669,6 +1992,80 @@ mod win_conpty {
 mod tests {
     use super::VtQueryResponder;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn unix_pty_launches_an_interactive_shell_and_applies_resizes() {
+        assert!(super::installed_unix_shell("sh").unwrap().is_absolute());
+        assert!(super::installed_unix_shell("./sh").is_none());
+        assert!(super::installed_unix_shell("/tmp/sh").is_none());
+        assert!(super::installed_unix_shell("powershell").is_none());
+        use super::{open_unix_pty, set_unix_controlling_tty, set_unix_pty_size};
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        let (mut master, slave) = open_unix_pty(64, 20).expect("create PTY");
+        let reader = master.try_clone().expect("clone PTY reader");
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-i")
+            .stdin(Stdio::from(slave.try_clone().expect("clone shell stdin")))
+            .stdout(Stdio::from(slave.try_clone().expect("clone shell stdout")))
+            .stderr(Stdio::from(slave))
+            .env("TERM", "xterm-256color");
+        set_unix_controlling_tty(&mut command);
+        let mut child = command.spawn().expect("launch interactive shell on PTY");
+        drop(command); // Release the parent's copies of the slave descriptors before waiting for EOF.
+
+        set_unix_pty_size(&master, 83, 27);
+        let output = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut output = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => output.extend_from_slice(&buffer[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) => panic!("read PTY output: {error}"),
+                }
+            }
+            output
+        });
+
+        master
+            .write_all(b"test -t 0 && printf 'AIRHAND_%s\\n' PTY_IS_TTY; stty size; exit\n")
+            .expect("write terminal test commands");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait().expect("poll terminal process") {
+                Some(status) => {
+                    assert!(status.success(), "shell returned {status}");
+                    break;
+                }
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("interactive PTY shell did not exit");
+                }
+            }
+        }
+
+        let bytes = output.join().expect("join PTY reader");
+        let output = String::from_utf8_lossy(&bytes);
+        assert!(
+            output.contains("AIRHAND_PTY_IS_TTY"),
+            "shell did not receive a controlling TTY: {output:?}"
+        );
+        assert!(
+            output.contains("27 83"),
+            "resize did not reach the shell: {output:?}"
+        );
+    }
+
     #[test]
     fn responds_to_tui_queries_even_across_split_chunks() {
         let mut r = VtQueryResponder::new();
@@ -1688,8 +2085,12 @@ mod tests {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::Pipes::CreatePipe;
 
-        let (mut in_r, mut in_w, mut out_r, mut out_w) =
-            (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
+        let (mut in_r, mut in_w, mut out_r, mut out_w) = (
+            HANDLE::default(),
+            HANDLE::default(),
+            HANDLE::default(),
+            HANDLE::default(),
+        );
         unsafe {
             CreatePipe(&mut in_r, &mut in_w, None, 0).unwrap();
             CreatePipe(&mut out_r, &mut out_w, None, 0).unwrap();
@@ -1701,7 +2102,14 @@ mod tests {
 
         let cwd = dirs::home_dir().unwrap_or_else(|| std::env::current_dir().unwrap());
         let t = std::thread::spawn(move || {
-            super::win_conpty::run_pty_helper_io(84, 28, &cwd, Some("powershell"), helper_in, helper_out)
+            super::win_conpty::run_pty_helper_io(
+                84,
+                28,
+                &cwd,
+                Some("powershell"),
+                helper_in,
+                helper_out,
+            )
         });
 
         let send = |w: &mut std::fs::File, kind: u8, payload: &[u8]| {

@@ -29,48 +29,32 @@ pub(crate) fn transport() -> TransportConfig {
     transport_for(PathKind::P2p)
 }
 
-/// 按路径类别定制传输参数：Tailscale 网段强制锁定 1200B MTU 并关闭 PMTUD 向上探测，避免 1280 MTU 黑洞。
+/// 按路径类别定制传输参数：
+/// - LAN：5ms 初始 RTT、1ms 最大 ACK 延迟、512 KiB 初始窗口，消除内网首帧慢启动；
+/// - WAN / Tailscale：固定 1200B MTU 并关闭向上 PMTUD 防 PPPoE/IPv6 黑洞、`reordering_threshold(2)` 防单包乱序误判、48 KiB 初始窗口保护家宽上行。
 pub(crate) fn transport_for(kind: PathKind) -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(0));
     t.max_concurrent_uni_streams(VarInt::from_u32(256));
     t.max_idle_timeout(Some(Duration::from_secs(25).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(1)));
-    // 局域网采用类似 Sunshine/Moonlight 的极低延迟起步参数：5ms 初始 RTT、1ms 最大 ACK 延迟、512 KiB 初始窗口，
-    // 消除内网首帧慢启动卡顿与 ACK 聚合粘滞感；广域网/Tailscale 保持保守参数防丢包抖动。
-    t.initial_rtt(if kind == PathKind::Lan {
-        Duration::from_millis(5)
-    } else {
-        Duration::from_millis(50)
-    });
+    let is_lan = kind == PathKind::Lan;
+    t.initial_rtt(Duration::from_millis(if is_lan { 15 } else { 50 }));
     t.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(64 * 1024 * 1024));
     t.send_window(64 * 1024 * 1024);
     t.datagram_send_buffer_size(crate::net::DATAGRAM_SEND_BUFFER);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
-    ack_freq.max_ack_delay(Some(if kind == PathKind::Lan {
-        Duration::from_millis(1)
-    } else {
-        Duration::from_millis(2)
-    }));
-    // 公网 Wi-Fi / 蜂窝 / 运营商 ECMP 常出现单包乱序：非局域网将乱序阈值保持为 2，避免单包乱序误触发快速丢包与 BBR 抖动
-    ack_freq.reordering_threshold(VarInt::from_u32(if kind == PathKind::Lan { 1 } else { 2 }));
+    ack_freq.max_ack_delay(Some(Duration::from_millis(if is_lan { 1 } else { 2 })));
+    ack_freq.reordering_threshold(VarInt::from_u32(2));
     t.ack_frequency_config(Some(ack_freq));
-    // 非局域网（公网 P2P / Tailscale）强制锁定 1200B MTU 并关闭向上 PMTUD 探测：
-    // 消除首分钟 PPPoE(1492) / CGNAT / IPv6(1280) / 隧道路径上的 MTU 黑洞探测丢包与 VIDEO_FEC 尺寸回退震荡。
-    if kind != PathKind::Lan {
+    if !is_lan {
         t.initial_mtu(1200);
         t.min_mtu(1200);
         t.mtu_discovery_config(None);
     }
-    // 局域网保持 512 KiB 初始窗口以压榨内网零卡顿首帧；
-    // 公网采用 48 KiB（避免 128 KiB × BBR Startup 2.885x 在 15ms RTT 上瞬时打爆家宽上行 UDP 令牌桶触发首分钟雪崩）
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(if kind == PathKind::Lan {
-        512 * 1024
-    } else {
-        48 * 1024
-    });
+    bbr.initial_window(if is_lan { 512 * 1024 } else { 48 * 1024 });
     t.congestion_controller_factory(Arc::new(bbr));
     t
 }

@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
@@ -31,12 +32,15 @@ import org.json.JSONObject
  */
 class InputService : AccessibilityService() {
     private var injector: Injector? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val textInputFocus = TextInputFocusState()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         injector = Injector(this)
         instance = this
         _connected.value = true
+        refreshTextInputFocus(force = true)
         Log.i(TAG, "accessibility service connected")
     }
 
@@ -54,10 +58,25 @@ class InputService : AccessibilityService() {
         if (instance === this) instance = null
         injector?.release()
         injector = null
+        textInputFocus.update(false)?.let { textInputFocusListener?.invoke(it) }
         _connected.value = false
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        when (event?.eventType) {
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> refreshTextInputFocus()
+        }
+    }
+
+    private fun refreshTextInputFocus(force: Boolean = false) {
+        val node = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+        val active = node?.isEditable == true && node.isPassword != true
+        textInputFocus.update(active, force)?.let { textInputFocusListener?.invoke(it) }
+    }
     override fun onInterrupt() {}
 
     companion object {
@@ -65,13 +84,29 @@ class InputService : AccessibilityService() {
 
         @Volatile
         private var instance: InputService? = null
+        @Volatile
+        private var textInputFocusListener: ((Boolean) -> Unit)? = null
         private val _connected = MutableStateFlow(false)
 
         /** 无障碍服务已经开着（可以远程操作） */
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
-        fun inject(events: JSONArray) {
-            instance?.injector?.handle(events)
+        fun setTextInputFocusListener(listener: ((Boolean) -> Unit)?) {
+            textInputFocusListener = listener
+            val service = instance ?: return
+            if (listener != null) service.main.post { service.refreshTextInputFocus(force = true) }
+        }
+
+        fun inject(events: JSONArray, rejected: (String) -> Unit) {
+            val injector = instance?.injector
+            if (injector != null) {
+                injector.handle(events, rejected)
+            } else {
+                for (i in 0 until events.length()) {
+                    val event = events.optJSONObject(i) ?: continue
+                    if (event.optString("type") == "system") rejected(event.optString("action"))
+                }
+            }
         }
 
         /** 系统设置里有没有打开（服务可能还没连上） */
@@ -83,6 +118,16 @@ class InputService : AccessibilityService() {
             split.setString(list)
             return split.any { ComponentName.unflattenFromString(it) == me }
         }
+    }
+}
+
+internal class TextInputFocusState {
+    private var active: Boolean? = null
+
+    fun update(next: Boolean, force: Boolean = false): Boolean? {
+        if (!force && active == next) return null
+        active = next
+        return next
     }
 }
 
@@ -146,12 +191,19 @@ class Injector(private val svc: AccessibilityService) {
     private var metaAlone = false
     private var capsLock = false
 
-    fun handle(events: JSONArray) {
+    fun handle(events: JSONArray, rejected: (String) -> Unit) {
         handler.post {
             screen()
             for (i in 0 until events.length()) {
                 try {
-                    (events.get(i) as? JSONObject)?.let { event(it) }
+                    val item = events.optJSONObject(i) ?: continue
+                    if (item.optString("type") == "system") {
+                        val action = item.optString("action")
+                        releaseAll()
+                        if (!runCatching { system(action) }.getOrDefault(false)) rejected(action)
+                    } else {
+                        event(item)
+                    }
                 } catch (ex: Exception) {
                     Log.w(TAG, "can't inject an event: $ex")
                 }
@@ -210,7 +262,6 @@ class Injector(private val svc: AccessibilityService) {
                     "middle" -> if (!isDown) global(AccessibilityService.GLOBAL_ACTION_HOME)
                 }
             }
-            "system" -> system(e.optString("action"))
             "wheel" -> {
                 wheelDx += e.optInt("dx")
                 wheelDy += e.optInt("dy")
@@ -349,12 +400,10 @@ class Injector(private val svc: AccessibilityService) {
         metaAlone = false
     }
 
-    private fun global(action: Int) {
-        svc.performGlobalAction(action)
-    }
+    private fun global(action: Int): Boolean = svc.performGlobalAction(action)
 
     /** 控制端发来的系统操作（只会是 [supportedActions] 里列出的） */
-    private fun system(action: String) {
+    private fun system(action: String): Boolean =
         when (action) {
             "back" -> global(AccessibilityService.GLOBAL_ACTION_BACK)
             "home" -> global(AccessibilityService.GLOBAL_ACTION_HOME)
@@ -362,16 +411,14 @@ class Injector(private val svc: AccessibilityService) {
             "notifications" -> global(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
             "quickSettings" -> global(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS)
             "powerMenu" -> global(AccessibilityService.GLOBAL_ACTION_POWER_DIALOG)
-            "screenshot" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            "screenshot" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                 global(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)
-            }
-            "lockScreen" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            "lockScreen" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                 global(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
-            }
             "volumeUp" -> volume(AudioManager.ADJUST_RAISE)
             "volumeDown" -> volume(AudioManager.ADJUST_LOWER)
+            else -> false
         }
-    }
 
     // ───────────────────────────── 键盘 ─────────────────────────────
 
@@ -405,12 +452,15 @@ class Injector(private val svc: AccessibilityService) {
 
         // 电脑上的人顺手按的键（手机的导航键、菜单发的是系统操作，不靠这些）
         when {
-            alt && code == "Tab" -> return global(AccessibilityService.GLOBAL_ACTION_RECENTS)
-            code == "Escape" || code == "BrowserBack" -> return global(AccessibilityService.GLOBAL_ACTION_BACK)
-            code == "BrowserHome" -> return global(AccessibilityService.GLOBAL_ACTION_HOME)
-            code == "AudioVolumeUp" -> return volume(AudioManager.ADJUST_RAISE)
-            code == "AudioVolumeDown" -> return volume(AudioManager.ADJUST_LOWER)
-            code == "AudioVolumeMute" -> return volume(AudioManager.ADJUST_TOGGLE_MUTE)
+            alt && code == "Tab" -> global(AccessibilityService.GLOBAL_ACTION_RECENTS)
+            code == "Escape" || code == "BrowserBack" -> global(AccessibilityService.GLOBAL_ACTION_BACK)
+            code == "BrowserHome" -> global(AccessibilityService.GLOBAL_ACTION_HOME)
+            code == "AudioVolumeUp" -> volume(AudioManager.ADJUST_RAISE)
+            code == "AudioVolumeDown" -> volume(AudioManager.ADJUST_LOWER)
+            code == "AudioVolumeMute" -> volume(AudioManager.ADJUST_TOGGLE_MUTE)
+            else -> null
+        }?.let {
+            return
         }
         if (ctrl && !alt) {
             when (code) {
@@ -426,9 +476,11 @@ class Injector(private val svc: AccessibilityService) {
         EDIT_KEYS[code]?.let { editKey(it) }
     }
 
-    private fun volume(dir: Int) {
+    private fun volume(dir: Int): Boolean {
         val am = svc.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (am.isVolumeFixed) return false
         am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+        return true
     }
 
     /** 美式键盘：物理键 → 字符 */

@@ -1,25 +1,33 @@
+import { VirtualKeyboard, VirtualPointer, type PointerMode } from "./VirtualInput";
+import { PhoneNavigation, PhoneSessionControls, PhoneViewportMap, type SessionMenu } from "./PhoneSessionControls";
+import { IOS } from "../lib/ios";
+import { scanAndApplyIosQr } from "../lib/inviteDispatch";
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { closeTab, fmtCode, loadDefaultDropDir, normalizeDropDirPath, toggleFullscreen } from "../lib/actions";
-import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction, type VirtualDisplaySpec } from "../lib/api";
+import { closeTab, fmtCode, nativeMonitorSpec, toggleFullscreen } from "../lib/actions";
+import { validMonitorSide } from "../lib/fit";
+import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import { SCROLL_STYLES } from "../lib/scroll-style";
 import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession } from "../lib/session";
-import { store, useSession, useSessionTitle, useStore } from "../lib/store";
+import { store, useSession, useSessionTitle, useStore, type AutoKeyboard } from "../lib/store";
 import {
   IconChevron,
   IconClipboard,
+  IconBolt,
+  IconCpu,
   IconExpand,
   IconEye,
   IconFit,
   IconFolder,
   IconGamepad,
   IconKeyboard,
-  IconLock,
+  IconKey,
   IconMonitor,
-  IconMoon,
+  IconMore,
+  IconClose,
   IconMouse,
   IconPointer,
   IconPopIn,
@@ -35,30 +43,32 @@ import {
   IconVolumeOff,
   IconWarn,
 } from "./Icons";
+import { DevicePowerDialog, DeviceUnlockDialog } from "./DeviceControlDialogs";
 import { Popover } from "./Popover";
-import { QualityDrawerPrimary, QualityDrawerPro, fmtKbps } from "./QualityPanel";
+import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { RemoteExplorerModal } from "./RemoteExplorerModal";
 import { RemoteTerminalModal } from "./RemoteTerminalModal";
-import { RemoteToolLink, targetFromSession } from "../lib/remoteTools";
-import { captureCanvasThumbnail, saveLastWebSession } from "../lib/thumbnails";
 import { SessionCommandPalette, type PaletteCommand } from "./SessionCommandPalette";
-import { presetSettings } from "../lib/presets";
+import { targetFromSession } from "../lib/remoteTools";
+import { updatePreviewFromSession } from "../lib/devicePreview";
+import { getDeviceThumbnail } from "../lib/thumbnails";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
-export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: boolean }) {
+export function CanvasHost({ s, interactive, phone = false }: { s: RemoteSession; interactive: boolean; phone?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const scrollStyle = useStore((st) => st.scrollStyle);
   useLayoutEffect(() => {
     const el = ref.current!;
-    s.attach(el);
+    s.attach(el, phone);
     s.setInteractive(interactive);
     if (interactive) s.focus();
     return () => {
       s.setInteractive(false);
       s.detach();
     };
-  }, [s, interactive]);
-  const native = interactive && s.scaleMode === "native";
+  }, [s, interactive, phone]);
+  const native = (interactive || phone) && s.scaleMode === "native";
+  if (phone) return <div ref={ref} className={`canvas-host phone-canvas ${native ? "native" : ""}`} />;
   // 自动滚动、边缘滚动时不显示滚动条（见 scroll-style.ts）
   return <div ref={ref} className={`canvas-host ${native ? "native" : ""} ${native && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""}`} />;
 }
@@ -66,6 +76,10 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
 type Combo = { label: MsgKey; keys: string[] };
 
 const WINDOWS_COMBOS: Combo[] = [
+  { label: "combo.ctrlAltDel", keys: ["ControlLeft", "AltLeft", "Delete"] },
+  { label: "combo.snip", keys: ["MetaLeft", "ShiftLeft", "KeyS"] },
+  { label: "combo.captureWindow", keys: ["AltLeft", "PrintScreen"] },
+  { label: "combo.saveScreenshot", keys: ["MetaLeft", "PrintScreen"] },
   { label: "combo.winStart", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.winD", keys: ["MetaLeft", "KeyD"] },
@@ -76,7 +90,9 @@ const WINDOWS_COMBOS: Combo[] = [
   { label: "combo.printScreen", keys: ["PrintScreen"] },
 ];
 
+// Linux 桌面（GNOME / KDE 等）的常用快捷键
 const LINUX_COMBOS: Combo[] = [
+  { label: "combo.printScreen", keys: ["PrintScreen"] },
   { label: "combo.super", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.superD", keys: ["MetaLeft", "KeyD"] },
@@ -84,10 +100,12 @@ const LINUX_COMBOS: Combo[] = [
   { label: "combo.altF2", keys: ["AltLeft", "F2"] },
   { label: "combo.superL", keys: ["MetaLeft", "KeyL"] },
   { label: "combo.altF4", keys: ["AltLeft", "F4"] },
-  { label: "combo.printScreen", keys: ["PrintScreen"] },
 ];
 
+// macOS 的常用快捷键（Command 键在对方那边就是 MetaLeft）
 const MAC_COMBOS: Combo[] = [
+  { label: "combo.macRegion", keys: ["MetaLeft", "ShiftLeft", "Digit4"] },
+  { label: "combo.macFull", keys: ["MetaLeft", "ShiftLeft", "Digit3"] },
   { label: "combo.cmdTab", keys: ["MetaLeft", "Tab"] },
   { label: "combo.spotlight", keys: ["MetaLeft", "Space"] },
   { label: "combo.missionControl", keys: ["ControlLeft", "ArrowUp"] },
@@ -97,6 +115,7 @@ const MAC_COMBOS: Combo[] = [
   { label: "combo.screenshotMac", keys: ["MetaLeft", "ShiftLeft", "Digit5"] },
 ];
 
+/** 被控端平台对应的快捷键。hello 之前不知道平台，按系统名称猜（Windows 报告 "Windows 11 ..."，macOS 报告 "macOS 15.3"） */
 const combosFor = (platform: Platform | null, os: string) => {
   if (platform === "mac") return MAC_COMBOS;
   if (platform === "linux") return LINUX_COMBOS;
@@ -104,23 +123,31 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "privacy" | "power" | "sessions" | "hud" | "safety";
-
+/** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
 
-const HOT_EDGE = 12;
+/** 顶端热区的高度（和 .hot-edge 一致） */
+const HOT_EDGE = 6;
+/** 鼠标从这个高度以内移出网页，也算移到了顶端（例如 macOS 的菜单栏常驻、带刘海的屏幕，网页顶端上面还有一条） */
 const LEAVE_TOP = 48;
-const KEEP_NEAR = 36;
-const REVEAL_GRACE_MS = 650;
-const MIN_SAFE_TOP_BAND = 92;
+/**
+ * 工具栏周围这一圈内不收起：跨过热区和工具栏之间的空隙；macOS 上的网页版全屏时鼠标碰到顶端，
+ * 系统菜单栏和浏览器的工具栏会滑下来盖住工具栏，鼠标往下移出它们时还在这一圈里
+ * （桌面版全屏时菜单栏不出现，见 src-tauri/src/fullscreen.rs）
+ */
+const KEEP_NEAR = 32;
 
+/**
+ * 全屏时悬浮工具栏的显示 / 收起。不用 CSS :hover：macOS 的系统菜单栏盖住顶端时网页就不算悬停了，
+ * 工具栏会马上收起。这里只在鼠标明确离开（在网页里移到了工具栏附近以外）时才收起。
+ * `win`：工具栏在哪个窗口里（弹出窗口的工具栏也用它，见 PopoutView）
+ */
 export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement | null>, win: Window = window) {
+  // 全屏中切换到别的连接时会重新挂载，这时鼠标还在工具栏上：先显示
   const [revealed, setRevealed] = useState(active);
   const shown = useRef(active);
-  const revealedAt = useRef(0);
   useEffect(() => {
     const set = (v: boolean) => {
-      if (v && !shown.current) revealedAt.current = performance.now();
       shown.current = v;
       setRevealed(v);
     };
@@ -128,31 +155,18 @@ export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement
       set(false);
       return;
     }
-    // 刚进入全屏/自动隐藏模式时短暂展示顶部栏，让用户明确看到退出全屏入口
-    set(true);
     const near = (x: number, y: number) => {
       const r = toolbar.current?.getBoundingClientRect();
-      // 悬浮栏从 translateY(-100%) 滑落期间 r.bottom 仍为负值，使用保底高度防止动画尚未完成就被立刻收回
-      const safeBottom = Math.max(MIN_SAFE_TOP_BAND, (r?.bottom ?? 0) + KEEP_NEAR);
-      if (!r) return y <= safeBottom;
-      return x >= r.left - KEEP_NEAR && x <= r.right + KEEP_NEAR && y <= safeBottom;
+      return !!r && x >= r.left - KEEP_NEAR && x <= r.right + KEEP_NEAR && y <= r.bottom + KEEP_NEAR;
     };
     const onPointer = (e: PointerEvent) => {
-      if (e.clientY <= HOT_EDGE && (e.buttons === 0 || e.type === "pointerdown")) {
-        revealedAt.current = performance.now();
-        set(true);
-      } else if (shown.current && performance.now() - revealedAt.current >= REVEAL_GRACE_MS && !near(e.clientX, e.clientY)) {
-        set(false);
-      }
+      // 按着键拖动时（例如把远程的窗口拖到顶端）不弹出；触摸屏点一下顶端也能弹出
+      if (e.clientY <= HOT_EDGE && (e.buttons === 0 || e.type === "pointerdown")) set(true);
+      else if (shown.current && !near(e.clientX, e.clientY)) set(false);
     };
     const onLeave = (e: MouseEvent) => {
-      if (e.relatedTarget) return;
-      if (e.clientY <= LEAVE_TOP && e.buttons === 0) {
-        revealedAt.current = performance.now();
-        set(true);
-      } else if (performance.now() - revealedAt.current >= REVEAL_GRACE_MS) {
-        set(false);
-      }
+      if (e.relatedTarget) return; // 还在网页里
+      set(e.clientY <= LEAVE_TOP && e.buttons === 0);
     };
     const doc = win.document;
     win.addEventListener("pointermove", onPointer);
@@ -167,228 +181,275 @@ export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement
   return revealed;
 }
 
-/** 实时 RTT 延迟波形图（基于真实 s.stats.rttMs 滑动采样绘制） */
-function LatencySparkline({ rttMs, history }: { rttMs: number | null; history: number[] }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth || 260;
-    const h = canvas.clientHeight || 66;
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-
-    // 柔和水平基准线
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
-    ctx.lineWidth = 1;
-    for (let i = 1; i <= 2; i++) {
-      const y = Math.round((h / 3) * i) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
-    }
-
-    const pts = history.length >= 2 ? history : rttMs != null ? [rttMs, rttMs] : [];
-    if (pts.length < 2) return;
-
-    const maxVal = Math.max(20, ...pts) * 1.2;
-    const minVal = 0;
-    const span = Math.max(1, maxVal - minVal);
-    const padTop = 10;
-    const padBot = 6;
-    const usableH = h - padTop - padBot;
-
-    const coords = pts.map((v, i) => ({
-      x: (i / (pts.length - 1)) * w,
-      y: padTop + usableH - ((Math.max(minVal, v) - minVal) / span) * usableH,
-    }));
-
-    const grad = ctx.createLinearGradient(0, padTop, 0, h);
-    grad.addColorStop(0, "rgba(77, 163, 255, 0.28)");
-    grad.addColorStop(1, "rgba(77, 163, 255, 0.0)");
-
-    ctx.beginPath();
-    ctx.moveTo(coords[0].x, h);
-    ctx.lineTo(coords[0].x, coords[0].y);
-    for (let i = 1; i < coords.length; i++) {
-      const prev = coords[i - 1];
-      const cur = coords[i];
-      const cx = (prev.x + cur.x) / 2;
-      ctx.quadraticCurveTo(prev.x, prev.y, cx, (prev.y + cur.y) / 2);
-    }
-    const last = coords[coords.length - 1];
-    ctx.lineTo(last.x, last.y);
-    ctx.lineTo(last.x, h);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.moveTo(coords[0].x, coords[0].y);
-    for (let i = 1; i < coords.length; i++) {
-      const prev = coords[i - 1];
-      const cur = coords[i];
-      const cx = (prev.x + cur.x) / 2;
-      ctx.quadraticCurveTo(prev.x, prev.y, cx, (prev.y + cur.y) / 2);
-    }
-    ctx.lineTo(last.x, last.y);
-    ctx.strokeStyle = "#4da3ff";
-    ctx.lineWidth = 1.75;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    ctx.stroke();
-
-    // 末端实时采样点
-    ctx.beginPath();
-    ctx.arc(last.x - 1, last.y, 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#8bc4ff";
-    ctx.fill();
-  }, [history, rttMs]);
-
-  return <canvas ref={canvasRef} className="hud-spark-canvas" />;
-}
-
 export function SessionView({ s }: { s: RemoteSession }) {
+  // 订阅语言切换（文案直接用导入的 t）
   useT();
   useSession(s);
   const immersive = useStore((st) => st.immersive);
+  useEffect(() => {
+    if (!s.extendWanted || s.extendState !== "on" || s.extendSizing === "locked") return;
+    let timer: number;
+    const resize = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const { width, height } = nativeMonitorSpec();
+        s.adaptExtendedDisplay(width, height);
+      }, 350);
+    };
+    resize();
+    window.addEventListener("resize", resize);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("resize", resize);
+    };
+  }, [s, s.extendWanted, s.extendState, s.extendSizing]);
   const multi = useStore((st) => st.sessions.length > 1);
-  const localCursor = useStore((st) => st.localCursor);
-  const scrollStyle = useStore((st) => st.scrollStyle);
   const title = useSessionTitle(s);
-
-  const [menu, setMenu] = useState<Menu>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [proOpen, setProOpen] = useState(false);
-  const [autoHideHud, setAutoHideHud] = useState(() => {
-    try {
-      return globalThis.localStorage?.getItem("airhand.autoHideHud.v1") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [toastState, setToastState] = useState<{ text: string; canPickDrop?: boolean } | null>(null);
-  const toast = toastState?.text ?? null;
-  const toastCanPickDrop = toastState?.canPickDrop === true;
-  const setToast = useCallback((next: string | null, canPickDrop = false) => {
-    setToastState(next ? { text: next, canPickDrop } : null);
-  }, []);
+  const [menu, setMenu] = useState<SessionMenu>(null);
+  const [toast, setToast] = useState<string | null>(null);
   const [confirmPower, setConfirmPower] = useState<PowerAction | null>(null);
+  const [unlockSid, setUnlockSid] = useState<number | null>(null);
+  const [powerOpen, setPowerOpen] = useState(false);
+  const [railOpen, setRailOpen] = useState(false);
+  const autoKeyboard = useStore(st => st.autoKeyboard);
+  const [keyboard, setKeyboard] = useState<{ mode: Exclude<AutoKeyboard, "off">; automatic: boolean } | null>(null);
+  const keyboardOpen = keyboard !== null;
+  const isDesktopHost = s.hostPlatform !== "android" && s.hostPlatform !== "ios";
+  const initialMode = IOS && isDesktopHost ? "trackpad" : "touch";
+  const [pointerMode, setPointerMode] = useState<PointerMode>(initialMode);
+  const previousMode = useRef<Exclude<PointerMode, "mouse">>(initialMode);
+  const [mouseCollapsed, setMouseCollapsed] = useState(false);
   const [powerBusy, setPowerBusy] = useState(false);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState<{ open: boolean; cwd?: string }>({ open: false });
-  const [dropping, setDropping] = useState(false);
-  const dropDirKey = (s.hostKey || s.code || "").trim().toLowerCase();
-  const [dropDir, setDropDir] = useState<string>(() => {
-    if (!dropDirKey) return "";
-    try {
-      const raw = globalThis.localStorage?.getItem("airhand.dropDir.v1");
-      if (!raw) return "";
-      const map = JSON.parse(raw) as Record<string, string>;
-      return typeof map[dropDirKey] === "string" ? map[dropDirKey] : "";
-    } catch {
-      return "";
-    }
-  });
-  useEffect(() => {
-    if (!dropDirKey) {
-      setDropDir("");
-      return;
-    }
-    try {
-      const raw = globalThis.localStorage?.getItem("airhand.dropDir.v1");
-      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-      setDropDir(typeof map[dropDirKey] === "string" ? map[dropDirKey] : "");
-    } catch {
-      setDropDir("");
-    }
-  }, [dropDirKey]);
-  const normalizeDropDir = normalizeDropDirPath;
-  const effectiveDropDir = normalizeDropDir(dropDir) || loadDefaultDropDir();
-  const saveDropDir = useCallback(
-    (next: string) => {
-      const trimmed = normalizeDropDir(next);
-      setDropDir(next);
-      if (!dropDirKey) return;
-      try {
-        const raw = globalThis.localStorage?.getItem("airhand.dropDir.v1");
-        const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-        if (trimmed) map[dropDirKey] = trimmed;
-        else delete map[dropDirKey];
-        globalThis.localStorage?.setItem("airhand.dropDir.v1", JSON.stringify(map));
-      } catch {
-        // ignore
-      }
-    },
-    [dropDirKey],
-  );
-  const [dropProgress, setDropProgress] = useState<{ name: string; pct: number; idx: number; total: number; speedLabel?: string; dest?: string } | null>(null);
-  const dropCancelRef = useRef<{ cancelled: boolean; dispose?: () => void }>({ cancelled: false });
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [diagDismissed, setDiagDismissed] = useState(false);
-  const [showFirstTip, setShowFirstTip] = useState(() => {
-    try {
-      return globalThis.localStorage?.getItem("airhand.sessionTipSeen.v1") !== "1";
-    } catch {
-      return false;
-    }
-  });
-  const dismissFirstTip = useCallback(() => {
-    setShowFirstTip(false);
-    try {
-      globalThis.localStorage?.setItem("airhand.sessionTipSeen.v1", "1");
-    } catch {
-      // ignore
-    }
+  /** 正在往画面上拖文件 */
+  const [dropping, setDropping] = useState(false);
+  const [nativeDropPaths, setNativeDropPaths] = useState<string[]>([]);
+  const live = s.state === "live";
+  useLayoutEffect(() => {
+    if (!IOS) return;
+    void api.setWindowFullscreen(true).catch(console.warn);
+    return () => { void api.setWindowFullscreen(false).catch(console.warn); };
   }, []);
-  const [imeGuard, setImeGuard] = useState(() => globalThis.localStorage?.getItem("airhand.imeGuard.v1") === "1");
+  // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
   const [pairing, setPairing] = useState("");
-  const [rttHistory, setRttHistory] = useState<number[]>([]);
-
   const needsPairing =
     s.state === "closed" &&
     (s.closedReason?.kind === "pairingRequired" ||
       s.closedReason?.kind === "pairingFailed" ||
       s.closedReason?.kind === "pairingUnavailable" ||
       s.closedReason?.kind === "hostKeyChanged");
-
-  const hudRef = useRef<HTMLElement>(null);
-  const hudAutoHide = immersive || autoHideHud;
-  const revealed = useToolbarReveal(hudAutoHide, hudRef);
-
+  const toolbarRef = useRef<HTMLElement>(null);
+  const revealed = useToolbarReveal(!IOS && immersive, toolbarRef);
+  // 菜单关掉后键盘回到远程画面（例如按 Esc 关掉画质面板后接着打字）
   const closeMenu = useCallback(() => {
     setMenu(null);
     s.focus();
   }, [s]);
-  const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
+  const toggleMenu = (m: SessionMenu) => setMenu((cur) => (cur === m ? null : m));
+  const allowInput = live && s.sid !== null && !s.viewOnly && s.hostPlatform !== "ios";
+  const chooseMode = (next: PointerMode) => {
+    if (pointerMode !== "mouse") previousMode.current = pointerMode;
+    setMenu(null);
+    setRailOpen(false);
+    setKeyboard(null);
+    setMouseCollapsed(false);
+    setPointerMode(next === "mouse" && pointerMode === "mouse" ? previousMode.current : next);
+    s.focus();
+  };
+  const toggleKeyboard = (ime = false) => {
+    setMenu(null);
+    setRailOpen(false);
+    setKeyboard(current => current ? null : { mode: ime ? "system" : "virtual", automatic: false });
+    if (keyboardOpen) s.focus();
+  };
+  const toggleViewOnly = () => {
+    const next = !s.viewOnly;
+    s.setViewOnly(next);
+    setToast(t(next ? "viewOnly.on" : "viewOnly.off"));
+  };
+  const openExplorer = () => { setMenu(null); setExplorerOpen(true); };
+  const openTerminal = () => { setMenu(null); setTerminalOpen({ open: true }); };
+  const unlock = () => { setMenu(null); setUnlockSid(s.sid); };
+  const power = () => { setMenu(null); setPowerOpen(true); };
+  useLayoutEffect(() => {
+    setKeyboard(null);
+    setPointerMode(initialMode);
+    previousMode.current = initialMode;
+    setMouseCollapsed(false);
+    setPowerOpen(false);
+    setConfirmPower(null);
+    setUnlockSid(null);
+    setExplorerOpen(false);
+    setTerminalOpen({ open: false });
+    setPaletteOpen(false);
+    setMenu(null);
+    setRailOpen(false);
+  }, [s, s.sid, allowInput, initialMode]);
 
-  // 记录实时 RTT 波形历史（最多 48 个点）
-  const rttSample = s.stats.rttMs;
+  // 活跃会话切换/卸载时，若开启预览且未锁屏，将当前画面即时写回内存级设备预览缓存
   useEffect(() => {
-    if (rttSample == null || !Number.isFinite(rttSample)) return;
-    setRttHistory((prev) => {
-      const next = [...prev, rttSample];
-      return next.length > 48 ? next.slice(next.length - 48) : next;
+    return () => {
+      if (!store.get().devicePreview || s.state !== "live" || s.hostLocked) return;
+      const snap = s.capturePreviewThumbnail();
+      if (snap) {
+        updatePreviewFromSession({ code: s.code, hostKey: s.hostKey }, snap.dataUrl, snap.width, snap.height);
+      }
+    };
+  }, [s]);
+
+  // 桌面端会话内 Ctrl+K / Cmd+K 呼出快捷命令面板
+  useEffect(() => {
+    if (IOS) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  const paletteCommands: PaletteCommand[] = [
+    {
+      id: "fullscreen",
+      label: t(immersive ? "session.exitFullscreen" : "session.fullscreen"),
+      keywords: "fullscreen 全屏",
+      icon: immersive ? <IconShrink size={15} /> : <IconExpand size={15} />,
+      run: () => void toggleFullscreen(),
+    },
+    {
+      id: "view-only",
+      label: t("viewOnly.toggle"),
+      hint: s.viewOnly ? "ON" : "OFF",
+      keywords: "view only 仅观看",
+      icon: <IconEye size={15} />,
+      run: toggleViewOnly,
+    },
+    {
+      id: "audio",
+      label: t(s.audioEnabled ? "session.soundMuted" : "session.sound"),
+      keywords: "audio sound mute 声音 静音",
+      icon: s.audioEnabled ? <IconVolumeOff size={15} /> : <IconVolume size={15} />,
+      run: () => s.setAudioEnabled(!s.audioEnabled),
+    },
+    ...(live && !s.viewOnly && isDesktopHost
+      ? [
+          {
+            id: "explorer",
+            label: t("explorer.title"),
+            keywords: "files explorer 文件",
+            icon: <IconFolder size={15} />,
+            run: openExplorer,
+          },
+          {
+            id: "terminal",
+            label: t("terminal.title"),
+            keywords: "terminal shell 终端",
+            icon: <IconTerminal size={15} />,
+            run: openTerminal,
+          },
+        ]
+      : []),
+    ...(live && s.supportsPower && !s.viewOnly
+      ? [
+          {
+            id: "power",
+            label: t("power.menu"),
+            keywords: "power lock sleep restart shutdown 锁屏 睡眠 重启 关机",
+            icon: <IconPower size={15} />,
+            run: power,
+          },
+        ]
+      : []),
+    {
+      id: "close",
+      label: t("session.close"),
+      keywords: "disconnect close 断开 关闭",
+      icon: <IconClose size={15} />,
+      danger: true,
+      run: () => closeTab(s.id),
+    },
+  ];
+
+  const supportsTextFocus = s.hostPlatform === "windows" || s.hostPlatform === "mac" || s.hostPlatform === "android";
+  const dialogOpen = explorerOpen || terminalOpen.open || powerOpen || unlockSid !== null || paletteOpen;
+  const inputCovered = dialogOpen || menu !== null;
+  useEffect(() => {
+    const closeAutomatic = () => setKeyboard(current => current?.automatic ? null : current);
+    if (!allowInput || !supportsTextFocus || autoKeyboard === "off") {
+      closeAutomatic();
+      return;
+    }
+    const sid = s.sid;
+    return s.addEventListener(event => {
+      if (event.type !== "textInputFocus" || s.sid !== sid) return;
+      if (!event.active) {
+        closeAutomatic();
+        return;
+      }
+      const app = store.get();
+      if (s.state !== "live" || s.viewOnly || s.pointerLocked || inputCovered || railOpen ||
+          app.settingsTab || app.confirm || app.qrModal || document.hidden || !document.hasFocus()) return;
+      setKeyboard(current => current ?? { mode: autoKeyboard, automatic: true });
     });
-  }, [rttSample, s.stats.fps]);
+  }, [s, s.sid, allowInput, supportsTextFocus, autoKeyboard, inputCovered, railOpen]);
 
   useEffect(() => {
-    if (!toastState) return;
-    const id = window.setTimeout(() => {
-      setToastState(null);
-    }, toastState.canPickDrop ? 4500 : 2400);
-    return () => clearTimeout(id);
-  }, [toastState]);
+    if (api.kind !== "desktop" || !api.onNativeFileDrop) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void api.onNativeFileDrop((event) => {
+      if (s.sid === null || !live || s.viewOnly) {
+        setNativeDropPaths([]);
+        setDropping(false);
+        return;
+      }
+      if (event.type === "leave") {
+        setNativeDropPaths([]);
+        setDropping(false);
+        return;
+      }
+      const stage = document.elementFromPoint(event.x, event.y)?.closest(".stage");
+      if (!stage) {
+        setNativeDropPaths([]);
+        setDropping(false);
+        return;
+      }
+      setDropping(true);
+      if (event.type === "enter") setNativeDropPaths(event.paths);
+      if (event.type === "drop") {
+        const paths = event.paths.length > 0 ? event.paths : nativeDropPaths;
+        setNativeDropPaths([]);
+        setDropping(false);
+        void api.offerDropPaths?.(s.sid, paths)
+          .then(() => setToast(t("session.filesTransferred")))
+          .catch((error) => {
+            console.warn("couldn't transfer the dropped files", error);
+            setToast(t("session.filesTransferFailed"));
+          });
+      }
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [s, live, nativeDropPaths]);
 
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 2400);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // 第一次锁定鼠标时（自动模式里被控端隐藏光标、进入游戏模式）提示怎么放开：
+  // 全屏时 Esc 发给了对方，指针也碰不到顶端叫出工具栏
   const pointerLocked = s.pointerLocked;
   const lockHinted = useRef(false);
   useEffect(() => {
@@ -398,10 +459,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
   }, [pointerLocked]);
 
   const fullscreen = async () => {
-    const entering = !immersive;
     setMenu(null);
     await toggleFullscreen();
-    if (entering) setToast(t("session.fullscreenHint"));
     s.focus();
   };
 
@@ -417,202 +476,13 @@ export function SessionView({ s }: { s: RemoteSession }) {
     s.focus();
   };
 
-  const copyDeviceCode = async () => {
-    try {
-      await navigator.clipboard.writeText(fmtCode(s.code));
-      setToast(fmtCode(s.code));
-    } catch {
-      setToast(fmtCode(s.code));
-    }
-  };
-
-  // Remember last active web session & capture local-only thumbnail on leave
-  useEffect(() => {
-    if (api.kind === "web" && s.state === "live") {
-      saveLastWebSession(s.code);
-    }
-    return () => {
-      const canvas = document.querySelector<HTMLCanvasElement>(".remote-canvas");
-      captureCanvasThumbnail(s.code, canvas);
-    };
-  }, [s.code, s.state]);
-
-  // Auto-dismiss first-session quick tip after 9s once live
-  useEffect(() => {
-    if (!showFirstTip || s.state !== "live") return;
-    const id = window.setTimeout(dismissFirstTip, 9000);
-    return () => window.clearTimeout(id);
-  }, [showFirstTip, s.state, dismissFirstTip]);
-
-  // Global Ctrl+K / Cmd+K Command Palette shortcut + Enter quick-reconnect when closed
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !e.altKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPaletteOpen((v) => !v);
-        return;
-      }
-      if (e.key === "Enter" && s.state === "closed" && !needsPairing) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "BUTTON") {
-          e.preventDefault();
-          s.reconnect();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [s, s.state, needsPairing]);
-
-  // IME conflict guard: switch native OS IME to English ASCII (Windows IMM32 / macOS TIS) + block stray composition
-  useEffect(() => {
-    if (!imeGuard) return;
-    const switchNativeIme = (ascii: boolean) => {
-      if (api.kind !== "desktop") return;
-      void import("@tauri-apps/api/core")
-        .then(({ invoke }) => invoke("set_ime_ascii_mode", { ascii }))
-        .catch(() => {});
-    };
-    switchNativeIme(true);
-    const onFocus = () => switchNativeIme(true);
-    const onComp = (e: Event) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
-      e.preventDefault();
-      e.stopPropagation();
-    };
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("compositionstart", onComp, true);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("compositionstart", onComp, true);
-    };
-  }, [imeGuard]);
-
-  type SceneId = "office" | "balanced" | "cinema" | "game" | "rescue";
-  const applyScenePreset = (scene: SceneId) => {
-    const codec = s.settings.codec;
-    if (scene === "office") {
-      s.updateSettings({ ...presetSettings("native", codec), fps: 60 });
-      s.setAvSync(false);
-      s.setMouseMode("desktop");
-    } else if (scene === "balanced") {
-      s.updateSettings(presetSettings("balanced", codec));
-      s.setAvSync(false);
-      s.setMouseMode("auto");
-    } else if (scene === "cinema") {
-      s.updateSettings({ ...presetSettings("hd", codec), fps: 60 });
-      s.setAudioEnabled(true);
-      s.setAvSync(true);
-      s.setMouseMode("desktop");
-    } else if (scene === "game") {
-      s.updateSettings({ ...presetSettings("extreme", codec), fps: 120 });
-      s.setAvSync(false);
-      s.setMouseMode("game");
-    } else if (scene === "rescue") {
-      s.updateSettings({ ...presetSettings("saver", codec), fps: 24, bitrateKbps: 1200 });
-      s.setAvSync(false);
-      s.setMouseMode("desktop");
-    }
-    const labelMap: Record<SceneId, MsgKey> = {
-      office: "scene.office",
-      balanced: "scene.balanced",
-      cinema: "scene.cinema",
-      game: "scene.game",
-      rescue: "scene.rescue",
-    };
-    setToast(t("scene.applied", { name: t(labelMap[scene]) }));
-    s.focus();
-  };
-
-  const uploadDroppedFilesToRemote = async (fileList: FileList) => {
-    const list = Array.from(fileList);
-    if (list.length === 0) return;
-    const target = targetFromSession(s);
-    if (!target) {
-      const files = LocalFiles.fromDataTransfer({ files: fileList } as DataTransfer);
-      if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
-      return;
-    }
-    const link = new RemoteToolLink();
-    dropCancelRef.current = { cancelled: false, dispose: () => link.dispose() };
-    const fmtSpeed = (bps: number) =>
-      bps >= 1024 * 1024
-        ? `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
-        : `${Math.max(1, Math.round(bps / 1024))} KB/s`;
-    try {
-      await link.connect(target);
-      const customDir = normalizeDropDir(dropDir) || loadDefaultDropDir();
-      let basePath = customDir;
-      let sep = customDir.includes("\\") ? "\\" : "/";
-      if (!basePath) {
-        const resp = await link.fsCall({ op: "roots" });
-        if (resp.kind !== "roots") throw new Error(resp.kind === "err" ? resp.message : "roots failed");
-        const desktopRoot = resp.roots.find((r) => /desktop|桌面/i.test(r.label)) ?? resp.roots[0];
-        basePath = desktopRoot?.path || resp.home || "";
-        sep = resp.sep || (basePath.includes("\\") ? "\\" : "/");
-      } else {
-        // 若用户输入了尚不存在的目标子目录，先尝试创建（已存在则静默忽略）
-        await link.fsCall({ op: "mkdir", path: basePath }).catch(() => {});
-      }
-      const destLabel = customDir || undefined;
-      for (let i = 0; i < list.length; i++) {
-        if (dropCancelRef.current.cancelled) break;
-        const f = list[i];
-        const startedAt = performance.now();
-        setDropProgress({ name: f.name, pct: 0, idx: i + 1, total: list.length, dest: destLabel });
-        const buf = new Uint8Array(await f.arrayBuffer());
-        if (dropCancelRef.current.cancelled) break;
-        const remotePath = basePath
-          ? `${basePath.replace(/[\\/]+$/, "")}${sep}${f.name}`
-          : f.name;
-        await link.uploadFile(remotePath, buf, (done, total) => {
-          if (dropCancelRef.current.cancelled) return;
-          const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
-          const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
-          setDropProgress({
-            name: f.name,
-            pct,
-            idx: i + 1,
-            total: list.length,
-            speedLabel: fmtSpeed(done / elapsedSec),
-            dest: destLabel,
-          });
-        });
-      }
-      if (dropCancelRef.current.cancelled) {
-        setToast(t("drop.cancelled"));
-      } else {
-        setToast(
-          destLabel
-            ? t("drop.uploadedTo", { count: list.length, dir: destLabel })
-            : t("drop.uploaded", { count: list.length }),
-          true,
-        );
-      }
-    } catch (e) {
-      if (dropCancelRef.current.cancelled) {
-        setToast(t("drop.cancelled"));
-      } else {
-        setToast(t("drop.uploadFailed", { err: errorText(e) }));
-      }
-    } finally {
-      dropCancelRef.current = { cancelled: false };
-      setDropProgress(null);
-      link.dispose();
-      s.focus();
-    }
-  };
-
   const st = s.stats;
-  const live = s.state === "live";
-  const isWinHost = s.hostPlatform === "windows" || (!s.hostPlatform && /windows/i.test(s.hostOs));
-  const isDesktopHost = s.hostPlatform !== "android" && s.hostPlatform !== "ios";
+  const MouseIcon = MOUSE_ICONS[s.mouseMode];
 
   const runPower = async (action: PowerAction) => {
     setMenu(null);
     setConfirmPower(null);
+    setPowerOpen(false);
     if (powerBusy) return;
     setPowerBusy(true);
     const label = t(`power.${action}` as const);
@@ -634,819 +504,175 @@ export function SessionView({ s }: { s: RemoteSession }) {
       setConfirmPower(action);
     }
   };
+  // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
-  const rttAvg =
-    rttHistory.length > 0 ? Math.round(rttHistory.reduce((acc, v) => acc + v, 0) / rttHistory.length) : rtt;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
-  const pathLabel =
-    st.pathKind === "lan"
-      ? t("session.pathLan")
-      : st.pathKind === "tailscale"
-        ? t("session.pathTailscale")
-        : st.pathKind === "p2p" || st.direct
-          ? t("session.pathP2p")
-          : t("session.relayed");
-  const activeHz = st.targetFps ?? s.settings.fps;
-  const zoomed = s.scaleMode === "native" && s.zoom !== 1;
-  const hudVisible = !hudAutoHide || revealed || menu !== null || drawerOpen;
+  const pathLabel = st.pathKind === "lan" ? t("session.pathLan")
+    : st.pathKind === "tailscale" ? t("session.pathTailscale")
+      : st.pathKind === "p2p" || st.direct ? t("session.pathP2p") : t("session.relayed");
 
-  return (
-    <div className={`session-view hud-layout ${immersive ? "immersive" : ""} ${drawerOpen ? "drawer-open" : ""}`}>
-      {hudAutoHide && <div className="hot-edge" />}
 
-      {/* 顶部悬浮暗色毛玻璃 HUD（居中遥测胶囊 + 右上快捷操作胶囊） */}
-      <header ref={hudRef} className={`hud-topbar ${hudVisible ? "visible" : "hidden"}`}>
-        <div className="hud-topbar-spacer" />
-
-        {/* 居中悬浮遥测胶囊 */}
-        <div className="hud-pill">
-          {immersive && multi ? (
-            <div className="menu-anchor">
-              <button
-                className={`hud-host-btn ${menu === "sessions" ? "on" : ""}`}
-                title={t("session.switchSession")}
-                onClick={() => toggleMenu("sessions")}
-              >
-                <span className={`dot ${s.state}`} />
-                <span className="hud-host-name">{title}</span>
-                <IconChevron size={13} />
-              </button>
-              {menu === "sessions" && <SessionSwitcher current={s} onClose={closeMenu} />}
-            </div>
-          ) : (
-            <div className="hud-host">
-              <span className={`dot ${s.state}`} />
-              <span className="hud-host-name">{title}</span>
-            </div>
-          )}
-
-          <span className="hud-dot-sep">·</span>
-
-          <div className="menu-anchor">
-            <button
-              type="button"
-              className={`hud-telemetry-btn ${menu === "hud" ? "on" : ""}`}
-              disabled={!live}
-              title={live ? t("hud.toggle") : undefined}
-              onClick={() => {
-                if (live) toggleMenu("hud");
-              }}
-            >
-              {live ? (
-                <>
-                  <span className="hud-path">{pathLabel}</span>
-                  <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt}ms` : "— ms"}</span>
-                  <span className="hud-dot-sep">·</span>
-                  <span>{Math.round(st.fps)}fps</span>
-                  {s.syncActive && s.syncStats.videoDelayMs >= 5 && (
-                    <span className="hud-sync-chip" title={t("session.syncTitle")}>
-                      {t("session.sync", { ms: Math.round(s.syncStats.videoDelayMs) })}
+  // The same session actions render in a desktop popover or an iOS sheet.
+  function renderPanel() {
+    switch (menu) {
+      case "sessions":
+        return <SessionSwitcher current={s} onClose={closeMenu} />;
+      case "hud":
+        if (!live) return null;
+        return (
+          <Dropdown onClose={closeMenu} className="audio-menu">
+            {IOS && <div className="dd-foot">
+              <strong>{title} · {fmtCode(s.code)}</strong>
+              {s.safety && <><p>{t("session.safety", { code: s.safety })}</p>
+                <span className="muted small">{t("session.safetyHint")}</span></>}
+            </div>}
+            <div className="dd-foot" style={{ fontFamily: "monospace", fontSize: 12, lineHeight: 1.6 }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>{t("hud.title")}</div>
+              <div>
+                {t("hud.link")}:{" "}
+                {pathLabel} · {rtt != null ? `${rtt} ms` : "— ms"}
+                {st.nic ? ` · ${st.nic}` : ""}
+                {st.hostNic ? ` → ${st.hostNic}` : ""}
+              </div>
+              {!st.direct && !s.directAddr && (
+                <div style={{ marginTop: 6, marginBottom: 4, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn primary small"
+                    style={{ fontFamily: "inherit", padding: "4px 10px", fontSize: 12, borderRadius: 999 }}
+                    disabled={
+                      s.directRetryBusy ||
+                      s.directDiag?.stage === "probing" ||
+                      s.directDiag?.stage === "disco" ||
+                      s.directDiag?.stage === "birthday"
+                    }
+                    onClick={() => s.retryDirect(false)}
+                  >
+                    {s.directRetryBusy ||
+                    s.directDiag?.stage === "probing" ||
+                    s.directDiag?.stage === "disco" ||
+                    s.directDiag?.stage === "birthday"
+                      ? t("hud.retryingDirect")
+                      : t("hud.retryDirect")}
+                  </button>
+                  {s.directDiag && (
+                    <span className="muted small">
+                      #{s.directDiag.round} {s.directDiag.stage}
+                      {s.directDiag.oursV6 > 0 || s.directDiag.theirsV6 > 0 ? ` · v6 ${s.directDiag.oursV6}/${s.directDiag.theirsV6}` : ""}
                     </span>
                   )}
-                </>
-              ) : (
-                <span className="muted">{sessionStateText(s)}</span>
+                </div>
               )}
-            </button>
-            {menu === "hud" && live && (
-              <Dropdown onClose={closeMenu} className="audio-menu hud-telemetry-pop">
-                <div className="dd-foot hud-mono">
-                  <div className="hud-pop-head">{t("hud.title")}</div>
+              <div>
+                {t("hud.bitrate")}: {fmtKbps(st.kbps)} / {fmtKbps(st.targetKbps ?? s.settings.bitrateKbps)}
+                {st.encoderKbps != null ? ` (enc ${fmtKbps(st.encoderKbps)})` : ""}
+              </div>
+              <div>
+                {t("hud.fps")}: {st.fps.toFixed(1)} / {st.targetFps ?? s.settings.fps}
+                {st.hostFps != null ? ` (host ${st.hostFps.toFixed(1)})` : ""}
+              </div>
+              <div>
+                {t("hud.drops")}: cap {st.dropCapture} · net {st.dropNet}
+              </div>
+              {st.stages && (
+                <>
+                  <div className="dd-sep" />
                   <div>
-                    {t("hud.link")}: {pathLabel}
-                    {st.nic ? ` · ${st.nic}` : ""}
-                    {st.hostNic ? ` → ${st.hostNic}` : ""}
+                    cap: {st.stages.captureMs.p50.toFixed(1)} / {st.stages.captureMs.p95.toFixed(1)} ms
                   </div>
                   <div>
-                    {t("hud.bitrate")}: {fmtKbps(st.kbps)} / {fmtKbps(st.targetKbps ?? s.settings.bitrateKbps)}
-                    {st.encoderKbps != null ? ` (enc ${fmtKbps(st.encoderKbps)})` : ""}
+                    enc: {st.stages.encodeMs.p50.toFixed(1)} / {st.stages.encodeMs.p95.toFixed(1)} ms
                   </div>
                   <div>
-                    {t("hud.fps")}: {st.fps.toFixed(1)} / {activeHz}
-                    {st.hostFps != null ? ` (host ${st.hostFps.toFixed(1)})` : ""}
+                    snd: {st.stages.sendMs.p50.toFixed(1)} / {st.stages.sendMs.p95.toFixed(1)} ms
                   </div>
-                  <div>
-                    {t("hud.drops")}: cap {st.dropCapture} · net {st.dropNet}
-                  </div>
-                  {st.width > 0 && (
+                  {st.stages.netMs && (
                     <div>
-                      {st.width}×{st.height}
+                      net: {st.stages.netMs.p50.toFixed(1)} / {st.stages.netMs.p95.toFixed(1)} ms
                     </div>
                   )}
-                  {st.stages && (
-                    <>
-                      <div className="dd-sep" />
-                      <div>
-                        cap: {st.stages.captureMs.p50.toFixed(1)} / {st.stages.captureMs.p95.toFixed(1)}
-                        {st.stages.captureMs.p99 != null ? ` / ${st.stages.captureMs.p99.toFixed(1)}` : ""} ms
-                      </div>
-                      <div>
-                        enc: {st.stages.encodeMs.p50.toFixed(1)} / {st.stages.encodeMs.p95.toFixed(1)}
-                        {st.stages.encodeMs.p99 != null ? ` / ${st.stages.encodeMs.p99.toFixed(1)}` : ""} ms
-                      </div>
-                      <div>
-                        snd: {st.stages.sendMs.p50.toFixed(1)} / {st.stages.sendMs.p95.toFixed(1)}
-                        {st.stages.sendMs.p99 != null ? ` / ${st.stages.sendMs.p99.toFixed(1)}` : ""} ms
-                      </div>
-                      {st.stages.netMs && (
-                        <div>
-                          net: {st.stages.netMs.p50.toFixed(1)} / {st.stages.netMs.p95.toFixed(1)}
-                          {st.stages.netMs.p99 != null ? ` / ${st.stages.netMs.p99.toFixed(1)}` : ""} ms
-                        </div>
-                      )}
-                      <div>dec: {st.decodeMs.toFixed(1)} ms</div>
-                      {st.stages.freezePct != null && (
-                        <div>
-                          freeze (&gt;100ms): {st.stages.freezePct.toFixed(1)}% ({st.stages.freezeCount ?? 0})
-                        </div>
-                      )}
-                    </>
-                  )}
-                  {st.tunProxy && (
-                    <>
-                      <div className="dd-sep" />
-                      <div style={{ color: "var(--warn, #e5a00d)", fontWeight: 600 }}>
-                        {t("hud.tunWarn", {
-                          tun: st.tunProxy.tunNic,
-                          nic: st.tunProxy.bypassNic ?? "—",
-                        })}
-                      </div>
-                      <div className="muted small">{st.tunProxy.directRules.join(" · ")}</div>
-                    </>
-                  )}
-                </div>
-              </Dropdown>
-            )}
-          </div>
-
-          {live && s.encoder && (
-            <span className={`hud-badge codec ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
-              {CODEC_LABEL[s.encoder.codec]}
-            </span>
-          )}
-          {live && <span className="hud-badge hz">{activeHz}Hz</span>}
-          {s.viewOnly && (
-            <span
-              className="hud-badge"
-              style={{ background: "rgba(245, 158, 11, 0.18)", color: "#f6cf87", borderColor: "rgba(245, 158, 11, 0.42)", display: "inline-flex", alignItems: "center", gap: 4 }}
-            >
-              <IconEye size={12} />
-              <span>{t("viewOnly.badge")}</span>
-            </span>
-          )}
-
-          <span className="hud-pill-div" />
-
-          <div className="menu-anchor">
-            <button
-              className={`hud-pill-icon ${menu === "safety" ? "on" : ""}`}
-              title={s.safety ? `${t("session.safety", { code: s.safety })} · ${t("session.safetyHint")}` : fmtCode(s.code)}
-              onClick={() => toggleMenu("safety")}
-            >
-              <IconShield size={15} />
-            </button>
-            {menu === "safety" && (
-              <Dropdown onClose={closeMenu} className="audio-menu">
-                <div className="dd-foot">
-                  <div className="hud-pop-head">{fmtCode(s.code)}</div>
-                  {s.safety && <div className="muted small">{t("session.safety", { code: s.safety })}</div>}
-                  {s.safety && <div className="muted small">{t("session.safetyHint")}</div>}
-                </div>
-              </Dropdown>
-            )}
-          </div>
-        </div>
-
-        {/* 右上悬浮快捷操作胶囊 */}
-        <div className="hud-actions">
-          {(s.displays.length > 1 || s.extendState != null) && (
-            <div className="menu-anchor">
-              <button
-                className={`hud-icon-btn ${menu === "display" || s.extendState === "on" || s.extendState === "starting" ? "on" : ""}`}
-                onClick={() => toggleMenu("display")}
-                title={showingAll ? t("session.allDisplays") : t("session.switchDisplay")}
-              >
-                <IconMonitor size={16} />
-                {s.extendState === "failed" && <span className="tb-dot warn" />}
-              </button>
-              {menu === "display" && (
-                <Dropdown onClose={closeMenu} className="display-menu">
-                  {s.displays.map((d) => {
-                    const popped = s.isPopped(d.index);
-                    const canPop = s.canPopOut(d.index);
-                    return (
-                      <div key={d.index} className="dd-row">
-                        <button
-                          className={`dd-item ${(showingAll ? s.shown.includes(d.index) : d.index === s.currentDisplay) ? "active" : ""}`}
-                          onClick={() => {
-                            if (popped) {
-                              setMenu(null);
-                              s.focusPopout(d.index);
-                              return;
-                            }
-                            s.selectDisplay(d.index);
-                            closeMenu();
-                          }}
-                        >
-                          <span>
-                            {t("session.display", { n: d.index + 1 })}
-                            {d.primary ? t("session.primary") : ""}
-                            {popped && <span className="muted small block">{t("session.inWindow")}</span>}
-                          </span>
-                          <span className="muted small">
-                            {d.width}×{d.height}
-                          </span>
-                        </button>
-                        {(popped || canPop) && (
-                          <button
-                            className="dd-icon"
-                            title={popped ? t("session.popIn") : t("session.popOut")}
-                            onClick={() => {
-                              if (popped) {
-                                s.dockDisplay(d.index);
-                                closeMenu();
-                              } else {
-                                setMenu(null);
-                                if (!s.popOut(d.index)) setToast(t("session.popOutFailed"));
-                              }
-                            }}
-                          >
-                            {popped ? <IconPopIn size={16} /> : <IconPopOut size={16} />}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {s.canShowAll && (
-                    <>
-                      <div className="dd-sep" />
-                      <label className="dd-item toggle">
-                        <span>
-                          {t("session.showAll")}
-                          <span className="muted small block">{t("session.showAllHint")}</span>
-                          {s.displays.length > s.maxStreams && (
-                            <span className="muted small block">{t("session.showAllLimit", { n: s.maxStreams })}</span>
-                          )}
-                        </span>
-                        <input
-                          type="checkbox"
-                          className="switch"
-                          checked={s.allDisplays}
-                          onChange={(e) => {
-                            s.setAllDisplays(e.target.checked);
-                            s.focus();
-                          }}
-                        />
-                      </label>
-                      <div className="dd-foot muted small">{t("session.popOutHint")}</div>
-                    </>
-                  )}
-                  {s.extendState != null && <ExtendDisplaySection s={s} />}
-                </Dropdown>
+                  <div>dec: {st.decodeMs.toFixed(1)} ms</div>
+                </>
+              )}
+              {st.tunProxy && (
+                <>
+                  <div className="dd-sep" />
+                  <div style={{ color: "var(--warn, #e5a00d)", fontWeight: 600 }}>
+                    {t("hud.tunWarn", {
+                      tun: st.tunProxy.tunNic,
+                      nic: st.tunProxy.bypassNic ?? "—",
+                    })}
+                  </div>
+                  <div className="muted small">
+                    {st.tunProxy.directRules.join(" · ")}
+                  </div>
+                </>
               )}
             </div>
-          )}
-
-          <div className="menu-anchor">
-            <button
-              className={`hud-icon-btn ${menu === "keys" ? "on" : ""}`}
-              title={t("session.shortcuts")}
-              onClick={() => toggleMenu("keys")}
-            >
-              <IconKeyboard size={16} />
-            </button>
-            {menu === "keys" && (
-              <Dropdown onClose={closeMenu}>
-                {s.hostActions.length > 0
-                  ? s.hostActions.map((a) => (
-                      <button
-                        key={a}
-                        className="dd-item"
-                        onClick={() => {
-                          s.sendSystem(a);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      >
-                        {t(`action.${a}` as const)}
-                      </button>
-                    ))
-                  : combosFor(s.hostPlatform, s.hostOs).map((c) => (
-                      <button
-                        key={c.label}
-                        className="dd-item"
-                        onClick={() => {
-                          s.sendCombo(c.keys);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      >
-                        {t(c.label)}
-                      </button>
-                    ))}
-                {s.hostPlatform === "mac" && (
-                  <>
-                    <div className="dd-sep" />
-                    <label className="dd-item toggle">
-                      <span>{t("session.swapCtrlCommand")}</span>
-                      <input
-                        type="checkbox"
-                        className="switch"
-                        checked={s.swapCtrlCommand}
-                        onChange={(e) => {
-                          s.setSwapCtrlCommand(e.target.checked);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      />
-                    </label>
-                  </>
-                )}
-              </Dropdown>
-            )}
-          </div>
-
-          <div className="menu-anchor">
-            <button
-              className={`hud-icon-btn ${menu === "clipboard" ? "on" : ""}`}
-              title={t("session.clipboard")}
-              onClick={() => toggleMenu("clipboard")}
-            >
-              <IconClipboard size={16} />
-              {s.clipboardSync && <span className="tb-dot" />}
-            </button>
-            {menu === "clipboard" && (
-              <Dropdown onClose={closeMenu}>
-                <label className="dd-item toggle">
-                  <span>
-                    {t("session.clipSync")}
-                    <span className="muted small block">
-                      {t(api.kind === "web" ? "session.clipSyncHintWeb" : "session.clipSyncHint")}
+          </Dropdown>
+        );
+      case "display":
+        return (
+          <Dropdown onClose={closeMenu} className="display-menu">
+            {s.displays.map((d) => {
+              const popped = s.isPopped(d.index);
+              const canPop = !IOS && s.canPopOut(d.index);
+              return (
+                <div key={d.index} className="dd-row">
+                  <button
+                    className={`dd-item ${(showingAll ? s.shown.includes(d.index) : d.index === s.currentDisplay) ? "active" : ""}`}
+                    onClick={() => {
+                      // 点一个显示器：只看它；它在单独的窗口里时切到那个窗口
+                      if (popped) {
+                        setMenu(null);
+                        s.focusPopout(d.index);
+                        return;
+                      }
+                      s.selectDisplay(d.index);
+                      closeMenu();
+                    }}
+                  >
+                    <span>
+                      {t("session.display", { n: d.index + 1 })}
+                      {d.primary ? t("session.primary") : ""}
+                      {popped && <span className="muted small block">{t("session.inWindow")}</span>}
                     </span>
-                    <span className="muted small block">
-                      {t(api.kind === "web" ? "session.clipFilesHintWeb" : "session.clipFilesHint")}
+                    <span className="muted small">
+                      {d.width}×{d.height}
                     </span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.clipboardSync}
-                    onChange={(e) => s.setClipboardSync(e.target.checked)}
-                  />
-                </label>
-                <button
-                  className="dd-item"
-                  onClick={() => {
-                    closeMenu();
-                    void typeClipboard();
-                  }}
-                >
-                  <span>
-                    {t("session.clipType")}
-                    <span className="muted small block">{t("session.clipTypeHint")}</span>
-                  </span>
-                </button>
-                {api.scandrop && (
-                  <>
-                    <div className="dd-sep" />
+                  </button>
+                  {(popped || canPop) && (
+                    // 放到单独的窗口里 / 放回来（要在点击里开窗口：浏览器只在用户操作里让开）
                     <button
-                      className="dd-item"
+                      className="dd-icon"
+                      title={popped ? t("session.popIn") : t("session.popOut")}
                       onClick={() => {
-                        closeMenu();
-                        void api.scandrop?.openWindow().catch((e) => setToast(errorText(e)));
+                        if (popped) {
+                          s.dockDisplay(d.index);
+                          closeMenu();
+                        } else {
+                          setMenu(null);
+                          if (!s.popOut(d.index)) setToast(t("session.popOutFailed"));
+                        }
                       }}
                     >
-                      <span>
-                        {t("session.openScanDrop")}
-                        <span className="muted small block">{t("session.openScanDropHint")}</span>
-                      </span>
+                      {popped ? <IconPopIn size={16} /> : <IconPopOut size={16} />}
                     </button>
-                  </>
-                )}
-              </Dropdown>
-            )}
-          </div>
-
-          <div className="menu-anchor">
-            <button
-              className={`hud-icon-btn ${menu === "audio" ? "on" : ""}`}
-              title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
-              onClick={() => toggleMenu("audio")}
-            >
-              {s.audioEnabled ? <IconVolume size={16} /> : <IconVolumeOff size={16} />}
-              {(s.audioEnabled && s.audioError !== null) || (s.micState !== null && s.micState !== "unsupported" && micProblem(s)) ? (
-                <span className="tb-dot warn" />
-              ) : (
-                ((s.audioEnabled && (s.avSync || s.muteHostAudio)) || s.micLive) && <span className="tb-dot" />
-              )}
-            </button>
-            {menu === "audio" && (
-              <Dropdown onClose={closeMenu} className="audio-menu">
+                  )}
+                </div>
+              );
+            })}
+            {s.canShowAll && (
+              <>
+                <div className="dd-sep" />
                 <label className="dd-item toggle">
                   <span>
-                    {t("session.playSound")}
-                    <span className="muted small block">{audioHint(s)}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.audioEnabled}
-                    onChange={(e) => s.setAudioEnabled(e.target.checked)}
-                  />
-                </label>
-                <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
-                  <span>
-                    {t("session.muteHostAudio")}
-                    <span className="muted small block">{t("session.muteHostAudioHint")}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.muteHostAudio}
-                    disabled={!s.audioEnabled}
-                    onChange={(e) => s.setMuteHostAudio(e.target.checked)}
-                  />
-                </label>
-                <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
-                  <span>
-                    {t("session.avSync")}
-                    <span className="muted small block">{t("session.avSyncHint")}</span>
-                    <span className="muted small block">{syncHint(s)}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.avSync}
-                    disabled={!s.audioEnabled}
-                    onChange={(e) => s.setAvSync(e.target.checked)}
-                  />
-                </label>
-                {s.micState !== null && s.micState !== "unsupported" && (
-                  <>
-                    <div className="dd-sep" />
-                    <label className="dd-item toggle">
-                      <span>
-                        {t("mic.send")}
-                        <span className="muted small block">{micHint(s)}</span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        className="switch"
-                        checked={s.micEnabled}
-                        onChange={(e) => s.setMicEnabled(e.target.checked)}
-                      />
-                    </label>
-                  </>
-                )}
-              </Dropdown>
-            )}
-          </div>
-
-          {s.privacyState !== null && (
-            <div className="menu-anchor">
-              <button
-                className={`hud-icon-btn ${menu === "privacy" || privacyActive(s) ? "on" : ""}`}
-                title={s.privacyState === "on" ? t("session.privacyOn") : t("session.privacy")}
-                onClick={() => toggleMenu("privacy")}
-              >
-                {privacyActive(s) ? <IconShield size={16} /> : <IconShieldOff size={16} />}
-                {s.privacyState === "failed" ? (
-                  <span className="tb-dot warn" />
-                ) : (
-                  s.privacyState === "on" && <span className="tb-dot" />
-                )}
-              </button>
-              {menu === "privacy" && (
-                <Dropdown onClose={closeMenu} className="audio-menu">
-                  <label className={`dd-item toggle ${privacyUsable(s) ? "" : "disabled"}`}>
-                    <span>
-                      {t("privacy.toggle")}
-                      <span className="muted small block">{privacyHint(s)}</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      checked={privacyActive(s)}
-                      disabled={!privacyUsable(s)}
-                      onChange={(e) => s.setPrivacy(e.target.checked)}
-                    />
-                  </label>
-                  {privacyUsable(s) && (
-                    <>
-                      <div className="dd-sep" />
-                      <div className="dd-foot muted small">{t("privacy.note")}</div>
-                    </>
-                  )}
-                </Dropdown>
-              )}
-            </div>
-          )}
-
-          {live && isDesktopHost && (
-            <button
-              className="hud-icon-btn"
-              title={t("explorer.title")}
-              onClick={() => {
-                setMenu(null);
-                setExplorerOpen(true);
-              }}
-            >
-              <IconFolder size={16} />
-            </button>
-          )}
-
-          <button
-            className={`hud-icon-btn ${s.viewOnly ? "on" : ""}`}
-            title={s.viewOnly ? t("viewOnly.on") : t("viewOnly.toggle")}
-            onClick={() => {
-              const next = !s.viewOnly;
-              s.setViewOnly(next);
-              setToast(t(next ? "viewOnly.on" : "viewOnly.off"));
-            }}
-          >
-            <IconEye size={16} />
-            {s.viewOnly && <span className="tb-dot" />}
-          </button>
-
-          {live && isWinHost && (
-            <div className="menu-anchor">
-              <button
-                className={`hud-icon-btn ${menu === "power" ? "on" : ""}`}
-                title={t("power.menu")}
-                disabled={powerBusy}
-                onClick={() => toggleMenu("power")}
-              >
-                <IconLock size={15} />
-              </button>
-              {menu === "power" && (
-                <Dropdown onClose={closeMenu}>
-                  <div className="dd-title pop-title">{t("power.menu")}</div>
-                  <button className="dd-item" onClick={() => triggerPower("lock")}>
-                    <span className="dd-main"><IconLock size={15} /><span>{t("power.lock")}</span></span>
-                  </button>
-                  <button className="dd-item" onClick={() => triggerPower("sleep")}>
-                    <span className="dd-main"><IconMoon size={15} /><span>{t("power.sleep")}</span></span>
-                  </button>
-                  <div className="dd-sep" />
-                  <button className="dd-item" onClick={() => triggerPower("restart")}>
-                    <span className="dd-main"><IconRefresh size={15} /><span>{t("power.restart")}</span></span>
-                  </button>
-                  <button className="dd-item" style={{ color: "var(--err, #ef4444)" }} onClick={() => triggerPower("shutdown")}>
-                    <span className="dd-main"><IconPower size={15} /><span>{t("power.shutdown")}</span></span>
-                  </button>
-                </Dropdown>
-              )}
-            </div>
-          )}
-
-          <button
-            className={`hud-icon-btn ${immersive ? "on" : ""}`}
-            title={immersive ? t("session.exitFullscreen") : t("session.fullscreen")}
-            onClick={fullscreen}
-          >
-            {immersive ? <IconShrink size={16} /> : <IconExpand size={16} />}
-          </button>
-
-          <button
-            className={`hud-icon-btn ${drawerOpen ? "on" : ""}`}
-            title={t("session.quality")}
-            onClick={() => {
-              setMenu(null);
-              setDrawerOpen((v) => !v);
-            }}
-          >
-            <IconSliders size={16} />
-          </button>
-        </div>
-      </header>
-
-      {/* 全出血远控画布 */}
-      <div
-        className={`stage ${dropping ? "dropping" : ""}`}
-        onDragOver={(e) => {
-          if (!live || s.viewOnly || !e.dataTransfer.types.includes("Files")) return;
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "copy";
-          if (!dropping) setDropping(true);
-        }}
-        onDragLeave={(e) => {
-          if (e.currentTarget === e.target) setDropping(false);
-        }}
-        onDrop={(e) => {
-          if (!live || s.viewOnly) return;
-          e.preventDefault();
-          setDropping(false);
-          if (api.kind === "web") {
-            const files = LocalFiles.fromDataTransfer(e.dataTransfer);
-            if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
-          } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            void uploadDroppedFilesToRemote(e.dataTransfer.files);
-          }
-        }}
-      >
-        <CanvasHost s={s} interactive={s.state === "live" && !s.viewOnly} />
-        {dropping && (
-          <div className="drop-hint">
-            {api.kind === "web"
-              ? t("session.dropFiles")
-              : effectiveDropDir
-                ? t("drop.hoverDest", { dir: effectiveDropDir })
-                : t("drop.hoverDesktop")}
-          </div>
-        )}
-
-        {/* 网络切换/重连中的轻量流光胶囊（保留最后一帧不黑屏） */}
-        {s.state === "connecting" && st.width > 0 && (
-          <div className="diag-capsule" role="status">
-            <span>{t("session.migrating")}</span>
-          </div>
-        )}
-
-        {/* 首次控屏轻量提示胶囊（9秒自动消失或一键关闭，不挡操作） */}
-        {live && showFirstTip && (
-          <div className="diag-capsule" role="status">
-            <span>{t("session.firstTip")}</span>
-            <button type="button" className="diag-btn" onClick={dismissFirstTip}>
-              {t("session.gotIt")}
-            </button>
-          </div>
-        )}
-
-        {/* 自愈诊断胶囊：高延迟中转或 CPU 软编时给出人话提示与一键优化 */}
-        {live && !diagDismissed && !showFirstTip && (
-          rtt != null && ((rtt > 80 && !st.direct) || (rtt > 150 && st.direct)) ? (
-            <div className="diag-capsule" role="status">
-              <IconWarn size={14} />
-              <span>{t(st.direct ? "diag.highRttDirect" : "diag.highRttRelay", { rtt })}</span>
-              <button type="button" className="diag-btn" onClick={() => applyScenePreset("rescue")}>
-                {t("diag.actionRescue")}
-              </button>
-              <button type="button" className="diag-btn subtle" onClick={() => setDiagDismissed(true)}>
-                {t("diag.actionDismiss")}
-              </button>
-            </div>
-          ) : s.encoder && !s.encoder.hardware ? (
-            <div className="diag-capsule" role="status">
-              <IconWarn size={14} />
-              <span>{t("diag.softEncode")}</span>
-              <button type="button" className="diag-btn" onClick={() => applyScenePreset("balanced")}>
-                {t("diag.actionBalanced")}
-              </button>
-              <button type="button" className="diag-btn subtle" onClick={() => setDiagDismissed(true)}>
-                {t("diag.actionDismiss")}
-              </button>
-            </div>
-          ) : null
-        )}
-
-        {/* 拖拽上传悬浮进度胶囊（含实时速率与取消按钮） */}
-        {dropProgress && (
-          <div className="drop-progress-capsule" role="status">
-            <div className="drop-progress-top">
-              <span>
-                {dropProgress.dest
-                  ? t("drop.uploadingTo", { dir: dropProgress.dest, name: dropProgress.name, pct: dropProgress.pct })
-                  : t("drop.uploading", { name: dropProgress.name, pct: dropProgress.pct })}
-              </span>
-              <span>
-                {dropProgress.speedLabel ? `${dropProgress.speedLabel} · ` : ""}
-                {dropProgress.idx}/{dropProgress.total}
-                <button
-                  type="button"
-                  className="diag-btn subtle"
-                  style={{ marginLeft: 8, padding: "1px 6px" }}
-                  onClick={() => {
-                    dropCancelRef.current.cancelled = true;
-                    dropCancelRef.current.dispose?.();
-                  }}
-                >
-                  {t("drop.cancel")}
-                </button>
-              </span>
-            </div>
-            <div className="drop-progress-bar">
-              <div className="drop-progress-fill" style={{ width: `${dropProgress.pct}%` }} />
-            </div>
-          </div>
-        )}
-
-        {/* 右侧边缘拉手：一键唤出 / 收起控制抽屉 */}
-        <button
-          type="button"
-          className={`hud-edge-handle ${drawerOpen ? "open" : ""}`}
-          title={t("session.quality")}
-          aria-label={t("session.quality")}
-          aria-expanded={drawerOpen}
-          onClick={() => {
-            setMenu(null);
-            setDrawerOpen((v) => {
-              if (v) s.focus();
-              return !v;
-            });
-          }}
-        >
-          <span className="hud-edge-bar" />
-        </button>
-
-        {/* 右侧暗色毛玻璃全高控制抽屉 */}
-        <aside className={`hud-drawer ${drawerOpen ? "open" : ""}`} aria-hidden={!drawerOpen}>
-          <div className="hud-drawer-head">
-            <div className="hud-drawer-brand">
-              <span className="hud-brand-title">AirHand</span>
-              <span className={`hud-conn-pill ${s.state}`}>
-                <span className={`dot ${s.state}`} />
-                <span>{live ? pathLabel : sessionStateText(s)}</span>
-              </span>
-            </div>
-            <button
-              className="hud-icon-btn danger"
-              title={t("session.disconnect")}
-              onClick={() => closeTab(s.id)}
-            >
-              <IconPower size={16} />
-            </button>
-          </div>
-
-          <div className="hud-drawer-body">
-            {/* 实时延迟波形卡片 */}
-            <div className="hud-spark-card">
-              <div className="hud-spark-top">
-                <span className="hud-spark-title">{t("quality.title")}</span>
-                <span className={`hud-spark-avg rtt ${rttClass}`}>
-                  {rttAvg != null ? `${rttAvg}ms avg` : "— ms"}
-                </span>
-              </div>
-              <LatencySparkline rttMs={st.rttMs} history={rttHistory} />
-              <div className="hud-spark-foot">
-                <span>{live ? `${Math.round(st.fps)} fps` : "—"}</span>
-                <span>{live ? fmtKbps(st.kbps) : "—"}</span>
-                {st.stages ? (
-                  <span>
-                    enc {st.stages.encodeMs.p50.toFixed(1)} · dec {st.decodeMs.toFixed(1)}ms
-                  </span>
-                ) : (
-                  <span>{st.width > 0 ? `${st.width}×${st.height}` : "—"}</span>
-                )}
-              </div>
-            </div>
-
-            {/* 场景一键预设 */}
-            <div className="hud-section">
-              <div className="hud-section-cap">{t("scene.title")}</div>
-              <div className="scene-pills">
-                {(["office", "balanced", "cinema", "game", "rescue"] as const).map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    className="scene-pill"
-                    onClick={() => applyScenePreset(id)}
-                  >
-                    {t(`scene.${id}` as MsgKey)}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* 画质预设分段条 + 对数码率滑块 */}
-            <QualityDrawerPrimary s={s} />
-
-            {/* 快速开关组 */}
-            <div className="hud-section">
-              <label className="hud-toggle-row">
-                <span className="hud-toggle-left">
-                  {s.audioEnabled ? <IconVolume size={16} /> : <IconVolumeOff size={16} />}
-                  <span className="hud-toggle-text">{t("session.playSound")}</span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="switch"
-                  checked={s.audioEnabled}
-                  onChange={(e) => s.setAudioEnabled(e.target.checked)}
-                />
-              </label>
-
-              {s.privacyState !== null && (
-                <label className={`hud-toggle-row ${privacyUsable(s) ? "" : "disabled"}`} title={privacyHint(s)}>
-                  <span className="hud-toggle-left">
-                    {privacyActive(s) ? <IconShield size={16} /> : <IconShieldOff size={16} />}
-                    <span className="hud-toggle-text">{t("privacy.toggle")}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={privacyActive(s)}
-                    disabled={!privacyUsable(s)}
-                    onChange={(e) => s.setPrivacy(e.target.checked)}
-                  />
-                </label>
-              )}
-
-              {s.canShowAll && (
-                <label className="hud-toggle-row">
-                  <span className="hud-toggle-left">
-                    <IconMonitor size={16} />
-                    <span className="hud-toggle-text">{t("session.showAll")}</span>
+                    {t("session.showAll")}
+                    <span className="muted small block">{t("session.showAllHint")}</span>
+                    {s.displays.length > s.maxStreams && (
+                      <span className="muted small block">{t("session.showAllLimit", { n: s.maxStreams })}</span>
+                    )}
                   </span>
                   <input
                     type="checkbox"
@@ -1458,243 +684,541 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     }}
                   />
                 </label>
-              )}
-
-              <label className="hud-toggle-row">
-                <span className="hud-toggle-left">
-                  <IconEye size={16} />
-                  <span className="hud-toggle-text">{t("viewOnly.toggle")}</span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="switch"
-                  checked={s.viewOnly}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    s.setViewOnly(next);
-                    setToast(t(next ? "viewOnly.on" : "viewOnly.off"));
-                  }}
-                />
-              </label>
-
-              <label className="hud-toggle-row">
-                <span className="hud-toggle-left">
-                  <IconFit size={16} />
-                  <span className="hud-toggle-text">{t("session.autoHideHud")}</span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="switch"
-                  checked={autoHideHud}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setAutoHideHud(next);
-                    try {
-                      globalThis.localStorage?.setItem("airhand.autoHideHud.v1", next ? "1" : "0");
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                />
-              </label>
-
-              <label className="hud-toggle-row" title={t("ime.guardHint")}>
-                <span className="hud-toggle-left">
-                  <IconKeyboard size={16} />
-                  <span className="hud-toggle-text">{t("ime.guard")}</span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="switch"
-                  checked={imeGuard}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setImeGuard(next);
-                    try {
-                      globalThis.localStorage?.setItem("airhand.imeGuard.v1", next ? "1" : "0");
-                    } catch {
-                      // ignore
-                    }
-                    setToast(t(next ? "ime.guardOn" : "ime.guardOff"));
-                  }}
-                />
-              </label>
-            </div>
-
-            {/* 拖入文件保存位置（按被控电脑分别记住，留空默认远端桌面） */}
-            {isDesktopHost && api.kind !== "web" && (
-              <div className="hud-security-card" style={{ gap: 8 }}>
-                <div className="hud-security-head">
-                  <IconFolder size={15} />
-                  <span>{t("drop.destTitle")}</span>
-                </div>
-                <input
-                  type="text"
-                  className="input"
-                  style={{ width: "100%", fontSize: 12, padding: "6px 8px" }}
-                  value={dropDir}
-                  placeholder={t("drop.destDefault")}
-                  onChange={(e) => saveDropDir(e.target.value)}
-                />
-                <div style={{ display: "flex", gap: 6 }}>
+                {!IOS && <div className="dd-foot muted small">{t("session.popOutHint")}</div>}
+              </>
+            )}
+            {s.extendState != null && <ExtendDisplaySection s={s} />}
+          </Dropdown>
+        );
+      case "quality":
+        return <QualityPanel s={s} onClose={closeMenu} />;
+      case "scale":
+        return <ScaleMenu s={s} onClose={closeMenu} />;
+      case "keys":
+        if (!allowInput) return null;
+        return (
+          <Dropdown onClose={closeMenu}>
+            {supportsTextFocus && <div className="vi-auto">
+              <span>{t("virtual.autoKeyboard")}</span>
+              <div role="group" aria-label={t("virtual.autoKeyboard")}>
+                {(["off", "system", "virtual"] as const).map(mode =>
+                  <button type="button" key={mode} aria-pressed={autoKeyboard === mode}
+                    onClick={() => store.setAutoKeyboard(mode)}>
+                    {t(mode === "off" ? "virtual.autoOff" : mode === "system" ? "virtual.ime" : "virtual.keyboard")}
+                  </button>)}
+              </div>
+            </div>}
+            {s.hostActions.length > 0
+              ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
+                s.hostActions.map((a) => (
                   <button
-                    type="button"
-                    className="ghost-btn"
-                    style={{ flex: 1, fontSize: 12, padding: "5px 8px" }}
-                    disabled={!live}
+                    key={a}
+                    className="dd-item"
+                    disabled={!live || s.viewOnly}
                     onClick={() => {
-                      setDrawerOpen(false);
-                      setExplorerOpen(true);
+                      s.sendSystem(a);
+                      closeMenu();
+                      s.focus();
                     }}
                   >
-                    {t("drop.destPick")}
+                    {t(`action.${a}` as const)}
                   </button>
-                  {dropDir.trim() !== "" && (
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      style={{ fontSize: 12, padding: "5px 8px" }}
-                      onClick={() => {
-                        saveDropDir("");
-                        setToast(t("drop.destResetDone"));
-                      }}
-                    >
-                      {t("drop.destReset")}
-                    </button>
-                  )}
-                </div>
-              </div>
+                ))
+              : combosFor(s.hostPlatform, s.hostOs).map((c) => (
+                  <button
+                    key={c.label}
+                    className="dd-item"
+                    onClick={() => {
+                      s.sendCombo(c.keys);
+                      closeMenu();
+                      s.focus();
+                    }}
+                  >
+                    {t(c.label)}
+                  </button>
+                ))}
+            {s.hostPlatform === "mac" && (
+              <>
+                <div className="dd-sep" />
+                <label className="dd-item toggle">
+                  <span>{t("session.swapCtrlCommand")}</span>
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={s.swapCtrlCommand}
+                    onChange={(e) => {
+                      s.setSwapCtrlCommand(e.target.checked);
+                      closeMenu();
+                      s.focus();
+                    }}
+                  />
+                </label>
+              </>
             )}
+          </Dropdown>
+        );
+      case "clipboard":
+        if (s.viewOnly) return null;
+        return (
+          <Dropdown onClose={closeMenu}>
+            {IOS && <label className="dd-item">{t("session.offerFiles")}
+              <input hidden type="file" multiple onChange={(e) => {
+                const files = LocalFiles.fromFiles(e.currentTarget.files);
+                if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
+                e.currentTarget.value = "";
+                closeMenu();
+              }} />
+            </label>}
+            <label className="dd-item toggle">
+              <span>
+                {t("session.clipSync")}
+                <span className="muted small block">
+                  {t(api.kind === "web" ? "session.clipSyncHintWeb" : "session.clipSyncHint")}
+                </span>
+                <span className="muted small block">
+                  {t(api.kind === "web" ? "session.clipFilesHintWeb" : "session.clipFilesHint")}
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                className="switch"
+                checked={s.clipboardSync}
+                onChange={(e) => s.setClipboardSync(e.target.checked)}
+              />
+            </label>
+            <button
+              className="dd-item"
+              onClick={() => {
+                closeMenu();
+                void typeClipboard();
+              }}
+            >
+              <span>
+                {t("session.clipType")}
+                <span className="muted small block">{t("session.clipTypeHint")}</span>
+              </span>
+            </button>
+            {api.scandrop && (
+              <>
+                <div className="dd-sep" />
+                <button
+                  className="dd-item"
+                  onClick={() => {
+                    closeMenu();
+                    void api.scandrop?.openWindow().catch((e) => setToast(errorText(e)));
+                  }}
+                >
+                  <span>
+                    {t("session.openScanDrop")}
+                    <span className="muted small block">{t("session.openScanDropHint")}</span>
+                  </span>
+                </button>
+                {IOS && (
+                  <button
+                    className="dd-item"
+                    onClick={() => {
+                      closeMenu();
+                      void scanAndApplyIosQr();
+                    }}
+                  >
+                    <span>
+                      {t("qr.scanJoinRoom")}
+                    </span>
+                  </button>
+                )}
+              </>
+            )}
+          </Dropdown>
+        );
+      case "audio":
+        return (
+          <Dropdown onClose={closeMenu} className="audio-menu">
+            <label className="dd-item toggle">
+              <span>
+                {t("session.playSound")}
+                <span className="muted small block">{audioHint(s)}</span>
+              </span>
+              <input
+                type="checkbox"
+                className="switch"
+                checked={s.audioEnabled}
+                onChange={(e) => s.setAudioEnabled(e.target.checked)}
+              />
+            </label>
+            <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
+              <span>
+                {t("session.muteHostAudio")}
+                <span className="muted small block">{t("session.muteHostAudioHint")}</span>
+              </span>
+              <input
+                type="checkbox"
+                className="switch"
+                checked={s.muteHostAudio}
+                disabled={!s.audioEnabled}
+                onChange={(e) => s.setMuteHostAudio(e.target.checked)}
+              />
+            </label>
+            <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
+              <span>
+                {t("session.avSync")}
+                <span className="muted small block">{t("session.avSyncHint")}</span>
+                <span className="muted small block">{syncHint(s)}</span>
+              </span>
+              <input
+                type="checkbox"
+                className="switch"
+                checked={s.avSync}
+                disabled={!s.audioEnabled}
+                onChange={(e) => s.setAvSync(e.target.checked)}
+              />
+            </label>
+            {s.micState !== null && s.micState !== "unsupported" && (
+              <>
+                <div className="dd-sep" />
+                <label className="dd-item toggle">
+                  <span>
+                    {t("mic.send")}
+                    <span className="muted small block">{micHint(s)}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={s.micEnabled}
+                    onChange={(e) => s.setMicEnabled(e.target.checked)}
+                  />
+                </label>
+              </>
+            )}
+          </Dropdown>
+        );
+      case "privacy":
+        if (s.privacyState === null) return null;
+        return (
+          <Dropdown onClose={closeMenu} className="audio-menu">
+            <label className={`dd-item toggle ${privacyUsable(s) ? "" : "disabled"}`}>
+              <span>
+                {t("privacy.toggle")}
+                <span className="muted small block">{privacyHint(s)}</span>
+              </span>
+              <input
+                type="checkbox"
+                className="switch"
+                checked={privacyActive(s)}
+                disabled={!privacyUsable(s)}
+                onChange={(e) => s.setPrivacy(e.target.checked)}
+              />
+            </label>
+            {privacyUsable(s) && (
+              <>
+                <div className="dd-sep" />
+                <div className="dd-foot muted small">{t("privacy.note")}</div>
+              </>
+            )}
+          </Dropdown>
+        );
+      case "mouse":
+        return <MouseMenu s={s} onClose={closeMenu} />;
+      default:
+        return null;
+    }
+  }
 
-            {/* 设备码与端到端安全指纹卡片 */}
-            <div className="hud-security-card">
-              <div className="hud-security-head">
-                <IconShield size={15} />
-                <span>{s.safety ? t("session.safety", { code: s.safety }) : fmtCode(s.code)}</span>
-              </div>
-              <button type="button" className="hud-code-copy" onClick={() => void copyDeviceCode()}>
-                <span className="hud-code-val">{fmtCode(s.code)}</span>
-                <IconClipboard size={14} />
-              </button>
-            </div>
-
-            {/* 可折叠专业设置区 */}
-            <div className="hud-pro-wrap">
+  return (
+    <div className={`session-view ${IOS ? "phone-session" : immersive ? "immersive" : ""}`}>
+      {!IOS && immersive && <div className="hot-edge" />}
+      {!IOS && <header ref={toolbarRef} className={`toolbar ${revealed ? "revealed" : ""}`}>
+        {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
+        <div className="addr">
+          {immersive && multi ? (
+            // 全屏时看不到标签栏：在这里切换到其它连接
+            <div className="menu-anchor addr-switch">
               <button
-                type="button"
-                className={`hud-pro-trigger ${proOpen ? "open" : ""}`}
-                onClick={() => setProOpen((v) => !v)}
+                className={`addr-title switcher ${menu === "sessions" ? "on" : ""}`}
+                title={t("session.switchSession")}
+                onClick={() => toggleMenu("sessions")}
               >
-                <span>{t("quality.title")}</span>
-                <IconChevron size={15} />
+                <span className={`dot ${s.state}`} />
+                <span className="host">{title}</span>
+                <IconChevron size={14} />
               </button>
-              {proOpen && (
-                <div className="hud-pro-content">
-                  {live && isDesktopHost && (
-                    <div className="hud-pro-item">
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-                        onClick={() => {
-                          setMenu(null);
-                          setDrawerOpen(false);
-                          setTerminalOpen({ open: true });
-                        }}
-                      >
-                        <IconTerminal size={15} />
-                        <span>{t("terminal.title")}</span>
-                      </button>
-                    </div>
-                  )}
-                  <QualityDrawerPro s={s} />
-
-                  {/* 画面缩放 */}
-                  <div className="hud-pro-item">
-                    <div className="hud-pro-label">{t("scale.title")}</div>
-                    <div className="hud-seg compact">
-                      {SCALE_MODES.map((m) => (
-                        <button
-                          key={m}
-                          className={s.scaleMode === m && (m === "fit" || s.zoom === 1) ? "active" : ""}
-                          onClick={() => s.setScaleMode(m)}
-                        >
-                          {t(`scale.${m}`)}
-                        </button>
-                      ))}
-                      {ZOOM_LEVELS.map((zoom) => (
-                        <button
-                          key={zoom}
-                          className={s.scaleMode === "native" && s.zoom === zoom ? "active" : ""}
-                          onClick={() => s.setScaleMode("native", zoom)}
-                        >
-                          {zoom * 100}%
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* 滚屏方式 */}
-                  <div className="hud-pro-item">
-                    <div className="hud-pro-label">{t("scale.scrollStyle")}</div>
-                    <div className="hud-seg compact">
-                      {SCROLL_STYLES.map((m) => (
-                        <button
-                          key={m}
-                          className={scrollStyle === m ? "active" : ""}
-                          disabled={zoomed}
-                          title={zoomed ? t("scale.zoomScrollbar") : undefined}
-                          onClick={() => store.setScrollStyle(m)}
-                        >
-                          {t(`scroll.${m}`)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* 鼠标模式 */}
-                  {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
-                    <>
-                      <div className="hud-pro-item">
-                        <div className="hud-pro-label">{t("mouse.title")}</div>
-                        <div className="hud-seg compact">
-                          {MOUSE_MODES.map((m) => {
-                            const MIcon = MOUSE_ICONS[m];
-                            return (
-                              <button
-                                key={m}
-                                className={s.mouseMode === m ? "active" : ""}
-                                title={t(`mouse.${m}.hint`)}
-                                onClick={() => s.setMouseMode(m)}
-                              >
-                                <MIcon size={13} />
-                                <span>{t(`mouse.${m}`)}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                      <label className={`hud-toggle-row compact ${s.mouseMode === "game" ? "disabled" : ""}`}>
-                        <span className="hud-toggle-text">{t("mouse.localCursor")}</span>
-                        <input
-                          type="checkbox"
-                          className="switch"
-                          checked={localCursor}
-                          disabled={s.mouseMode === "game"}
-                          onChange={(e) => store.setLocalCursor(e.target.checked)}
-                        />
-                      </label>
-                    </>
-                  )}
-                </div>
-              )}
+              {menu === "sessions" && renderPanel()}
             </div>
-          </div>
-        </aside>
+          ) : (
+            <div className="addr-title">
+              <span className={`dot ${s.state}`} />
+              <span className="host">{title}</span>
+            </div>
+          )}
+          <span
+            className="addr-code"
+            title={s.safety ? `${t("session.safety", { code: s.safety })} · ${t("session.safetyHint")}` : undefined}
+          >
+            {fmtCode(s.code)}
+          </span>
 
-        {/* 连接中 / 断开 / 配对覆盖层 */}
+          <div className="menu-anchor link-metrics">
+            <button
+              type="button"
+              className="addr-stats"
+              disabled={!live}
+              aria-expanded={menu === "hud"}
+              title={live ? t("hud.toggle") : undefined}
+              onClick={() => toggleMenu("hud")}
+            >
+              {live ? (
+                <>
+                  {st.width > 0 && <span className="link-path" data-direct={st.direct} title={t("session.pathTitle")}>
+                    {pathLabel}
+                  </span>}
+                  <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
+                  <span className="stat-fps">{Math.round(st.fps)} fps</span>
+                  <span className="stat-rate">{fmtKbps(st.kbps)}</span>
+                  {s.syncActive && s.syncStats.videoDelayMs >= 5 && (
+                    <span className="muted" title={t("session.syncTitle")}>
+                      {t("session.sync", { ms: Math.round(s.syncStats.videoDelayMs) })}
+                    </span>
+                  )}
+                  {st.width > 0 && (
+                    <span className="muted stat-res">
+                      {st.width}×{st.height}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="muted">{sessionStateText(s)}</span>
+              )}
+            </button>
+            {menu === "hud" && renderPanel()}
+          </div>
+          {s.encoder && live && (
+            <span className={`tag ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
+              <IconCpu size={13} />
+              <span className="tag-text">
+                {CODEC_LABEL[s.encoder.codec]} · {s.encoder.hardware ? t("session.hwEncoding") : t("session.swEncoding")}
+              </span>
+            </span>
+          )}
+          {s.viewOnly && (
+            <span className="tag" style={{ background: "rgba(245, 158, 11, 0.16)", color: "#f59e0b", borderColor: "rgba(245, 158, 11, 0.35)" }}>
+              <IconEye size={13} />
+              <span className="tag-text">{t("viewOnly.badge")}</span>
+            </span>
+          )}
+        </div>
+
+        {allowInput && <div className="vi-launch">
+          <button type="button" title={t("virtual.keyboard")} aria-label={t("virtual.keyboard")}
+            aria-pressed={keyboardOpen} className={"tb-btn" + (keyboardOpen ? " on" : "")}
+            onClick={() => toggleKeyboard()}>
+            <IconKeyboard size={18} /><span>{t("virtual.keyboard")}</span>
+          </button>
+          <div className="vi-modes" role="group" aria-label={t("virtual.mode")}>
+            {(["trackpad", "touch", "mouse"] as const).map(mode => {
+              const label = t(`virtual.${mode}`);
+              const selected = pointerMode === mode;
+              const title = mode === "mouse" && selected ? t("virtual.exitMouse") : label;
+              return <button type="button" key={mode} title={title} aria-label={label}
+                aria-pressed={selected} className={"tb-btn" + (selected ? " on" : "")}
+                onClick={() => chooseMode(mode)}>
+                {label}
+              </button>;
+            })}
+          </div>
+        </div>}
+        <button className="tb-btn icon tb-rail-toggle" type="button" title={t("session.moreControls")}
+          aria-label={t("session.moreControls")} aria-expanded={railOpen}
+          onClick={() => { setRailOpen(!railOpen); setMenu(null); }}><IconMore size={18} /></button>
+        <div className={`tb-right${railOpen ? " rail-open" : ""}`} onKeyDown={event => {
+          if (event.key === "Escape" && railOpen && menu === null) setRailOpen(false);
+        }}>
+          {(s.displays.length > 1 || s.extendState != null) && (
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn ${s.extendState === "on" || s.extendState === "starting" ? "on" : ""}`}
+                onClick={() => toggleMenu("display")}
+                title={t("session.switchDisplay")}
+              >
+                <IconMonitor size={17} />
+                <span>
+                  {showingAll ? t("session.allDisplays") : t("session.display", { n: s.currentDisplay + 1 })}
+                </span>
+                {s.extendState === "failed" && <span className="tb-dot warn" />}
+                <IconChevron size={14} />
+              </button>
+              {menu === "display" && renderPanel()}
+            </div>
+          )}
+
+          <div className="menu-anchor">
+            <button className={`tb-btn ${menu === "quality" ? "on" : ""}`} title={t("session.quality")}
+              aria-label={t("session.quality")} onClick={() => toggleMenu("quality")}>
+              <IconSliders size={17} />
+              <span>{t("session.quality")}</span>
+            </button>
+            {menu === "quality" && renderPanel()}
+          </div>
+
+          <div className="menu-anchor">
+            <button
+              className={`tb-btn icon ${menu === "scale" || s.scaleMode === "native" ? "on" : ""}`}
+              title={t("scale.title")}
+              onClick={() => toggleMenu("scale")}
+            >
+              <IconFit size={17} />
+            </button>
+            {menu === "scale" && renderPanel()}
+          </div>
+          <span className="tb-sep" />
+          <div className="menu-anchor">
+            <button className={`tb-btn icon ${menu === "keys" ? "on" : ""}`} title={t("session.shortcuts")} disabled={!allowInput} onClick={() => toggleMenu("keys")}>
+              <IconBolt size={17} />
+            </button>
+            {menu === "keys" && renderPanel()}
+          </div>
+
+          <div className="menu-anchor">
+            <button
+              className={`tb-btn icon ${menu === "clipboard" ? "on" : ""}`}
+              title={t("session.clipboard")}
+              disabled={!live || s.viewOnly}
+              onClick={() => toggleMenu("clipboard")}
+            >
+              <IconClipboard size={17} />
+              {s.clipboardSync && <span className="tb-dot" />}
+            </button>
+            {menu === "clipboard" && renderPanel()}
+          </div>
+          <div className="menu-anchor">
+            <button
+              className={`tb-btn icon ${menu === "audio" ? "on" : ""}`}
+              title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
+              onClick={() => toggleMenu("audio")}
+            >
+              {s.audioEnabled ? <IconVolume size={17} /> : <IconVolumeOff size={17} />}
+              {(s.audioEnabled && s.audioError !== null) || (s.micState !== null && s.micState !== "unsupported" && micProblem(s)) ? (
+                <span className="tb-dot warn" />
+              ) : (
+                ((s.audioEnabled && (s.avSync || s.muteHostAudio)) || s.micLive) && <span className="tb-dot" />
+              )}
+            </button>
+            {menu === "audio" && renderPanel()}
+          </div>
+          {s.privacyState !== null && (
+            // 防窥模式：对方说了它的状态才显示（Windows、macOS 被控端）；开不了的也显示，在菜单里说明为什么
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "privacy" || privacyActive(s) ? "on" : ""}`}
+                title={s.privacyState === "on" ? t("session.privacyOn") : t("session.privacy")}
+                onClick={() => toggleMenu("privacy")}
+              >
+                {privacyActive(s) ? <IconShield size={17} /> : <IconShieldOff size={17} />}
+                {s.privacyState === "failed" ? (
+                  <span className="tb-dot warn" />
+                ) : (
+                  s.privacyState === "on" && <span className="tb-dot" />
+                )}
+              </button>
+              {menu === "privacy" && renderPanel()}
+            </div>
+          )}
+          {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
+            // 鼠标：自动 / 桌面 / 游戏（见 input.ts），还有画面里有光标时显不显示本机光标。手机是点触屏的，没有这些
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "mouse" || s.mouseMode === "game" ? "on" : ""}`}
+                title={t("session.mouse", { mode: t(`mouse.${s.mouseMode}`) })}
+                onClick={() => toggleMenu("mouse")}
+              >
+                <MouseIcon size={17} />
+              </button>
+              {menu === "mouse" && renderPanel()}
+            </div>
+          )}
+          {live && !s.viewOnly && isDesktopHost && (
+            <>
+              <button
+                className="tb-btn icon"
+                title={t("explorer.title")}
+                onClick={openExplorer}
+              >
+                <IconFolder size={17} />
+              </button>
+              <button
+                className="tb-btn icon"
+                title={t("terminal.title")}
+                onClick={openTerminal}
+              >
+                <IconTerminal size={17} />
+              </button>
+            </>
+          )}
+          <button
+            className={`tb-btn icon ${s.viewOnly ? "on" : ""}`}
+            title={s.viewOnly ? t("viewOnly.on") : t("viewOnly.toggle")}
+            onClick={toggleViewOnly}
+          >
+            <IconEye size={17} />
+            {s.viewOnly && <span className="tb-dot" />}
+          </button>
+          {s.canConfigureUnlock && (
+            <button className="tb-btn icon" title={t("unlock.title")} aria-label={t("unlock.title")}
+              onClick={unlock}><IconKey size={17} /></button>
+          )}
+          {live && s.supportsPower && !s.viewOnly && (
+            <button className="tb-btn icon" title={t("power.menu")} aria-label={t("power.menu")} disabled={powerBusy}
+              onClick={power}><IconPower size={17} /></button>
+          )}
+          <span className="tb-sep" />
+          <button
+            className={`tb-btn icon ${immersive ? "on" : ""}`}
+            title={immersive ? t("session.exitFullscreen") : t("session.fullscreen")}
+            onClick={fullscreen}
+          >
+            {immersive ? <IconShrink size={17} /> : <IconExpand size={17} />}
+          </button>
+          <span className="tb-sep" />
+          <button className="tb-btn icon danger" title={t("session.disconnect")} aria-label={t("session.disconnect")} onClick={() => closeTab(s.id)}>
+            <IconClose size={17} />
+          </button>
+        </div>
+      </header>}
+
+      <div
+        className={`stage ${dropping ? "dropping" : ""}`}
+        // 网页拖放由 DOM 接收，桌面原生路径由 Tauri 事件转交远端安全文件流。
+        onDragOver={(e) => {
+          if (api.kind !== "web" || !live || s.viewOnly || !e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          if (!dropping) setDropping(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setDropping(false);
+        }}
+        onDrop={(e) => {
+          if (api.kind !== "web" || !live || s.viewOnly) return;
+          e.preventDefault();
+          setDropping(false);
+          const files = LocalFiles.fromDataTransfer(e.dataTransfer);
+          if (files) {
+            api.offerDropFiles(s.sid!, files)
+              .then(() => setToast(t("session.filesTransferred")))
+              .catch((error) => {
+                console.warn("couldn't transfer the dropped files", error);
+                setToast(t("session.filesTransferFailed"));
+              });
+          }
+        }}
+      >
+        <CanvasHost s={s} interactive={IOS ? allowInput : live && !s.viewOnly} phone={IOS} />
+        {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
+
         {s.state !== "live" && (
           <div className="stage-overlay">
+            {(() => {
+              const thumb = getDeviceThumbnail(s.code);
+              return thumb ? <img className="stage-overlay-backdrop" src={thumb} alt="" aria-hidden="true" /> : null;
+            })()}
             {s.state === "closed" ? (
               <div className="overlay-card">
                 <IconWarn size={28} />
@@ -1709,11 +1233,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     placeholder="000 000"
                     aria-label={t("connect.pairing")}
                     autoFocus
-                    onChange={(e) => {
-                      const next = e.target.value.replace(/\D/g, "").slice(0, 6);
-                      setPairing(next);
-                      if (next.length === 6) s.pairWith(next);
-                    }}
+                    onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
                     }}
@@ -1726,9 +1246,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       {t("session.pairAndReconnect")}
                     </button>
                   ) : (
-                    <button className="primary-btn small" title={t("session.enterToReconnect")} onClick={() => s.reconnect()}>
+                    <button className="primary-btn small" onClick={() => s.reconnect()}>
                       <IconRefresh size={16} />
-                      {t("session.reconnect")} (Enter)
+                      {t("session.reconnect")}
                     </button>
                   )}
                   <button className="ghost-btn" onClick={() => closeTab(s.id)}>
@@ -1755,6 +1275,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 </div>
                 {s.closedReason && <div className="muted small">{problemText(s.closedReason)}</div>}
                 {s.retries > 0 && <div className="muted small">{t("session.attempt", { n: s.retries })}</div>}
+                {IOS && <button className="ghost-btn" onClick={() => closeTab(s.id)}>{t("confirm.cancel")}</button>}
               </div>
             )}
           </div>
@@ -1791,128 +1312,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </button>
           </div>
         )}
-        {toast && (
-          <div className="toast" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span>{toast}</span>
-            {toastCanPickDrop && isDesktopHost && api.kind !== "web" && (
-              <button
-                type="button"
-                className="diag-btn"
-                onClick={() => {
-                  setToast(null);
-                  setExplorerOpen(true);
-                }}
-              >
-                {t("drop.changeDest")}
-              </button>
-            )}
-          </div>
-        )}
-        <SessionCommandPalette
-          open={paletteOpen}
-          onClose={() => {
-            setPaletteOpen(false);
-            s.focus();
-          }}
-          commands={[
-            {
-              id: "scene-office",
-              group: t("scene.title"),
-              label: t("scene.office"),
-              keywords: "office text sharp 办公 文字 代码",
-              run: () => applyScenePreset("office"),
-            },
-            {
-              id: "scene-balanced",
-              group: t("scene.title"),
-              label: t("scene.balanced"),
-              keywords: "balanced 日常 均衡",
-              run: () => applyScenePreset("balanced"),
-            },
-            {
-              id: "scene-cinema",
-              group: t("scene.title"),
-              label: t("scene.cinema"),
-              keywords: "video cinema audio sync 影音 同步",
-              run: () => applyScenePreset("cinema"),
-            },
-            {
-              id: "scene-game",
-              group: t("scene.title"),
-              label: t("scene.game"),
-              keywords: "game 120fps low latency 游戏 低延迟",
-              run: () => applyScenePreset("game"),
-            },
-            {
-              id: "scene-rescue",
-              group: t("scene.title"),
-              label: t("scene.rescue"),
-              keywords: "rescue weak network 弱网 救急 卡顿",
-              run: () => applyScenePreset("rescue"),
-            },
-            {
-              id: "toggle-privacy",
-              group: t("privacy.toggle"),
-              label: privacyActive(s) ? `${t("privacy.toggle")} (OFF)` : `${t("privacy.toggle")} (ON)`,
-              keywords: "privacy black screen 防窥 黑屏",
-              disabled: s.privacyState === null || !privacyUsable(s),
-              run: () => s.setPrivacy(!privacyActive(s)),
-            },
-            {
-              id: "open-explorer",
-              group: t("explorer.title"),
-              label: t("explorer.title"),
-              keywords: "files explorer upload download 文件 管理",
-              disabled: !isDesktopHost || !live,
-              run: () => setExplorerOpen(true),
-            },
-            {
-              id: "open-terminal",
-              group: t("terminal.title"),
-              label: t("terminal.title"),
-              keywords: "terminal shell cmd powershell 终端",
-              disabled: !isDesktopHost || !live,
-              run: () => setTerminalOpen({ open: true }),
-            },
-            {
-              id: "toggle-fullscreen",
-              group: t("session.fullscreen"),
-              label: t("session.fullscreen"),
-              keywords: "fullscreen 全屏",
-              run: () => void fullscreen(),
-            },
-            {
-              id: "toggle-audio",
-              group: t("session.playSound"),
-              label: s.audioEnabled ? `${t("session.playSound")} (OFF)` : `${t("session.playSound")} (ON)`,
-              keywords: "audio sound 声音 静音",
-              run: () => s.setAudioEnabled(!s.audioEnabled),
-            },
-            {
-              id: "toggle-viewonly",
-              group: t("viewOnly.toggle"),
-              label: s.viewOnly ? `${t("viewOnly.toggle")} (OFF)` : `${t("viewOnly.toggle")} (ON)`,
-              keywords: "view only 仅观看",
-              run: () => s.setViewOnly(!s.viewOnly),
-            },
-            ...combosFor(s.hostPlatform, s.hostOs).map((c) => ({
-              id: `combo-${c.label}`,
-              group: t("session.shortcuts"),
-              label: t(c.label),
-              keywords: "shortcut key 快捷键",
-              disabled: !live || s.viewOnly,
-              run: () => s.sendCombo(c.keys),
-            })),
-          ] satisfies PaletteCommand[]}
-        />
-        {explorerOpen && live && (
+        {toast && <div className="toast">{toast}</div>}
+        {explorerOpen && live && !s.viewOnly && (
           <RemoteExplorerModal
             target={targetFromSession(s)}
-            dropDir={dropDir}
-            onSelectDropDir={(dir) => {
-              saveDropDir(dir);
-              setToast(t("drop.destSaved", { dir }));
-            }}
             onClose={() => {
               setExplorerOpen(false);
               s.focus();
@@ -1923,7 +1326,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
             }}
           />
         )}
-        {terminalOpen.open && live && (
+        {terminalOpen.open && live && !s.viewOnly && (
           <RemoteTerminalModal
             target={targetFromSession(s)}
             initialCwd={terminalOpen.cwd}
@@ -1933,31 +1336,155 @@ export function SessionView({ s }: { s: RemoteSession }) {
             }}
           />
         )}
-        {confirmPower && (
-          <div
-            className="modal-backdrop"
-            data-tauri-drag-region="false"
-            onPointerDown={(e) => e.target === e.currentTarget && setConfirmPower(null)}
-          >
-            <div className="modal" role="alertdialog" aria-modal="true">
-              <div className="modal-icon">
-                <IconPower size={20} />
-              </div>
-              <h3>{t("power.confirmTitle", { action: t(`power.${confirmPower}` as const) })}</h3>
-              <p>{t("power.confirmBody", { name: title, action: t(`power.${confirmPower}` as const) })}</p>
-              <div className="modal-actions">
-                <button className="ghost-btn" onClick={() => setConfirmPower(null)}>
-                  {t("confirm.cancel")}
-                </button>
-                <button className="danger-btn" autoFocus onClick={() => void runPower(confirmPower)}>
-                  {t("power.confirmOk", { action: t(`power.${confirmPower}` as const) })}
-                </button>
-              </div>
-            </div>
-          </div>
+        {unlockSid !== null && unlockSid === s.sid && s.canConfigureUnlock && (
+          <DeviceUnlockDialog key={unlockSid} device={title} windows={s.hostPlatform === "windows"} load={() => api.unlockVault!.configured(unlockSid)}
+            unlockNow={s.hostLocked ? () => s.requestUnlock(unlockSid) : undefined} unlockBusy={s.unlockBusy}
+            save={(password, options) => s.configureUnlock(password, options, unlockSid)} close={() => { setUnlockSid(null); s.focus(); }} />
         )}
+        {powerOpen && live && s.supportsPower && !s.viewOnly && (
+          <DevicePowerDialog device={title} action={confirmPower} choose={triggerPower} send={action => void runPower(action)}
+            close={() => { setPowerOpen(false); setConfirmPower(null); s.focus(); }} />
+        )}
+        {!IOS && (
+          <SessionCommandPalette
+            open={paletteOpen}
+            commands={paletteCommands}
+            onClose={() => {
+              setPaletteOpen(false);
+              s.focus();
+            }}
+          />
+        )}
+        {allowInput && pointerMode !== "touch" && s.sid !== null && <VirtualPointer
+          key={s.id + "-" + s.sid + "-" + pointerMode}
+          session={s} sid={s.sid} mode={pointerMode}
+          paused={keyboardOpen || inputCovered}
+          collapsed={mouseCollapsed} onCollapse={setMouseCollapsed} />}
+        {IOS && live && s.scaleMode !== "fit" && <PhoneViewportMap s={s}
+          hidden={keyboardOpen || inputCovered || (pointerMode === "mouse" && !mouseCollapsed)} />}
+        {IOS && live && <PhoneSessionControls
+          s={s} title={title} path={pathLabel} menu={menu} setMenu={setMenu} closeMenu={closeMenu}
+          hidden={keyboardOpen || dialogOpen} showToast={setToast}
+          allowInput={allowInput} mode={pointerMode} chooseMode={chooseMode} keyboard={toggleKeyboard}
+          toggleViewOnly={toggleViewOnly} openExplorer={openExplorer} openTerminal={openTerminal}
+          unlock={unlock} power={power} powerBusy={powerBusy}>
+          {renderPanel()}
+        </PhoneSessionControls>}
       </div>
+      {IOS && allowInput && !keyboardOpen && <PhoneNavigation s={s} covered={inputCovered} />}
+      {allowInput && keyboardOpen && s.sid !== null && <VirtualKeyboard key={s.id + "-" + s.sid}
+        session={s} sid={s.sid} startWithIme={keyboard.mode === "system"} onClose={() => toggleKeyboard()}
+        combos={isDesktopHost ? combosFor(s.hostPlatform, s.hostOs) : []} />}
     </div>
+  );
+}
+
+/** 鼠标菜单：三种模式（点了马上生效，游戏模式马上锁定指针），画面里有光标时显不显示本机光标，怎么放开鼠标 */
+function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
+  const localCursor = useStore((st) => st.localCursor);
+  const game = s.mouseMode === "game";
+  return (
+    <Dropdown onClose={onClose} className="mouse-menu">
+      <div className="dd-title pop-title">{t("mouse.title")}</div>
+      {MOUSE_MODES.map((m) => {
+        const Icon = MOUSE_ICONS[m];
+        return (
+          <button
+            key={m}
+            className={`dd-item mode ${s.mouseMode === m ? "active" : ""}`}
+            onClick={() => {
+              // 在点击里换：游戏模式要马上锁定指针，浏览器只在用户操作里让锁定
+              s.setMouseMode(m);
+              onClose();
+            }}
+          >
+            <Icon size={18} />
+            <span>
+              {t(`mouse.${m}`)}
+              <span className="muted small block">{t(`mouse.${m}.hint`)}</span>
+            </span>
+          </button>
+        );
+      })}
+      <div className="dd-sep" />
+      <label className={`dd-item toggle ${game ? "disabled" : ""}`}>
+        <span>
+          {t("mouse.localCursor")}
+          <span className="muted small block">{t(game ? "mouse.localCursor.game" : "mouse.localCursor.hint")}</span>
+        </span>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={localCursor}
+          disabled={game}
+          onChange={(e) => store.setLocalCursor(e.target.checked)}
+        />
+      </label>
+      <div className="dd-sep" />
+      <div className="dd-foot muted small">{t("mouse.footer")}</div>
+    </Dropdown>
+  );
+}
+
+/** 显示方式：适应窗口 / 原始大小 / 本地放大，以及原始大小时的滚屏方式（见 scroll-style.ts） */
+function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
+  const scrollStyle = useStore((st) => st.scrollStyle);
+  // 放大时只用滚动条（自动滚动、边缘滚动只用在 1:1）：滚屏方式先不能选，原因写在 title 里
+  const zoomed = s.scaleMode === "native" && s.zoom !== 1;
+  return (
+    <Dropdown onClose={onClose} className="scale-menu">
+      {s.hostPlatform === "android" && api.frame?.fitAndroidScreen && (
+        <button type="button" aria-pressed={s.followAndroidAspect} className={`dd-item ${s.followAndroidAspect ? "active" : ""}`}
+          onClick={() => { s.setFollowAndroidAspect(!s.followAndroidAspect); onClose(); }}>
+          {t("scale.followAndroid")}
+        </button>
+      )}
+      {(IOS ? ["fit", "fill", "native"] as const : SCALE_MODES).map((m) => (
+        <button
+          key={m}
+          className={`dd-item ${s.scaleMode === m && (m === "fit" || s.zoom === 1) ? "active" : ""}`}
+          aria-pressed={s.scaleMode === m && (m === "fit" || s.zoom === 1)}
+          onClick={() => {
+            s.setScaleMode(m);
+            onClose();
+          }}
+        >
+          {t(IOS && m === "fit" ? "scale.fitScreen" : `scale.${m}`)}
+        </button>
+      ))}
+      <div className="dd-sep" />
+      {ZOOM_LEVELS.map((zoom) => (
+        <button
+          key={zoom}
+          className={`dd-item ${s.scaleMode === "native" && s.zoom === zoom ? "active" : ""}`}
+          aria-pressed={s.scaleMode === "native" && s.zoom === zoom}
+          onClick={() => {
+            s.setScaleMode("native", zoom);
+            onClose();
+          }}
+        >
+          {t("scale.zoomPercent", { percent: zoom * 100 })}
+        </button>
+      ))}
+      {!IOS && <>
+        <div className="dd-sep" />
+        <div className="dd-title pop-title">{t("scale.scrollStyle")}</div>
+        {SCROLL_STYLES.map((m) => (
+          <button
+            key={m}
+            className={`dd-item ${scrollStyle === m ? "active" : ""}`}
+            disabled={zoomed}
+            title={zoomed ? t("scale.zoomScrollbar") : undefined}
+            onClick={() => {
+              store.setScrollStyle(m);
+              onClose();
+            }}
+          >
+            {t(`scroll.${m}`)}
+          </button>
+        ))}
+      </>}
+    </Dropdown>
   );
 }
 
@@ -1968,6 +1495,7 @@ function audioHint(s: RemoteSession): string {
   return st ? t("audio.jitter", { ms: Math.round(st.targetMs) }) : t("audio.remote");
 }
 
+/** 麦克风打开了、但声音没发过去（本机采集不了，或者对方现在接不了） */
 function micProblem(s: RemoteSession): boolean {
   return s.micError !== null || (s.micEnabled && s.micState !== "ready");
 }
@@ -1995,14 +1523,17 @@ function micHint(s: RemoteSession): string {
   }
 }
 
+/** 防窥模式开着或者正在打开 */
 function privacyActive(s: RemoteSession): boolean {
   return s.privacyState === "on" || s.privacyState === "starting";
 }
 
+/** 对方能开防窥模式（Windows 装了虚拟显示器驱动、Mac 允许了辅助功能，设置也允许） */
 function privacyUsable(s: RemoteSession): boolean {
   return s.privacyState !== "unavailable" && s.privacyState !== "notAllowed";
 }
 
+/** 防窥模式现在怎么样。对方是 Mac 时不换虚拟显示器，开不了的原因也不一样 */
 function privacyHint(s: RemoteSession): string {
   const mac = s.hostPlatform === "mac";
   switch (s.privacyState) {
@@ -2032,6 +1563,7 @@ function syncHint(s: RemoteSession): string {
   return t("sync.videoDelayed", { ms: Math.round(videoDelayMs), before });
 }
 
+/** 全屏时切换到其它连接（标签栏藏起来了），仍然保持全屏 */
 function SessionSwitcher({ current, onClose }: { current: RemoteSession; onClose: () => void }) {
   const sessions = useStore((st) => st.sessions);
   return (
@@ -2065,14 +1597,88 @@ function SwitcherItem({ s, active, onPick }: { s: RemoteSession; active: boolean
   );
 }
 
-const EXTEND_PRESETS: { label: string; spec: VirtualDisplaySpec }[] = [
-  { label: "16:10 · 1920×1200", spec: { width: 1920, height: 1200, hz: 60, hidpi: false } },
-  { label: "16:10 · 2560×1600", spec: { width: 2560, height: 1600, hz: 60, hidpi: false } },
-  { label: "16:9 · 1920×1080", spec: { width: 1920, height: 1080, hz: 60, hidpi: false } },
-  { label: "16:9 · 2560×1440", spec: { width: 2560, height: 1440, hz: 60, hidpi: false } },
-  { label: "4:3 · 1600×1200", spec: { width: 1600, height: 1200, hz: 60, hidpi: false } },
-  { label: "3:2 · 1920×1280", spec: { width: 1920, height: 1280, hz: 60, hidpi: false } },
-];
+const EXTEND_PRESETS = [
+  ["16:9", 1280, 720], ["16:9", 1920, 1080], ["16:9", 2560, 1440], ["16:9", 3840, 2160],
+  ["16:10", 1920, 1200], ["16:10", 2560, 1600], ["16:10", 3200, 2000],
+  ["3:2", 1920, 1280], ["3:2", 2160, 1440], ["3:2", 2880, 1920],
+  ["4:3", 1600, 1200], ["4:3", 2048, 1536], ["4:3", 2560, 1920],
+  ["20:9", 1600, 720], ["20:9", 2400, 1080], ["20:9", 2560, 1152],
+  ["21:9", 2520, 1080], ["21:9", 3360, 1440],
+] as const;
+
+function ExtendSizePicker({ s }: { s: RemoteSession }) {
+  const spec = s.extendSpec;
+  const screen = nativeMonitorSpec();
+  const portrait = spec.height > spec.width;
+  const [manual, setManual] = useState(s.extendSizing !== "auto");
+  const [width, setWidth] = useState(String(spec.width));
+  const [height, setHeight] = useState(String(spec.height));
+  useEffect(() => {
+    setWidth(String(spec.width));
+    setHeight(String(spec.height));
+  }, [spec.width, spec.height]);
+  const valid = validMonitorSide(Number(width)) && validMonitorSide(Number(height));
+  const pick = (w: number, h: number, mode: RemoteSession["extendSizing"]) => {
+    setManual(mode !== "auto");
+    s.extendSizing = mode;
+    s.extendOpposite = (w > h) !== (screen.width > screen.height);
+    s.setExtendSpec({
+      width: w, height: h,
+      hz: s.hostPlatform === "mac" ? 60 : spec.hz,
+      hidpi: s.hostPlatform === "mac" && spec.hidpi,
+    });
+  };
+  const manualMode = s.extendSizing === "locked" ? "locked" : "rotate";
+  const sizes = EXTEND_PRESETS.map(([ratio, x, y]) => ({
+    label: portrait ? ratio.split(":").reverse().join(":") : ratio,
+    w: portrait ? y : x,
+    h: portrait ? x : y,
+  }));
+  const selected = sizes.findIndex(({ w, h }) => w === spec.width && h === spec.height);
+  return (
+    <div className="extend-size">
+      <div className="dd-row">
+        <button type="button" className={`dd-item ${!manual ? "active" : ""}`}
+          onClick={() => pick(screen.width, screen.height, "auto")}>
+          {t("extend.follow")} · {screen.width}×{screen.height}
+        </button>
+        <button type="button" className={`dd-item ${manual ? "active" : ""}`} onClick={() => setManual(true)}>
+          {t("extend.manual")}
+        </button>
+      </div>
+      {manual && <>
+        <select aria-label={t("extend.resolution")} value={selected} onChange={(event) => {
+          const preset = sizes[Number(event.target.value)];
+          if (preset) pick(preset.w, preset.h, manualMode);
+        }}>
+          <option value={-1} disabled>{t("quality.custom")}</option>
+          {sizes.map(({ label, w, h }, i) =>
+            <option key={i} value={i}>{label} · {w}×{h}</option>)}
+        </select>
+        <div className="extend-dimensions">
+          <input type="text" aria-label={t("extend.width")} inputMode="numeric" value={width}
+            onChange={(event) => setWidth(event.target.value.replace(/\D/g, "").slice(0, 4))} />
+          <span>×</span>
+          <input type="text" aria-label={t("extend.height")} inputMode="numeric" value={height}
+            onChange={(event) => setHeight(event.target.value.replace(/\D/g, "").slice(0, 4))} />
+          <button type="button" disabled={!valid} onClick={() => pick(Number(width), Number(height), manualMode)}>
+            {t("extend.apply")}
+          </button>
+        </div>
+        {!valid && <span className="small err">{t("extend.sizeHint")}</span>}
+        <label className="dd-item toggle">
+          {t("extend.rotateAuto")}
+          <input className="switch" type="checkbox" checked={manualMode === "rotate"}
+            onChange={e => pick(spec.width, spec.height, e.target.checked ? "rotate" : "locked")} />
+        </label>
+        <button type="button" className="dd-item" onClick={() => pick(spec.height, spec.width, manualMode)}>
+          <span>{t("extend.swapOrientation")}</span>
+          <span className="muted small">{spec.height}×{spec.width}</span>
+        </button>
+      </>}
+    </div>
+  );
+}
 
 function ExtendDisplaySection({ s }: { s: RemoteSession }) {
   const st = s.extendState;
@@ -2096,11 +1702,6 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
             : st === "failed"
               ? t("extend.failed", { detail: s.extendDetail ?? "—" })
               : t("extend.off");
-  const pick = (spec: VirtualDisplaySpec) => {
-    const next = { ...spec, hidpi: s.hostPlatform === "mac" ? s.extendSpec.hidpi : false };
-    s.setExtendSpec(next);
-    s.focus();
-  };
   return (
     <>
       <div className="dd-sep" />
@@ -2115,7 +1716,8 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
           disabled={!usable || privacyBlocking}
           checked={active}
           onChange={(e) => {
-            s.setExtend(e.target.checked ? s.extendSpec : null);
+            const spec = s.extendSizing === "auto" ? nativeMonitorSpec() : s.extendSpec;
+            s.setExtend(e.target.checked ? { ...spec, hidpi: s.hostPlatform === "mac" && spec.hidpi } : null);
             s.focus();
           }}
         />
@@ -2123,23 +1725,7 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
       {usable && (
         <>
           <div className="dd-foot muted small">{t("extend.resolution")}</div>
-          {EXTEND_PRESETS.map((p) => {
-            const same = s.extendSpec.width === p.spec.width && s.extendSpec.height === p.spec.height;
-            return (
-              <button key={p.label} className={`dd-item ${same ? "active" : ""}`} onClick={() => pick(p.spec)}>
-                <span>{p.label}</span>
-              </button>
-            );
-          })}
-          <button
-            className="dd-item"
-            onClick={() => pick({ ...s.extendSpec, width: s.extendSpec.height, height: s.extendSpec.width })}
-          >
-            <span>{t("extend.swapOrientation")}</span>
-            <span className="muted small">
-              {s.extendSpec.height}×{s.extendSpec.width}
-            </span>
-          </button>
+          <ExtendSizePicker s={s} />
         </>
       )}
     </>
@@ -2147,6 +1733,7 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
 }
 
 function Dropdown({ children, onClose, className = "" }: { children: ReactNode; onClose: () => void; className?: string }) {
+  if (IOS) return <div className={`dropdown ${className}`}>{children}</div>;
   return (
     <Popover className={`dropdown ${className}`} onClose={onClose}>
       {children}

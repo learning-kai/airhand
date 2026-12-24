@@ -4,19 +4,48 @@ import { test } from "node:test";
 import type { SavedDevice } from "../src/lib/api.ts";
 import {
   MAX_DEVICES,
+  canConnectOffline,
   dedupDevices,
+  deviceOs,
   deviceTitle,
   forgetDevice,
+  isSameDevice,
   matchDevice,
   patchDevice,
   relativeTime,
+  remoteDevices,
   remember,
   renameDevice,
   restoreDevice,
 } from "../src/lib/devices.ts";
 
+test("remote terminals and device tools select the peer's operating system", () => {
+  assert.equal(deviceOs("Darwin 25 arm64"), "mac");
+  assert.equal(deviceOs("macOS"), "mac");
+  assert.equal(deviceOs("Windows 11"), "win");
+  assert.equal(deviceOs("Win32"), "win");
+  assert.equal(deviceOs("Android (Linux)"), "android");
+  assert.equal(deviceOs("iPadOS (Darwin)"), "ios");
+});
+
 const q = { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" as const };
 const seen = (code: string, name = `PC-${code}`) => ({ code, name, os: "Windows 11", resume: [1, 2, 3], quality: q });
+
+test("设备、最近连接和局域网发现按本机控制码或公钥过滤，保留同名设备", () => {
+  const local = { code: "482913", hostKey: "aabb" };
+  const peer = { ...seen("731205", "iPhone"), hostKey: "bbcc" };
+  const records = [seen("482913"), { ...seen("10.0.0.1:7000", "iPhone"), hostKey: " AABB " }, peer];
+  assert.deepEqual(remoteDevices(records, local), [peer]);
+  assert.equal(records.length, 3);
+  assert.deepEqual(remoteDevices([{ hostKey: "aabb" }, { hostKey: "bbcc" }], local), [{ hostKey: "bbcc" }]);
+  assert.equal(isSameDevice({ code: "482 913" }, local), true);
+  assert.equal(isSameDevice({ code: "482-913" }, local), true);
+  assert.equal(isSameDevice({ code: "48.29.1.3" }, local), false);
+  assert.equal(isSameDevice({ code: " 482913 " }, { code: "482913" }), true);
+  assert.deepEqual(remoteDevices([{ code: "" }, { hostKey: "" }], { code: "" }), [{ code: "" }, { hostKey: "" }]);
+  assert.deepEqual(remoteDevices(records, undefined), []);
+  assert.equal(remoteDevices(records, null), records);
+});
 
 test("连上就记下，最近的在前面，再连一次只是更新", () => {
   let list: SavedDevice[] = [];
@@ -113,6 +142,27 @@ test("多久以前", () => {
   assert.equal(relativeTime(now - 26 * 3600_000, now, "en"), "yesterday");
   assert.equal(relativeTime(now - 3 * 86400_000, now, "zh-CN"), "3天前");
   assert.equal(relativeTime(0, now, "en"), "");
+});
+
+test("直连历史支持主机名、系统和 IPv6 搜索，旧控制码须有有效公钥才能离线重连", () => {
+  const [entry] = remember([], seen("studio.ts.net:4434", "Office"), 1);
+  assert.ok(canConnectOffline(entry));
+  assert.ok(matchDevice(entry, "STUDIO.TS"));
+  assert.ok(matchDevice(entry, "windows"));
+  assert.ok(matchDevice({ ...entry, code: "[fd7a:115c:a1e0::4]:4434" }, "fd7a:115c"));
+  const coded = { ...entry, code: "482913" };
+  assert.ok(!canConnectOffline(coded));
+  assert.ok(!canConnectOffline({ ...coded, hostKey: "bad-key" }));
+  assert.ok(canConnectOffline({ ...coded, hostKey: "bc".repeat(32) }));
+});
+
+test("直连的全零占位凭证不会覆盖设备的有效重连凭证", () => {
+  const hostKey = "ab".repeat(32);
+  const saved = remember([], { ...seen("632971"), hostKey }, 1);
+  const direct = { ...seen("192.168.2.8:4434"), hostKey, resume: Array(16).fill(0) };
+  assert.equal(remember([], direct, 2)[0].resume, null);
+  assert.deepEqual(remember(saved, direct, 2)[0].resume, [1, 2, 3]);
+  assert.deepEqual(remember(saved, { ...direct, code: "632971" }, 2)[0].resume, [1, 2, 3]);
 });
 
 test("配对中转、局域网、Tailscale 连接到同一 hostKey 设备自动去重合并并保留 6 位控制码", () => {

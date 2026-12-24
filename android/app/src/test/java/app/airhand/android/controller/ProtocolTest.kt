@@ -201,6 +201,8 @@ class ProtocolTest {
         assertEquals(JSONObject.NULL, Resume.toJson(null))
         assertEquals(JSONObject.NULL, Resume.toJson("12"))
         assertNull(Resume.fromJson(JSONArray().put(1)))
+        assertNull(Resume.fromJson(JSONArray(List(16) { 0 })))
+        assertEquals(JSONObject.NULL, Resume.toJson("0".repeat(32)))
     }
 
     @Test

@@ -36,6 +36,8 @@ object Messages {
         "invalidCode" -> R.string.problem_invalid_code
         "codeNotFound" -> R.string.problem_code_not_found
         "rateLimited" -> R.string.problem_rate_limited
+        "accountRequired" -> R.string.problem_account_required
+        "directRequired" -> R.string.problem_direct_required
         "hostBusy" -> R.string.problem_host_busy
         "serverTimeout" -> R.string.problem_server_timeout
         "hostOffline" -> R.string.problem_host_offline
@@ -43,6 +45,7 @@ object Messages {
         "pairingRequired" -> R.string.problem_pairing_required
         "pairingFailed" -> R.string.problem_pairing_failed
         "pairingUnavailable" -> R.string.problem_pairing_unavailable
+        "connectionRejected" -> R.string.problem_connection_rejected
         "peerIncompatible" -> if ((p.peer ?: 0) > (p.ours ?: 0)) R.string.problem_peer_incompatible_update_app
         else R.string.problem_peer_incompatible_update_peer
         "hostEnded" -> R.string.problem_host_ended
@@ -87,6 +90,7 @@ object Messages {
         "awdl" -> R.string.notice_mac_awdl
         "windowsToGo" -> R.string.notice_windows_to_go
         "unlockCooldown" -> R.string.notice_unlock_cooldown
+        "actionRejected" -> R.string.notice_action_rejected
         else -> null
     }
 

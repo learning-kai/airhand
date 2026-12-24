@@ -67,6 +67,8 @@ pub enum HostCmd {
     KickAll,
     /// 断开所有控制端并更换控制码（旧控制码立即失效）
     NewCode,
+    /// Guest credentials were already revoked locally. Release the old broker code.
+    GuestDisconnected,
 }
 
 impl HostCmd {
@@ -74,13 +76,17 @@ impl HostCmd {
     pub fn reason(self) -> ByeReason {
         match self {
             HostCmd::KickAll => ByeReason::Kicked,
-            HostCmd::NewCode => ByeReason::CodeChanged,
+            HostCmd::NewCode | HostCmd::GuestDisconnected => ByeReason::CodeChanged,
         }
     }
 }
 
 /// 被控端服务发生的事（桌面版写进托盘的状态，Android 变成给 Kotlin 的事件）
 pub trait HostEvents: Send + Sync + 'static {
+    /// A registered host can use the same device gate for an authenticated direct-address lookup.
+    fn rendezvous(self: &Arc<Self>) -> Option<(Arc<dyn Gate>, crate::direct_listen::DirectProbe)> {
+        None
+    }
     /// 与服务器的连接状态（注册成功之后才算 `Connected`）
     fn server(&self, state: ServerState);
     /// 注册成功（每次连上服务器都会），或者服务器换了密钥（本机用户断开所有控制端之后）。
@@ -120,8 +126,6 @@ pub struct Incoming {
     pub file_limit: Option<u64>,
     /// 本机当前用于信令/传输的网卡名称（用于 Stats HUD 展示）
     pub nic: Option<String>,
-    /// 经信令流向服务器上报会话直连（P2P/LAN/Tailscale）实时遥测的通道（零中转直连时为 `None`）
-    pub telemetry_tx: Option<mpsc::Sender<ClientMsg>>,
 }
 
 /// 被控端服务：一直连着服务器，直到 future 被丢掉（丢掉时依次释放会话、QUIC 连接）。
@@ -152,7 +156,7 @@ pub async fn run<E, S, F>(
     };
     loop {
         reconnect.begin();
-        let result = connect_once(&link, keep, &mut id, &*events, &session, &mut cmds).await;
+        let result = connect_once(&link, keep, &mut id, &events, &session, &mut cmds).await;
         events.offline();
         reconnect.end("host", result).await;
     }
@@ -172,7 +176,7 @@ async fn connect_once<E, S, F>(
     link: &LinkConfig,
     keep: bool,
     id: &mut Identity,
-    events: &E,
+    events: &Arc<E>,
     session: &S,
     cmds: &mut mpsc::UnboundedReceiver<HostCmd>,
 ) -> Result<()>
@@ -243,15 +247,46 @@ where
         .inspect_err(|e| warn!("direct paths are unavailable: {e:#}"))
         .ok();
 
+    let (rv_tx, mut rv_rx) = mpsc::channel::<ClientMsg>(32);
+    let mut lookups = std::collections::HashMap::<u64, mpsc::Sender<Vec<u8>>>::new();
+    let mut lookup_tasks = JoinSet::new();
     let mut sessions: JoinSet<u64> = JoinSet::new();
-    let (tel_tx, mut tel_rx) = mpsc::channel::<ClientMsg>(32);
     // 每次发送都会让所有会话向控制端发送 Bye（带上这个原因）并结束
     let (kick_tx, _) = watch::channel(ByeReason::Kicked);
     // 换钥过程中再次踢人：先保存当前回答，再轮换一次，覆盖两次操作之间发出的凭证。
     let mut rekey_again = false;
+    let mut account_refresh = tokio::time::interval(Duration::from_secs(45));
+    account_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = account_refresh.tick(), if sig.account_devices => {
+                if let Some((gate, _)) = events.rendezvous()
+                    && let Some(token) = link.account_token()
+                {
+                    write_msg(&mut sig.send, &ClientMsg::HostAccount {
+                        token,
+                        key: *gate.identity().public(),
+                    }).await?;
+                }
+            }
             msg = rx.recv() => match msg {
+                Some(ServerMsg::DirectRendezvousStart { rendezvous_id, code: requested, init, .. }) if requested == code => {
+                    if let Some((gate,probe)) = events.rendezvous().filter(|_| lookups.len() < 4) {
+                        let (tx,rx) = mpsc::channel(6);
+                        lookups.insert(rendezvous_id,tx);
+                        let replies = rv_tx.clone();
+                        let relay = sig.conn.remote_address();
+                        lookup_tasks.spawn(async move {
+                            let _ = crate::rendezvous::host(gate, probe, relay, rendezvous_id, code, init, rx, replies.clone()).await;
+                            let _ = replies.send(ClientMsg::DirectRendezvousHostCancel { rendezvous_id }).await;
+                            rendezvous_id
+                        });
+                    } else { write_msg(&mut sig.send, &ClientMsg::DirectRendezvousHostCancel { rendezvous_id }).await?; }
+                }
+                Some(ServerMsg::DirectRendezvousHostData { rendezvous_id, data }) => {
+                    if let Some(tx) = lookups.get(&rendezvous_id) { let _ = tx.try_send(data); }
+                }
+                Some(ServerMsg::DirectRendezvousHostEnded { rendezvous_id }) => { lookups.remove(&rendezvous_id); }
                 Some(ServerMsg::Incoming { session_id, peer, observed, init }) => {
                     info!(session_id, name = %peer.name, ip = %peer.ip, "controller wants to connect");
                     // 收到入站会话请求立即预热双栈 STUN（与 Noise 握手和编码器初始化并行，消除冷启动 STUN 等待）
@@ -276,7 +311,6 @@ where
                         direct_cert_binding: None,
                         file_limit: sig.file_limit,
                         nic: sig.nic.clone(),
-                        telemetry_tx: Some(tel_tx.clone()),
                     });
                     sessions.spawn(async move {
                         run.await;
@@ -300,15 +334,15 @@ where
                     None => bail!("the server closed the control stream"),
                 },
             },
-            Some(tel) = tel_rx.recv() => {
-                write_msg(&mut sig.send, &tel).await?;
-            }
             Some(done) = sessions.join_next() => {
                 if let Ok(id) = done {
                     events.ended(id);
                 }
             }
+            Some(msg) = rv_rx.recv() => { write_msg(&mut sig.send,&msg).await?; }
+            Some(Ok(id)) = lookup_tasks.join_next(), if !lookup_tasks.is_empty() => {lookups.remove(&id);}
             Some(cmd) = cmds.recv() => {
+                lookup_tasks.abort_all(); lookups.clear();
                 info!(?cmd, "command from the local user");
                 if cmd == HostCmd::KickAll {
                     // 先让服务器换密钥（之前发出的重连凭证随之作废），再让会话发 Bye：
@@ -324,7 +358,7 @@ where
                 }
                 events.kicked(cmd);
                 kick_tx.send_replace(cmd.reason());
-                if cmd == HostCmd::NewCode {
+                if cmd != HostCmd::KickAll {
                     // 给会话一点时间把 Bye 发出去，然后放弃旧控制码重新注册
                     let _ = tokio::time::timeout(Duration::from_millis(800), async {
                         while sessions.join_next().await.is_some() {}

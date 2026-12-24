@@ -405,10 +405,11 @@ async fn hard_nat4_vs_nat3_plus_campus_dpi_connects_via_birthday_paradox() {
     let (relay_c, _relay_s) = crate::tests::quic_pair().await;
     let (hub, _hub_task) = DirectHub::start(&host_ep, &host_punch, &relay_c).unwrap();
 
-    // 2. 控制端（模拟校园网随机对称 NAT4）：被控端只拿到了一个过时的假端口 stale_ctrl_addr
-    let (ctrl_ep, ctrl_punch, _) = spawn_controller_endpoint(true);
-    let stale_ctrl_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let stale_ctrl_addr = stale_ctrl_sock.local_addr().unwrap();
+    // 2. 控制端（模拟校园网随机对称 NAT4）：被控端拿到的过时候选远离 ctrl_ep 真实端口（避开 ±256 PBA 扫中主端口），
+    //    严格验证随机 NAT4 下阶段 2 辅助 socket 池的碰撞升级能力
+    let (ctrl_ep, ctrl_punch, ctrl_main) = spawn_controller_endpoint(true);
+    let far_port = (ctrl_main.port() ^ 0x4000).max(1024);
+    let stale_ctrl_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), far_port);
 
     let ctrl_cert = Cert::generate().unwrap();
     let host_cert = hub.cert().fingerprint;
@@ -776,4 +777,113 @@ fn multi_ip_pool_birthday_prioritizes_distinct_public_ips() {
             "198.51.100.10:1541".parse().unwrap(),
         ]
     );
+}
+
+/// 场景 7：PBA（Port Block Allocation）256 端口对齐块扫描顺序验证（由近及远优先覆盖 base±1.. 及整块 256 端口）
+#[test]
+fn pba_sweep_covers_aligned_256_block_nearest_first() {
+    let ports = birthday::build_pba_sweep_ports(41000, 1024, 65535);
+    // 41000 = 0xA028 => aligned 256 block is 0xA000..=0xA0FF (40960..=41215)
+    assert_eq!(ports[0], 41001);
+    assert_eq!(ports[1], 40999);
+    assert!(ports.contains(&40960));
+    assert!(ports.contains(&41215));
+    assert!(ports.contains(&40936)); // 41000 - 64
+    assert!(ports.contains(&41064)); // 41000 + 64
+    assert!(!ports.contains(&41000));
+}
+
+/// 场景 8：阶段 1 某条路径仅 36B Disco 可通但 1200B QUIC Initial 黑洞（单向/MTU 故障）：
+/// 证明 `disco_seen = true` 不再永久压制其他候选，延迟宽限后自动回退拨号其余健康候选并成功直连！
+#[tokio::test]
+async fn blackholed_disco_path_does_not_suppress_fallback_to_working_candidate() {
+    let (hub, host_real, _, _, _hub_task, _keep_relay, _host_ep) =
+        spawn_host_hub(false, false).await;
+    let (ctrl_ep, ctrl_punch, ctrl_real) = spawn_controller_endpoint(false);
+    let ctrl_cert = Cert::generate().unwrap();
+    let host_cert = hub.cert().fingerprint;
+    let round = 1;
+
+    // 路径 A（黑洞路径）：透传小包 Disco（<= 128B），100% 丢弃大包 QUIC Initial（> 200B）！
+    let blackhole_proxy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let bad_host_addr = blackhole_proxy.local_addr().unwrap();
+    let _bad = OwnedTask(tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = blackhole_proxy.recv_from(&mut buf).await {
+            if n > 200 {
+                continue; // 模拟 MTU/DPI 黑洞丢弃全部 QUIC 握手包
+            }
+            if from == ctrl_real {
+                let _ = blackhole_proxy.send_to(&buf[..n], host_real).await;
+            } else {
+                let _ = blackhole_proxy.send_to(&buf[..n], ctrl_real).await;
+            }
+        }
+    }));
+
+    // 路径 B（健康路径）：丢弃全部 Disco 探测包（模拟第一轮 Disco 丢包），放行所有 QUIC 握手与小包 ACK！
+    let good_proxy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let good_host_addr = good_proxy.local_addr().unwrap();
+    let _good = OwnedTask(tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = good_proxy.recv_from(&mut buf).await {
+            if super::disco::looks_like_disco(&buf[..n]) {
+                continue; // 仅丢弃 Disco 包，迫使控制端必须依靠宽限后的全候选回退拨号命中此路径
+            }
+            if from == ctrl_real {
+                let _ = good_proxy.send_to(&buf[..n], host_real).await;
+            } else {
+                let _ = good_proxy.send_to(&buf[..n], ctrl_real).await;
+            }
+        }
+    }));
+
+    let _offering = hub.offering();
+    let (host_disco_rx, _host_guard) = hub.punch().register_disco(host_cert, round, true);
+    let (ctrl_disco_rx, _ctrl_guard) = ctrl_punch.register_disco(host_cert, round, false);
+
+    // 给被控端一个黑洞端口，确保被控端无法直接绕过代理向 ctrl_real 发 Disco Ping，
+    // 唯有 ctrl -> bad_host_addr -> host -> bad_host_addr -> ctrl 的 Disco Pong 会触发 disco_seen = true
+    let stale_ctrl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let stale_targets = [stale_ctrl.local_addr().unwrap()];
+
+    let host_fut = host::punch_and_accept(
+        &hub,
+        ctrl_cert.fingerprint,
+        round,
+        &stale_targets,
+        false,
+        host_disco_rx,
+        birthday::Config::default(),
+    );
+    let ctrl_fut = async {
+        let (conn, _aux) = controller::connect(
+            &ctrl_ep,
+            &ctrl_punch,
+            &ctrl_cert,
+            host_cert,
+            round,
+            &[bad_host_addr, good_host_addr],
+            false,
+            ctrl_disco_rx,
+            birthday::Config::default(),
+        )
+        .await
+        .expect("controller must recover from blackholed Disco path via deferred fallback");
+        let mut uni = conn.open_uni().await.unwrap();
+        uni.write_all(b"recovered-ok").await.unwrap();
+        uni.finish().unwrap();
+        (conn, uni)
+    };
+
+    let (host_res, (_ctrl_conn, _uni)) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(host_fut, ctrl_fut)
+    })
+    .await
+    .expect("deferred fallback should recover well within 8s");
+
+    let (_host_conn, mut stream, _aux) = host_res.expect("host must accept recovered connection");
+    let mut got = [0u8; 12];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"recovered-ok");
 }

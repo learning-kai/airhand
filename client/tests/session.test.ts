@@ -4,6 +4,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
+import { isSixDigitCode } from "../src/lib/devices.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
 import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
@@ -51,7 +52,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const calls: any[] = [];
   const timers: (() => void)[] = [];
   const storeState: any = { enhance: "off", decoders: ["h264"] };
-  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt,
+  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt, isSixDigitCode,
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
     store: { get: () => storeState },
@@ -91,7 +92,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
     onlineAt: -1, attemptAt: 0, retries: 0, dismissedTips: new Set(),
     emit() {}, syncAudio() {}, syncMic() {}, applySyncState() {}, onConnected() { calls.push("connected"); },
   });
-  return { session, calls, timers, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
+  return { session, calls, timers, api: sandbox.api, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
 
 test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8", () => {
@@ -107,6 +108,51 @@ test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8"
   }
 });
 
+test("the virtual mouse tip follows the selected monitor across gaps and vertical offsets", () => {
+  const { session: s } = sessionHarness();
+  s.setShown([{ name: "A" }, { name: "B" }], 0, [0, 1]);
+  const frame = { left: -130, top: 25, width: 400, height: 200 };
+  Object.assign(s.canvases[0].style, { left: "-130px", top: "25px", width: "180px", height: "200px" });
+  Object.assign(s.canvases[1].style, { left: "90px", top: "125px", width: "180px", height: "100px" });
+  assert.deepEqual(plain(s.virtualTarget(.48, .75, frame)), {
+    point: { x: 1, y: .75, stream: 0 }, hotspot: { x: .45, y: .75 },
+  });
+  assert.deepEqual(plain(s.virtualTarget(.52, .75, frame)), {
+    point: { x: 0, y: .5, stream: 1 }, hotspot: { x: .55, y: .75 },
+  });
+  assert.deepEqual(plain(s.virtualTarget(.775, .25, frame)), {
+    point: { x: .5, y: 0, stream: 1 }, hotspot: { x: .775, y: .5 },
+  });
+});
+
+test("view-only stays enforced in popouts and blocks stale virtual input even for sid zero", () => {
+  const { session: s, calls } = sessionHarness();
+  const sent: any[] = [];
+  const input = { interactive: true, mode: "auto", releaseAll() {}, enqueue(e: any[]) { sent.push(...e); } };
+  const detached = { input: { ...input } };
+  Object.assign(s, { input, interactive: true, state: "live", sid: 0, listeners: new Set(),
+    popouts: new Map([["monitor", detached]]), applyAutoClipboardSync() {}, virtualCursorSid: null });
+  delete s.emit;
+  const delta = { type: "mouseDelta", dx: 4, dy: -8 };
+  s.setVirtualCursor(0, true);
+  s.sendVirtualPointer(0, [delta]);
+  assert.equal(calls.at(-1)[2].drawCursor, true);
+  s.setViewOnly(true);
+  s.emit();
+  assert.equal(detached.input.interactive, false);
+  assert.equal(calls.at(-1)[2].drawCursor, undefined);
+  s.sendVirtualPointer(0, [delta]);
+  s.sendCombo(["ControlLeft", "KeyA"]);
+  s.sendText("blocked");
+  s.setViewOnly(false);
+  assert.equal(detached.input.interactive, true);
+  s.sid = 9;
+  s.sendVirtualPointer(0, [delta]);
+  s.state = "closed";
+  s.sendVirtualPointer(9, [delta]);
+  assert.deepEqual(sent, [delta]);
+});
+
 test("Closed before connect reply cannot resurrect SID, erase reason or remember a device", async () => {
   const h = sessionHarness();
   const connecting = h.session.start();
@@ -117,6 +163,27 @@ test("Closed before connect reply cannot resurrect SID, erase reason or remember
   assert.equal(h.session.sid, null);
   assert.equal(h.session.closedReason.kind, "codeChanged");
   assert.deepEqual(h.calls, [["disconnect", 7]]);
+});
+
+test("运行中调整画质会立即发送新的分辨率上限和帧率", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  Object.assign(s, {
+    sid: 7,
+    state: "live",
+    visible: true,
+    viewOnly: false,
+    settings: { fps: 30, bitrateKbps: 4000, maxShort: 720, adaptive: true, codec: "h264" },
+    input: { mode: "auto" },
+  });
+  s.updateSettings({ ...s.settings, fps: 60, maxShort: 1440 });
+  assert.deepEqual(plain(h.calls.at(-1)), ["settings", 7, {
+    fps: 60,
+    bitrateKbps: 4000,
+    maxShort: 1440,
+    adaptive: true,
+    codec: "h264",
+  }]);
 });
 
 test("按显示区域请求分辨率：空闲时马上发，连续变化时停下来再发，原始大小时不限", () => {
@@ -728,6 +795,47 @@ test("防窥模式：对方说了状态才能开；打开时先显示正在打�
   assert.equal(opts.privacy, false);
 });
 
+test("局域网消失后只使用与原会话公钥匹配的已保存控制码", () => {
+  for (const match of [false, true]) {
+    const h = sessionHarness();
+    const s = h.session;
+    const key = "a".repeat(64);
+    const addr = "192.168.0.2:4434";
+    Object.assign(s, { connectedOnce: true, directAddr: addr, code: addr, hostKey: key });
+    h.store.devices = [{ code: "123456", hostKey: match ? key.toUpperCase() : "b".repeat(64), resume: [9] }];
+    s.scheduleRetry({ kind: "hostUnresponsive" });
+    assert.equal(s.hostKey, key);
+    assert.equal(s.code, match ? "123456" : addr);
+    assert.equal(s.directAddr, match ? undefined : addr);
+    assert.deepEqual(s.resumeToken, match ? [9] : null);
+  }
+});
+
+test("副屏转动保留手动长短边，锁定或被动观察时不发调整请求", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const spec = { width: 2560, height: 1152, hz: 120, hidpi: false };
+  Object.assign(s, {
+    sid: 7, state: "live", extendState: "on", extendSpec: spec, extendWanted: null,
+    extendSizing: "auto", extendOpposite: false,
+  });
+  s.adaptExtendedDisplay(1152, 2560);
+  assert.equal(h.calls.length, 0);
+  s.extendWanted = spec;
+  s.adaptExtendedDisplay(1152, 2560);
+  assert.deepEqual(plain(s.extendWanted), { ...spec, width: 1152, height: 2560 });
+  s.extendState = "on";
+  s.extendSizing = "locked";
+  s.adaptExtendedDisplay(3096, 2064);
+  assert.equal(h.calls.length, 1);
+  s.extendSizing = "rotate";
+  s.adaptExtendedDisplay(3096, 2064);
+  assert.deepEqual(plain(s.extendWanted), spec);
+  s.extendState = "on";
+  s.adaptExtendedDisplay(3096, 2064);
+  assert.equal(h.calls.length, 2);
+});
+
 test("扩展虚拟副屏：对方说了可用才能开；开着时重连在连接选项里带上；失败后清掉", async () => {
   let opts: any;
   const h = sessionHarness(async (_code, _resume, o) => {
@@ -838,4 +946,57 @@ test("对方电脑被标记成 Windows To Go 的提示：不盖住别的提示�
   other.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
   other.onEvent({ type: "notice", notice: { kind: "windowsToGo" } });
   assert.equal(other.notice?.kind, "noDisplays");
+});
+
+
+test("lock status can precede the grant; manually unlocking is scoped, single-flight and never triggered by relocking", async () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const attempts: unknown[] = [];
+  h.api.unlockVault = { submit: async (sid: number, manual: boolean) => { attempts.push([sid, manual]); return true; } };
+  const connecting = s.start();
+  h.event({ type: "lockState", locked: true });
+  h.event({ type: "hello", hostname: "pc", os: "Windows", platform: "windows", version: "1",
+    displays: [], current: 0, codecs: ["h264"], actions: [] });
+  assert.deepEqual(attempts, []);
+  h.resolve();
+  await connecting;
+  assert.deepEqual(attempts, [[7, false]]);
+  assert.equal(s.unlockBusy, true);
+  assert.equal(await s.requestUnlock(7), false);
+  h.event({ type: "lockState", locked: false });
+  assert.equal(s.unlockBusy, false);
+  assert.equal(await s.requestUnlock(7), false);
+  h.event({ type: "lockState", locked: true });
+  assert.equal(await s.requestUnlock(8), false);
+  assert.equal(await s.requestUnlock(7), true);
+  h.event({ type: "notice", notice: { kind: "unlockCooldown", retryAfterSecs: 0 } });
+  assert.equal(s.unlockBusy, false);
+  s.viewOnly = true;
+  assert.equal(await s.requestUnlock(7), false);
+  s.viewOnly = false;
+  s.hostPlatform = "ios";
+  assert.equal(await s.requestUnlock(7), false);
+  assert.deepEqual(attempts, [[7, false], [7, true]]);
+});
+
+test("returning to the app wakes a transient retry once without restarting live or closed sessions", () => {
+  const { session: s } = sessionHarness();
+  let retries = 0;
+  s.retryNow = () => { retries++; s.attempt.begin(); };
+  s.state = "closed";
+  s.resumeFromBackground();
+  s.state = "live";
+  s.sid = 0;
+  s.resumeFromBackground();
+  assert.equal(retries, 0);
+  s.sid = null;
+  s.state = "reconnecting";
+  s.resumeFromBackground();
+  s.resumeFromBackground();
+  assert.equal(retries, 1);
+  s.attempt.invalidate();
+  s.state = "waiting";
+  s.resumeFromBackground();
+  assert.equal(retries, 2);
 });

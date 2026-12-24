@@ -12,6 +12,7 @@ final class AppModel {
     }
 
     let devices = DeviceStore()
+    let unlockVault = UnlockVault()
     let games = GameStore()
     /// 检查更新（见 Updater.swift）
     let updater = Updater()

@@ -153,3 +153,113 @@ int ah_mic_close(void *handle, char *error, size_t size) API_AVAILABLE(macos(14.
         return status ? failure(error, size, "close Airhand Microphone", status) : 0;
     }
 }
+
+// ── Host output mute guard (macOS 13+): mutes hardware output while ScreenCaptureKit continues capturing ──
+typedef struct {
+    AudioObjectID device;
+    bool usedMute;
+    bool prevMute[3];
+    bool hadMute[3];
+    bool usedVolume;
+    Float32 prevVol[3];
+    bool hadVol[3];
+} AHMacMuteState;
+
+void *ah_mac_mute_output_open(void) {
+    AudioObjectPropertyAddress defAddr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &defAddr, 0, NULL, &size, &dev) != noErr ||
+        dev == kAudioObjectUnknown) {
+        return NULL;
+    }
+    AHMacMuteState *st = (AHMacMuteState *)calloc(1, sizeof(AHMacMuteState));
+    if (!st) return NULL;
+    st->device = dev;
+
+    for (UInt32 ch = 0; ch <= 2; ++ch) {
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyMute,
+            kAudioDevicePropertyScopeOutput,
+            ch
+        };
+        Boolean settable = false;
+        if (AudioObjectHasProperty(dev, &addr) &&
+            AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr && settable) {
+            UInt32 cur = 0;
+            UInt32 sz = sizeof(cur);
+            if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &sz, &cur) == noErr) {
+                st->hadMute[ch] = true;
+                st->prevMute[ch] = (cur != 0);
+                UInt32 muted = 1;
+                if (AudioObjectSetPropertyData(dev, &addr, 0, NULL, sizeof(muted), &muted) == noErr) {
+                    st->usedMute = true;
+                }
+            }
+        }
+    }
+
+    if (!st->usedMute) {
+        for (UInt32 ch = 0; ch <= 2; ++ch) {
+            AudioObjectPropertyAddress addr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                ch
+            };
+            Boolean settable = false;
+            if (AudioObjectHasProperty(dev, &addr) &&
+                AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr && settable) {
+                Float32 cur = 0.0f;
+                UInt32 sz = sizeof(cur);
+                if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &sz, &cur) == noErr) {
+                    st->hadVol[ch] = true;
+                    st->prevVol[ch] = cur;
+                    Float32 zero = 0.0f;
+                    if (AudioObjectSetPropertyData(dev, &addr, 0, NULL, sizeof(zero), &zero) == noErr) {
+                        st->usedVolume = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!st->usedMute && !st->usedVolume) {
+        free(st);
+        return NULL;
+    }
+    return st;
+}
+
+void ah_mac_mute_output_close(void *handle) {
+    if (!handle) return;
+    AHMacMuteState *st = (AHMacMuteState *)handle;
+    if (st->usedMute) {
+        for (UInt32 ch = 0; ch <= 2; ++ch) {
+            if (!st->hadMute[ch]) continue;
+            AudioObjectPropertyAddress addr = {
+                kAudioDevicePropertyMute,
+                kAudioDevicePropertyScopeOutput,
+                ch
+            };
+            UInt32 val = st->prevMute[ch] ? 1 : 0;
+            AudioObjectSetPropertyData(st->device, &addr, 0, NULL, sizeof(val), &val);
+        }
+    }
+    if (st->usedVolume) {
+        for (UInt32 ch = 0; ch <= 2; ++ch) {
+            if (!st->hadVol[ch]) continue;
+            AudioObjectPropertyAddress addr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                ch
+            };
+            Float32 val = st->prevVol[ch];
+            AudioObjectSetPropertyData(st->device, &addr, 0, NULL, sizeof(val), &val);
+        }
+    }
+    free(st);
+}

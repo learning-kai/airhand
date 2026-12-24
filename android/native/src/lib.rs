@@ -12,7 +12,7 @@ pub use airhand_mobile::{ctl, files, hex, host, queue, rt, unhex};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::time::Duration;
 
 use airhand_proto::session::Codec;
@@ -28,6 +28,16 @@ use host::Host;
 static NEXT: AtomicI64 = AtomicI64::new(1);
 static CTLS: LazyLock<Mutex<HashMap<i64, Arc<Ctl>>>> = LazyLock::new(Mutex::default);
 static HOSTS: LazyLock<Mutex<HashMap<i64, Arc<Host>>>> = LazyLock::new(Mutex::default);
+static LEASE_REFRESH_STATE: LazyLock<(Mutex<(u64, u64)>, Condvar)> =
+    LazyLock::new(|| (Mutex::new((0, 0)), Condvar::new()));
+static LEASE_REFRESHER_REGISTERED: Once = Once::new();
+
+fn signal_lease_refresh() {
+    let (lock, cv) = &*LEASE_REFRESH_STATE;
+    let mut state = lock.lock().unwrap();
+    state.0 = state.0.wrapping_add(1);
+    cv.notify_all();
+}
 
 fn ctl(h: jlong) -> Option<Arc<Ctl>> {
     CTLS.lock().unwrap().get(&h).cloned()
@@ -104,6 +114,70 @@ pub extern "system" fn Java_app_airhand_android_core_Native_setPhysicalNetwork(
     let _ = handle;
 }
 
+/// 注入 Android `ConnectivityManager.LinkProperties` 采集到的物理/Tailscale 活动网卡地址与 IPv4 默认网关，
+/// 绕开 Android 11+ SELinux 禁止原生 `getifaddrs()` 导致的局域网直连、IPv6 探测与 UPnP/NAT-PMP 失效问题。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_setAndroidLinkInfo(
+    mut env: JNIEnv,
+    _: JClass,
+    json: JString,
+) {
+    #[derive(serde::Deserialize)]
+    struct AddrItem {
+        ip: String,
+        prefix: u8,
+        #[serde(default)]
+        p2p: bool,
+        #[serde(default)]
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct GatewayItem {
+        lan: String,
+        gw: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        #[serde(default)]
+        addrs: Vec<AddrItem>,
+        #[serde(default)]
+        gateways: Vec<GatewayItem>,
+    }
+    let Some(raw) = get_string(&mut env, &json) else {
+        return;
+    };
+    let Ok(payload) = serde_json::from_str::<Payload>(&raw) else {
+        return;
+    };
+    let addrs = payload
+        .addrs
+        .into_iter()
+        .filter_map(|item| {
+            let ip = item.ip.parse::<std::net::IpAddr>().ok()?;
+            Some(airhand_link::udp::AndroidLinkAddr {
+                ip,
+                prefix_len: item.prefix,
+                is_p2p: item.p2p,
+                name: if item.name.is_empty() {
+                    "wlan0".into()
+                } else {
+                    item.name
+                },
+            })
+        })
+        .collect();
+    let gateways = payload
+        .gateways
+        .into_iter()
+        .filter_map(|g| {
+            let lan = g.lan.parse::<std::net::Ipv4Addr>().ok()?;
+            let gw = g.gw.parse::<std::net::Ipv4Addr>().ok()?;
+            Some((lan, gw))
+        })
+        .collect();
+    airhand_link::udp::set_android_link_info(addrs, gateways);
+}
+
 /// 校验服务器证书指纹：合法返回 null，否则返回原因（英文）
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_airhand_android_core_Native_checkFingerprint(
@@ -148,6 +222,84 @@ pub extern "system" fn Java_app_airhand_android_core_Native_ctlStart(
             0
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_setAccountLease(
+    mut env: JNIEnv,
+    _: JClass,
+    json: JString,
+    session_expiry: jlong,
+) {
+    use airhand_link::account_pairing::{self, AccountLease};
+    account_pairing::require_account();
+    LEASE_REFRESHER_REGISTERED.call_once(|| {
+        account_pairing::register_signal_refresher(Some(Arc::new(signal_lease_refresh)));
+    });
+    let lease = get_string(&mut env, &json)
+        .and_then(|value| serde_json::from_str::<AccountLease>(&value).ok())
+        .map(|lease| lease.limit_to(session_expiry));
+    account_pairing::set_active(lease);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_awaitLeaseRefreshRequest(
+    _: JNIEnv,
+    _: JClass,
+    timeout_ms: jint,
+) -> jboolean {
+    guard(JNI_FALSE, || {
+        let (lock, cv) = &*LEASE_REFRESH_STATE;
+        let wait = timeout(timeout_ms);
+        let mut state = lock.lock().unwrap();
+        if state.1 != state.0 {
+            state.1 = state.0;
+            return JNI_TRUE;
+        }
+        if wait.is_zero() {
+            return JNI_FALSE;
+        }
+        let (mut state, _) = cv
+            .wait_timeout_while(state, wait, |s| s.1 == s.0)
+            .unwrap();
+        if state.1 != state.0 {
+            state.1 = state.0;
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_ctlSetRelayToken(
+    mut env: JNIEnv,
+    _: JClass,
+    h: jlong,
+    token: JString,
+) {
+    if let Some(c) = ctl(h) {
+        c.set_relay_token(get_string(&mut env, &token));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_accountTransferRoom(
+    mut env: JNIEnv, _: JClass, token: JString,
+) -> jstring {
+    let token = get_string(&mut env, &token);
+    let value = guard(None, || {
+        use airhand_link::edition::{EDITION_SERVER, EDITION_SERVER_FP};
+        use base64::Engine;
+        let mut link = airhand_link::LinkConfig::new(EDITION_SERVER, EDITION_SERVER_FP, "", "android").ok()?;
+        if !link.matches_pinned_relay(EDITION_SERVER, EDITION_SERVER_FP) { return None }
+        link.relay_token = Some(Arc::new(move || token.clone()));
+        let room = rt::rt().block_on(airhand_link::net::account_room(&link))?;
+        let id = room.id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(room.key);
+        Some(serde_json::json!({"id": id, "key": key, "relayAllowed": room.relay_allowed == Some(true), "wsTicket": room.ws_ticket}).to_string())
+    });
+    new_string(&mut env, value)
 }
 
 #[unsafe(no_mangle)]
@@ -611,5 +763,206 @@ pub extern "system" fn Java_app_airhand_android_core_Native_formatServerInvite(
     let fp = get_string(&mut env, &fp).unwrap_or_default();
     let name = get_string(&mut env, &name).filter(|s| !s.trim().is_empty());
     let json = airhand_mobile::format_server_invite_json(&addr, &fp, name.as_deref());
+    new_string(&mut env, Some(json))
+}
+
+// ───────────────────────────── 原生 SSH / SFTP / 实时探针 ─────────────────────────────
+
+static SSH_MGR: LazyLock<Arc<airhand_ssh::SshManager>> =
+    LazyLock::new(|| Arc::new(airhand_ssh::SshManager::new()));
+static SSH_EVENTS: LazyLock<queue::Queue<String>> = LazyLock::new(|| queue::Queue::new(1024));
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshConnect(
+    mut env: JNIEnv,
+    _: JClass,
+    config_json: JString,
+) -> jlong {
+    let Some(raw) = get_string(&mut env, &config_json) else {
+        throw(&mut env, "null ssh config");
+        return 0;
+    };
+    let cfg: airhand_ssh::SshConnectConfig = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            throw(&mut env, format!("bad ssh config: {e}"));
+            return 0;
+        }
+    };
+    guard(0, || {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = SSH_MGR.clone();
+        let sid = rt::rt().block_on(async move {
+            let sid = mgr.connect(cfg, tx).await;
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        SSH_EVENTS.push(line);
+                    }
+                }
+            });
+            sid
+        });
+        sid as jlong
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshPollEvent(
+    mut env: JNIEnv,
+    _: JClass,
+    timeout_ms: jint,
+) -> jstring {
+    let ev = guard(None, || SSH_EVENTS.pop(timeout(timeout_ms)));
+    new_string(&mut env, ev)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshInput(
+    mut env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    data_b64: JString,
+) -> jboolean {
+    let Some(b64) = get_string(&mut env, &data_b64) else {
+        return JNI_FALSE;
+    };
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
+        return JNI_FALSE;
+    };
+    let ok = guard(false, || {
+        rt::rt().block_on(SSH_MGR.send_input(sid as u64, bytes))
+    });
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshResize(
+    _: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    cols: jint,
+    rows: jint,
+) -> jboolean {
+    let ok = guard(false, || {
+        rt::rt().block_on(SSH_MGR.resize(sid as u64, cols.max(20) as u32, rows.max(6) as u32))
+    });
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshClose(
+    _: JNIEnv,
+    _: JClass,
+    sid: jlong,
+) {
+    guard((), || {
+        rt::rt().block_on(SSH_MGR.close(sid as u64));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshSftp(
+    mut env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    req_json: JString,
+) -> jstring {
+    let raw = get_string(&mut env, &req_json).unwrap_or_default();
+    let resp = guard(
+        airhand_ssh::SftpResp::Err {
+            message: "sftp panic".into(),
+        },
+        || {
+            let req: airhand_ssh::SftpReq = match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return airhand_ssh::SftpResp::Err {
+                        message: format!("bad sftp req: {e}"),
+                    };
+                }
+            };
+            rt::rt().block_on(SSH_MGR.sftp_call(sid as u64, req))
+        },
+    );
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"kind":"err","message":"serialize"}"#.into());
+    new_string(&mut env, Some(json))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshPower(
+    mut env: JNIEnv, _: JClass, sid: jlong, action: JString,
+) -> jstring {
+    let action = get_string(&mut env, &action).unwrap_or_default();
+    let json = guard(serde_json::json!({"ok": false, "error": "SSH request interrupted; outcome unknown"}), || {
+        let action = match action.as_str() {
+            "restart" => airhand_ssh::SshPowerAction::Restart,
+            "shutdown" => airhand_ssh::SshPowerAction::Shutdown,
+            _ => return serde_json::json!({"ok": false, "error": "Unsupported SSH power action"}),
+        };
+        match rt::rt().block_on(SSH_MGR.power(sid as u64, action)) {
+            Ok(()) => serde_json::json!({"ok": true}),
+            Err(e) => serde_json::json!({"ok": false, "error": format!("{e:#}")}),
+        }
+    });
+    new_string(&mut env, Some(json.to_string()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshExecQuick(
+    mut env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    cmd: JString,
+) -> jstring {
+    let cmd = get_string(&mut env, &cmd).unwrap_or_default();
+    let out = guard(String::new(), || {
+        rt::rt()
+            .block_on(SSH_MGR.exec_quick(sid as u64, &cmd))
+            .unwrap_or_default()
+    });
+    new_string(&mut env, Some(out))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshClassifyNetwork(
+    mut env: JNIEnv,
+    _: JClass,
+    host: JString,
+) -> jstring {
+    let host = get_string(&mut env, &host).unwrap_or_default();
+    new_string(&mut env, Some(airhand_ssh::classify_network(&host).to_string()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_sshProbeTargets(
+    mut env: JNIEnv,
+    _: JClass,
+    targets_json: JString,
+) -> jstring {
+    let raw = get_string(&mut env, &targets_json).unwrap_or_default();
+    let res = guard(Vec::new(), || {
+        #[derive(serde::Deserialize)]
+        struct ProbeItem {
+            host: String,
+            #[serde(default)]
+            dns_name: String,
+            #[serde(default)]
+            os: String,
+            #[serde(default = "default_ssh_port")]
+            port: u16,
+        }
+        fn default_ssh_port() -> u16 {
+            22
+        }
+        let items: Vec<ProbeItem> = serde_json::from_str(&raw).unwrap_or_default();
+        let tuples = items
+            .into_iter()
+            .map(|x| (x.host, x.dns_name, x.os, x.port))
+            .collect();
+        rt::rt().block_on(airhand_ssh::probe_ssh_targets(tuples))
+    });
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| "[]".into());
     new_string(&mut env, Some(json))
 }

@@ -14,7 +14,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -48,9 +49,9 @@ import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Pin
+import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Smartphone
-import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -78,6 +79,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -154,6 +156,7 @@ fun AuthScreen(
     var cooldown by remember { mutableIntStateOf(0) }
     var sendingSms by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
+    var switchingAccount by remember { mutableStateOf<String?>(null) }
     var error by remember(accountState.notice) {
         mutableStateOf(accountState.notice?.let { AccountManager.formatError(ctx, it) })
     }
@@ -189,7 +192,7 @@ fun AuthScreen(
         val res = withContext(Dispatchers.IO) { app.account.qrCreate(deviceName, platform) }
         res.onSuccess { created ->
             val bmp = withContext(Dispatchers.Default) {
-                QrCode.toBitmap(created.qrPayload, pixelSize = 512, quietZone = 2)?.asImageBitmap()
+                QrCode.toBitmap(created.qrPayload, pixelSize = 512)?.asImageBitmap()
             }
             if (bmp != null) {
                 qrSession = created
@@ -258,28 +261,47 @@ fun AuthScreen(
         infoMsg = null
     }
 
+    fun switchSavedAccount(userId: String) {
+        if (switchingAccount != null) return
+        switchingAccount = userId
+        error = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { app.account.switchSavedAccount(userId) }
+            switchingAccount = null
+            result.onSuccess {
+                app.onAccountLoggedIn()
+                onAuthenticated()
+            }.onFailure { e ->
+                error = AccountManager.formatError(ctx, e.message)
+            }
+        }
+    }
+
     fun sendSmsCode() {
         if (sendingSms || cooldown > 0) return
         val p = phone.trim()
-        if (!AccountManager.isValidEmail(p)) {
+        if (p.isEmpty()) {
             error = ctx.getString(R.string.auth_err_invalid_phone)
             return
         }
         error = null
         infoMsg = null
-        sendingSms = true
-        scope.launch {
-            val res = withContext(Dispatchers.IO) { app.account.sendSms(p, "") }
-            sendingSms = false
-            res.onSuccess {
-                cooldown = 60
-                infoMsg = ctx.getString(R.string.auth_sms_sent)
-            }.onFailure { e ->
-                val raw = e.message.orEmpty()
-                Regex("""AUTH:cooldown:(\d+)""").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-                    cooldown = it
+        captchaPurpose = "sms"
+        pendingCaptchaAction = { captchaToken ->
+            sendingSms = true
+            scope.launch {
+                val res = withContext(Dispatchers.IO) { app.account.sendSms(p, captchaToken) }
+                sendingSms = false
+                res.onSuccess {
+                    cooldown = 60
+                    infoMsg = ctx.getString(R.string.auth_sms_sent)
+                }.onFailure { e ->
+                    val raw = e.message.orEmpty()
+                    Regex("""AUTH:cooldown:(\d+)""").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                        cooldown = it
+                    }
+                    error = AccountManager.formatError(ctx, raw)
                 }
-                error = AccountManager.formatError(ctx, raw)
             }
         }
     }
@@ -289,7 +311,7 @@ fun AuthScreen(
         val p = phone.trim()
         error = null
         infoMsg = null
-        if (!AccountManager.isValidEmail(p)) {
+        if (p.isEmpty()) {
             error = ctx.getString(R.string.auth_err_invalid_phone)
             return
         }
@@ -336,33 +358,36 @@ fun AuthScreen(
         val codeClean = smsCode.trim()
         val pwVal = password
         val setPw = alsoSetPassword
-        submitting = true
-        scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                when (activeTab) {
-                    AndroidAuthTab.SMS -> app.account.verifySms(p, codeClean, if (setPw) pwVal else null, "")
-                    AndroidAuthTab.PASSWORD -> app.account.loginPassword(p, pwVal, "")
-                    AndroidAuthTab.RESET -> app.account.resetPassword(p, codeClean, pwVal, "")
-                    AndroidAuthTab.QR -> Result.failure(IllegalStateException("qr"))
+        captchaPurpose = if (activeTab == AndroidAuthTab.RESET) "reset" else "login"
+        pendingCaptchaAction = { captchaToken ->
+            submitting = true
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    when (activeTab) {
+                        AndroidAuthTab.SMS -> app.account.verifySms(p, codeClean, if (setPw) pwVal else null, captchaToken)
+                        AndroidAuthTab.PASSWORD -> app.account.loginPassword(p, pwVal, captchaToken)
+                        AndroidAuthTab.RESET -> app.account.resetPassword(p, codeClean, pwVal, captchaToken)
+                        AndroidAuthTab.QR -> Result.failure(IllegalStateException("qr"))
+                    }
                 }
-            }
-            submitting = false
-            res.onSuccess {
-                app.onAccountLoggedIn()
-                onAuthenticated()
-            }.onFailure { e ->
-                error = AccountManager.formatError(ctx, e.message)
+                submitting = false
+                res.onSuccess {
+                    app.onAccountLoggedIn()
+                    onAuthenticated()
+                }.onFailure { e ->
+                    error = AccountManager.formatError(ctx, e.message)
+                }
             }
         }
     }
 
-    val fieldShape = RoundedCornerShape(14.dp)
+    val fieldShape = RoundedCornerShape(16.dp)
     val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedContainerColor = if (isDark) MaterialTheme.colorScheme.surfaceContainerLow else Color(0xFFFAFBFD),
-        unfocusedContainerColor = if (isDark) MaterialTheme.colorScheme.surfaceContainerLow else Color(0xFFF6F8FC),
+        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.6f),
-        focusedBorderColor = MaterialTheme.colorScheme.primary,
-        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+        focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+        unfocusedBorderColor = Color.Transparent,
     )
 
     Box(
@@ -462,10 +487,6 @@ fun AuthScreen(
                 Surface(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.09f),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.34f else 0.20f),
-                    ),
                 ) {
                     Row(
                         Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
@@ -486,17 +507,94 @@ fun AuthScreen(
                     }
                 }
 
+                if (accountState.savedAccounts.isNotEmpty()) {
+                    Spacer(Modifier.height(16.dp))
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = if (isDark) MaterialTheme.colorScheme.surfaceContainer else Color.White,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                        shadowElevation = if (isDark) 0.dp else 4.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.auth_saved_accounts_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            accountState.savedAccounts.forEach { saved ->
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (isDark) 0.72f else 0.78f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(11.dp))
+                                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.2f else 0.12f)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Smartphone,
+                                                null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        Text(
+                                            saved.phone.takeIf { it.isNotBlank() }?.let(AccountManager::maskPhone)
+                                                ?: saved.userId.take(16),
+                                            modifier = Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        FilledTonalButton(
+                                            enabled = switchingAccount == null && !submitting,
+                                            onClick = { switchSavedAccount(saved.userId) },
+                                            shape = CircleShape,
+                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(
+                                                if (switchingAccount == saved.userId) {
+                                                    stringResource(R.string.connecting)
+                                                } else {
+                                                    stringResource(R.string.auth_switch_account)
+                                                },
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(22.dp))
 
                 // 主登录卡片
                 Surface(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(26.dp),
                     color = if (isDark) MaterialTheme.colorScheme.surfaceContainer else Color.White,
                     border = BorderStroke(
-                        1.dp,
-                        if (isDark) MaterialTheme.colorScheme.outlineVariant else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f),
+                        0.75.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                     ),
-                    shadowElevation = if (isDark) 0.dp else 8.dp,
+                    shadowElevation = if (isDark) 0.dp else 6.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -533,64 +631,20 @@ fun AuthScreen(
                                 )
                             }
                         } else {
-                            // 双栏精致胶囊切换器（避免三栏挤压文字）
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    val tabs = listOf(
-                                        AndroidAuthTab.QR to R.string.auth_tab_qr,
-                                        AndroidAuthTab.SMS to R.string.auth_tab_sms_short,
-                                        AndroidAuthTab.PASSWORD to R.string.auth_tab_password,
-                                    )
-                                    tabs.forEach { (tVal, resId) ->
-                                        val selected = tab == tVal
-                                        Surface(
-                                            shape = RoundedCornerShape(11.dp),
-                                            color = if (selected) {
-                                                if (isDark) MaterialTheme.colorScheme.surfaceContainerHighest else Color.White
-                                            } else {
-                                                Color.Transparent
-                                            },
-                                            border = if (selected) {
-                                                BorderStroke(
-                                                    1.dp,
-                                                    if (isDark) Brand.accent.copy(alpha = 0.34f) else Color.Black.copy(alpha = 0.06f),
-                                                )
-                                            } else null,
-                                            shadowElevation = if (selected && !isDark) 2.dp else 0.dp,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(40.dp)
-                                                .clip(RoundedCornerShape(11.dp))
-                                                .clickable { switchTab(tVal) },
-                                        ) {
-                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                Text(
-                                                    stringResource(resId),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                                    color = if (selected) {
-                                                        if (isDark) Color.White else MaterialTheme.colorScheme.primary
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                                    },
-                                                    modifier = Modifier.padding(horizontal = 8.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            // 弹簧滑动悬浮胶囊切换器
+                            val authTabs = listOf(
+                                AndroidAuthTab.QR to YunshuSegment(stringResource(R.string.auth_tab_qr), Icons.Outlined.QrCode2),
+                                AndroidAuthTab.SMS to YunshuSegment(stringResource(R.string.auth_tab_sms_short), Icons.Outlined.Pin),
+                                AndroidAuthTab.PASSWORD to YunshuSegment(stringResource(R.string.auth_tab_password), Icons.Outlined.Lock),
+                            )
+                            val activeAuthIdx = authTabs.indexOfFirst { it.first == tab }.coerceAtLeast(0)
+                            YunshuSegmentedBar(
+                                items = authTabs.map { it.second },
+                                selectedIndex = activeAuthIdx,
+                                onSelect = { idx -> switchTab(authTabs[idx].first) },
+                                showIcons = !compactPhoneLayout(),
+                                height = 44.dp,
+                            )
                         }
 
                         AnimatedVisibility(
@@ -599,9 +653,8 @@ fun AuthScreen(
                             exit = fadeOut() + shrinkVertically(),
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.errorContainer,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -630,9 +683,8 @@ fun AuthScreen(
                             exit = fadeOut() + shrinkVertically(),
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(16.dp),
                                 color = goodColor.copy(alpha = if (isDark) 0.16f else 0.10f),
-                                border = BorderStroke(1.dp, goodColor.copy(alpha = 0.32f)),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -740,7 +792,7 @@ fun AuthScreen(
                                         ) {
                                             Icon(Icons.Outlined.CheckCircle, null, tint = goodColor, modifier = Modifier.size(16.dp))
                                             Text(
-                                                stringResource(R.string.auth_qr_scanned, qrMaskedPhone ?: "Airhand"),
+                                                stringResource(R.string.auth_qr_scanned, qrMaskedPhone ?: "AirHand"),
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = goodColor,
                                             )
@@ -787,7 +839,7 @@ fun AuthScreen(
                             placeholder = { Text(stringResource(R.string.auth_phone_placeholder)) },
                             leadingIcon = {
                                 Icon(
-                                    Icons.Outlined.Email,
+                                    Icons.Outlined.Smartphone,
                                     null,
                                     modifier = Modifier.size(19.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -797,7 +849,7 @@ fun AuthScreen(
                             enabled = !submitting,
                             shape = fieldShape,
                             colors = fieldColors,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                             modifier = Modifier.fillMaxWidth(),
                         )
 
@@ -853,16 +905,8 @@ fun AuthScreen(
                                 color = if (alsoSetPassword) {
                                     MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.14f else 0.08f)
                                 } else {
-                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
                                 },
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (alsoSetPassword) {
-                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
-                                    } else {
-                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
-                                    },
-                                ),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(fieldShape)
@@ -975,8 +1019,8 @@ fun AuthScreen(
 
                         Spacer(Modifier.height(2.dp))
 
-                        // 品牌渐变主操作按钮
-                        val ctaShape = RoundedCornerShape(15.dp)
+                        // 柔和渐变主操作按钮
+                        val ctaShape = RoundedCornerShape(16.dp)
                         Button(
                             onClick = { submit() },
                             enabled = !submitting,
@@ -1173,9 +1217,12 @@ fun ChangePasswordDialog(
     val scope = rememberCoroutineScope()
     var useSms by remember { mutableStateOf(false) }
     var curPw by remember { mutableStateOf("") }
+    var showCurPw by remember { mutableStateOf(false) }
     var smsCode by remember { mutableStateOf("") }
     var newPw by remember { mutableStateOf("") }
+    var showNewPw by remember { mutableStateOf(false) }
     var confirmPw by remember { mutableStateOf("") }
+    var showConfirmPw by remember { mutableStateOf(false) }
     var cooldown by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1216,7 +1263,15 @@ fun ChangePasswordDialog(
                         onValueChange = { curPw = it; error = null },
                         label = { Text(stringResource(R.string.account_current_password)) },
                         singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (showCurPw) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showCurPw = !showCurPw }) {
+                                Icon(
+                                    if (showCurPw) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    contentDescription = null,
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1234,10 +1289,13 @@ fun ChangePasswordDialog(
                             enabled = cooldown <= 0 && !busy,
                             onClick = {
                                 error = null
-                                scope.launch {
-                                    val r = withContext(Dispatchers.IO) { app.account.sendSms(phone, "") }
-                                    r.onSuccess { cooldown = 60 }
-                                        .onFailure { error = AccountManager.formatError(ctx, it.message) }
+                                captchaPurpose = "sms"
+                                pendingCaptchaAction = { token ->
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { app.account.sendSms(phone, token) }
+                                        r.onSuccess { cooldown = 60 }
+                                            .onFailure { error = AccountManager.formatError(ctx, it.message) }
+                                    }
                                 }
                             },
                         ) {
@@ -1251,7 +1309,15 @@ fun ChangePasswordDialog(
                     label = { Text(stringResource(R.string.auth_new_password)) },
                     supportingText = { Text(stringResource(R.string.auth_password_rule_hint)) },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (showNewPw) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showNewPw = !showNewPw }) {
+                            Icon(
+                                if (showNewPw) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = null,
+                            )
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -1259,7 +1325,15 @@ fun ChangePasswordDialog(
                     onValueChange = { confirmPw = it; error = null },
                     label = { Text(stringResource(R.string.auth_confirm_password)) },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (showConfirmPw) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showConfirmPw = !showConfirmPw }) {
+                            Icon(
+                                if (showConfirmPw) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = null,
+                            )
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!error.isNullOrBlank()) {
@@ -1289,17 +1363,20 @@ fun ChangePasswordDialog(
                         }
                         val codeVal = smsCode.trim()
                         val pwVal = newPw
-                        busy = true
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                app.account.resetPassword(phone, codeVal, pwVal, "")
-                            }
-                            busy = false
-                            res.onSuccess {
-                                onDone(ctx.getString(R.string.account_password_updated))
-                                onDismiss()
-                            }.onFailure { e ->
-                                error = AccountManager.formatError(ctx, e.message)
+                        captchaPurpose = "reset"
+                        pendingCaptchaAction = { token ->
+                            busy = true
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    app.account.resetPassword(phone, codeVal, pwVal, token)
+                                }
+                                busy = false
+                                res.onSuccess {
+                                    onDone(ctx.getString(R.string.account_password_updated))
+                                    onDismiss()
+                                }.onFailure { e ->
+                                    error = AccountManager.formatError(ctx, e.message)
+                                }
                             }
                         }
                         return@Button
@@ -1504,15 +1581,15 @@ fun SliderCaptchaDialog(
                         }
                     }
 
-                    // 滑块轨道
+                    // 滑块轨道：手势监听挂在静止轨道容器上，彻底规避滑块自身 offset 移动导致的局部坐标系抵消问题
                     val density = LocalDensity.current
-                    val thumbDp = 44.dp
+                    val thumbDp = 46.dp
                     val thumbPx = with(density) { thumbDp.toPx() }
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
                             .border(
                                 1.dp,
@@ -1521,109 +1598,143 @@ fun SliderCaptchaDialog(
                                     "failed" -> MaterialTheme.colorScheme.error
                                     else -> MaterialTheme.colorScheme.outlineVariant
                                 },
-                                RoundedCornerShape(10.dp),
+                                RoundedCornerShape(12.dp),
                             ),
                     ) {
                         val trackWidthPx = with(density) { maxWidth.toPx() }
                         val maxTravelPx = (trackWidthPx - thumbPx).coerceAtLeast(1f)
+                        val latestStatus by rememberUpdatedState(status)
+                        val latestMaxTravelPx by rememberUpdatedState(maxTravelPx)
+                        val latestMaxLogical by rememberUpdatedState(maxLogical)
                         val frac = (offsetX / maxLogical).coerceIn(0f, 1f)
                         val fillWidth = maxWidth * frac + (thumbDp / 2) * (1f - frac)
-
-                        Box(
-                            Modifier
-                                .fillMaxHeight()
-                                .width(fillWidth)
-                                .background(
-                                    when (status) {
-                                        "passed" -> goodColor.copy(alpha = 0.25f)
-                                        "failed" -> MaterialTheme.colorScheme.error.copy(alpha = 0.22f)
-                                        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
-                                    },
-                                ),
-                        )
-
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = when (status) {
-                                    "passed" -> stringResource(R.string.auth_captcha_passed)
-                                    "failed" -> stringResource(R.string.auth_captcha_mismatch)
-                                    "verifying" -> stringResource(R.string.auth_captcha_verifying)
-                                    else -> stringResource(R.string.auth_captcha_hint)
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = when (status) {
-                                    "passed" -> goodColor
-                                    "failed" -> MaterialTheme.colorScheme.error
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
-                        }
-
                         val thumbOffsetPx = (frac * maxTravelPx).roundToInt()
+
                         Box(
                             modifier = Modifier
-                                .offset { IntOffset(thumbOffsetPx, 0) }
-                                .padding(3.dp)
-                                .size(width = 40.dp, height = 36.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    when (status) {
-                                        "passed" -> goodColor
-                                        "failed" -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.primary
-                                    },
-                                )
-                                .pointerInput(ch.challengeId, status, maxTravelPx) {
-                                    if (status != "ready") return@pointerInput
-                                    var dragPx = 0f
-                                    var t0 = 0L
-                                    val trail = ArrayList<IntArray>()
-                                    detectHorizontalDragGestures(
-                                        onDragStart = {
-                                            dragPx = 0f
-                                            offsetX = 0f
-                                            t0 = SystemClock.elapsedRealtime()
-                                            trail.clear()
-                                            trail.add(intArrayOf(0, 0, 0))
-                                        },
-                                        onHorizontalDrag = { change, dragAmount ->
+                                .fillMaxSize()
+                                .pointerInput(ch.challengeId) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        if (latestStatus != "ready") return@awaitEachGesture
+                                        down.consume()
+                                        val travel = latestMaxTravelPx.coerceAtLeast(1f)
+                                        val logicalMax = latestMaxLogical.coerceAtLeast(1f)
+                                        val startPointerX = down.position.x
+                                        val startPointerY = down.position.y
+                                        val startDxPx = if (startPointerX > thumbPx + 12f) {
+                                            (startPointerX - thumbPx * 0.5f).coerceIn(0f, travel)
+                                        } else {
+                                            0f
+                                        }
+                                        val t0 = SystemClock.elapsedRealtime()
+                                        val trail = ArrayList<IntArray>()
+                                        val initLx = (startDxPx / travel) * logicalMax
+                                        offsetX = initLx
+                                        trail.add(intArrayOf(0, 0, 0))
+                                        if (initLx > 0.5f) {
+                                            trail.add(intArrayOf(initLx.roundToInt(), 0, 16))
+                                        }
+
+                                        var finishedNormally = false
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                ?: event.changes.firstOrNull()
+                                                ?: break
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                finishedNormally = true
+                                                break
+                                            }
                                             change.consume()
-                                            dragPx = (dragPx + dragAmount).coerceIn(0f, maxTravelPx)
-                                            val lx = (dragPx / maxTravelPx) * maxLogical
+                                            val curTravel = latestMaxTravelPx.coerceAtLeast(1f)
+                                            val curLogicalMax = latestMaxLogical.coerceAtLeast(1f)
+                                            val dxPx = (startDxPx + (change.position.x - startPointerX)).coerceIn(0f, curTravel)
+                                            val dyPx = (change.position.y - startPointerY).roundToInt()
+                                            val lx = (dxPx / curTravel) * curLogicalMax
                                             offsetX = lx
                                             val dt = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L).toInt()
                                             if (trail.size < 400) {
-                                                trail.add(intArrayOf(lx.roundToInt(), 0, dt))
-                                            }
-                                        },
-                                        onDragCancel = {
-                                            offsetX = 0f
-                                            trail.clear()
-                                        },
-                                        onDragEnd = {
-                                            val finalX = offsetX.roundToInt()
-                                            val dur = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-                                            if (finalX < 25) {
-                                                offsetX = 0f
-                                            } else {
-                                                if (trail.size < 4) {
-                                                    trail.add(intArrayOf((finalX * 0.35f).roundToInt(), 0, (dur * 0.35).toInt()))
-                                                    trail.add(intArrayOf((finalX * 0.7f).roundToInt(), 1, (dur * 0.7).toInt()))
+                                                val prev = trail.lastOrNull()
+                                                val lxInt = lx.roundToInt()
+                                                if (prev == null || prev[0] != lxInt || dt - prev[2] >= 12) {
+                                                    trail.add(intArrayOf(lxInt, dyPx, dt))
                                                 }
-                                                trail.add(intArrayOf(finalX, 0, dur.toInt()))
-                                                verifyResult(finalX, dur, trail.toList())
                                             }
-                                        },
-                                    )
+                                        }
+
+                                        if (!finishedNormally || latestStatus != "ready") {
+                                            offsetX = 0f
+                                            return@awaitEachGesture
+                                        }
+                                        val finalX = offsetX.roundToInt()
+                                        val dur = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                                        if (finalX < 25) {
+                                            offsetX = 0f
+                                        } else {
+                                            if (trail.size < 4) {
+                                                trail.add(intArrayOf((finalX * 0.35f).roundToInt(), 0, (dur * 0.35).toInt()))
+                                                trail.add(intArrayOf((finalX * 0.7f).roundToInt(), 1, (dur * 0.7).toInt()))
+                                            }
+                                            trail.add(intArrayOf(finalX, 0, dur.toInt()))
+                                            verifyResult(finalX, dur, trail.toList())
+                                        }
+                                    }
                                 },
-                            contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                if (status == "passed") Icons.Outlined.Check else Icons.AutoMirrored.Outlined.ArrowForward,
-                                null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp),
+                            Box(
+                                Modifier
+                                    .fillMaxHeight()
+                                    .width(fillWidth)
+                                    .background(
+                                        when (status) {
+                                            "passed" -> goodColor.copy(alpha = 0.25f)
+                                            "failed" -> MaterialTheme.colorScheme.error.copy(alpha = 0.22f)
+                                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
+                                        },
+                                    ),
                             )
+
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = when (status) {
+                                        "passed" -> stringResource(R.string.auth_captcha_passed)
+                                        "failed" -> stringResource(R.string.auth_captcha_mismatch)
+                                        "verifying" -> stringResource(R.string.auth_captcha_verifying)
+                                        else -> stringResource(R.string.auth_captcha_hint)
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when (status) {
+                                        "passed" -> goodColor
+                                        "failed" -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(thumbOffsetPx, 0) }
+                                    .padding(3.dp)
+                                    .size(width = 40.dp, height = 40.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(
+                                        when (status) {
+                                            "passed" -> goodColor
+                                            "failed" -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.primary
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    if (status == "passed") Icons.Outlined.Check else Icons.AutoMirrored.Outlined.ArrowForward,
+                                    null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
                     }
 

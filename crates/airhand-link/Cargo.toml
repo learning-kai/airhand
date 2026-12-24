@@ -1,9 +1,10 @@
 [package]
+build = "build.rs"
 name = "airhand-link"
 description = "Airhand client side of the relay link: QUIC with certificate pinning and reconnects, session streams, UI-independent controller sessions and the host's server connection"
 version = "0.4.1"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 
 # 桌面客户端（client/src-tauri）、网页控制台（web/）和 Android（android/native）共用，不依赖任何 GUI 库。
 # 两者都是独立的 Cargo 工作区；这个库和 airhand-proto 一样属于根目录的工作区（在仓库根目录 cargo test）
@@ -18,6 +19,7 @@ client = [
     "dep:bytes",
     "dep:curve25519-dalek",
     "dep:if-addrs",
+    "dep:futures-util",
     "dep:libc",
     "dep:quinn",
     "dep:rand",
@@ -44,7 +46,7 @@ test-hooks = ["client"]
 # wire、udp 用的（总是有）
 airhand-proto = { path = "../airhand-proto" }
 # 调大 UDP socket 的收发缓冲区；客户端连中转的 socket 开成双栈的（绑定之前关掉 IPV6_V6ONLY，见 src/udp.rs）
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }
 tracing = "0.1"
@@ -74,7 +76,7 @@ spake2 = { version = "0.4", optional = true }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_System_IO"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper"], optional = true }
 
 [dev-dependencies]
 # rt、macros：#[tokio::test]（只有 wire 的时候也要能跑它的测试）；test-util：测试里让时间跳着走

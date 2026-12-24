@@ -27,12 +27,7 @@ struct ShareView: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
-            .background(
-                ZStack {
-                    Theme.bg
-                    RadialGradient(colors: [Theme.c3.opacity(0.22), .clear], center: .top, startRadius: 0, endRadius: 420)
-                }.ignoresSafeArea()
-            )
+            .background(Theme.bg.ignoresSafeArea())
             .navigationTitle(L.t("tab_share"))
         }
         .onAppear {
@@ -63,10 +58,10 @@ struct ShareView: View {
             Card(padding: 20) {
                 VStack(alignment: .leading, spacing: 14) {
                     ZStack {
-                        Circle().fill(Theme.softGradient).frame(width: 64, height: 64)
-                        Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 28, weight: .semibold)).foregroundStyle(.white)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.cobaltSoft).frame(width: 56, height: 56)
+                        Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 24, weight: .semibold)).foregroundStyle(Theme.cobalt)
                     }
-                    Text(L.t("share_intro_title")).font(.title3.weight(.bold)).foregroundStyle(Theme.text)
+                    Text(L.t("share_intro_title")).font(.headline.weight(.bold)).foregroundStyle(Theme.text)
                     Text(L.t("share_intro_body")).font(.subheadline).foregroundStyle(Theme.sub)
                     Label(L.t("share_view_only"), systemImage: "eye").font(.footnote).foregroundStyle(Theme.sub)
                     Label(L.t("share_audio_note"), systemImage: "speaker.wave.2").font(.footnote).foregroundStyle(Theme.sub)
@@ -125,11 +120,11 @@ struct ShareView: View {
                     Text(L.t("share_your_code")).font(.subheadline).foregroundStyle(Theme.sub)
                     if let c = live.code {
                         Text(Code.format(String(c)))
-                            .font(.system(size: 46, weight: .heavy, design: .rounded)).monospacedDigit()
-                            .foregroundStyle(Theme.gradient)
+                            .font(.system(size: 42, weight: .bold, design: .monospaced)).monospacedDigit()
+                            .foregroundStyle(Theme.text)
                             .textSelection(.enabled)
                     } else {
-                        ProgressView().tint(Theme.c3).frame(height: 54)
+                        ProgressView().tint(Theme.cobalt).frame(height: 50)
                     }
                 }
                 Divider().overlay(Theme.stroke)
@@ -185,8 +180,8 @@ struct ShareView: View {
                                 HStack(spacing: 6) {
                                     Text(v.name.isEmpty ? L.t("unknown_device") : v.name).font(.headline).foregroundStyle(Theme.text)
                                     if v.justPaired {
-                                        Text(L.t("share_paired_badge")).font(.caption2.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(Theme.c2.opacity(0.3), in: Capsule()).foregroundStyle(Theme.c3)
+                                        Text(L.t("share_paired_badge")).font(.caption2.weight(.semibold)).padding(.horizontal, 7).padding(.vertical, 2)
+                                            .background(Theme.cobaltSoft, in: Capsule()).foregroundStyle(Theme.cobalt)
                                     }
                                 }
                                 Text("\(v.ip) · \(L.t("session_safety", v.safety))").font(.caption).foregroundStyle(Theme.sub)
@@ -206,8 +201,8 @@ struct BroadcastButton: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.gradient)
-            Label(title, systemImage: "record.circle").font(.headline).foregroundStyle(.white)
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.studioAccent)
+            Label(title, systemImage: "record.circle").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.studioAccentFg)
             BroadcastPicker().opacity(0.02)
         }
     }

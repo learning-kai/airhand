@@ -2,7 +2,7 @@
 // 支持 Ceramic Daylight White（浅色）与 Carbon Dark（深色）通过 CSS 变量即时响应。
 import type { CSSProperties } from "react";
 
-export type DeviceHardwareKind = "workstation" | "laptop" | "tablet" | "phone" | "pi" | "tv";
+export type DeviceHardwareKind = "workstation" | "laptop" | "tablet" | "phone" | "pi" | "tv" | "server";
 
 export function inferDeviceKind(os?: string | null, name?: string | null): DeviceHardwareKind {
   const n = (name ?? "").toLowerCase();
@@ -196,6 +196,27 @@ export function DeviceArtwork({
           <rect x="150" y="65" width="14" height="8" rx="3" fill={alum2} stroke={stroke} strokeWidth="1.1" />
           <circle cx="156" cy="86" r="2.6" fill={led} />
           <circle cx="165" cy="86" r="2.6" fill="#F59E0B" opacity={live ? 0.9 : 0.2} />
+        </svg>
+      );
+
+    case "server":
+      return (
+        <svg viewBox="0 0 220 120" fill="none" className={className} style={style} aria-hidden="true">
+          <ellipse cx="110" cy="109" rx="82" ry="4.5" fill={shadow} />
+          {/* 3U Brushed Aluminum Rackmount Chassis */}
+          {[22, 49, 76].map((y, idx) => (
+            <g key={y}>
+              <rect x="26" y={y} width="168" height="22" rx="3" fill={idx === 1 ? alum2 : alum} stroke={stroke} strokeWidth="1.2" />
+              <rect x="34" y={y + 6} width="54" height="10" rx="1.5" fill={bezel} />
+              {[40, 48, 56, 64, 72, 80].map((x) => (
+                <line key={x} x1={x} y1={y + 8} x2={x} y2={y + 14} stroke="#475569" strokeWidth="1.4" />
+              ))}
+              <rect x="96" y={y + 7} width="38" height="8" rx="1.5" fill={alum2} stroke={stroke} strokeWidth="0.9" />
+              <rect x="142" y={y + 7} width="24" height="8" rx="1.5" fill={alum2} stroke={stroke} strokeWidth="0.9" />
+              <circle cx="176" cy={y + 11} r="2.3" fill={idx === 0 ? led : live ? "#38BDF8" : "#94A3B8"} />
+              <circle cx="185" cy={y + 11} r="2.3" fill={idx === 0 && live ? "#F59E0B" : stroke} />
+            </g>
+          ))}
         </svg>
       );
 

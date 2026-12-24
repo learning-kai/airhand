@@ -1,6 +1,7 @@
-// 窗口聚焦时轻量感知剪贴板中的远控码 / 邀请文本 / 直连地址（零点击一键直连，严格抗噪且排除本机所有连接码与局域网 IP）
+// 桌面端窗口聚焦时轻量感知剪贴板中的控制码 / 邀请文本 / 直连地址（严格抗噪、排除本机码与本机 IP、仅桌面非 iOS）
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
+import { IOS } from "./ios";
 import { parseQuickTarget, type QuickTarget } from "./quickParse";
 
 export interface ClipboardSuggestion {
@@ -11,7 +12,6 @@ export interface ClipboardSuggestion {
 }
 
 const MAX_CLIP_LEN = 260;
-/** 模块级记忆已忽略的剪贴板内容，避免切换页面后重复弹窗 */
 let dismissedClipboardRaw = "";
 
 function format6(code: string): string {
@@ -29,7 +29,6 @@ function extractHost(addr: string): string {
   return idx > 0 && s.indexOf(":") === idx ? s.slice(0, idx) : s;
 }
 
-/** 严格过滤：只识别明确的 airhand:// 邀请、干净的 6 位码、控制码+配对码、或显式 IP:端口，并排除本机所有码与本机 IP */
 export function parseClipboardSuggestion(
   raw: string,
   excludeCodes: Array<string | null | undefined> = [],
@@ -48,7 +47,7 @@ export function parseClipboardSuggestion(
     );
     if (excluded.has(parsed.code)) return null;
     const looksInvite =
-      /airhand:|控制码|配对码|永久码|code|pair/i.test(text) ||
+      /airhand:|控制码|配对码|code|pair/i.test(text) ||
       Boolean(parsed.pairing) ||
       /^\d{3}[\s-]?\d{3}$/.test(text);
     if (!looksInvite) return null;
@@ -82,37 +81,37 @@ export function useClipboardSense(
   excludeAddrs: Array<string | null | undefined> = [],
 ) {
   const [suggestion, setSuggestion] = useState<ClipboardSuggestion | null>(null);
-  const excludeKey = excludeCodes.map((c) => (c ?? "").replace(/\D/g, "")).join("|");
-  const addrKey = excludeAddrs.map((a) => (a ? extractHost(a) : "")).filter(Boolean).join("|");
+  const active = enabled && !IOS && api.kind === "desktop";
+  const codesKey = excludeCodes.map((c) => c ?? "").join("|");
+  const addrsKey = excludeAddrs.map((a) => a ?? "").join("|");
 
   const probe = useCallback(async () => {
-    if (!enabled || api.kind !== "desktop") return;
+    if (!active) return;
     try {
       const text = await api.localClipboardText();
-      if (!text) return;
-      const trimmed = text.trim();
-      if (!trimmed || trimmed === dismissedClipboardRaw) return;
-      const hit = parseClipboardSuggestion(
-        trimmed,
-        excludeKey ? excludeKey.split("|") : [],
-        addrKey ? addrKey.split("|") : [],
-      );
-      setSuggestion(hit);
+      if (!text || text.trim() === dismissedClipboardRaw) {
+        setSuggestion(null);
+        return;
+      }
+      setSuggestion(parseClipboardSuggestion(text, excludeCodes, excludeAddrs));
     } catch {
-      // ignore clipboard permission errors
+      // ignore clipboard read permission error
     }
-  }, [addrKey, enabled, excludeKey]);
+  }, [active, codesKey, addrsKey]);
 
   useEffect(() => {
-    if (!enabled || api.kind !== "desktop") return;
+    if (!active) {
+      setSuggestion(null);
+      return;
+    }
     void probe();
     const onFocus = () => void probe();
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [enabled, probe]);
+  }, [active, probe]);
 
   const dismiss = useCallback(() => {
-    if (suggestion) dismissedClipboardRaw = suggestion.raw;
+    if (suggestion?.raw) dismissedClipboardRaw = suggestion.raw;
     setSuggestion(null);
   }, [suggestion]);
 

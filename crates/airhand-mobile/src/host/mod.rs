@@ -17,15 +17,17 @@ mod session;
 pub mod video;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use airhand_link::ServerState;
 use airhand_link::direct_listen::{DEFAULT_DIRECT_PORT, DirectListener};
 use airhand_link::host::{
     Admission, Encoded, Gate, HostCmd, HostEvents, Outbox, Pairing, PairingState, PairingStore,
 };
-use airhand_link::secure::{Identity, PairingAttempt};
+use airhand_link::secure::{Identity, PairingApproval, PairingAttempt};
 use airhand_proto::handshake::PublicKey;
 use airhand_proto::session::{
     Codec, DisplayInfo, EncoderInfo, HostMsg, Notice, Platform, SystemAction,
@@ -96,6 +98,12 @@ pub enum Op {
     Encoder { info: EncoderInfo },
     /// 无障碍服务开关变了
     Permissions { input: bool },
+    /// Android 当前是否聚焦可编辑的非密码输入框，不含输入框内容
+    TextInputFocus { active: bool },
+    ActionRejected {
+        session: String,
+        action: SystemAction,
+    },
     /// 屏幕采集失败（`None` 表示恢复了）
     Capture { failure: Option<String> },
     /// 声音采集失败（`None` 表示恢复了）
@@ -108,12 +116,55 @@ pub enum Op {
     NewPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
-    /// 忘掉指定的单个已配对控制端
-    ForgetPairedOne { key: String },
-    /// 设置或关闭 6 位永久连接码（None 或空串表示关闭）
-    SetPermanentPairingCode { code: Option<String> },
-    /// 随机生成一个新的 6 位永久连接码
-    NewPermanentPairingCode,
+    /// Approve a pending cross-account pairing request.
+    ApprovePairing { id: String },
+    /// Reject a pending cross-account pairing request.
+    RejectPairing { id: String },
+    /// 移动端采集层提交的最新低分辨率 JPEG 预览缩略图（支持锁屏态）
+    PreviewSnapshot {
+        #[serde(default)]
+        data: String,
+        #[serde(default)]
+        width: u16,
+        #[serde(default)]
+        height: u16,
+        #[serde(default)]
+        locked: bool,
+    },
+}
+
+/// 移动端最近一次生成的加密预览快照缓存（供 `FsReq::Snapshot` 复用）
+#[derive(Clone)]
+pub(crate) struct PreviewSnapshot {
+    pub at: Instant,
+    pub jpeg: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub locked: bool,
+}
+
+fn decode_b64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Vec::new(),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
 }
 
 /// 会话开始时告诉控制端的信息，以及之后的变化
@@ -133,6 +184,9 @@ pub(crate) struct Info {
 
 /// 会话之间共享的东西
 pub(crate) struct Shared {
+    direct: Mutex<Option<airhand_link::direct_listen::DirectProbe>>,
+    commands: mpsc::UnboundedSender<HostCmd>,
+    direct_listener: OnceLock<Weak<DirectListener>>,
     pub info: Mutex<Info>,
     pub events: Arc<Queue<String>>,
     pub video: video::VideoHub,
@@ -147,6 +201,10 @@ pub(crate) struct Shared {
     identity: Identity,
     /// 每个会话的剪贴板文件（控制端也支持时才有）：会话 id → Files
     pub files: Mutex<HashMap<u64, airhand_link::files::Files>>,
+    action_feedback: Mutex<HashMap<u64, Outbox>>,
+    /// 移动端最近一次静态预览缩略图与等待通知器
+    pub preview_snapshot: Mutex<Option<PreviewSnapshot>>,
+    pub preview_notify: tokio::sync::Notify,
 }
 
 /// 配对状态交给 Kotlin：`{"type":"pairing","state":{code, locked, paired}}`，它保存下来、显示在"共享本机"页，
@@ -157,6 +215,19 @@ impl PairingStore for KotlinStore {
     fn changed(&self, state: &PairingState) {
         self.0
             .push(json!({ "type": "pairing", "state": state }).to_string());
+    }
+
+    fn approvals_changed(&self, pending: &[PairingApproval]) {
+        self.0.push(
+            json!({
+                "type": "pairingApproval",
+                "list": pending.iter().map(|r| json!({
+                    "id": r.id.to_string(),
+                    "name": r.name,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string(),
+        );
     }
 }
 
@@ -234,6 +305,25 @@ impl Gate for Shared {
     fn is_known(&self, key: &PublicKey) -> bool {
         self.pairing.is_known(key)
     }
+
+    fn is_known_for_account(&self, key: &PublicKey, account_id: Option<&str>) -> bool {
+        if !airhand_link::account_pairing::required() {
+            return self.pairing.is_known(key);
+        }
+        self.pairing.is_known_for_account(key, account_id)
+    }
+
+    fn approve_pairing(
+        &self,
+        request: PairingApproval,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(self.pairing.approve(request))
+    }
+
+    fn guest_session_ended(&self) {
+        self.pairing.rotate_shared_code();
+        let _ = self.commands.send(HostCmd::GuestDisconnected);
+    }
 }
 
 pub struct Host {
@@ -253,7 +343,11 @@ impl Host {
         // 现在的配对状态给"共享本机"页显示（新生成的配对码上面已经发过一次，再发一次也没关系）
         KotlinStore(events.clone()).changed(&pairing.state());
         let (broadcast, _) = broadcast::channel(32);
+        let (cmd, mut rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            direct: Default::default(),
+            commands: cmd.clone(),
+            direct_listener: OnceLock::new(),
             info: Mutex::new(Info {
                 hostname: cfg.link.name.clone(),
                 os: cfg.link.os.clone(),
@@ -275,6 +369,9 @@ impl Host {
             pairing,
             identity,
             files: Mutex::default(),
+            action_feedback: Mutex::default(),
+            preview_snapshot: Mutex::default(),
+            preview_notify: tokio::sync::Notify::new(),
         });
         // 启动局域网 / Tailscale 零中转直连监听与发现应答器（UDP 4434 + 4435），
         // 使 Android 被控端可被局域网与 Tailscale 控制端自动扫描并免中转直连。
@@ -303,22 +400,23 @@ impl Host {
                 }
             }
         };
+        if let Some(listener) = &direct {
+            *shared.direct.lock().unwrap() = Some(listener.probe());
+            let _ = shared.direct_listener.set(Arc::downgrade(listener));
+        }
         let reclaim = cfg.reclaim.and_then(|s| {
             Some(Reclaim {
                 code: s.code,
                 secret: unhex::<16>(&s.secret)?,
             })
         });
-        let (cmd, mut rx) = mpsc::unbounded_channel();
         let sh = shared.clone();
         let task = if link.server.trim().is_empty() {
             // 纯局域网 / Tailscale 零中转共享模式：无需连接中转服务器，仍响应重置/踢人命令
             rt().spawn(async move {
                 sh.server(ServerState::Unconfigured);
                 while let Some(c) = rx.recv().await {
-                    if c == HostCmd::NewCode {
-                        sh.pairing.reset();
-                    }
+                    sh.kicked(c);
                 }
             })
         } else {
@@ -372,6 +470,16 @@ impl Host {
                 }
                 let _ = self.cmd.send(HostCmd::NewCode);
             }
+            Op::ApprovePairing { id } => {
+                if let Ok(id) = id.parse() {
+                    sh.pairing.decide_approval(id, true);
+                }
+            }
+            Op::RejectPairing { id } => {
+                if let Ok(id) = id.parse() {
+                    sh.pairing.decide_approval(id, false);
+                }
+            }
             Op::Displays { displays } => {
                 let mut info = sh.info.lock().unwrap();
                 if info.displays != displays {
@@ -398,6 +506,16 @@ impl Host {
                         screen: false,
                         input: !input,
                     });
+                }
+            }
+            Op::TextInputFocus { active } => {
+                sh.broadcast(&HostMsg::TextInputFocus { active });
+            }
+            Op::ActionRejected { session, action } => {
+                if let Ok(id) = session.parse::<u64>()
+                    && let Some(out) = sh.action_feedback.lock().unwrap().get(&id)
+                {
+                    let _ = out.send(&HostMsg::Notice(Some(Notice::ActionRejected { action })));
                 }
             }
             Op::Capture { failure } => {
@@ -427,15 +545,26 @@ impl Host {
             }
             Op::NewPairingCode => sh.pairing.new_code(),
             Op::ForgetPaired => sh.pairing.forget(),
-            Op::ForgetPairedOne { key } => {
-                sh.pairing.forget_one(&key);
+            Op::PreviewSnapshot {
+                data,
+                width,
+                height,
+                locked,
+            } => {
+                let jpeg = if data.is_empty() {
+                    Vec::new()
+                } else {
+                    decode_b64(&data)
+                };
+                *sh.preview_snapshot.lock().unwrap() = Some(PreviewSnapshot {
+                    at: Instant::now(),
+                    jpeg,
+                    width,
+                    height,
+                    locked,
+                });
+                sh.preview_notify.notify_waiters();
             }
-            Op::SetPermanentPairingCode { code } => {
-                sh.pairing
-                    .set_permanent_code(code.as_deref())
-                    .map_err(|e| anyhow::anyhow!(e))?;
-            }
-            Op::NewPermanentPairingCode => sh.pairing.new_permanent_code(),
         }
         Ok(())
     }
@@ -451,6 +580,11 @@ impl Drop for Host {
 
 /// 被控端服务发生的事变成给 Kotlin 的事件（控制码由 Kotlin 保存）
 impl HostEvents for Shared {
+    fn rendezvous(
+        self: &Arc<Self>,
+    ) -> Option<(Arc<dyn Gate>, airhand_link::direct_listen::DirectProbe)> {
+        Some((self.clone(), self.direct.lock().unwrap().clone()?))
+    }
     fn server(&self, state: ServerState) {
         self.event(json!({ "type": "server", "state": state }));
     }
@@ -477,9 +611,16 @@ impl HostEvents for Shared {
     }
 
     fn kicked(&self, cmd: HostCmd) {
-        // 更换控制码：配对码也换一个、配对过的全部忘掉（和桌面版一样）；只是断开所有控制端的话，配对过的还能连回来
+        if let Some(listener) = self.direct_listener.get().and_then(Weak::upgrade) {
+            listener.kick_all(cmd.reason());
+        }
+        // 手动换码时轮换配对码，并保留已验证的同账号设备信任
         if cmd == HostCmd::NewCode {
-            self.pairing.reset();
+            if airhand_link::account_pairing::required() {
+                self.pairing.rotate_shared_code();
+            } else {
+                self.pairing.reset();
+            }
         }
     }
 }
@@ -533,6 +674,7 @@ mod tests {
             r#"{"op":"kickAll"}"#,
             r#"{"op":"newCode"}"#,
             r#"{"op":"permissions","input":true}"#,
+            r#"{"op":"textInputFocus","active":true}"#,
             r#"{"op":"capture","failure":null}"#,
             r#"{"op":"audio","failure":"no RECORD_AUDIO permission"}"#,
             r#"{"op":"clipboard","text":"hi"}"#,
@@ -551,10 +693,15 @@ mod tests {
         let events = Arc::new(Queue::new(16));
         let pairing = Pairing::new(None, KotlinStore(events.clone()));
         let next = |events: &Queue<String>| -> PairingState {
-            let v: serde_json::Value =
-                serde_json::from_str(&events.pop(Duration::ZERO).unwrap()).unwrap();
-            assert_eq!(v["type"], "pairing");
-            serde_json::from_value(v["state"].clone()).unwrap()
+            loop {
+                let v: serde_json::Value =
+                    serde_json::from_str(&events.pop(Duration::ZERO).unwrap()).unwrap();
+                if v["type"] == "pairing" {
+                    break serde_json::from_value(v["state"].clone()).unwrap();
+                }
+                assert_eq!(v["type"], "pairingApproval");
+                assert!(v["list"].as_array().unwrap().is_empty());
+            }
         };
         assert_eq!(next(&events), pairing.state());
         pairing.new_code();
@@ -563,9 +710,7 @@ mod tests {
         assert_eq!(s.code.len(), airhand_proto::PAIRING_DIGITS);
         let key = *Identity::generate().public();
         assert!(pairing.begin().unwrap().complete(key, "PC"));
-        let after = next(&events);
-        assert!(after.paired.is_empty());
-        assert_ne!(after.code, s.code);
+        assert_eq!(next(&events).paired[0].name, "PC");
         assert!(events.pop(Duration::ZERO).is_none());
     }
 }

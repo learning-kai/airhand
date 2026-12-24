@@ -95,8 +95,27 @@ class UpdateCheckTest {
     @Test
     fun apkMustComeFromTheRepo() {
         val r = release("v0.4.1", false)
-        r.getJSONArray("assets").getJSONObject(1).put("browser_download_url", "https://example.com/Airhand.apk")
+        r.getJSONArray("assets").getJSONObject(1).put("browser_download_url", "https://example.com/Yunshu.apk")
         assertNull(picked(JSONArray().put(r), UpdateChannel.STABLE, "0.4.0"))
+    }
+
+    @Test
+    fun prefersAirhandAssetAndFallsBackToLegacyName() {
+        val both = release("v0.4.1", false)
+        both.getJSONArray("assets").put(
+            JSONObject()
+                .put("name", "Yunshu_0.4.1_android.apk")
+                .put("browser_download_url", "https://github.com/$repo/releases/download/v0.4.1/Yunshu_0.4.1_android.apk")
+                .put("size", 17_000_000)
+                .put("digest", "sha256:" + "CD".repeat(32)),
+        )
+        assertEquals("Airhand_0.4.1_android.apk", UpdateCheck.pick(JSONArray().put(both), UpdateChannel.STABLE, v("0.4.0"), repo)!!.assetName)
+
+        val legacy = release("v0.4.1", false)
+        legacy.getJSONArray("assets").getJSONObject(1)
+            .put("name", "Yunshu_0.4.1_android.apk")
+            .put("browser_download_url", "https://github.com/$repo/releases/download/v0.4.1/Yunshu_0.4.1_android.apk")
+        assertEquals("Yunshu_0.4.1_android.apk", UpdateCheck.pick(JSONArray().put(legacy), UpdateChannel.STABLE, v("0.4.0"), repo)!!.assetName)
     }
 
     @Test

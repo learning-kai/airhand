@@ -1,5 +1,5 @@
 //! 防窥模式时挡住本机实体键盘鼠标：低级键盘、鼠标钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）丢掉本机硬件输入，
-//! 放过软件注入的远程输入（带 `LLKHF_INJECTED` / `LLMHF_INJECTED` 标志，兼顾 AirHand 与 UU 远程等并存远控）。
+//! 放过软件注入的远程输入（带 `LLKHF_INJECTED` / `LLMHF_INJECTED` 标志，兼顾云枢与其他并存远控软件）。
 //!
 //! * 不用 `BlockInput`：它只放过调用它的那个线程注入的输入，按 Ctrl+Alt+Del、切换桌面时系统还会自己解除；
 //! * 钩子只管装它的线程所在的桌面。UAC 确认框、锁屏在安全桌面上：输入桌面换了就卸下钩子、换过去、重新装上
@@ -141,7 +141,7 @@ fn run(stop: &AtomicBool, thread_id: &AtomicU32) {
     drop(hooks);
 }
 
-/// 放过：软件注入的远程输入（AirHand / UU 远程等），或者松开（按着的键不会一直按着）；仅拦截本机实体硬件按键
+/// 放过：软件注入的远程输入，或者松开（按着的键不会一直按着）；仅拦截本机实体硬件按键
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };

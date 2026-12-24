@@ -22,13 +22,23 @@ export function CaptchaModal({
   const [dragging, setDragging] = useState(false);
 
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLDivElement | null>(null);
   const challengeRef = useRef<CaptchaChallenge | null>(null);
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const onVerifiedRef = useRef(onVerified);
   onVerifiedRef.current = onVerified;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const dragStartRef = useRef<{
-    pointerId: number;
-    clientX: number;
-    clientY: number;
+    kind: "pointer" | "mouse" | "touch";
+    id: number;
+    startClientX: number;
+    startClientY: number;
+    startDxPx: number;
     t0: number;
     maxTrack: number;
     maxLogical: number;
@@ -63,15 +73,18 @@ export function CaptchaModal({
       challengeRef.current = null;
       setChallenge(null);
       setStatus("error");
-      setStatusMsg(t("auth.captcha.loadFail"));
+      setStatusMsg(tRef.current("auth.captcha.loadFail"));
     }
-  }, [purpose, stopWindowDragListeners, t]);
+  }, [purpose, stopWindowDragListeners]);
 
+  // 仅在弹窗挂载或 purpose 改变时拉取题目，避免父组件重渲染（如扫码倒计时）打断拖动或重置题目
   useEffect(() => {
     aliveRef.current = true;
     void loadChallenge();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && statusRef.current !== "verifying" && statusRef.current !== "passed") {
+        onCloseRef.current();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -79,15 +92,15 @@ export function CaptchaModal({
       stopWindowDragListeners();
       window.removeEventListener("keydown", onKey);
     };
-  }, [loadChallenge, onClose, stopWindowDragListeners]);
+  }, [loadChallenge, stopWindowDragListeners]);
 
   const maxLogical = challenge ? Math.max(1, challenge.width - challenge.pieceSize) : 248;
 
   const updateDragPosition = useCallback((clientX: number, clientY: number) => {
     const st = dragStartRef.current;
     if (!st) return;
-    const dxPx = Math.max(0, Math.min(st.maxTrack, clientX - st.clientX));
-    const dyPx = Math.round(clientY - st.clientY);
+    const dxPx = Math.max(0, Math.min(st.maxTrack, st.startDxPx + (clientX - st.startClientX)));
+    const dyPx = Math.round(clientY - st.startClientY);
     const logicalX = Math.round((dxPx / st.maxTrack) * st.maxLogical);
     const dt = Math.max(0, Math.round(performance.now() - st.t0));
     setOffsetX(logicalX);
@@ -127,7 +140,7 @@ export function CaptchaModal({
       if (!aliveRef.current) return;
       if (res.ok && res.captchaToken) {
         setStatus("passed");
-        setStatusMsg(t("auth.captcha.passed"));
+        setStatusMsg(tRef.current("auth.captcha.passed"));
         window.setTimeout(() => {
           if (aliveRef.current) onVerifiedRef.current(res.captchaToken);
         }, 280);
@@ -137,12 +150,12 @@ export function CaptchaModal({
     } catch {
       if (!aliveRef.current) return;
       setStatus("failed");
-      setStatusMsg(t("auth.captcha.mismatch"));
+      setStatusMsg(tRef.current("auth.captcha.mismatch"));
       window.setTimeout(() => {
         if (aliveRef.current) void loadChallenge();
       }, 650);
     }
-  }, [loadChallenge, stopWindowDragListeners, t]);
+  }, [loadChallenge, stopWindowDragListeners]);
 
   const cancelDrag = useCallback(() => {
     stopWindowDragListeners();
@@ -151,55 +164,151 @@ export function CaptchaModal({
     setOffsetX(0);
   }, [stopWindowDragListeners]);
 
-  const onThumbPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    e.preventDefault();
-    if (e.button !== 0 || status !== "ready" || !challenge) return;
-    const track = trackRef.current;
-    if (!track) return;
-    stopWindowDragListeners();
-    const thumbWidth = e.currentTarget.offsetWidth || 44;
-    const maxTrack = Math.max(1, track.clientWidth - thumbWidth);
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // 某些输入设备不支持 pointer capture，依赖下方 window 监听兜底
-    }
-    setDragging(true);
-    setStatusMsg(null);
-    setOffsetX(0);
-    const pid = e.pointerId;
-    dragStartRef.current = {
-      pointerId: pid,
-      clientX: e.clientX,
-      clientY: e.clientY,
-      t0: performance.now(),
-      maxTrack,
-      maxLogical,
-      trail: [[0, 0, 0]],
-      lastLogical: 0,
-    };
+  const beginDrag = useCallback(
+    (
+      kind: "pointer" | "mouse" | "touch",
+      id: number,
+      clientX: number,
+      clientY: number,
+      captureEl?: HTMLElement | null,
+    ) => {
+      if (statusRef.current !== "ready" || !challengeRef.current) return;
+      if (dragStartRef.current) return;
+      const track = trackRef.current;
+      if (!track) return;
+      stopWindowDragListeners();
 
-    const onWinMove = (ev: PointerEvent) => {
-      if (dragStartRef.current?.pointerId !== ev.pointerId) return;
-      updateDragPosition(ev.clientX, ev.clientY);
-    };
-    const onWinUp = (ev: PointerEvent) => {
-      if (dragStartRef.current?.pointerId !== ev.pointerId) return;
-      void finishDrag();
-    };
-    const onWinCancel = (ev: PointerEvent) => {
-      if (dragStartRef.current?.pointerId !== ev.pointerId) return;
-      cancelDrag();
-    };
-    window.addEventListener("pointermove", onWinMove);
-    window.addEventListener("pointerup", onWinUp);
-    window.addEventListener("pointercancel", onWinCancel);
-    detachWindowDragRef.current = () => {
-      window.removeEventListener("pointermove", onWinMove);
-      window.removeEventListener("pointerup", onWinUp);
-      window.removeEventListener("pointercancel", onWinCancel);
-    };
+      const trackRect = track.getBoundingClientRect();
+      const thumbWidth = thumbRef.current?.offsetWidth || 46;
+      const maxTrack = Math.max(1, trackRect.width - thumbWidth);
+      const curChallenge = challengeRef.current;
+      const curMaxLogical = Math.max(1, curChallenge.width - curChallenge.pieceSize);
+
+      // 若用户直接按在滑块上，从 0 开始随手指增量拖动；若按在轨道右侧位置，平滑以当前落点起算
+      const relX = clientX - trackRect.left;
+      const startDxPx = relX > thumbWidth + 10 ? Math.max(0, Math.min(maxTrack, relX - thumbWidth / 2)) : 0;
+      const initialLogical = Math.round((startDxPx / maxTrack) * curMaxLogical);
+
+      if (kind === "pointer" && captureEl) {
+        try {
+          captureEl.setPointerCapture(id);
+        } catch {
+          // 某些 WebView / 输入设备不支持 pointer capture，依赖下方全局事件兜底
+        }
+      }
+
+      setDragging(true);
+      setStatusMsg(null);
+      setOffsetX(initialLogical);
+      dragStartRef.current = {
+        kind,
+        id,
+        startClientX: clientX,
+        startClientY: clientY,
+        startDxPx,
+        t0: performance.now(),
+        maxTrack,
+        maxLogical: curMaxLogical,
+        trail: initialLogical > 0 ? [[0, 0, 0], [initialLogical, 0, 16]] : [[0, 0, 0]],
+        lastLogical: initialLogical,
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        const st = dragStartRef.current;
+        if (!st || st.kind !== "pointer" || st.id !== ev.pointerId) return;
+        ev.preventDefault();
+        updateDragPosition(ev.clientX, ev.clientY);
+      };
+      const onPointerUp = (ev: PointerEvent) => {
+        const st = dragStartRef.current;
+        if (!st || st.kind !== "pointer" || st.id !== ev.pointerId) return;
+        void finishDrag();
+      };
+      const onPointerCancel = (ev: PointerEvent) => {
+        const st = dragStartRef.current;
+        if (!st || st.kind !== "pointer" || st.id !== ev.pointerId) return;
+        cancelDrag();
+      };
+      const onMouseMove = (ev: MouseEvent) => {
+        const st = dragStartRef.current;
+        if (!st) return;
+        if (st.kind === "pointer" || st.kind === "mouse") {
+          ev.preventDefault();
+          updateDragPosition(ev.clientX, ev.clientY);
+        }
+      };
+      const onMouseUp = () => {
+        const st = dragStartRef.current;
+        if (!st) return;
+        if (st.kind === "pointer" || st.kind === "mouse") {
+          void finishDrag();
+        }
+      };
+      const onTouchMove = (ev: TouchEvent) => {
+        const st = dragStartRef.current;
+        if (!st || st.kind !== "touch") return;
+        const touch = Array.from(ev.touches).find((tt) => tt.identifier === st.id) ?? ev.touches[0];
+        if (!touch) return;
+        ev.preventDefault();
+        updateDragPosition(touch.clientX, touch.clientY);
+      };
+      const onTouchEnd = () => {
+        const st = dragStartRef.current;
+        if (!st || st.kind !== "touch") return;
+        void finishDrag();
+      };
+      const onBlur = () => {
+        if (dragStartRef.current) void finishDrag();
+      };
+
+      window.addEventListener("pointermove", onPointerMove, { passive: false });
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+      window.addEventListener("mousemove", onMouseMove, { passive: false });
+      window.addEventListener("mouseup", onMouseUp);
+      window.addEventListener("touchmove", onTouchMove, { passive: false });
+      window.addEventListener("touchend", onTouchEnd);
+      window.addEventListener("touchcancel", onTouchEnd);
+      window.addEventListener("blur", onBlur);
+
+      detachWindowDragRef.current = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
+        window.removeEventListener("touchmove", onTouchMove);
+        window.removeEventListener("touchend", onTouchEnd);
+        window.removeEventListener("touchcancel", onTouchEnd);
+        window.removeEventListener("blur", onBlur);
+      };
+    },
+    [cancelDrag, finishDrag, stopWindowDragListeners, updateDragPosition],
+  );
+
+  const onTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    beginDrag("pointer", e.pointerId, e.clientX, e.clientY, trackRef.current);
+  };
+
+  const onTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    // 若 PointerEvent 未触发（极少数嵌入式 WebView），回退到 MouseEvent 接管拖动
+    if (!dragStartRef.current) {
+      e.preventDefault();
+      beginDrag("mouse", -1, e.clientX, e.clientY);
+    }
+  };
+
+  const onTrackTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (!dragStartRef.current && e.touches.length > 0) {
+      const touch = e.touches[0];
+      beginDrag("touch", touch.identifier, touch.clientX, touch.clientY);
+    }
   };
 
   const pct = Math.max(0, Math.min(1, offsetX / maxLogical));
@@ -210,7 +319,9 @@ export function CaptchaModal({
       data-tauri-drag-region="false"
       onMouseDown={(e) => {
         e.stopPropagation();
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && status !== "verifying" && status !== "passed") {
+          onCloseRef.current();
+        }
       }}
       onPointerDown={(e) => {
         e.stopPropagation();
@@ -239,7 +350,13 @@ export function CaptchaModal({
             >
               <IconRefresh size={15} />
             </button>
-            <button type="button" className="icon-btn" title={t("confirm.cancel")} onClick={onClose}>
+            <button
+              type="button"
+              className="icon-btn"
+              title={t("confirm.cancel")}
+              disabled={status === "verifying" || status === "passed"}
+              onClick={() => onCloseRef.current()}
+            >
               <IconClose size={15} />
             </button>
           </div>
@@ -300,8 +417,11 @@ export function CaptchaModal({
           ref={trackRef}
           className={`captcha-track ${dragging ? "dragging" : ""} ${status === "passed" ? "ok" : status === "failed" ? "err" : ""}`}
           data-tauri-drag-region="false"
+          onPointerDown={onTrackPointerDown}
+          onMouseDown={onTrackMouseDown}
+          onTouchStart={onTrackTouchStart}
         >
-          <div className="captcha-fill" style={{ width: `calc(${pct * 100}% + ${22 * (1 - pct)}px)` }} />
+          <div className="captcha-fill" style={{ width: `calc(${pct * 100}% + ${23 * (1 - pct)}px)` }} />
           <div className="captcha-track-label">
             {status === "passed"
               ? t("auth.captcha.passed")
@@ -311,22 +431,22 @@ export function CaptchaModal({
                   ? t("auth.captcha.verifying")
                   : t("auth.captcha.hint")}
           </div>
-          <button
-            type="button"
-            className="captcha-thumb"
+          <div
+            ref={thumbRef}
+            role="slider"
+            tabIndex={status === "ready" ? 0 : -1}
+            aria-label={t("auth.captcha.hint")}
+            aria-valuemin={0}
+            aria-valuemax={maxLogical}
+            aria-valuenow={offsetX}
+            aria-disabled={status !== "ready"}
+            className={`captcha-thumb ${status !== "ready" ? "disabled" : ""}`}
             data-tauri-drag-region="false"
             draggable={false}
-            disabled={status !== "ready"}
-            style={{ left: `calc(${pct} * (100% - 44px))` }}
-            onMouseDown={(e) => {
-              e.stopPropagation();
-              e.preventDefault();
-            }}
-            onPointerDown={onThumbPointerDown}
-            aria-label={t("auth.captcha.hint")}
+            style={{ left: `calc(${pct} * (100% - 46px))` }}
           >
             {status === "passed" ? <IconCheck size={17} /> : <span className="captcha-arrow">→</span>}
-          </button>
+          </div>
         </div>
       </div>
     </div>

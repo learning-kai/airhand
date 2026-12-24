@@ -22,6 +22,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use airhand_proto::session::{ByeReason, HostMsg, InputEvent, QualitySettings, StreamView};
@@ -389,6 +390,11 @@ where
             files: io.files.clone(),
         },
     );
+    let completion = SessionCompletion {
+        gate,
+        confirmed: io.incoming.confirmation_flag(),
+        rotate: admitted.rotate_control_code_after_session,
+    };
     let result = drive(
         session_id,
         &admitted,
@@ -398,12 +404,27 @@ where
         &mut kick,
         &mut io.writer,
         &|| started.notify_one(),
+        &completion.confirmed,
     )
     .await;
     // 先停掉还拿着发送端的东西，写任务才能把排着的（例如 Bye）发完
     platform.stop().await;
     drop(out);
     io.close(session_id, result).await
+}
+
+struct SessionCompletion<'a> {
+    gate: &'a dyn Gate,
+    confirmed: Arc<AtomicBool>,
+    rotate: bool,
+}
+
+impl Drop for SessionCompletion<'_> {
+    fn drop(&mut self) {
+        if self.rotate && self.confirmed.load(Ordering::Acquire) {
+            self.gate.guest_session_ended();
+        }
+    }
 }
 
 /// 会话的主循环（见模块说明）。正常结束（控制端断开、发了 Bye）时为 `Ok`。
@@ -418,6 +439,7 @@ async fn drive<P: Platform>(
     kick: &mut watch::Receiver<ByeReason>,
     writer: &mut Writer,
     started: &(dyn Fn() + Sync),
+    confirmed_at_host: &AtomicBool,
 ) -> Result<()> {
     // 本机用户可能在端到端握手期间已经点了断开，不能先开始采集再处理这个通知。
     if kick.has_changed().unwrap_or(false) {
@@ -466,6 +488,7 @@ async fn drive<P: Platform>(
                     return Ok(());
                 }
                 confirmed = true;
+                confirmed_at_host.store(true, Ordering::Release);
                 info!(session_id, "the controller confirmed the handshake");
                 platform.confirmed();
             }
@@ -599,6 +622,8 @@ mod tests {
             name: "ctl".into(),
             os: "test".into(),
             safety: "000-000".into(),
+            account_id: None,
+            rotate_control_code_after_session: false,
             admission,
             settings: QualitySettings::default(),
             audio: true,
@@ -647,6 +672,7 @@ mod tests {
                 &mut kick_rx,
                 &mut writer,
                 &|| {},
+                &AtomicBool::new(false),
             )
             .await
         });
@@ -882,5 +908,29 @@ mod tests {
         flows.ack(airhand_proto::MAX_STREAMS, seq, 5);
         assert!(flows.get(airhand_proto::MAX_STREAMS).is_none());
         assert!(!flows.lost(airhand_proto::MAX_STREAMS, 0));
+    }
+    #[test]
+    fn confirmed_guest_cleanup_runs_for_normal_and_aborted_sessions() {
+        struct GateWithCounter(std::sync::atomic::AtomicUsize);
+        impl Gate for GateWithCounter {
+            fn identity(&self) -> crate::secure::Identity {
+                crate::secure::Identity::generate()
+            }
+            fn is_known(&self, _: &airhand_proto::handshake::PublicKey) -> bool {
+                false
+            }
+            fn guest_session_ended(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let gate = GateWithCounter(std::sync::atomic::AtomicUsize::new(0));
+        for (confirmed, rotate) in [(false, true), (true, false), (true, true)] {
+            drop(SessionCompletion {
+                gate: &gate,
+                confirmed: Arc::new(AtomicBool::new(confirmed)),
+                rotate,
+            });
+        }
+        assert_eq!(gate.0.load(Ordering::Relaxed), 1);
     }
 }

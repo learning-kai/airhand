@@ -1,4 +1,86 @@
 fn main() {
+    if std::env::var("AIRHAND_UPDATE_TOKEN").is_ok_and(|token| !token.trim().is_empty()) {
+        panic!(
+            "AIRHAND_UPDATE_TOKEN cannot be embedded in a client build; use a public release repository"
+        );
+    }
+
+    let ios_defaults =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cargo/ios-build-defaults.json");
+    println!("cargo:rerun-if-changed={}", ios_defaults.display());
+    let mut ios_values = std::collections::BTreeMap::<String, String>::new();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") && ios_defaults.is_file() {
+        let data = std::fs::read(&ios_defaults).expect("read generated iOS build defaults");
+        ios_values = serde_json::from_slice(&data).expect("parse generated iOS build defaults");
+        for key in [
+            "AIRHAND_SERVER",
+            "AIRHAND_SERVER_FP",
+            "AIRHAND_SCANDROP_URL",
+            "AIRHAND_AUTH_URL",
+            "AIRHAND_LOCK_SERVERS",
+            "AIRHAND_UPDATE_REPO",
+        ] {
+            if let Some(value) = ios_values.get(key) {
+                assert!(
+                    !value.chars().any(|c| c.is_control()),
+                    "invalid iOS build default"
+                );
+                println!("cargo:rustc-env={key}={value}");
+            }
+        }
+    }
+    let build_setting = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| ios_values.get(key).cloned())
+            .unwrap_or_default()
+    };
+    let lock_servers = build_setting("AIRHAND_LOCK_SERVERS");
+    if matches!(
+        lock_servers.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    ) {
+        let server = build_setting("AIRHAND_SERVER");
+        assert!(
+            !server.trim().is_empty()
+                && !server
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control()),
+            "locked builds require a relay server address"
+        );
+
+        let fingerprint = build_setting("AIRHAND_SERVER_FP");
+        let mut fingerprint_digits = 0;
+        let fingerprint_valid = fingerprint.chars().all(|character| {
+            if character.is_ascii_hexdigit() {
+                fingerprint_digits += 1;
+                true
+            } else {
+                character == ':' || character.is_ascii_whitespace()
+            }
+        });
+        assert!(
+            fingerprint_valid && fingerprint_digits == 64,
+            "locked builds require a 64-digit relay certificate fingerprint"
+        );
+
+        let auth_url = build_setting("AIRHAND_AUTH_URL");
+        let auth_valid = auth_url.strip_prefix("https://").is_some_and(|rest| {
+            let authority = rest.split('/').next().unwrap_or_default();
+            !authority.is_empty()
+                && !authority.contains('@')
+                && !auth_url.chars().any(|character| {
+                    character.is_whitespace()
+                        || character.is_control()
+                        || matches!(character, '?' | '#' | '\\')
+                })
+        });
+        assert!(
+            auth_valid,
+            "locked builds require an HTTPS account service URL"
+        );
+    }
     println!("cargo:rerun-if-env-changed=AIRHAND_UPDATE_REPO");
     println!("cargo:rerun-if-env-changed=AIRHAND_SERVER");
     println!("cargo:rerun-if-env-changed=AIRHAND_SERVER_FP");
@@ -18,6 +100,15 @@ fn main() {
     let mic = "src/host/mic";
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            let launch = "src/launch_macos.m";
+            println!("cargo:rerun-if-changed={launch}");
+            let unlock = "src/host/unlock_macos.m";
+            println!("cargo:rerun-if-changed={unlock}");
+            cc::Build::new()
+                .flag("-fobjc-arc")
+                .file(launch)
+                .file(unlock)
+                .compile("airhand_launch");
             println!("cargo:rerun-if-changed={mic}/pcm.h");
             println!("cargo:rerun-if-changed={mic}/tap.m");
             cc::Build::new()
@@ -50,6 +141,7 @@ fn main() {
                 "AVFAudio",
                 "CoreAudio",
                 "CoreGraphics",
+                "ApplicationServices",
                 "Foundation",
             ] {
                 println!("cargo:rustc-link-lib=framework={framework}");

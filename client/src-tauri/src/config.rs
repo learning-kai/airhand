@@ -196,10 +196,6 @@ pub struct Settings {
     /// 远程控制结束后锁屏（`lock_on_end`，被控端，见 `host::ending`）。模板里没有它：在托盘菜单里切换时写入
     /// （[`save_lock_on_end`]，马上生效，不用重新启动）
     pub lock_on_end: bool,
-    /// 允许远端访问文件浏览器（`allow_remote_fs`，默认开启）
-    pub allow_remote_fs: bool,
-    /// 允许远端交互式终端（`allow_remote_term`，默认关闭以保护普通用户安全）
-    pub allow_remote_term: bool,
     /// 不自动睡眠（`prevent_sleep`，macOS 被控端，见 `host::power`）。模板里没有它：在菜单栏图标的菜单里切换时写入
     /// （[`save_prevent_sleep`]，马上生效，不用重新启动）
     pub prevent_sleep: bool,
@@ -209,7 +205,7 @@ pub struct Settings {
     pub pause_awdl: bool,
     /// 更新通道（`update_channel`，见 [`crate::update`]）：正式版（默认）或者预发布版。模板里没有它：在托盘菜单、
     /// 控制台里切换时写入（[`save_update`]，马上生效）
-    pub update_channel: crate::update::Channel,
+    pub update_channel: crate::update_channel::Channel,
     /// 自动检查更新（`check_updates`）。同上
     pub check_updates: bool,
     /// ScanDrop 服务地址（`scandrop_url`，默认空，首次开窗在浮窗填写并保存）
@@ -256,12 +252,10 @@ impl Default for Settings {
             language: None,
             privacy_mode: true,
             extend_display: true,
-            lock_on_end: false,
-            allow_remote_fs: true,
-            allow_remote_term: false,
+            lock_on_end: true,
             prevent_sleep: false,
             pause_awdl: false,
-            update_channel: crate::update::Channel::Stable,
+            update_channel: crate::update_channel::Channel::Stable,
             check_updates: true,
             scandrop_url: normalize_scandrop_url_default(DEFAULT_SCANDROP_URL),
             scandrop_hotkey: default_scandrop_hotkey().to_string(),
@@ -387,12 +381,6 @@ fn parse(text: &str) -> Result<Settings> {
     if let Some(v) = doc.get("lock_on_end").and_then(|v| v.as_bool()) {
         s.lock_on_end = v;
     }
-    if let Some(v) = doc.get("allow_remote_fs").and_then(|v| v.as_bool()) {
-        s.allow_remote_fs = v;
-    }
-    if let Some(v) = doc.get("allow_remote_term").and_then(|v| v.as_bool()) {
-        s.allow_remote_term = v;
-    }
     if let Some(v) = doc.get("prevent_sleep").and_then(|v| v.as_bool()) {
         s.prevent_sleep = v;
     }
@@ -400,7 +388,7 @@ fn parse(text: &str) -> Result<Settings> {
         s.pause_awdl = v;
     }
     if let Some(v) = doc.get("update_channel").and_then(|v| v.as_str()) {
-        match crate::update::Channel::from_code(v) {
+        match crate::update_channel::Channel::from_code(v) {
             Some(c) => s.update_channel = c,
             None => warn!("config.toml: unknown update_channel {v:?}, using the stable channel"),
         }
@@ -575,8 +563,11 @@ fn build_server_runtime_from_list(
         .find(|p| p.addr == active_server)
         .ok_or_else(|| anyhow::anyhow!("active server not found in servers list"))?;
     let (name, os) = crate::sysinfo::host_identity();
-    let link = LinkConfig::new(active.addr.clone(), &active.fp, name, os)?
+    let mut link = LinkConfig::new(active.addr.clone(), &active.fp, name, os)?
         .with_store(Arc::new(FileTrust::default()));
+    if link.matches_pinned_relay(DEFAULT_SERVER, DEFAULT_SERVER_FP) && auth_required() {
+        link.relay_token = Some(Arc::new(crate::account::current_token));
+    }
     #[cfg(windows)]
     let link = LinkConfig {
         network_interface: settings().network_interface.clone(),
@@ -613,6 +604,7 @@ fn server_runtime() -> &'static RwLock<ServerRuntime> {
                             network_interface: s.network_interface.clone(),
                             server: s.server.clone(),
                             trust: Trust::Pinned([0; 32]),
+                            relay_token: None,
                             name,
                             os,
                         }))
@@ -866,6 +858,7 @@ pub fn direct_only_link() -> Arc<LinkConfig> {
         #[cfg(windows)]
         network_interface: settings().network_interface.clone(),
         server: String::new(),
+        relay_token: None,
         trust: Trust::FirstUse(Arc::new(airhand_link::net::MemoryTrust::default())),
         name,
         os,
@@ -1155,12 +1148,6 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("lock_on_end").and_then(Item::as_bool) {
         put_lock_on_end(&mut doc, on);
     }
-    if let Some(on) = old.get("allow_remote_fs").and_then(Item::as_bool) {
-        put_allow_remote_fs(&mut doc, on);
-    }
-    if let Some(on) = old.get("allow_remote_term").and_then(Item::as_bool) {
-        put_allow_remote_term(&mut doc, on);
-    }
     if let Some(on) = old.get("prevent_sleep").and_then(Item::as_bool) {
         put_prevent_sleep(&mut doc, on);
     }
@@ -1170,7 +1157,7 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(c) = old
         .get("update_channel")
         .and_then(Item::as_str)
-        .and_then(crate::update::Channel::from_code)
+        .and_then(crate::update_channel::Channel::from_code)
     {
         put_update_channel(&mut doc, c);
     }
@@ -1587,35 +1574,9 @@ pub fn save_lock_on_end(on: bool) -> Result<()> {
     })
 }
 
-/// 写入 `lock_on_end`（模板里没有：默认不锁屏。加上时带一段说明）
+/// 写入 `lock_on_end`（模板里没有：默认锁屏。加上时带一段说明）
 fn put_lock_on_end(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "lock_on_end", toml_edit::value(on), lock_on_end_note);
-}
-
-pub fn save_allow_remote_fs(on: bool) -> Result<()> {
-    edit(|doc| {
-        put_allow_remote_fs(doc, on);
-        Ok(())
-    })
-}
-
-fn put_allow_remote_fs(doc: &mut DocumentMut, on: bool) {
-    put_setting(doc, "allow_remote_fs", toml_edit::value(on), || {
-        "# Allow remote file explorer access (default true)\n".to_string()
-    });
-}
-
-pub fn save_allow_remote_term(on: bool) -> Result<()> {
-    edit(|doc| {
-        put_allow_remote_term(doc, on);
-        Ok(())
-    })
-}
-
-fn put_allow_remote_term(doc: &mut DocumentMut, on: bool) {
-    put_setting(doc, "allow_remote_term", toml_edit::value(on), || {
-        "# Allow remote interactive terminal access (default false)\n".to_string()
-    });
 }
 
 /// `lock_on_end` 前面的说明
@@ -1675,7 +1636,7 @@ fn pause_awdl_note() -> String {
 }
 
 /// 保存更新的设置：更新通道、要不要自动检查（托盘菜单、控制台里切换的，见 [`crate::update`]）
-pub fn save_update(channel: crate::update::Channel, check: bool) -> Result<()> {
+pub fn save_update(channel: crate::update_channel::Channel, check: bool) -> Result<()> {
     edit(|doc| {
         put_update_channel(doc, channel);
         put_check_updates(doc, check);
@@ -1813,7 +1774,7 @@ fn drop_temp_days_note() -> String {
 }
 
 /// 写入 `update_channel`（模板里没有：默认正式版。加上时带一段说明）
-fn put_update_channel(doc: &mut DocumentMut, channel: crate::update::Channel) {
+fn put_update_channel(doc: &mut DocumentMut, channel: crate::update_channel::Channel) {
     put_setting(
         doc,
         "update_channel",
@@ -1983,9 +1944,6 @@ fn host_security_in(doc: &DocumentMut) -> HostSecurity {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|p| airhand_proto::parse_pairing(&p))
             .unwrap_or_default();
-        s.pairing.permanent_code = open("permanent_pairing", secret::Kind::Pairing)
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|p| airhand_proto::parse_pairing(&p));
         s.pairing.locked = t
             .get("pairing_locked")
             .and_then(Item::as_bool)
@@ -2012,7 +1970,7 @@ fn host_security_in(doc: &DocumentMut) -> HostSecurity {
                         }
                         _ => 0,
                     },
-                    source: t.get("source").and_then(Item::as_str).map(str::to_string),
+                    account_id: t.get("account_id").and_then(Item::as_str).map(str::to_owned),
                 })
             })
             .collect();
@@ -2032,18 +1990,9 @@ pub fn save_host_key(key: &[u8; 32]) -> Result<()> {
 /// 保存配对状态：配对码和它有没有暂停（`[host]`），配对过的控制端（`[[paired]]`，整个换掉）
 pub fn save_pairing_state(s: &PairingState) -> Result<()> {
     let sealed = secret::seal_bytes(s.code.as_bytes(), secret::Kind::Pairing)?;
-    let sealed_perm = match &s.permanent_code {
-        Some(c) => Some(secret::seal_bytes(c.as_bytes(), secret::Kind::Pairing)?),
-        None => None,
-    };
     edit(|doc| {
         let t = host_table(doc)?;
         t["pairing"] = toml_edit::value(sealed);
-        if let Some(sp) = sealed_perm {
-            t["permanent_pairing"] = toml_edit::value(sp);
-        } else {
-            t.remove("permanent_pairing");
-        }
         t["pairing_locked"] = toml_edit::value(s.locked);
         put_paired(doc, &s.paired);
         Ok(())
@@ -2056,11 +2005,11 @@ fn put_paired(doc: &mut DocumentMut, list: &[Paired]) {
         let mut t = toml_edit::Table::new();
         t["key"] = toml_edit::value(&p.key);
         t["name"] = toml_edit::value(&p.name);
-        if let Some(source) = &p.source {
-            t["source"] = toml_edit::value(source);
-        }
         if let Some(dt) = crate::devices::from_millis(p.since) {
             t["since"] = toml_edit::value(dt);
+        }
+        if let Some(account_id) = &p.account_id {
+            t["account_id"] = toml_edit::value(account_id);
         }
         arr.push(t);
     }
@@ -2183,6 +2132,8 @@ pub(crate) mod secret {
         Pairing,
         /// 控制台的身份密钥（Windows：用户的 DPAPI）
         ControllerKey,
+        /// SSH 主机凭据（Windows：用户的 DPAPI）
+        SshCredentials,
     }
 
     #[cfg(windows)]
@@ -2191,6 +2142,7 @@ pub(crate) mod secret {
             Kind::HostKey => b"airhand host identity v1",
             Kind::Pairing => b"airhand pairing code v1",
             Kind::ControllerKey => b"airhand console identity v1",
+            Kind::SshCredentials => b"airhand SSH credentials v1",
         }
     }
 
@@ -2314,6 +2266,15 @@ pub(crate) mod secret {
 mod tests {
     use super::*;
 
+    /// The file path is thread-local, but the recovery snapshot is process-wide.
+    fn use_test_file(file: &Path) -> MutexGuard<'static, ()> {
+        static FILE_TEST: Mutex<()> = Mutex::new(());
+        let guard = FILE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        *last() = None;
+        TEST_PATH.with(|p| *p.borrow_mut() = Some(file.to_owned()));
+        guard
+    }
+
     /// 第一次连上服务器时记下的指纹：跟着服务器地址走，再记只改值，文件被删掉重新生成时接着用
     #[test]
     fn server_trust_roundtrip_and_survives_regeneration() {
@@ -2409,33 +2370,33 @@ mod tests {
         assert_eq!(parse(foreign).unwrap().code(), None);
     }
 
-    /// 远程控制结束后默认不锁屏（模板里没有这一项）；在托盘菜单里打开时记下，带一段说明，之后只改值；
+    /// 远程控制结束后默认锁屏（模板里没有这一项）；在托盘菜单里关掉时记下，带一段说明，之后只改值；
     /// 文件被删掉重新生成时接着用
     #[test]
     fn lock_on_end_is_saved() {
         let tpl = template();
         assert!(!tpl.contains("lock_on_end"));
-        assert!(!parse(&tpl).unwrap().lock_on_end);
+        assert!(parse(&tpl).unwrap().lock_on_end);
 
         let mut doc: DocumentMut = tpl.parse().unwrap();
-        put_lock_on_end(&mut doc, true);
+        put_lock_on_end(&mut doc, false);
         let text = doc.to_string();
         let note = lock_on_end_note();
         let note = note.lines().next().unwrap();
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
-        assert!(at(note) < at("lock_on_end = true"));
-        assert!(at("lock_on_end = true") < at("[code]"));
-        assert!(parse(&text).unwrap().lock_on_end);
-
-        put_lock_on_end(&mut doc, false);
-        let text = doc.to_string();
-        assert_eq!(text.matches(note).count(), 1);
-        assert_eq!(text.matches("lock_on_end = ").count(), 1);
+        assert!(at(note) < at("lock_on_end = false"));
+        assert!(at("lock_on_end = false") < at("[code]"));
         assert!(!parse(&text).unwrap().lock_on_end);
 
         put_lock_on_end(&mut doc, true);
+        let text = doc.to_string();
+        assert_eq!(text.matches(note).count(), 1);
+        assert_eq!(text.matches("lock_on_end = ").count(), 1);
+        assert!(parse(&text).unwrap().lock_on_end);
+
+        put_lock_on_end(&mut doc, false);
         let again = regenerate(Some(&doc.to_string())).unwrap().to_string();
-        assert!(parse(&again).unwrap().lock_on_end);
+        assert!(!parse(&again).unwrap().lock_on_end);
     }
 
     /// 不自动睡眠默认关（模板里没有这一项）；在菜单里打开时记下，带一段说明，之后只改值；
@@ -2500,7 +2461,7 @@ mod tests {
     /// 文件被删掉重新生成时接着用；认不出来的通道当作正式版
     #[test]
     fn update_settings_are_saved() {
-        use crate::update::Channel;
+        use crate::update_channel::Channel;
         let tpl = template();
         assert!(!tpl.contains("update_channel") && !tpl.contains("check_updates"));
         let s = parse(&tpl).unwrap();
@@ -2551,6 +2512,7 @@ mod tests {
             swap_ctrl_command: false,
             host_key: None,
             server: None,
+            group: None,
         }
     }
 
@@ -2569,7 +2531,7 @@ mod tests {
             key: "cd".repeat(32),
             name: "DESIGN-PC".into(),
             since: 1_762_597_230_000,
-            source: None,
+            account_id: None,
         }];
         put_paired(&mut doc, &paired);
         let text = doc.to_string();
@@ -2579,7 +2541,6 @@ mod tests {
         assert_eq!(s.key, Some(key));
         let state = PairingState {
             code: "482913".into(),
-            permanent_code: None,
             locked: true,
             paired: paired.clone(),
         };
@@ -2596,7 +2557,6 @@ mod tests {
         let mut doc = again;
         let next = PairingState {
             code: "731205".into(),
-            permanent_code: None,
             locked: false,
             paired: Vec::new(),
         };
@@ -2811,7 +2771,7 @@ mod tests {
         ));
         let dir = root.join("airhand");
         let file = dir.join(FILE_NAME);
-        TEST_PATH.with(|p| *p.borrow_mut() = Some(file.clone()));
+        let _guard = use_test_file(&file);
         let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ok() {
@@ -2880,6 +2840,7 @@ mod tests {
 
         STOP_KEEPING.store(true, std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(KEEP_CHECK * 4);
+        TEST_PATH.with(|p| *p.borrow_mut() = None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2905,7 +2866,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("airhand-srv-{}", rand::random::<u64>()));
         let file = root.join(FILE_NAME);
-        TEST_PATH.with(|p| *p.borrow_mut() = Some(file.clone()));
+        let _guard = use_test_file(&file);
         let fp = "55eb6103075a55d9cf97e3ca91bfcca36094dbdb4aee5ba070c2552541f94b47";
         assert!(save_server("203.0.113.10:4433", "not-a-fp").is_err());
         if addresses_locked() {
@@ -2934,7 +2895,7 @@ mod tests {
     fn code_for_server_reclaims_from_default_template() {
         let root = std::env::temp_dir().join(format!("airhand-code-{}", rand::random::<u64>()));
         let file = root.join(FILE_NAME);
-        TEST_PATH.with(|p| *p.borrow_mut() = Some(file.clone()));
+        let _guard = use_test_file(&file);
         ensure_file().unwrap();
 
         let (active_srv, _) = server_config();

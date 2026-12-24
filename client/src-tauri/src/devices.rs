@@ -32,6 +32,9 @@ use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use toml_edit::{Datetime, InlineTable, Item, Table, Value};
 use tracing::warn;
 
@@ -43,6 +46,8 @@ pub const MAX_IN_FILE: usize = 200;
 const MAX_TEXT: usize = 200;
 /// 加密后的 `code` 的长度上限
 const MAX_CODE: usize = 1024;
+
+static ACCOUNT_DEVICE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// 一台设备。和控制台之间是 JSON（camelCase）；`code` 在内存里是 6 位数字，写进文件之前才加密（[`seal`]）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -77,6 +82,9 @@ pub struct Device {
     /// 所属中转服务器（规范化 `host:port`），空表示兼容旧配置
     #[serde(default)]
     pub server: Option<String>,
+    /// 设备分组名（空表示未分组，随账号 / WebDAV 跨端同步）
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -93,13 +101,22 @@ pub fn valid_code(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) && !code.starts_with('0')
 }
 
+/// Direct endpoints must come from a paired session. A six-digit relay code
+/// remains valid for older entries that predate saved host keys.
+fn valid_target(device: &Device) -> bool {
+    valid_code(&device.code)
+        || (device.code.len() <= 260
+            && device.host_key.as_deref().and_then(host_key).is_some()
+            && airhand_link::invite::normalize_addr(&device.code).is_ok())
+}
+
 fn clip(s: &str) -> String {
     s.trim().chars().take(MAX_TEXT).collect()
 }
 
 /// 整理控制台发来的列表：去掉无效的、重复的（按 code 与 host_key 去重合并），按最后连接时间排序，最多 [`MAX`] 台
 pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
-    list.retain(|d| valid_code(&d.code));
+    list.retain(valid_target);
     list.sort_by_key(|d| std::cmp::Reverse(d.last_used));
     for d in &mut list {
         d.server = d
@@ -109,7 +126,11 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.name = clip(&d.name);
         d.os = clip(&d.os);
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
+        d.group = d.group.as_deref().map(clip).filter(|g| !g.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
+        if !valid_code(&d.code) || d.resume == Some([0; 16]) {
+            d.resume = None;
+        }
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
     }
     let mut out: Vec<Device> = Vec::with_capacity(list.len().min(MAX));
@@ -122,8 +143,15 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         });
         if let Some(idx) = dup_idx {
             let prev = &mut out[idx];
+            if !valid_code(&prev.code) && valid_code(&d.code) {
+                prev.code = d.code;
+                prev.resume = d.resume;
+            }
             if prev.alias.is_none() {
                 prev.alias = d.alias;
+            }
+            if prev.group.is_none() {
+                prev.group = d.group;
             }
             if prev.name.is_empty() {
                 prev.name = d.name;
@@ -174,6 +202,152 @@ pub fn load() -> Vec<Device> {
     normalize(list)
 }
 
+/// Read the active Yunshu account's local device list. Signed-in account data is
+/// stored separately from the legacy, device-wide config so account switches
+/// cannot expose or overwrite another account's saved devices.
+pub fn load_for_account(user_id: &str) -> Vec<Device> {
+    let Ok(_guard) = ACCOUNT_DEVICE_LOCK.lock() else {
+        return Vec::new();
+    };
+    let Some(path) = account_devices_path(user_id) else {
+        return Vec::new();
+    };
+    if path.exists() {
+        return read_account_devices(&path);
+    }
+
+    let Some(base_dir) = account_devices_dir() else {
+        return Vec::new();
+    };
+    // Claim the old shared list before copying it. The marker and source are
+    // retained so a failed write can be retried without assigning it elsewhere.
+    let owner_path = base_dir.join("legacy-device-owner");
+    if !claim_legacy_device_owner_at(&owner_path, user_id).unwrap_or(false) {
+        return Vec::new();
+    }
+    let legacy = load();
+    if legacy.is_empty() {
+        return Vec::new();
+    }
+    if save_account_devices_locked(&path, &legacy).is_err() {
+        warn!("could not migrate legacy saved devices into account storage");
+        return Vec::new();
+    }
+    read_account_devices(&path)
+}
+
+/// Persist one account's device list without touching any other account's data.
+pub fn save_for_account(user_id: &str, devices: &[Device]) -> Result<()> {
+    let _guard = ACCOUNT_DEVICE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("account device store lock is unavailable"))?;
+    let path = account_devices_path(user_id)
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve account device storage directory"))?;
+    save_account_devices_locked(&path, devices)
+}
+
+fn account_devices_dir() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("airhand").join("accounts"))
+}
+
+fn account_devices_path(user_id: &str) -> Option<PathBuf> {
+    Some(account_devices_path_in(&account_devices_dir()?, user_id))
+}
+
+fn account_devices_path_in(base_dir: &Path, user_id: &str) -> PathBuf {
+    base_dir.join(format!("devices-{}.json", account_key(user_id)))
+}
+
+fn account_key(user_id: &str) -> String {
+    Sha256::digest(user_id.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn claim_legacy_device_owner_at(marker_path: &Path, user_id: &str) -> Result<bool> {
+    use std::io::Write;
+
+    let owner = account_key(user_id);
+    if let Ok(existing) = std::fs::read_to_string(marker_path) {
+        return Ok(existing.trim() == owner);
+    }
+
+    let parent = marker_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("legacy device migration marker path is invalid"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    match options.open(marker_path) {
+        Ok(mut marker) => {
+            if let Err(error) = marker
+                .write_all(owner.as_bytes())
+                .and_then(|_| marker.sync_all())
+            {
+                let _ = std::fs::remove_file(marker_path);
+                return Err(error.into());
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(std::fs::read_to_string(marker_path)?.trim() == owner)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_account_devices(path: &Path) -> Vec<Device> {
+    let Some(text) = std::fs::read_to_string(path).ok() else {
+        return Vec::new();
+    };
+    let Ok(stored) = serde_json::from_str::<Vec<Device>>(&text) else {
+        warn!("account device file is invalid JSON");
+        return Vec::new();
+    };
+    normalize(stored.into_iter().filter_map(open).collect())
+}
+
+fn save_account_devices_locked(path: &Path, devices: &[Device]) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        anyhow::bail!("account device storage directory is unavailable");
+    };
+    std::fs::create_dir_all(parent)?;
+    let sealed = normalize(devices.to_vec())
+        .into_iter()
+        .map(seal)
+        .collect::<Result<Vec<_>>>()?;
+    let data = serde_json::to_vec(&sealed)?;
+    write_atomic(path, &data)
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        anyhow::bail!("storage directory is unavailable");
+    };
+    std::fs::create_dir_all(parent)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
+
 /// 文件里的所有项（`code` 还没解密）
 pub fn entries(doc: &toml_edit::DocumentMut) -> Vec<Device> {
     let Some(arr) = doc.get("device").and_then(Item::as_array_of_tables) else {
@@ -197,6 +371,7 @@ fn from_table(t: &Table) -> Option<Device> {
         return None;
     }
     let alias = str_of("alias");
+    let group = str_of("group");
     Some(Device {
         code,
         alias: (!alias.is_empty()).then_some(alias),
@@ -224,6 +399,7 @@ fn from_table(t: &Table) -> Option<Device> {
             .get("server")
             .and_then(Item::as_str)
             .and_then(|s| airhand_link::invite::normalize_addr(s).ok()),
+        group: (!group.is_empty()).then_some(group),
     })
 }
 
@@ -246,12 +422,12 @@ fn quality_from(item: &Item) -> Option<QualitySettings> {
     })
 }
 
-/// 解开 `code`：6 位数字原样使用（macOS / Linux，或者手动添加的）；Windows 上其余的按 DPAPI 解密。
+/// 控制码和已配对的直连地址可以是明文，Windows 保存时统一用 DPAPI 加密。
 /// 解不开（别的账户保存的、坏了的）返回 `None`
 fn open(mut d: Device) -> Option<Device> {
-    if !valid_code(&d.code) {
+    if !valid_target(&d) {
         d.code = crate::config::secret::open_device_code(&d.code).ok()?;
-        if !valid_code(&d.code) {
+        if !valid_target(&d) {
             return None;
         }
     }
@@ -298,6 +474,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     t["name"] = toml_edit::value(clip(&d.name));
     if let Some(a) = d.alias.as_deref().map(clip).filter(|a| !a.is_empty()) {
         t["alias"] = toml_edit::value(a);
+    }
+    if let Some(g) = d.group.as_deref().map(clip).filter(|g| !g.is_empty()) {
+        t["group"] = toml_edit::value(g);
     }
     if !d.os.trim().is_empty() {
         t["os"] = toml_edit::value(clip(&d.os));
@@ -425,7 +604,87 @@ mod tests {
             swap_ctrl_command: true,
             host_key: Some("ab".repeat(32)),
             server: None,
+            group: None,
         }
+    }
+
+    #[test]
+    fn account_device_files_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = account_devices_path_in(dir.path(), "account-a");
+        let path_b = account_devices_path_in(dir.path(), "account-b");
+
+        save_account_devices_locked(&path_a, &[device("111111", 1)]).unwrap();
+        save_account_devices_locked(&path_b, &[device("222222", 2)]).unwrap();
+
+        assert_eq!(
+            read_account_devices(&path_a)
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>(),
+            ["111111"]
+        );
+        assert_eq!(
+            read_account_devices(&path_b)
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>(),
+            ["222222"]
+        );
+    }
+
+    #[test]
+    fn legacy_device_list_is_claimed_once_and_owner_can_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker_path = directory
+            .path()
+            .join("accounts")
+            .join("legacy-device-owner");
+
+        assert!(claim_legacy_device_owner_at(&marker_path, "first-account").unwrap());
+        assert!(claim_legacy_device_owner_at(&marker_path, "first-account").unwrap());
+        assert!(!claim_legacy_device_owner_at(&marker_path, "second-account").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(marker_path).unwrap(),
+            account_key("first-account")
+        );
+    }
+
+    #[test]
+    fn concurrent_accounts_cannot_both_claim_the_legacy_device_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker_path = directory
+            .path()
+            .join("accounts")
+            .join("legacy-device-owner");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let first_path = marker_path.clone();
+        let first_barrier = barrier.clone();
+        let first = std::thread::spawn(move || {
+            first_barrier.wait();
+            claim_legacy_device_owner_at(&first_path, "first-account").unwrap()
+        });
+        let second_path = marker_path.clone();
+        let second_barrier = barrier.clone();
+        let second = std::thread::spawn(move || {
+            second_barrier.wait();
+            claim_legacy_device_owner_at(&second_path, "second-account").unwrap()
+        });
+        let first_claimed = first.join().unwrap();
+        let second_claimed = second.join().unwrap();
+
+        assert_ne!(first_claimed, second_claimed);
+        let winner = if first_claimed {
+            ("first-account", "second-account")
+        } else {
+            ("second-account", "first-account")
+        };
+        assert_eq!(
+            std::fs::read_to_string(&marker_path).unwrap(),
+            account_key(winner.0)
+        );
+        assert!(claim_legacy_device_owner_at(&marker_path, winner.0).unwrap());
+        assert!(!claim_legacy_device_owner_at(&marker_path, winner.1).unwrap());
     }
 
     #[test]
@@ -537,6 +796,37 @@ name = "no code"
         assert_eq!(out[0].last_used, 1_000);
         assert_eq!(out[0].alias.as_deref(), Some("工作站"));
         assert!(out.iter().all(|d| valid_code(&d.code)));
+    }
+
+    #[test]
+    fn paired_direct_targets_roundtrip_and_keep_the_relay_token() {
+        for addr in [
+            "office.ts.net:4434",
+            "192.168.1.5:4455",
+            "[fd7a:115c:a1e0::2]:4434",
+        ] {
+            let d = device(addr, 2_000);
+            let sealed = seal(d.clone()).unwrap();
+            assert_eq!(
+                open(from_table(&to_table(&sealed).unwrap()).unwrap()),
+                Some(d.clone())
+            );
+            let mut coded = device("482913", 1_000);
+            coded.resume = Some([3; 16]);
+            let list = normalize(vec![d.clone(), coded]);
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].code, "482913");
+            assert_eq!(list[0].resume, Some([3; 16]));
+            assert_eq!(list[0].last_used, 2_000);
+            assert!(
+                normalize(vec![Device {
+                    host_key: None,
+                    ..d
+                }])
+                .is_empty()
+            );
+        }
+        assert!(normalize(vec![device("invalid:99999", 1)]).is_empty());
     }
 
     /// 加密过的 code 写进文件、再读回来能解开（Windows：DPAPI；其它平台：原样）。时间只保存到秒

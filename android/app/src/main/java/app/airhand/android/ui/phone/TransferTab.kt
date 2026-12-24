@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Computer
@@ -45,16 +47,16 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import app.airhand.android.ui.YunshuSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -63,12 +65,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.airhand.android.AirhandApp
@@ -88,11 +99,14 @@ import app.airhand.android.ui.ContentMaxWidth
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.PageHeader
 import app.airhand.android.ui.QrImportDialog
+import app.airhand.android.ui.QrPanel
 import app.airhand.android.ui.QrScannerActivity
-import app.airhand.android.ui.QrShareDialog
+import app.airhand.android.ui.ScanDropRoomDialog
 import app.airhand.android.ui.RemoteExplorerDialog
 import app.airhand.android.ui.RemoteTerminalDialog
 import app.airhand.android.ui.SettingsGroupCard
+import app.airhand.android.ui.cardBorder
+import app.airhand.android.ui.compactPhoneLayout
 import app.airhand.android.ui.theme.Brand
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -100,6 +114,54 @@ import kotlinx.coroutines.withContext
 
 private enum class HistoryFilter { ALL, INCOMING, OUTGOING }
 private enum class TransferChannel { REMOTE, SCANDROP }
+
+@Composable
+private fun SendBentoTile(
+    icon: ImageVector,
+    labelRes: Int,
+    contentDescRes: Int,
+    accent: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val description = stringResource(contentDescRes)
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = cardBorder(alpha = if (enabled) 0.44f else 0.24f),
+        modifier = modifier.alpha(if (enabled) 1f else 0.48f),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 14.dp)
+                .clearAndSetSemantics { contentDescription = description },
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, null, tint = accent, modifier = Modifier.size(20.dp))
+            }
+            Text(
+                stringResource(labelRes),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
 /**
  * 独立的「传文件」主页签：
@@ -116,6 +178,9 @@ fun TransferTab(
 ) {
     val app = AirhandApp.instance
     val ctx = LocalContext.current
+    val config = LocalConfiguration.current
+    val isWide = config.screenWidthDp >= 720
+    val compact = compactPhoneLayout()
     val scope = rememberCoroutineScope()
     val settings by app.settings.flow.collectAsState()
     val rawDevices by app.devices.flow.collectAsState()
@@ -138,15 +203,15 @@ fun TransferTab(
 
     var textDraft by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(HistoryFilter.ALL) }
-    var showRoomQr by remember { mutableStateOf(false) }
-    var showPasteDialog by remember { mutableStateOf(false) }
-    var showPairModal by remember { mutableStateOf(false) }
+    var showRoomQr by rememberSaveable { mutableStateOf(false) }
+    var showPasteDialog by rememberSaveable { mutableStateOf(false) }
+    var showPairModal by rememberSaveable { mutableStateOf(false) }
     var showBgTargetDialog by remember { mutableStateOf(false) }
     var explorerTarget by remember { mutableStateOf<SavedDevice?>(null) }
     var terminalTarget by remember { mutableStateOf<Pair<SavedDevice, String?>?>(null) }
-    var channel by remember(liveSession != null, bgEnabledAndReady, dropState.active) {
+    var channel by remember(liveSession != null, bgEnabledAndReady, dropState.connected) {
         mutableStateOf(
-            if (liveSession != null || (bgEnabledAndReady && !dropState.active)) {
+            if (!dropState.connected && (liveSession != null || bgEnabledAndReady)) {
                 TransferChannel.REMOTE
             } else {
                 TransferChannel.SCANDROP
@@ -278,145 +343,223 @@ fun TransferTab(
         }
     }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        contentPadding = PaddingValues(bottom = 28.dp),
-    ) {
-        // 统一顶栏：右侧独立「扫码配对 / 房间」入口 + 下载目录
-        item {
-            PageHeader(
-                title = stringResource(R.string.tab_transfer),
-                actions = {
-                    FilledTonalButton(
-                        onClick = { showPairModal = true },
-                        shape = RoundedCornerShape(11.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Outlined.QrCode2, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(stringResource(R.string.scandrop_pair_entry), style = MaterialTheme.typography.labelMedium)
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(onClick = {
-                        if (!ClipFiles.openDownloadsFolder(ctx)) {
-                            Toast.makeText(ctx, R.string.transfer_cannot_open, Toast.LENGTH_SHORT).show()
-                        }
-                    }) {
-                        Icon(Icons.Outlined.FolderOpen, stringResource(R.string.transfer_open_downloads))
-                    }
-                },
+    val activeRemote = liveSession?.takeIf { activeChannel == TransferChannel.REMOTE }
+    val activeBgTarget = bgTarget?.takeIf {
+        activeChannel == TransferChannel.REMOTE && activeRemote == null && settings.quickTransferBackground
+    }
+    val canSend = activeRemote != null || activeBgTarget != null || dropState.connected
+
+    val desktopTarget: SavedDevice? = liveSession?.let { ls ->
+        if (ls.os != OsKind.ANDROID && ls.os != OsKind.IOS) {
+            devices.firstOrNull { it.code == ls.code || (ls.hostKey != null && it.hostKey.equals(ls.hostKey, ignoreCase = true)) }
+                ?: SavedDevice(
+                    code = ls.code,
+                    alias = null,
+                    hostName = ls.hostName.value,
+                    hostOs = ls.hostOs.value,
+                    resume = null,
+                    hostKey = ls.hostKey,
+                    lastUsed = System.currentTimeMillis(),
+                )
+        } else null
+    } ?: bgTarget
+        ?: devices.firstOrNull { OsKind.of(it.hostOs).let { o -> o != OsKind.ANDROID && o != OsKind.IOS } }
+
+    val sendClipboardNow: () -> Unit = {
+        val clip = app.clipboard.read()
+        if (clip.isNullOrBlank()) {
+            Toast.makeText(ctx, R.string.problem_no_clipboard_text, Toast.LENGTH_SHORT).show()
+        } else if (activeRemote != null) {
+            activeRemote.sendClipboard(clip)
+            TransferHistory.record(
+                kind = TransferHistory.Kind.TEXT,
+                outgoing = true,
+                title = ctx.getString(R.string.transfer_hist_clipboard),
+                preview = clip.replace('\n', ' ').take(120),
+                source = TransferHistory.Source.REMOTE,
+                fullText = clip,
             )
-        }
-
-        // 模块 1：主传输工作台（支持活跃远控会话、未远控轻量后台通道、与 ScanDrop 房间；配对与二维码归入独立入口）
-        item {
-            val desktopTarget: SavedDevice? = liveSession?.let { ls ->
-                if (ls.os != OsKind.ANDROID && ls.os != OsKind.IOS) {
-                    devices.firstOrNull { it.code == ls.code || (ls.hostKey != null && it.hostKey.equals(ls.hostKey, ignoreCase = true)) }
-                        ?: SavedDevice(
-                            code = ls.code,
-                            alias = null,
-                            hostName = ls.hostName.value,
-                            hostOs = ls.hostOs.value,
-                            resume = null,
-                            hostKey = ls.hostKey,
-                            lastUsed = System.currentTimeMillis(),
-                        )
-                } else null
-            } ?: bgTarget
-                ?: devices.firstOrNull { OsKind.of(it.hostOs).let { o -> o != OsKind.ANDROID && o != OsKind.IOS } }
-
-            if (desktopTarget != null) {
-                SettingsGroupCard(modifier = Modifier.widthIn(max = ContentMaxWidth)) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { explorerTarget = desktopTarget }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.FolderOpen,
-                            null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "${stringResource(R.string.explorer_title)} · ${desktopTarget.title().ifBlank { Code.format(desktopTarget.code) }}",
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                stringResource(R.string.explorer_open_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        IconButton(onClick = { terminalTarget = desktopTarget to null }) {
-                            Icon(Icons.Outlined.Terminal, stringResource(R.string.terminal_title))
-                        }
+            Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
+        } else if (activeBgTarget != null) {
+            val label = activeBgTarget.title().ifBlank { Code.format(activeBgTarget.code) }
+            scope.launch(Dispatchers.IO) {
+                if (app.backgroundTransfer.liveSession() == null) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(ctx, ctx.getString(R.string.quick_transfer_connecting, label), Toast.LENGTH_SHORT).show()
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                val bg = app.backgroundTransfer.awaitLiveSession(10_000L)
+                if (bg != null) {
+                    bg.sendClipboard(clip)
+                    TransferHistory.record(
+                        kind = TransferHistory.Kind.TEXT,
+                        outgoing = true,
+                        title = ctx.getString(R.string.transfer_hist_clipboard),
+                        preview = clip.replace('\n', ' ').take(120),
+                        source = TransferHistory.Source.REMOTE,
+                        fullText = clip,
+                    )
+                    app.backgroundTransfer.markActivity()
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(ctx, R.string.quick_transfer_connect_failed, Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
+        } else if (app.scandrop.sendText(clip)) {
+            Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
+        }
+    }
 
-            val activeRemote = liveSession?.takeIf { activeChannel == TransferChannel.REMOTE }
-            val activeBgTarget = bgTarget?.takeIf {
-                activeChannel == TransferChannel.REMOTE && activeRemote == null && settings.quickTransferBackground
+    val sendDraftTextNow: () -> Unit = {
+        if (app.settings.value.enableTextLinkSend) {
+            val msg = textDraft.trim()
+            if (msg.isNotEmpty()) {
+                if (activeRemote != null) {
+                    activeRemote.sendClipboard(msg)
+                    val isUrl = TransferHistory.isPureUrl(msg)
+                    TransferHistory.record(
+                        kind = TransferHistory.Kind.TEXT,
+                        outgoing = true,
+                        title = ctx.getString(if (isUrl) R.string.transfer_hist_url else R.string.transfer_hist_text),
+                        preview = msg.replace('\n', ' ').take(120),
+                        source = TransferHistory.Source.REMOTE,
+                        fullText = msg,
+                    )
+                    textDraft = ""
+                    Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
+                } else if (activeBgTarget != null) {
+                    val label = activeBgTarget.title().ifBlank { Code.format(activeBgTarget.code) }
+                    scope.launch(Dispatchers.IO) {
+                        if (app.backgroundTransfer.liveSession() == null) {
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(ctx, ctx.getString(R.string.quick_transfer_connecting, label), Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        val bg = app.backgroundTransfer.awaitLiveSession(10_000L)
+                        if (bg != null) {
+                            bg.sendClipboard(msg)
+                            val isUrl = TransferHistory.isPureUrl(msg)
+                            TransferHistory.record(
+                                kind = TransferHistory.Kind.TEXT,
+                                outgoing = true,
+                                title = ctx.getString(if (isUrl) R.string.transfer_hist_url else R.string.transfer_hist_text),
+                                preview = msg.replace('\n', ' ').take(120),
+                                source = TransferHistory.Source.REMOTE,
+                                fullText = msg,
+                            )
+                            app.backgroundTransfer.markActivity()
+                            withContext(Dispatchers.Main) {
+                                textDraft = ""
+                                Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(ctx, R.string.quick_transfer_connect_failed, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                } else if (app.scandrop.sendText(msg)) {
+                    textDraft = ""
+                    Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
+                }
             }
-            val canSend = activeRemote != null || activeBgTarget != null || dropState.wsConnected
+        }
+    }
 
-            SettingsGroupCard(modifier = Modifier.widthIn(max = ContentMaxWidth)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val studioContent: @Composable (Modifier) -> Unit = { blockModifier ->
+        Column(blockModifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // 卡片 1：通道切换与在线连接状态
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = cardBorder(alpha = 0.42f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (liveSession != null || bgEnabledAndReady) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = activeChannel == TransferChannel.REMOTE,
-                                onClick = { channel = TransferChannel.REMOTE },
-                                label = {
-                                    Text(
-                                        stringResource(
-                                            if (liveSession != null) R.string.drop_channel_remote else R.string.drop_channel_bg_transfer,
-                                        ),
-                                    )
-                                },
-                            )
-                            FilterChip(
-                                selected = activeChannel == TransferChannel.SCANDROP,
-                                onClick = { channel = TransferChannel.SCANDROP },
-                                label = { Text(stringResource(R.string.drop_channel_scandrop)) },
-                            )
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                val remoteLabel = stringResource(
+                                    if (liveSession != null) R.string.drop_channel_remote else R.string.drop_channel_bg_transfer,
+                                )
+                                val dropLabel = stringResource(R.string.drop_channel_scandrop)
+                                listOf(TransferChannel.REMOTE to remoteLabel, TransferChannel.SCANDROP to dropLabel).forEach { (ch, label) ->
+                                    val selected = activeChannel == ch
+                                    Surface(
+                                        onClick = { channel = ch },
+                                        shape = RoundedCornerShape(11.dp),
+                                        color = if (selected) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
+                                        shadowElevation = if (selected) 1.dp else 0.dp,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Box(Modifier.padding(horizontal = 8.dp, vertical = 7.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // 单行连接状态栏
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        val dotColor = when {
-                            activeRemote != null -> Brand.good
-                            activeBgTarget != null && bgState.phase is RemoteSession.Phase.Live -> Brand.good
-                            activeBgTarget != null && (bgState.phase is RemoteSession.Phase.Connecting || bgState.phase is RemoteSession.Phase.Reconnecting) ->
-                                MaterialTheme.colorScheme.primary
-                            activeBgTarget != null -> MaterialTheme.colorScheme.outline
-                            dropState.connected -> Brand.good
-                            dropState.wsConnected -> MaterialTheme.colorScheme.primary
-                            else -> MaterialTheme.colorScheme.outline
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    ) {
+                        val isLive = activeRemote != null ||
+                            (activeBgTarget != null && bgState.phase is RemoteSession.Phase.Live) ||
+                            (activeRemote == null && activeBgTarget == null && dropState.connected)
+                        val isConnecting = (activeBgTarget != null && (bgState.phase is RemoteSession.Phase.Connecting || bgState.phase is RemoteSession.Phase.Reconnecting)) ||
+                            (activeRemote == null && activeBgTarget == null && dropState.wsConnected && !dropState.connected)
+                        val orbColor = when {
+                            isLive -> Brand.good
+                            isConnecting -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
                         }
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(orbColor.copy(alpha = if (isLive || isConnecting) 0.14f else 0.10f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                if (activeRemote != null || activeBgTarget != null) Icons.Outlined.Computer else Icons.Outlined.UploadFile,
+                                null,
+                                tint = orbColor,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+
                         if (activeRemote != null) {
                             val hostName by activeRemote.hostName.collectAsState()
                             val label = hostName.ifBlank { Code.format(activeRemote.code) }
                             Text(
                                 stringResource(R.string.transfer_remote_ready, label),
                                 style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier.weight(1f),
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         } else if (activeBgTarget != null) {
@@ -432,20 +575,17 @@ fun TransferTab(
                             Text(
                                 bgText,
                                 style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier.weight(1f),
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             if (bgState.phase !is RemoteSession.Phase.Live) {
                                 IconButton(
                                     onClick = { app.backgroundTransfer.warmUp() },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(34.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Outlined.Refresh,
-                                        stringResource(R.string.retry),
-                                        modifier = Modifier.size(18.dp),
-                                    )
+                                    Icon(Icons.Outlined.Refresh, stringResource(R.string.retry), modifier = Modifier.size(18.dp))
                                 }
                             }
                         } else if (dropState.active) {
@@ -460,12 +600,13 @@ fun TransferTab(
                             Text(
                                 statusText,
                                 style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier.weight(1f),
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             TextButton(
-                                onClick = { app.scandrop.disconnect() },
+                                onClick = { app.scandrop.disconnect(userInitiated = true) },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             ) {
                                 Text(stringResource(R.string.scandrop_disconnect), color = MaterialTheme.colorScheme.error)
@@ -479,11 +620,16 @@ fun TransferTab(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            TextButton(
+                            FilledTonalButton(
                                 onClick = { showPairModal = true },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text(stringResource(R.string.scandrop_scan_join))
+                                Text(
+                                    stringResource(if (compact) R.string.qr_scan else R.string.scandrop_scan_join),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                )
                             }
                         }
                     }
@@ -499,250 +645,277 @@ fun TransferTab(
                             }
                         }
                     }
+                }
+            }
 
-                    // 统一发送按钮行：发文件 / 发图片 / 发剪贴板（手动发送始终保留，与自动同步开关解耦）
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // 卡片 2：3 列柔和 Bento 发送磁贴（发文件 / 发相册 / 发剪贴板）
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SendBentoTile(
+                    icon = Icons.Outlined.UploadFile,
+                    labelRes = R.string.transfer_files,
+                    contentDescRes = R.string.transfer_notif_action_file,
+                    accent = MaterialTheme.colorScheme.primary,
+                    enabled = canSend,
+                    onClick = {
+                        if (activeRemote != null || activeBgTarget != null) {
+                            if (activeBgTarget != null) app.backgroundTransfer.warmUp()
+                            pickRemoteFiles.launch(arrayOf("*/*"))
+                        } else {
+                            pickDropFiles.launch(arrayOf("*/*"))
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                SendBentoTile(
+                    icon = Icons.Outlined.PhotoLibrary,
+                    labelRes = R.string.transfer_photos,
+                    contentDescRes = R.string.transfer_notif_action_image,
+                    accent = Color(0xFF8B5CF6),
+                    enabled = canSend,
+                    onClick = {
+                        if (activeRemote != null || activeBgTarget != null) {
+                            if (activeBgTarget != null) app.backgroundTransfer.warmUp()
+                            pickRemoteImages.launch("image/*")
+                        } else {
+                            pickDropImages.launch("image/*")
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                SendBentoTile(
+                    icon = Icons.Outlined.ContentPaste,
+                    labelRes = R.string.transfer_hist_clipboard,
+                    contentDescRes = R.string.transfer_notif_action_clip,
+                    accent = Color(0xFF129B73),
+                    enabled = canSend,
+                    onClick = sendClipboardNow,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // 卡片 3：文字 / 链接快发条
+            if (settings.enableTextLinkSend) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = cardBorder(alpha = 0.42f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = textDraft,
+                            onValueChange = { textDraft = it },
+                            placeholder = { Text(stringResource(R.string.transfer_text_placeholder)) },
+                            singleLine = true,
+                            enabled = canSend,
+                            shape = RoundedCornerShape(15.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                unfocusedBorderColor = Color.Transparent,
+                                focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
                         Button(
-                            onClick = {
-                                if (activeRemote != null || activeBgTarget != null) {
-                                    if (activeBgTarget != null) app.backgroundTransfer.warmUp()
-                                    pickRemoteFiles.launch(arrayOf("*/*"))
-                                } else {
-                                    pickDropFiles.launch(arrayOf("*/*"))
-                                }
-                            },
-                            enabled = canSend,
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f),
+                            enabled = canSend && textDraft.isNotBlank(),
+                            onClick = sendDraftTextNow,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         ) {
-                            Icon(Icons.Outlined.UploadFile, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.transfer_notif_action_file), maxLines = 1)
-                        }
-                        FilledTonalButton(
-                            onClick = {
-                                if (activeRemote != null || activeBgTarget != null) {
-                                    if (activeBgTarget != null) app.backgroundTransfer.warmUp()
-                                    pickRemoteImages.launch("image/*")
-                                } else {
-                                    pickDropImages.launch("image/*")
-                                }
-                            },
-                            enabled = canSend,
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Outlined.PhotoLibrary, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.transfer_notif_action_image), maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val clip = app.clipboard.read()
-                                if (clip.isNullOrBlank()) {
-                                    Toast.makeText(ctx, R.string.problem_no_clipboard_text, Toast.LENGTH_SHORT).show()
-                                } else if (activeRemote != null) {
-                                    activeRemote.sendClipboard(clip)
-                                    TransferHistory.record(
-                                        kind = TransferHistory.Kind.TEXT,
-                                        outgoing = true,
-                                        title = ctx.getString(R.string.transfer_hist_clipboard),
-                                        preview = clip.replace('\n', ' ').take(120),
-                                        source = TransferHistory.Source.REMOTE,
-                                        fullText = clip,
-                                    )
-                                    Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
-                                } else if (activeBgTarget != null) {
-                                    val label = activeBgTarget.title().ifBlank { Code.format(activeBgTarget.code) }
-                                    scope.launch(Dispatchers.IO) {
-                                        if (app.backgroundTransfer.liveSession() == null) {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(ctx, ctx.getString(R.string.quick_transfer_connecting, label), Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                        val bg = app.backgroundTransfer.awaitLiveSession(10_000L)
-                                        if (bg != null) {
-                                            bg.sendClipboard(clip)
-                                            TransferHistory.record(
-                                                kind = TransferHistory.Kind.TEXT,
-                                                outgoing = true,
-                                                title = ctx.getString(R.string.transfer_hist_clipboard),
-                                                preview = clip.replace('\n', ' ').take(120),
-                                                source = TransferHistory.Source.REMOTE,
-                                                fullText = clip,
-                                            )
-                                            app.backgroundTransfer.markActivity()
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
-                                            }
-                                        } else {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(ctx, R.string.quick_transfer_connect_failed, Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                } else if (app.scandrop.sendText(clip)) {
-                                    Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            enabled = canSend,
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Outlined.ContentPaste, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.transfer_notif_action_clip), maxLines = 1)
+                            Text(stringResource(R.string.transfer_send_text), maxLines = 1)
                         }
                     }
+                }
+            }
 
-                    // 统一发送文字 / 链接行
-                    if (settings.enableTextLinkSend) {
+            // 卡片 4：桌面端远程文件与远程终端快捷入口
+            if (desktopTarget != null) {
+                val targetName = desktopTarget.title().ifBlank { Code.format(desktopTarget.code) }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        onClick = { explorerTarget = desktopTarget },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = cardBorder(alpha = 0.42f),
+                    ) {
                         Row(
-                            Modifier.fillMaxWidth(),
+                            Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            OutlinedTextField(
-                                value = textDraft,
-                                onValueChange = { textDraft = it },
-                                placeholder = { Text(stringResource(R.string.transfer_text_placeholder)) },
-                                singleLine = true,
-                                enabled = canSend,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Button(
-                                enabled = canSend && textDraft.isNotBlank(),
-                                onClick = {
-                                    if (!app.settings.value.enableTextLinkSend) return@Button
-                                    val msg = textDraft.trim()
-                                    if (msg.isNotEmpty()) {
-                                        if (activeRemote != null) {
-                                            activeRemote.sendClipboard(msg)
-                                            val isUrl = TransferHistory.isPureUrl(msg)
-                                            TransferHistory.record(
-                                                kind = TransferHistory.Kind.TEXT,
-                                                outgoing = true,
-                                                title = ctx.getString(if (isUrl) R.string.transfer_hist_url else R.string.transfer_hist_text),
-                                                preview = msg.replace('\n', ' ').take(120),
-                                                source = TransferHistory.Source.REMOTE,
-                                                fullText = msg,
-                                            )
-                                            textDraft = ""
-                                            Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
-                                        } else if (activeBgTarget != null) {
-                                            val label = activeBgTarget.title().ifBlank { Code.format(activeBgTarget.code) }
-                                            scope.launch(Dispatchers.IO) {
-                                                if (app.backgroundTransfer.liveSession() == null) {
-                                                    withContext(Dispatchers.Main) {
-                                                        Toast.makeText(ctx, ctx.getString(R.string.quick_transfer_connecting, label), Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                                val bg = app.backgroundTransfer.awaitLiveSession(10_000L)
-                                                if (bg != null) {
-                                                    bg.sendClipboard(msg)
-                                                    val isUrl = TransferHistory.isPureUrl(msg)
-                                                    TransferHistory.record(
-                                                        kind = TransferHistory.Kind.TEXT,
-                                                        outgoing = true,
-                                                        title = ctx.getString(if (isUrl) R.string.transfer_hist_url else R.string.transfer_hist_text),
-                                                        preview = msg.replace('\n', ' ').take(120),
-                                                        source = TransferHistory.Source.REMOTE,
-                                                        fullText = msg,
-                                                    )
-                                                    app.backgroundTransfer.markActivity()
-                                                    withContext(Dispatchers.Main) {
-                                                        textDraft = ""
-                                                        Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
-                                                    }
-                                                } else {
-                                                    withContext(Dispatchers.Main) {
-                                                        Toast.makeText(ctx, R.string.quick_transfer_connect_failed, Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            }
-                                        } else if (app.scandrop.sendText(msg)) {
-                                            textDraft = ""
-                                            Toast.makeText(ctx, R.string.clipboard_sent, Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                },
-                                shape = RoundedCornerShape(12.dp),
+                            Box(
+                                Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Text(stringResource(R.string.transfer_send_text))
+                                Icon(
+                                    Icons.Outlined.FolderOpen,
+                                    null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    stringResource(R.string.explorer_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    targetName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
+                    Surface(
+                        onClick = { terminalTarget = desktopTarget to null },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = cardBorder(alpha = 0.42f),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF129B73).copy(alpha = 0.13f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Terminal,
+                                    null,
+                                    tint = Color(0xFF129B73),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    stringResource(R.string.terminal_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    targetName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            // 卡片 5：免远控后台轻量快传开关
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = cardBorder(alpha = 0.42f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             Icons.Outlined.Computer,
                             null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Column(
-                            Modifier
-                                .weight(1f)
-                                .clickable(enabled = devices.isNotEmpty()) { showBgTargetDialog = true },
-                        ) {
-                            Text(
-                                stringResource(R.string.quick_transfer_bg_title),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            val targetSummary = when {
-                                bgTarget != null -> {
-                                    val label = bgTarget.title().ifBlank { Code.format(bgTarget.code) }
-                                    if (settings.quickTransferTargetCode.isBlank()) {
-                                        "${stringResource(R.string.quick_transfer_target_auto)} · $label"
-                                    } else {
-                                        "$label (${Code.format(bgTarget.code)})"
-                                    }
-                                }
-                                else -> stringResource(R.string.quick_transfer_target_none)
-                            }
-                            Text(
-                                targetSummary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Switch(
-                            checked = settings.quickTransferBackground,
-                            onCheckedChange = { v -> app.updateSettings { it.copy(quickTransferBackground = v) } },
+                            modifier = Modifier.size(17.dp),
                         )
                     }
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .clickable(enabled = devices.isNotEmpty()) { showBgTargetDialog = true },
+                    ) {
+                        Text(
+                            stringResource(R.string.quick_transfer_bg_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val targetSummary = when {
+                            bgTarget != null -> {
+                                val label = bgTarget.title().ifBlank { Code.format(bgTarget.code) }
+                                if (settings.quickTransferTargetCode.isBlank()) {
+                                    "${stringResource(R.string.quick_transfer_target_auto)} · $label"
+                                } else {
+                                    "$label (${Code.format(bgTarget.code)})"
+                                }
+                            }
+                            else -> stringResource(R.string.quick_transfer_target_none)
+                        }
+                        Text(
+                            targetSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    YunshuSwitch(
+                        checked = settings.quickTransferBackground,
+                        onCheckedChange = { v -> app.updateSettings { it.copy(quickTransferBackground = v) } },
+                    )
                 }
             }
         }
+    }
 
-        // 模块 2：传输记录标题、筛选与一行一行分组列表
-        item {
-            Column(
-                Modifier
-                    .widthIn(max = ContentMaxWidth)
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-            ) {
+    val historyContent: @Composable (Modifier) -> Unit = { blockModifier ->
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = cardBorder(alpha = 0.42f),
+            modifier = blockModifier,
+        ) {
+            Column(Modifier.fillMaxWidth()) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
+                        .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         stringResource(R.string.transfer_history_title, history.size),
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f),
                     )
                     if (history.isNotEmpty()) {
@@ -757,54 +930,154 @@ fun TransferTab(
                         }
                     }
                 }
-                Row(
-                    Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = 12.dp),
                 ) {
-                    FilterChip(
-                        selected = filter == HistoryFilter.ALL,
-                        onClick = { filter = HistoryFilter.ALL },
-                        label = { Text(stringResource(R.string.transfer_filter_all)) },
-                    )
-                    FilterChip(
-                        selected = filter == HistoryFilter.INCOMING,
-                        onClick = { filter = HistoryFilter.INCOMING },
-                        label = { Text(stringResource(R.string.transfer_filter_in)) },
-                    )
-                    FilterChip(
-                        selected = filter == HistoryFilter.OUTGOING,
-                        onClick = { filter = HistoryFilter.OUTGOING },
-                        label = { Text(stringResource(R.string.transfer_filter_out)) },
-                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            HistoryFilter.ALL to R.string.transfer_filter_all,
+                            HistoryFilter.INCOMING to R.string.transfer_filter_in,
+                            HistoryFilter.OUTGOING to R.string.transfer_filter_out,
+                        ).forEach { (item, resId) ->
+                            val selected = filter == item
+                            Surface(
+                                onClick = { filter = item },
+                                shape = RoundedCornerShape(11.dp),
+                                color = if (selected) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
+                                shadowElevation = if (selected) 1.dp else 0.dp,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        stringResource(resId),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        }
-
-        if (filtered.isEmpty()) {
-            item {
-                SettingsGroupCard(modifier = Modifier.widthIn(max = ContentMaxWidth).padding(top = 6.dp)) {
-                    Text(
-                        stringResource(R.string.transfer_history_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(18.dp),
-                    )
-                }
-            }
-        } else {
-            item {
-                SettingsGroupCard(modifier = Modifier.widthIn(max = ContentMaxWidth).padding(top = 6.dp)) {
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                if (filtered.isEmpty()) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Outlined.UploadFile,
+                                null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Text(
+                            stringResource(R.string.transfer_history_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else {
                     filtered.forEachIndexed { idx, rec ->
                         if (idx > 0) {
                             HorizontalDivider(
                                 Modifier.padding(start = 56.dp, end = 16.dp),
                                 thickness = 0.5.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                             )
                         }
                         TransferRecordCard(rec, grouped = true)
                     }
                 }
+            }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(bottom = 28.dp),
+    ) {
+        // 统一顶栏：右侧独立「扫码配对 / 房间」入口 + 下载目录
+        item {
+            PageHeader(
+                title = stringResource(R.string.tab_transfer),
+                actions = {
+                    FilledTonalButton(
+                        onClick = { showPairModal = true },
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Outlined.QrCode2, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(stringResource(R.string.scandrop_pair_entry), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(onClick = {
+                        if (!ClipFiles.openDownloadsFolder(ctx)) {
+                            Toast.makeText(ctx, R.string.transfer_cannot_open, Toast.LENGTH_SHORT).show()
+                        }
+                    }) {
+                        Icon(Icons.Outlined.FolderOpen, stringResource(R.string.transfer_open_downloads))
+                    }
+                },
+            )
+        }
+
+        if (isWide) {
+            item {
+                Row(
+                    Modifier
+                        .widthIn(max = 1100.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    studioContent(Modifier.weight(1.04f))
+                    historyContent(Modifier.weight(0.96f))
+                }
+            }
+        } else {
+            item {
+                studioContent(
+                    Modifier
+                        .widthIn(max = ContentMaxWidth)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                )
+            }
+            item {
+                Spacer(Modifier.height(14.dp))
+                historyContent(
+                    Modifier
+                        .widthIn(max = ContentMaxWidth)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                )
             }
         }
     }
@@ -829,102 +1102,91 @@ fun TransferTab(
     }
 
     if (showPairModal) {
-        AlertDialog(
-            onDismissRequest = { showPairModal = false },
-            title = { Text(stringResource(R.string.scandrop_card_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        QrPanel(onDismiss = { showPairModal = false }) {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        stringResource(R.string.scandrop_card_idle_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        stringResource(R.string.scandrop_card_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
                     )
-                    Button(
+                    TextButton(onClick = { showPairModal = false }) { Text(stringResource(R.string.close)) }
+                }
+                Button(
+                    onClick = {
+                        showPairModal = false
+                        scanLauncher.launch(Intent(ctx, QrScannerActivity::class.java))
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.scandrop_scan_join))
+                }
+                if (dropState.qrUrl.isNotBlank() || settings.scandropUrl.isNotBlank()) {
+                    FilledTonalButton(
                         onClick = {
                             showPairModal = false
-                            scanLauncher.launch(Intent(ctx, QrScannerActivity::class.java))
+                            showRoomQr = true
                         },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
+                        Icon(Icons.Outlined.QrCode2, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.scandrop_scan_join))
+                        Text(stringResource(R.string.scandrop_share_room_qr))
                     }
-                    if (dropState.active && dropState.qrUrl.isNotBlank()) {
-                        FilledTonalButton(
-                            onClick = {
-                                showPairModal = false
-                                showRoomQr = true
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Outlined.QrCode2, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.scandrop_share_room_qr))
-                        }
-                    } else if (settings.scandropUrl.isNotBlank()) {
-                        FilledTonalButton(
-                            onClick = {
-                                showPairModal = false
-                                val err = app.scandrop.createRoom(settings.scandropUrl)
-                                if (err != null) {
-                                    scope.launch { snackbar.showSnackbar(err) }
-                                } else {
-                                    showRoomQr = true
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Outlined.QrCode2, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.scandrop_create_room))
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = {
-                                showPairModal = false
-                                onOpenSettings()
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(stringResource(R.string.open_settings))
-                        }
-                    }
-                    if (!BuildConfig.LOCK_SERVERS && BuildConfig.AUTH_URL.isBlank()) {
-                        OutlinedButton(
-                            onClick = {
-                                showPairModal = false
-                                showPasteDialog = true
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Outlined.Link, null, Modifier.size(17.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.scandrop_paste_link))
-                        }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            showPairModal = false
+                            onOpenSettings()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.open_settings))
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showPairModal = false }) {
-                    Text(stringResource(R.string.close))
+                if (!BuildConfig.LOCK_SERVERS && BuildConfig.AUTH_URL.isBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            showPairModal = false
+                            showPasteDialog = true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Outlined.Link, null, Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.scandrop_paste_link))
+                    }
                 }
-            },
-        )
+                Text(
+                    stringResource(R.string.scandrop_card_idle_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
+        }
     }
 
-    if (showRoomQr && dropState.qrUrl.isNotBlank()) {
-        QrShareDialog(
-            title = stringResource(R.string.scandrop_room_qr_title, dropState.roomId),
-            subtitle = stringResource(R.string.scandrop_room_qr_subtitle),
-            uri = dropState.qrUrl,
-            onDismiss = { showRoomQr = false },
+    dropState.offers.firstOrNull()?.let { offer ->
+        AlertDialog(
+            onDismissRequest = { app.scandrop.decideDownload(offer, false) },
+            title = { Text(stringResource(R.string.file_invitation)) },
+            text = { Text("${offer.name} · ${TransferHistory.formatSize(offer.size)}") },
+            confirmButton = { TextButton(onClick = { app.scandrop.decideDownload(offer, true) }) { Text(stringResource(R.string.file_accept_download)) } },
+            dismissButton = { TextButton(onClick = { app.scandrop.decideDownload(offer, false) }) { Text(stringResource(R.string.file_decline_download)) } },
         )
+    }
+    if (showRoomQr) {
+        ScanDropRoomDialog { showRoomQr = false }
     }
 
     if (showPasteDialog && !BuildConfig.LOCK_SERVERS && BuildConfig.AUTH_URL.isBlank()) {

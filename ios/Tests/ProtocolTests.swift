@@ -111,7 +111,10 @@ final class ProtocolTests: XCTestCase {
     }
 
     func testConnectOptions() {
-        let o = Self.fixture.obj("connectOptions")!
+        var o = Self.fixture.obj("connectOptions")!
+        // The standalone Swift controller connects to existing displays only.
+        XCTAssertTrue(same(o.obj("extend") ?? [:], ["width": 1920, "height": 1200, "hz": 60, "hidpi": false] as JSON))
+        o.removeValue(forKey: "extend")
         let s = o.obj("settings")!
         let q = Quality(fps: s.int("fps")!, kbps: s.int("bitrateKbps")!, maxShort: s.int("maxShort")!, adaptive: s.bool("adaptive"),
                         codec: Codec.fromWire(s.str("codec"))!)
@@ -133,6 +136,74 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(Code.find("控制码：482 913，配对码 305127"), "482913")
         XCTAssertNil(Code.find("1234567"))
         XCTAssertEqual(Code.format("482913"), "482 913")
+    }
+
+    func testDeviceListExcludesLocalIdentityWithoutRemovingOtherDevices() {
+        let local = SavedDevice(code: "482 913", name: "This iPhone", hostKey: "AABB")
+        let sameCode = SavedDevice(code: "482913", name: "This iPhone via relay", hostKey: "different")
+        let sameKey = SavedDevice(code: "731205", name: "This iPhone via LAN", hostKey: " aabb ")
+        let remote = SavedDevice(code: "123456", name: "Office PC", hostKey: "bbcc")
+
+        let devices = [local, sameCode, sameKey, remote]
+        let visible = DeviceStore.excludingLocal(devices, code: "482913", hostKey: "aabb")
+        XCTAssertEqual(visible.map(\.code), [remote.code])
+        XCTAssertEqual(DeviceStore.excludingLocal(devices, code: nil, hostKey: "AABB"), [sameCode, remote])
+        XCTAssertEqual(DeviceStore.excludingLocal([remote], code: nil, hostKey: nil), [remote])
+    }
+
+    func testUnlockCommandMatchesTheRemoteSessionProtocol() {
+        let credential = UnlockCredential(
+            hostKey: String(repeating: "ab", count: 32),
+            secret: "123456",
+            preferences: UnlockPreferences(method: .pin, autoUnlock: true, submit: false)
+        )
+        XCTAssertTrue(same(Commands.unlock(7, credential), [
+            "cmd": "unlock", "sid": 7, "secret": "123456", "method": "pin", "submit": false,
+        ]))
+    }
+
+    func testUnlockVaultBindsSavedCredentialToHostIdentity() async {
+        let vault = UnlockVault(service: "app.airhand.tests.\(UUID().uuidString)")
+        let code = "482913"
+        let hostKey = String(repeating: "ab", count: 32)
+        _ = await vault.remove(code: code)
+        let preferences = UnlockPreferences(method: .pin, autoUnlock: true, submit: false)
+
+        let saved = await vault.save(code: code, hostKey: hostKey, secret: "123456", preferences: preferences)
+        XCTAssertTrue(saved)
+        let credential = await vault.load(code: code, hostKey: hostKey)
+        let mismatched = await vault.load(code: code, hostKey: String(repeating: "cd", count: 32))
+        XCTAssertEqual(credential?.preferences, preferences)
+        XCTAssertNil(mismatched)
+        let invalid = await vault.save(code: code, hostKey: "bad", secret: "invalid", preferences: preferences)
+        XCTAssertFalse(invalid)
+
+        let removed = await vault.remove(code: code)
+        let remaining = await vault.load(code: code, hostKey: hostKey)
+        XCTAssertTrue(removed)
+        XCTAssertNil(remaining)
+    }
+
+    func testBroadcastRequiresSingleUseUnexpiredAppAuthorization() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func issue() throws -> BroadcastAuthorization {
+            try BroadcastAuthorization.issue(server: "localhost:4433", fingerprint: "", expires: Date().timeIntervalSince1970 + 3600,
+                                             pairingLease: nil, in: directory)
+        }
+        XCTAssertNil(BroadcastAuthorization.consume(in: directory))
+        let permit = try issue()
+        XCTAssertEqual(BroadcastAuthorization.consume(in: directory)?.id, permit.id)
+        XCTAssertNil(BroadcastAuthorization.consume(in: directory))
+        XCTAssertEqual(BroadcastAuthorization.currentID(in: directory), permit.id)
+        BroadcastAuthorization.revoke(in: directory)
+        XCTAssertNil(BroadcastAuthorization.currentID(in: directory))
+        let stale = try issue()
+        XCTAssertNil(BroadcastAuthorization.consume(in: directory, now: stale.created + 91))
+        _ = try issue()
+        BroadcastAuthorization.revoke(in: directory)
+        XCTAssertNil(BroadcastAuthorization.consume(in: directory))
     }
 
     func testKeyMap() {

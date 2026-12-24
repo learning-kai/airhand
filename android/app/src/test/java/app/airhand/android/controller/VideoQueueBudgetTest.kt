@@ -6,6 +6,15 @@ import org.junit.Test
 
 class VideoQueueBudgetTest {
     @Test
+    fun catchUpDoesNotStarvePresentationAtHighRefreshRates() {
+        assertTrue(DecoderQueueBudget.skipForCatchUp(3, 20_000_000, 5_000_000, 120))
+        assertFalse(DecoderQueueBudget.skipForCatchUp(3, 20_000_000, 13_000_000, 120))
+        assertFalse(DecoderQueueBudget.skipForCatchUp(2, 50_000_000, 17_000_000, 90))
+        assertFalse(DecoderQueueBudget.skipForCatchUp(0, 80_000_000, 1_000_000, 120))
+        assertFalse(DecoderQueueBudget.skipForCatchUp(1, 10_000_000, 1_000_000, 60))
+    }
+
+    @Test
     fun capsPendingAndDecodingFramesAsOneQueue() {
         // 30fps -> 6 帧, 60fps -> 8 帧, 120fps -> 12 帧
         assertFalse(DecoderQueueBudget.isFull(pending = 2, decoding = 3, syncEnabled = false, targetFps = 30))

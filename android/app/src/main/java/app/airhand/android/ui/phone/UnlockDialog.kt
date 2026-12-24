@@ -23,7 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import app.airhand.android.ui.YunshuSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,15 +44,16 @@ import app.airhand.android.data.UnlockMethod
 import app.airhand.android.data.UnlockVault
 
 /**
- * Windows 锁屏解锁配置对话框（支持首页「我的设备」与会话内复用）。
+ * Windows 和 Mac 锁屏解锁配置对话框（支持首页「我的设备」与会话内复用）。
  *
- * 允许用户按设备预填 Windows PIN / 登录密码（经 AndroidKeyStore AES-256-GCM 加密并绑定对端 hostKey），
+ * 按设备保存 Windows PIN 或系统登录密码（经 AndroidKeyStore AES-256-GCM 加密并绑定对端 hostKey），
  * 并自行开关「连接时自动解锁」与「输入后自动按 Enter 提交」。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun WindowsUnlockDialog(
+fun DesktopUnlockDialog(
     code: String,
+    mac: Boolean,
     deviceTitle: String,
     hostKey: String?,
     initialAutoUnlock: Boolean,
@@ -67,7 +68,7 @@ fun WindowsUnlockDialog(
     var visible by remember(code, hostKey) { mutableStateOf(false) }
     var autoUnlock by remember(code, hostKey, initialAutoUnlock) { mutableStateOf(initialAutoUnlock) }
     var autoSubmit by remember(code, hostKey, initialAutoSubmit) { mutableStateOf(initialAutoSubmit) }
-    var method by remember(code, hostKey, initialMethod) { mutableStateOf(initialMethod) }
+    var method by remember(code, hostKey, initialMethod) { mutableStateOf(if (mac) UnlockMethod.PASSWORD else initialMethod) }
     var savedCred by remember(code, hostKey, hasSavedCredential) { mutableStateOf(hasSavedCredential) }
     var errorText by remember(code, hostKey) { mutableStateOf<String?>(null) }
 
@@ -80,7 +81,7 @@ fun WindowsUnlockDialog(
         onDismissRequest = onDismiss,
         title = {
             Column {
-                Text(stringResource(R.string.win_unlock_title))
+                Text(stringResource(if (mac) R.string.mac_unlock_title else R.string.win_unlock_title))
                 if (deviceTitle.isNotBlank()) {
                     Text(
                         deviceTitle,
@@ -93,7 +94,7 @@ fun WindowsUnlockDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
-                    stringResource(R.string.win_unlock_desc),
+                    stringResource(if (mac) R.string.mac_unlock_desc else R.string.win_unlock_desc),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -112,12 +113,12 @@ fun WindowsUnlockDialog(
                             errorText = null
                         },
                         singleLine = true,
-                        label = { Text(stringResource(R.string.win_unlock_secret_label)) },
+                        label = { Text(stringResource(if (mac) R.string.mac_unlock_secret_hint else R.string.win_unlock_secret_label)) },
                         placeholder = {
                             Text(
                                 stringResource(
                                     if (savedCred) R.string.win_unlock_secret_saved_hint
-                                    else R.string.win_unlock_secret_hint,
+                                    else if (mac) R.string.mac_unlock_secret_hint else R.string.win_unlock_secret_hint,
                                 ),
                             )
                         },
@@ -141,38 +142,40 @@ fun WindowsUnlockDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(12.dp))
-                    Text(
-                        stringResource(R.string.win_unlock_method_label),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (hasAnySecret) MaterialTheme.colorScheme.onSurface
-                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        UnlockMethod.entries.forEach { m ->
-                            FilterChip(
-                                selected = method == m,
-                                enabled = hasAnySecret,
-                                onClick = { method = m },
-                                label = {
-                                    Text(
-                                        stringResource(
-                                            when (m) {
-                                                UnlockMethod.AUTO -> R.string.win_unlock_method_auto
-                                                UnlockMethod.PIN -> R.string.win_unlock_method_pin
-                                                UnlockMethod.PASSWORD -> R.string.win_unlock_method_password
-                                            },
-                                        ),
-                                    )
-                                },
-                            )
+                    if (!mac) {
+                        Text(
+                            stringResource(R.string.win_unlock_method_label),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (hasAnySecret) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            UnlockMethod.entries.forEach { m ->
+                                FilterChip(
+                                    selected = method == m,
+                                    enabled = hasAnySecret,
+                                    onClick = { method = m },
+                                    label = {
+                                        Text(
+                                            stringResource(
+                                                when (m) {
+                                                    UnlockMethod.AUTO -> R.string.win_unlock_method_auto
+                                                    UnlockMethod.PIN -> R.string.win_unlock_method_pin
+                                                    UnlockMethod.PASSWORD -> R.string.win_unlock_method_password
+                                                },
+                                            ),
+                                        )
+                                    },
+                                )
+                            }
                         }
+                        Text(
+                            stringResource(R.string.win_unlock_method_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (hasAnySecret) 1f else 0.45f),
+                        )
                     }
-                    Text(
-                        stringResource(R.string.win_unlock_method_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (hasAnySecret) 1f else 0.45f),
-                    )
                     Spacer(Modifier.height(10.dp))
                     DialogToggleRow(
                         title = stringResource(R.string.win_unlock_auto_toggle),
@@ -184,7 +187,7 @@ fun WindowsUnlockDialog(
                     Spacer(Modifier.height(8.dp))
                     DialogToggleRow(
                         title = stringResource(R.string.win_unlock_submit_toggle),
-                        desc = stringResource(R.string.win_unlock_submit_toggle_desc),
+                        desc = stringResource(if (mac) R.string.mac_unlock_submit_toggle_desc else R.string.win_unlock_submit_toggle_desc),
                         checked = autoSubmit,
                         enabled = hasAnySecret,
                         onCheckedChange = { autoSubmit = it },
@@ -243,6 +246,7 @@ fun WindowsUnlockDialog(
                         unlockMethod = method,
                         hostKey = hk,
                         hostName = deviceTitle,
+                        hostOs = if (mac) "macOS" else "Windows",
                     )
                     onSaved(nowHasCred, finalAuto)
                     onDismiss()
@@ -283,6 +287,6 @@ private fun DialogToggleRow(
             )
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        YunshuSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
 }

@@ -4,7 +4,6 @@ import { api } from "../lib/api";
 import { bestCodec } from "../lib/codec";
 import { CODEC_LABEL, DEFAULT_PRESET } from "../lib/presets";
 import { useT, type MsgKey } from "../lib/i18n";
-import { OS } from "../lib/platform";
 import {
   SETTINGS_SCENARIOS,
   detectActiveScenario,
@@ -12,7 +11,6 @@ import {
   type SettingsScenarioSpec,
   type SettingsSearchEntry,
 } from "../lib/settingsSearch";
-import { clearLastQuality } from "../lib/actions";
 import { store, useStore, type NavPage, type SettingsSection } from "../lib/store";
 import {
   DropSettingsTab,
@@ -23,8 +21,12 @@ import {
   UpdateSettingsTab,
 } from "./AppMenu";
 import { ConnectView } from "./ConnectView";
+import { IosScreenShare } from "./IosScreenShare";
 import { EmbeddedDropPanel } from "./ScanDropWindow";
+import { SshDevicesSection, SshQuickConnectPanel } from "./SshWorkspace";
 import { StudioWorkbench } from "./StudioWorkbench";
+import { IOS } from "../lib/ios";
+import { useSshStore } from "../lib/sshClient";
 import {
   IconBolt,
   IconCloud,
@@ -35,6 +37,7 @@ import {
   IconServer,
   IconSettings,
   IconShield,
+  IconTerminal,
 } from "./Icons";
 
 interface SideNavItem {
@@ -58,9 +61,14 @@ export function DesktopWorkspace() {
   const sessions = useStore((s) => s.sessions);
   const decoders = useStore((s) => s.decoders);
   const update = useStore((s) => s.update);
+  const dropOfferBadge = useStore((s) => s.dropOfferBadge);
+  const iosShareActive = useStore((s) => s.iosShareActive);
+  const sshHostsCount = useSshStore((s) => s.hosts.length);
+  const sshUnread = useSshStore((s) => s.tabs.some((tab) => tab.unread));
   const web = api.kind === "web";
 
   const hasDrop = !web && !!api.scandrop;
+  const hasSsh = !web;
   const accountMode = !!(app?.authRequired || account?.enabled);
   const serverManaged = !!(app?.addressesLocked || (account?.enabled && account.loggedIn));
   const hasServer = !!app && !serverManaged;
@@ -69,7 +77,9 @@ export function DesktopWorkspace() {
   const hasUpdateBadge = !!(update?.enabled && update.state === "available");
 
   const activePage: NavPage =
-    navPage === "drop" && !hasDrop ? "devices" : navPage;
+    (navPage === "drop" && !hasDrop) || (navPage === "ssh" && !hasSsh) || (navPage === "share" && !IOS)
+      ? "devices"
+      : navPage;
 
   const sideItems: SideNavItem[] = [
     {
@@ -93,12 +103,32 @@ export function DesktopWorkspace() {
       },
     },
     {
+      id: "ssh",
+      label: "SSH 终端",
+      icon: <IconTerminal size={15} />,
+      badge: sshHostsCount > 0 ? sshHostsCount : null,
+      dot: sshUnread,
+      active: activePage === "ssh",
+      show: hasSsh,
+      onClick: () => store.setNavPage("ssh"),
+    },
+    {
       id: "drop",
       label: t("nav.drop"),
       icon: <IconDrop size={15} />,
+      dot: dropOfferBadge,
       active: activePage === "drop",
       show: hasDrop,
       onClick: () => store.setNavPage("drop"),
+    },
+    {
+      id: "share",
+      label: t("nav.share"),
+      icon: <IconMonitor size={15} />,
+      dot: iosShareActive,
+      active: activePage === "share",
+      show: IOS,
+      onClick: () => store.setNavPage("share"),
     },
     {
       id: "servers",
@@ -174,10 +204,37 @@ export function DesktopWorkspace() {
       <div className="ws-stage">
         {activePage === "devices" && <StudioWorkbench />}
         {activePage === "remote" && <RemotePage />}
+        {activePage === "ssh" && <SshPage />}
         {activePage === "drop" && <DropPage />}
+        {activePage === "share" && <IosScreenShare />}
         {activePage === "settings" && <SettingsPage />}
       </div>
     </div>
+  );
+}
+
+function SshPage() {
+  const [search, setSearch] = useState("");
+  return (
+    <PageShell
+      title="SSH 终端与主机管理"
+      subtitle="纯 Rust 原生 SSH / SFTP 与 Tailscale 主机扫描，支持多标签浮动终端坞"
+      actions={
+        <input
+          type="search"
+          className="studio-input"
+          style={{ width: 220 }}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索 SSH 主机 / 地址 / 分组..."
+        />
+      }
+    >
+      <div className="studio-col" style={{ gap: 16 }}>
+        <SshQuickConnectPanel />
+        <SshDevicesSection searchQuery={search} />
+      </div>
+    </PageShell>
   );
 }
 
@@ -227,7 +284,7 @@ function RemotePage() {
         </button>
       }
     >
-      <ConnectView />
+      <ConnectView scanRequest={0} />
     </PageShell>
   );
 }
@@ -337,35 +394,26 @@ function SettingsPage() {
   const activeSection: SettingsSection = tabs.some((x) => x.id === section) ? section : "general";
 
   const [query, setQuery] = useState("");
-  const [expandHostAdv, setExpandHostAdv] = useState(false);
   const [scenarioNotice, setScenarioNotice] = useState<string | null>(null);
   const draftPreset = useStore((s) => s.draft?.preset ?? DEFAULT_PRESET);
   const autoClipboardSync = useStore((s) => s.autoClipboardSync);
+  const devicePreview = useStore((s) => s.devicePreview);
 
   const activeScenario = detectActiveScenario({
     preset: draftPreset,
     autoClipboardSync,
     lockOnEnd: tray?.lockOnEnd ?? null,
     preventSleep: tray?.preventSleep ?? null,
-    allowRemoteFs: tray?.allowRemoteFs ?? null,
-    allowRemoteTerm: tray?.allowRemoteTerm ?? null,
   });
 
   const applyScenario = (sc: SettingsScenarioSpec) => {
-    clearLastQuality();
     store.patchDraft({ preset: sc.preset });
     store.setAutoClipboardSync(sc.autoClipboardSync);
     if (tray && api.tray) {
       if (tray.lockOnEnd !== null && tray.lockOnEnd !== sc.lockOnEnd) void api.tray.action("lock_on_end");
       if (tray.preventSleep !== null && tray.preventSleep !== sc.preventSleep) void api.tray.action("prevent_sleep");
-      if (sc.allowRemoteFs !== undefined && tray.allowRemoteFs != null && tray.allowRemoteFs !== sc.allowRemoteFs) {
-        void api.tray.action("allow_remote_fs");
-      }
-      if (sc.allowRemoteTerm !== undefined && tray.allowRemoteTerm != null && tray.allowRemoteTerm !== sc.allowRemoteTerm) {
-        void api.tray.action("allow_remote_term");
-      }
     }
-    const name = t(`settings.scenario.${sc.id}.title` as MsgKey);
+    const name = t(`settings.scenario.${sc.id}` as MsgKey);
     setScenarioNotice(t("settings.scenarioApplied", { name }));
     window.setTimeout(() => setScenarioNotice(null), 3200);
   };
@@ -377,13 +425,14 @@ function SettingsPage() {
       hasHost,
       hasServer,
       hasSync,
-      isMac: OS === "mac",
     },
     (k) => t(k as MsgKey),
   );
 
   const toggleStateFor = (entry: SettingsSearchEntry): { checked: boolean; toggle: () => void } | null => {
     switch (entry.action) {
+      case "toggle_device_preview":
+        return { checked: devicePreview, toggle: () => store.setDevicePreview(!devicePreview) };
       case "toggle_clipboard":
         return { checked: autoClipboardSync, toggle: () => store.setAutoClipboardSync(!autoClipboardSync) };
       case "toggle_autostart":
@@ -397,18 +446,6 @@ function SettingsPage() {
       case "toggle_prevent_sleep":
         return tray && tray.preventSleep !== null
           ? { checked: tray.preventSleep, toggle: () => void api.tray?.action("prevent_sleep") }
-          : null;
-      case "toggle_pause_awdl":
-        return tray && tray.pauseAwdl !== null
-          ? { checked: tray.pauseAwdl, toggle: () => void api.tray?.action("pause_awdl") }
-          : null;
-      case "toggle_remote_fs":
-        return tray && tray.allowRemoteFs != null
-          ? { checked: tray.allowRemoteFs, toggle: () => void api.tray?.action("allow_remote_fs") }
-          : null;
-      case "toggle_remote_term":
-        return tray && tray.allowRemoteTerm != null
-          ? { checked: tray.allowRemoteTerm, toggle: () => void api.tray?.action("allow_remote_term") }
           : null;
       default:
         return null;
@@ -489,9 +526,6 @@ function SettingsPage() {
                         type="button"
                         className="studio-btn studio-btn-xs"
                         onClick={() => {
-                          if (entry.id === "remote_term" || entry.id === "pause_awdl") {
-                            setExpandHostAdv(true);
-                          }
                           store.setSettingsSection(entry.section);
                           setQuery("");
                         }}
@@ -519,7 +553,7 @@ function SettingsPage() {
                   title={t(`settings.scenario.${sc.id}.desc` as MsgKey)}
                   onClick={() => applyScenario(sc)}
                 >
-                  {t(`settings.scenario.${sc.id}.title` as MsgKey)}
+                  {t(`settings.scenario.${sc.id}` as MsgKey)}
                 </button>
               );
             })}
@@ -549,7 +583,7 @@ function SettingsPage() {
           )}
         </div>
       )}
-      {activeSection === "host" && <HostSettingsTab defaultExpandAdvanced={expandHostAdv} />}
+      {activeSection === "host" && <HostSettingsTab />}
       {activeSection === "server" && <ServerSettingsTab />}
       {activeSection === "sync" && <SyncSettingsTab />}
     </PageShell>

@@ -1,6 +1,7 @@
 package app.airhand.android.ui.session
 
 import android.content.res.Configuration
+import app.airhand.android.core.PathKind
 import app.airhand.android.ui.hudPathLabelRes
 import app.airhand.android.ui.pathLabelRes
 import androidx.activity.compose.BackHandler
@@ -75,13 +76,14 @@ import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Mouse
-import androidx.compose.material.icons.outlined.BurstMode
+import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SportsEsports
@@ -101,12 +103,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -116,13 +120,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import app.airhand.android.ui.YunshuSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -145,16 +148,22 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.airhand.android.AirhandApp
+import app.airhand.android.BuildConfig
 import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.controller.VideoDecoder
@@ -172,24 +181,20 @@ import app.airhand.android.core.TransferHistory
 import app.airhand.android.core.VirtualDisplaySpec
 import app.airhand.android.data.ScaleMode
 import app.airhand.android.data.SessionMenuStyle
-import app.airhand.android.data.SavedDevice
 import app.airhand.android.data.Settings
 import app.airhand.android.data.TouchMode
 import app.airhand.android.data.UnlockMethod
 import app.airhand.android.data.WheelMode
-import app.airhand.android.ui.BurstCameraActivity
+import app.airhand.android.ui.AutoKeyboardChoice
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.KeyRemapSection
 import app.airhand.android.ui.Messages
-import app.airhand.android.ui.RemoteExplorerDialog
-import app.airhand.android.ui.RemoteTerminalDialog
 import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.QrScannerActivity
-import app.airhand.android.ui.QrShareDialog
+import app.airhand.android.ui.ScanDropRoomDialog
 import app.airhand.android.ui.phone.TransferRecordCard
-import app.airhand.android.ui.phone.WindowsUnlockDialog
-import app.airhand.android.ui.phone.presetDesc
-import app.airhand.android.ui.phone.presetName
+import app.airhand.android.ui.phone.DesktopUnlockDialog
+import app.airhand.android.ui.phone.QualityDeck
 import app.airhand.android.ui.phone.wheelModeDesc
 import app.airhand.android.ui.phone.wheelModeName
 import app.airhand.android.ui.snapPercent
@@ -200,8 +205,10 @@ import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/** 手机上看到的操作方式：触控板 / 触屏（控制手机时"触屏"就是直通） */
 private enum class UiMode { TRACKPAD, TOUCH }
+private enum class MouseOverlay { OFF, EXPANDED, COLLAPSED }
+private enum class KeyboardMode { SYSTEM, VIRTUAL }
+private data class SessionKeyboard(val mode: KeyboardMode, val automatic: Boolean)
 
 /** 实际的手势方式："触屏"在对方是手机时是直通，对方能接收多点触摸时每个手指都传过去 */
 private fun gestureMode(m: UiMode, os: OsKind, touch: Boolean) = when {
@@ -237,7 +244,6 @@ fun PhoneSession(
     session: RemoteSession,
     view: RemoteView,
     kb: KeyboardController,
-    keyboardOpen: MutableState<Boolean>,
     landscape: Boolean,
     inPip: Boolean = false,
     displayHz: Float = 0f,
@@ -268,7 +274,7 @@ fun PhoneSession(
         val covered = SessionStatus(session, big = false, onExit = onExit)
         if (shouldMountControls) {
             PhoneSessionControls(
-                session, view, kb, keyboardOpen, landscape, inPip, displayHz, live, covered,
+                session, view, kb, landscape, inPip, displayHz, live, covered,
                 onRotate, onPinScreen, onSuspend, onExit,
             )
         }
@@ -286,7 +292,6 @@ private fun PhoneSessionControls(
     session: RemoteSession,
     view: RemoteView,
     kb: KeyboardController,
-    keyboardOpen: MutableState<Boolean>,
     landscape: Boolean,
     inPip: Boolean,
     displayHz: Float,
@@ -326,23 +331,54 @@ private fun PhoneSessionControls(
     val touch = hello?.touch == true
     val actions = hello?.actions ?: emptyList()
 
-    var mode by remember(os) { mutableStateOf(initialMode(settings.touchMode, os)) }
+    var mode by remember(session, os, settings.touchMode) { mutableStateOf(initialMode(settings.touchMode, os)) }
+    var collapsedPosition by remember(session) { mutableStateOf<IntOffset?>(null) }
     var menu by remember { mutableStateOf(false) }
-    var drawerOpen by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(Page.MAIN) }
     var confirmExit by remember { mutableStateOf(false) }
     var confirmPower by remember { mutableStateOf<String?>(null) }
     val viewOnlyOn by session.viewOnlyState.collectAsState()
-    var hudExplorerOpen by remember { mutableStateOf(false) }
-    var hudTerminalOpen by remember { mutableStateOf(false) }
-    var hudTerminalCwd by remember { mutableStateOf<String?>(null) }
+    val powerAllowed = PowerEligibility.canSend(
+        os = os,
+        paired = savedDevice != null,
+        live = live,
+        monitorMode = session.monitorMode,
+        viewOnly = viewOnlyOn,
+        supportsPower = hello?.supportsPower == true,
+    )
     var dismissed by remember { mutableStateOf(setOf<String>()) }
     // 防窥模式 / 扩展副屏没能打开：菜单关着时也要让用户知道（关掉提示之后再失败一次时重新显示）
     LaunchedEffect(privacy) { if (privacy != PrivacyState.FAILED) dismissed = dismissed - PRIVACY_NOTICE }
     LaunchedEffect(extend) { if (extend != ExtendState.FAILED) dismissed = dismissed - EXTEND_NOTICE }
-    val gm = gestureMode(mode, os, touch)
+    val panelAllowed = live && !covered && !inPip && !viewOnlyOn && !session.monitorMode && os != OsKind.IOS
+    var keyboard by remember(session) { mutableStateOf<SessionKeyboard?>(null) }
+    val virtualKeyboard = keyboard?.mode == KeyboardMode.VIRTUAL
+    val imeRequested = keyboard?.mode == KeyboardMode.SYSTEM
+    var keyboardPage by remember(session, keyboard != null) { mutableIntStateOf(0) }
+    var panelHeight by remember(virtualKeyboard) { mutableIntStateOf(0) }
+    var panelSpeed by remember(session, settings.trackpadSensitivity) { mutableIntStateOf(settings.trackpadSensitivity) }
+    var mouse by remember(session, viewOnlyOn) { mutableStateOf(MouseOverlay.OFF) }
+    val virtualMouse = mouse == MouseOverlay.EXPANDED
+    val gm = gestureMode(if (virtualMouse) UiMode.TRACKPAD else mode, os, touch)
+    val inputSpeed = if (virtualMouse) panelSpeed else settings.trackpadSensitivity
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var resumed by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    DisposableEffect(lifecycle, session, panelAllowed) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumed = true
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                resumed = false
+                keyboard = null
+                kb.mods.clear()
+                kb.releaseKeys()
+                view.gestures.cancel()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val tipKey = gm.name.lowercase()
-    val showTips = live && tipKey !in settings.tipsSeen
+    val showTips = live && !virtualMouse && keyboard == null && tipKey !in settings.tipsSeen
 
     // 游戏按键：只在控制电脑时有（手机那边是触摸，没有键盘可按）
     val games by app.games.flow.collectAsState()
@@ -368,7 +404,7 @@ private fun PhoneSessionControls(
     LaunchedEffect(
         settings.threeFingerDrag,
         settings.pinchRemoteZoom,
-        settings.trackpadSensitivity,
+        inputSpeed,
         settings.twoFingerSwipeNav,
         settings.dualEdgePin,
         os,
@@ -376,7 +412,7 @@ private fun PhoneSessionControls(
         view.setTrackpad(
             settings.threeFingerDrag,
             settings.pinchRemoteZoom,
-            settings.trackpadSensitivity,
+            inputSpeed,
             os == OsKind.MAC,
             settings.twoFingerSwipeNav,
             settings.dualEdgePin,
@@ -392,85 +428,102 @@ private fun PhoneSessionControls(
     LaunchedEffect(displays, currentDisplay) {
         displays.firstOrNull { it.index == currentDisplay }?.let { view.setRemoteSize(it.width, it.height) }
     }
-    LaunchedEffect(gm, viewOnlyOn) {
+    LaunchedEffect(gm, virtualMouse, viewOnlyOn) {
         view.gestures.cancel()
         view.gestures.mode = gm
         view.showCursor = !viewOnlyOn && (gm == Gestures.Mode.TRACKPAD || gm == Gestures.Mode.TOUCH)
     }
 
-    // 键盘：由菜单打开，或在电脑点击文本输入框时自动弹出；用系统的返回收起时同步状态
+    // 手动切换键盘只影响本次输入。离开远端输入框时只收起自动打开的键盘。
     val imeVisible = WindowInsets.isImeVisible
-    var imeWasVisible by remember { mutableStateOf(false) }
-    var keyboardAutoOpened by remember { mutableStateOf(false) }
-    LaunchedEffect(viewOnlyOn) {
-        if (viewOnlyOn && keyboardOpen.value) {
-            keyboardOpen.value = false
-            keyboardAutoOpened = false
+    var imeWasVisible by remember(session) { mutableStateOf(false) }
+    fun showKeyboard(mode: KeyboardMode, automatic: Boolean = false) {
+        if (!panelAllowed) return
+        menu = false
+        kb.mods.clear()
+        keyboard = SessionKeyboard(mode, automatic)
+    }
+    fun hideKeyboard() {
+        keyboard = null
+        kb.mods.clear()
+    }
+    fun toggleMouse() {
+        if (!panelAllowed) return
+        menu = false
+        if (mouse == MouseOverlay.OFF) {
+            hideKeyboard()
+            mouse = MouseOverlay.EXPANDED
+        } else {
+            mouse = MouseOverlay.OFF
         }
     }
-    LaunchedEffect(keyboardOpen.value) { if (keyboardOpen.value) view.showKeyboard() else view.hideKeyboard() }
+    LaunchedEffect(panelAllowed) {
+        if (!panelAllowed) hideKeyboard()
+    }
+    LaunchedEffect(imeRequested) { if (imeRequested) view.showKeyboard() else view.hideKeyboard() }
     LaunchedEffect(imeVisible) {
-        if (imeWasVisible && !imeVisible) {
-            keyboardOpen.value = false
-            keyboardAutoOpened = false
-        }
+        // 切到虚拟键盘后，系统输入法的收起动画可能才结束。
+        if (imeWasVisible && !imeVisible && keyboard?.mode == KeyboardMode.SYSTEM) hideKeyboard()
         imeWasVisible = imeVisible
     }
-    LaunchedEffect(session, settings.autoShowKeyboard, settings.externalKeyboardToRemote) {
-        session.textInputFocus.collect { active ->
-            if (active) {
-                if (!live || menu || editor != null || session.viewOnly || !settings.autoShowKeyboard) return@collect
-                val cfg = ctx.resources.configuration
-                val hwKbControllingRemote = settings.externalKeyboardToRemote &&
-                    cfg.keyboard != Configuration.KEYBOARD_NOKEYS &&
-                    cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
-                if (hwKbControllingRemote) return@collect
-                keyboardAutoOpened = true
-                if (keyboardOpen.value) {
-                    view.showKeyboard()
-                } else {
-                    keyboardOpen.value = true
-                }
-            } else if (keyboardAutoOpened && keyboardOpen.value) {
-                keyboardAutoOpened = false
-                keyboardOpen.value = false
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val onTextFocus by rememberUpdatedState<(Boolean) -> Unit> { active ->
+        if (!active) {
+            if (keyboard?.automatic == true) hideKeyboard()
+        } else if (panelAllowed && resumed && windowFocused && !menu && editor == null && !confirmExit &&
+            !unlockDialog && !session.viewOnly && settings.autoShowKeyboard && keyboard == null && !imeVisible
+        ) {
+            val cfg = ctx.resources.configuration
+            val hardwareKeyboardActive = settings.externalKeyboardToRemote &&
+                cfg.keyboard != Configuration.KEYBOARD_NOKEYS &&
+                cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+            if (!hardwareKeyboardActive) {
+                val preferred = if (settings.autoUseVirtualKeyboard) KeyboardMode.VIRTUAL else KeyboardMode.SYSTEM
+                showKeyboard(preferred, automatic = true)
             }
         }
     }
+    LaunchedEffect(session) {
+        session.textInputFocus.collect { onTextFocus(it) }
+    }
 
     // 保持远程画面持有焦点，防止菜单关闭或浮层重组抢走焦点导致外接键盘事件绕行本机输入法 Binder IPC
-    LaunchedEffect(live, menu, drawerOpen, keyboardOpen.value, editor) {
-        if (live && !menu && !drawerOpen && editor == null && !view.hasFocus()) {
+    LaunchedEffect(live, menu, imeRequested, editor) {
+        if (live && !menu && editor == null && !view.hasFocus()) {
             view.requestFocus()
         }
     }
 
     LaunchedEffect(inPip) {
         if (inPip) {
+            hideKeyboard()
             menu = false
-            drawerOpen = false
             confirmExit = false
             unlockDialog = false
             editor = null
-            keyboardOpen.value = false
         }
     }
 
-    BackHandler(enabled = !inPip && live && !covered && drawerOpen && !menu && editor == null) { drawerOpen = false }
-    BackHandler(enabled = !inPip && live && !covered && !menu && !drawerOpen && editor == null) { confirmExit = true }
+    BackHandler(enabled = !inPip && live && !covered && !menu && editor == null) {
+        when {
+            keyboard != null -> hideKeyboard()
+            virtualMouse && panelAllowed -> mouse = MouseOverlay.COLLAPSED
+            else -> confirmExit = true
+        }
+    }
 
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val keysBar = if (imeVisible) (if (landscape) 36.dp else 44.dp) else 0.dp
     val navActions = androidNavActions.filter { it in actions }
-    val navBar = if (live && navActions.isNotEmpty() && settings.navKeys && !imeVisible) 48.dp else 0.dp
+    val navBar = if (live && !virtualKeyboard && navActions.isNotEmpty() && settings.navKeys && !imeVisible) 48.dp else 0.dp
     // 画面不跟着键盘缩小：键盘和特殊键挡着多高告诉 RemoteView，它把画面（放不下时是光标所在的地方）挪到键盘上面
     val density = LocalDensity.current
-    val imeInsetPx = if (imeVisible) with(density) { (imeBottom + keysBar).toPx() } else 0f
+    val imeInsetPx = if (imeVisible) with(density) { (imeBottom + keysBar).toPx() } else panelHeight.toFloat()
     LaunchedEffect(imeInsetPx, landscape) { view.setKeyboardInset(imeInsetPx) }
 
     Box(Modifier.fillMaxSize()) {
         // 游戏按键：连上了、没盖住、没开键盘（键盘会挡住）、没在编辑时才显示；收起、换方案都先松开按着的键
-        val showGame = !inPip && gameOn && live && !covered && !imeVisible && editor == null
+        val showGame = !virtualMouse && !inPip && gameOn && live && !covered && !imeVisible && editor == null && !virtualKeyboard && !viewOnlyOn
         LaunchedEffect(showGame, gameLayout) { view.setGame(if (showGame) gameLayout else null) }
 
         // 被控端的提示（采集失败、不能操作……）和本机的问题
@@ -485,7 +538,7 @@ private fun PhoneSessionControls(
                 Modifier
                     .align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(top = 52.dp, start = 12.dp, end = 12.dp),
+                    .padding(top = 6.dp, start = 12.dp, end = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -523,8 +576,8 @@ private fun PhoneSessionControls(
                         }
                     }
                 }
-                if (os == OsKind.WINDOWS && hostLocked && live && !covered) {
-                    WindowsUnlockPill(
+                if ((os == OsKind.WINDOWS || os == OsKind.MAC) && hostLocked && live && !covered) {
+                    DesktopUnlockPill(
                         busy = unlockBusy,
                         hasCredential = hasUnlockCred,
                         onUnlock = { session.unlockNow() },
@@ -572,16 +625,26 @@ private fun PhoneSessionControls(
             }
         }
 
-        if (!inPip && imeVisible) {
+        if (panelAllowed && imeVisible && imeRequested) {
             KeysBar(
                 kb,
                 os,
                 compact = landscape,
-                onHide = { keyboardOpen.value = false },
+                onVirtualKeyboard = { showKeyboard(KeyboardMode.VIRTUAL, automatic = keyboard?.automatic == true) },
+                onHide = ::hideKeyboard,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = imeBottom)
                     .height(keysBar),
+            )
+        } else if (virtualKeyboard && panelAllowed && !imeVisible && !menu && editor == null) {
+            VirtualControls(
+                session, os, actions,
+                page = keyboardPage,
+                onPage = { keyboardPage = it },
+                onClose = ::hideKeyboard,
+                onIme = { showKeyboard(KeyboardMode.SYSTEM, automatic = keyboard?.automatic == true) },
+                modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { panelHeight = it.height },
             )
         } else if (!inPip && navBar > 0.dp) {
             AndroidNavBar(
@@ -593,48 +656,50 @@ private fun PhoneSessionControls(
             )
         }
 
-        if (!inPip && !covered && editor == null) {
-            TabletSessionHud(
+        if (mouse != MouseOverlay.OFF && panelAllowed && resumed && windowFocused &&
+            keyboard == null && !menu && editor == null && !imeVisible && !confirmExit && !unlockDialog
+        ) {
+            val mouseCollapsed = mouse == MouseOverlay.COLLAPSED
+            FloatingVirtualMouse(
                 session = session,
-                hostName = name,
-                os = os,
-                settings = settings,
-                landscape = landscape,
-                displayHz = displayHz,
-                hideTopBarForIme = imeVisible && landscape,
-                drawerOpen = drawerOpen,
-                onDrawerOpenChange = { drawerOpen = it },
-                onToggleStats = { app.updateSettings { it.copy(showStats = !it.showStats) } },
+                view = view,
+                speed = panelSpeed,
+                onSpeed = { panelSpeed = it },
+                collapsed = mouseCollapsed,
+                onCollapse = { mouse = if (it) MouseOverlay.COLLAPSED else MouseOverlay.EXPANDED },
+                collapsedPosition = collapsedPosition,
+                onMoveCollapsed = { collapsedPosition = it },
+                modifier = Modifier.fillMaxSize().padding(bottom = navBar)
+                    .then(if (mouseCollapsed) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier),
+            )
+        }
+
+        if (!inPip && !covered && editor == null) {
+            val audioOn by session.audioOn.collectAsState()
+            MenuHandle(
+                bottomInset = imeBottom + keysBar + navBar + with(density) { panelHeight.toDp() },
+                autoHide = settings.floatingHandleAutoHide,
+                opacityPct = settings.floatingHandleOpacity,
+                menuOpen = menu,
+                audioOn = audioOn,
+                showTransferQuick = settings.transferFloatMenu,
                 onKeyboard = {
-                    if (!viewOnlyOn) {
-                        keyboardAutoOpened = false
-                        keyboardOpen.value = !keyboardOpen.value
-                    }
+                    if (virtualKeyboard) hideKeyboard() else showKeyboard(KeyboardMode.VIRTUAL)
                 },
-                onRotate = onRotate,
-                onUpdateSettings = { update -> app.updateSettings(update) },
-                onOpenSubMenu = { target ->
-                    when (target) {
-                        "EXPLORER" -> hudExplorerOpen = true
-                        "TERMINAL" -> {
-                            hudTerminalCwd = null
-                            hudTerminalOpen = true
-                        }
-                        else -> {
-                            page = when (target) {
-                                "DISPLAY_AUDIO" -> Page.DISPLAY_AUDIO
-                                "MOUSE_TOUCH" -> Page.MOUSE_TOUCH
-                                "KEYBOARD" -> Page.KEYBOARD
-                                "DROP" -> Page.DROP
-                                "ON_SCREEN_KEYS" -> Page.ON_SCREEN_KEYS
-                                "POWER" -> Page.POWER
-                                else -> Page.MAIN
-                            }
-                            menu = true
-                        }
-                    }
+                mouseEnabled = mouse != MouseOverlay.OFF,
+                onMouse = ::toggleMouse,
+                allowInput = panelAllowed,
+                onToggleAudio = { session.setAudio(!audioOn) },
+                onTransfer = {
+                    hideKeyboard()
+                    page = Page.DROP
+                    menu = true
                 },
-                onDisconnect = { confirmExit = true },
+                onOpenMenu = {
+                    hideKeyboard()
+                    page = Page.MAIN
+                    menu = true
+                },
             )
         }
 
@@ -689,6 +754,7 @@ private fun PhoneSessionControls(
                     Page.MAIN -> MainMenu(
                         session, name, landscape, gameOn,
                         os = os,
+                        powerEnabled = powerAllowed,
                         viewOnlyOn = viewOnlyOn,
                         onToggleViewOnly = {
                             val next = !viewOnlyOn
@@ -703,13 +769,10 @@ private fun PhoneSessionControls(
                             menu = false
                             onRotate()
                         },
-                        onKeyboard = {
-                            menu = false
-                            if (!viewOnlyOn) {
-                                keyboardAutoOpened = false
-                                keyboardOpen.value = true
-                            }
-                        },
+                        onKeyboard = { showKeyboard(KeyboardMode.SYSTEM) },
+                        onVirtualKeyboard = { showKeyboard(KeyboardMode.VIRTUAL) },
+                        mouseEnabled = mouse != MouseOverlay.OFF,
+                        onMouse = ::toggleMouse,
                         onPage = { page = it },
                         onClose = { menu = false },
                         onSuspend = {
@@ -739,7 +802,11 @@ private fun PhoneSessionControls(
                             os = os,
                             mode = mode,
                             settings = settings,
-                            onMode = { mode = it },
+                            onMode = {
+                                mode = it
+                                if (mouse != MouseOverlay.OFF) mouse = MouseOverlay.OFF
+                                menu = false
+                            },
                             onUpdate = { update -> app.updateSettings(update) },
                             onPinScreen = {
                                 menu = false
@@ -777,7 +844,7 @@ private fun PhoneSessionControls(
                                 session.code,
                                 onEdit = { l ->
                                     menu = false
-                                    keyboardOpen.value = false
+                                    hideKeyboard()
                                     app.games.setDevice(session.code, on = true, layout = l.id)
                                     editor = view.newEditor(l)
                                 },
@@ -795,7 +862,7 @@ private fun PhoneSessionControls(
                         DropCategoryPage(session)
                     }
                     Page.POWER -> SubPage(stringResource(R.string.power_menu), { page = Page.MAIN }) {
-                        PowerCategoryPage(
+                        if (powerAllowed) PowerCategoryPage(
                             onSelect = { action ->
                                 menu = false
                                 if (action == "lock") {
@@ -951,42 +1018,11 @@ private fun PhoneSessionControls(
         )
     }
 
-    if (hudExplorerOpen || hudTerminalOpen) {
-        val hudDev = remember(session.code) {
-            app.devices.get(session.code) ?: SavedDevice(
-                code = session.code,
-                alias = null,
-                hostName = session.hostName.value,
-                hostOs = session.hostOs.value,
-                resume = null,
-                hostKey = session.hostKey,
-                lastUsed = System.currentTimeMillis(),
-            )
-        }
-        if (hudExplorerOpen) {
-            RemoteExplorerDialog(
-                device = hudDev,
-                onDismiss = { hudExplorerOpen = false },
-                onOpenTerminal = { cwd ->
-                    hudExplorerOpen = false
-                    hudTerminalCwd = cwd.ifBlank { null }
-                    hudTerminalOpen = true
-                },
-            )
-        }
-        if (hudTerminalOpen) {
-            RemoteTerminalDialog(
-                device = hudDev,
-                initialCwd = hudTerminalCwd,
-                onDismiss = { hudTerminalOpen = false },
-            )
-        }
-    }
-
     if (unlockDialog) {
         val unlockCode = session.effectiveUnlockCode()
-        WindowsUnlockDialog(
+        DesktopUnlockDialog(
             code = unlockCode,
+            mac = os == OsKind.MAC,
             deviceTitle = name.ifBlank { Code.format(unlockCode) },
             hostKey = session.currentHostKey(),
             initialAutoUnlock = savedDevice?.autoUnlock == true,
@@ -1002,7 +1038,7 @@ private fun PhoneSessionControls(
 }
 
 @Composable
-private fun WindowsUnlockPill(
+private fun DesktopUnlockPill(
     busy: Boolean,
     hasCredential: Boolean,
     onUnlock: () -> Unit,
@@ -1173,6 +1209,9 @@ private fun MenuHandle(
     audioOn: Boolean,
     showTransferQuick: Boolean,
     onKeyboard: () -> Unit,
+    mouseEnabled: Boolean,
+    onMouse: () -> Unit,
+    allowInput: Boolean,
     onToggleAudio: () -> Unit,
     onTransfer: () -> Unit,
     onOpenMenu: () -> Unit,
@@ -1208,7 +1247,7 @@ private fun MenuHandle(
     val isLeft = side < 0.5f
     val isDocked = docked && drag == null && !quickBarOpen
     val ballSize = 46.dp
-    val quickCount = if (showTransferQuick) 4 else 3
+    val quickCount = 2 + (if (showTransferQuick) 1 else 0) + (if (allowInput) 2 else 0)
     val expandedWidth = 46.dp + (quickCount * 38).dp + 12.dp
 
     val handleWidth by animateDpAsState(
@@ -1392,10 +1431,21 @@ private fun MenuHandle(
                             wakeTick++
                         }
                     }
-                    QuickPillIcon(Icons.Outlined.Keyboard, stringResource(R.string.menu_keyboard)) {
-                        quickBarOpen = false
-                        wakeTick++
-                        onKeyboard()
+                    if (allowInput) {
+                        QuickPillIcon(Icons.Outlined.Keyboard, stringResource(R.string.vi_keyboard)) {
+                            quickBarOpen = false
+                            wakeTick++
+                            onKeyboard()
+                        }
+                        QuickPillIcon(
+                            Icons.Outlined.Mouse,
+                            stringResource(if (mouseEnabled) R.string.vi_mouse_exit else R.string.vi_mouse),
+                            active = mouseEnabled,
+                        ) {
+                            quickBarOpen = false
+                            wakeTick++
+                            onMouse()
+                        }
                     }
                     QuickPillIcon(
                         if (audioOn) Icons.AutoMirrored.Outlined.VolumeUp else Icons.AutoMirrored.Outlined.VolumeOff,
@@ -1439,19 +1489,11 @@ private fun MenuHandle(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Brand.gradient),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        androidx.compose.foundation.Image(
-                            painterResource(R.drawable.ic_launcher_foreground),
-                            stringResource(R.string.menu),
-                            Modifier.size(44.dp),
-                        )
-                    }
+                    androidx.compose.foundation.Image(
+                        painterResource(R.drawable.ic_yunshu_brand),
+                        stringResource(R.string.menu),
+                        Modifier.size(32.dp),
+                    )
                 }
             }
         }
@@ -1460,20 +1502,11 @@ private fun MenuHandle(
 
 @Composable
 private fun QuickPillBrandOrb(onClick: () -> Unit) {
-    Box(
-        Modifier
-            .size(34.dp)
-            .clip(CircleShape)
-            .background(Brand.gradient)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        androidx.compose.foundation.Image(
-            painterResource(R.drawable.ic_launcher_foreground),
-            stringResource(R.string.menu),
-            Modifier.size(44.dp),
-        )
-    }
+    androidx.compose.foundation.Image(
+        painterResource(R.drawable.ic_yunshu_brand),
+        stringResource(R.string.menu),
+        Modifier.size(34.dp).clickable(onClick = onClick),
+    )
 }
 
 @Composable
@@ -1538,6 +1571,7 @@ private fun StatsHud(session: RemoteSession, displayHz: Float = 0f) {
     val targetFpsVal = st?.targetFps ?: quality.fps
     val actualFpsVal = dec?.renderedFps ?: st?.fps
     val fps = actualFpsVal?.let { "%.1f/%d".format(Locale.US, it, targetFpsVal) } ?: none
+    val hostFps = st?.hostFps?.takeIf { it > 0f }?.let { "%.1f".format(Locale.US, it) }
     val resolution = if (w > 0) "$w×$h" else none
     val targetKbpsVal = st?.targetKbps ?: quality.kbps
     val bitrate = st?.kbps?.takeIf { it > 0f }?.let {
@@ -1581,6 +1615,7 @@ private fun StatsHud(session: RemoteSession, displayHz: Float = 0f) {
             HudItem(stringResource(R.string.hud_codec), if (hdrActive) "$codec HDR10" else codec)
             HudItem(stringResource(R.string.hud_resolution), resolution)
             HudItem(stringResource(R.string.hud_fps), fps)
+            hostFps?.let { HudItem(stringResource(R.string.hud_host_fps), it) }
             if (displayHz > 0f) {
                 HudItem(stringResource(R.string.hud_display_hz), "${displayHz.roundToInt()}Hz")
             }
@@ -1590,6 +1625,9 @@ private fun StatsHud(session: RemoteSession, displayHz: Float = 0f) {
             HudItem(stringResource(R.string.hud_jitter), jitter)
             HudItem(stringResource(R.string.hud_drops), dropsText)
             HudItem(stringResource(R.string.hud_stall), stall)
+            dec?.frameGapP95Ms?.let { gap ->
+                HudItem(stringResource(R.string.hud_frame_gap), "%.1fms".format(Locale.US, gap))
+            }
             if (stages != null) {
                 HudItem(stringResource(R.string.hud_capture), capStage)
                 HudItem(stringResource(R.string.hud_encode), encStage)
@@ -1638,10 +1676,14 @@ private fun MainMenu(
     landscape: Boolean,
     gameOn: Boolean,
     os: OsKind,
+    powerEnabled: Boolean,
     viewOnlyOn: Boolean,
     onToggleViewOnly: () -> Unit,
     onRotate: () -> Unit,
     onKeyboard: () -> Unit,
+    onVirtualKeyboard: () -> Unit,
+    mouseEnabled: Boolean,
+    onMouse: () -> Unit,
     onPage: (Page) -> Unit,
     onClose: () -> Unit,
     onSuspend: () -> Unit,
@@ -1671,17 +1713,17 @@ private fun MainMenu(
             Column(Modifier.weight(1f)) {
                 Text(name.ifBlank { Code.format(session.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val parts = listOfNotNull(
-                    encoder?.codec?.label,
-                    (video ?: stats?.takeIf { it.width > 0 }?.let { it.width to it.height })?.let { "${it.first}×${it.second}" },
-                    stats?.let { "${it.fps.roundToInt()} fps" },
-                    stats?.rttMs?.let { stringResource(R.string.latency_ms, it.roundToInt()) },
                     stats?.takeIf { it.width > 0 }?.let { stringResource(pathLabelRes(it)) },
+                    stats?.rttMs?.let { stringResource(R.string.latency_ms, it.roundToInt()) },
+                    stats?.let { "${it.fps.roundToInt()} fps" },
+                    (video ?: stats?.takeIf { it.width > 0 }?.let { it.width to it.height })?.let { "${it.first}×${it.second}" },
+                    encoder?.codec?.label,
                 )
                 Text(
                     parts.joinToString(" · ").ifEmpty { Code.format(session.code) },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1690,13 +1732,24 @@ private fun MainMenu(
     }
     Spacer(Modifier.height(10.dp))
 
-    // 4 个最高频单步快捷动作
+    if (!viewOnlyOn && os != OsKind.IOS) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            Action(Icons.Outlined.Keyboard, stringResource(R.string.vi_keyboard), Modifier.weight(1f), onClick = onVirtualKeyboard)
+            Action(
+                Icons.Outlined.Mouse,
+                stringResource(if (mouseEnabled) R.string.vi_mouse_exit else R.string.vi_mouse),
+                Modifier.weight(1f),
+                active = mouseEnabled,
+                onClick = onMouse,
+            )
+            Action(Icons.Outlined.KeyboardCommandKey, stringResource(R.string.vi_ime), Modifier.weight(1f), onClick = onKeyboard)
+        }
+    }
     FlowRow(
         Modifier.padding(horizontal = 12.dp),
-        maxItemsInEachRow = 4,
+        maxItemsInEachRow = 3,
     ) {
         val cell = Modifier.weight(1f)
-        Action(Icons.Outlined.Keyboard, stringResource(R.string.menu_keyboard), cell, onClick = onKeyboard)
         Action(
             if (audioOn) Icons.AutoMirrored.Outlined.VolumeUp else Icons.AutoMirrored.Outlined.VolumeOff,
             stringResource(if (audioOn) R.string.menu_sound_on else R.string.menu_sound_off),
@@ -1743,8 +1796,8 @@ private fun MainMenu(
         Action(Icons.Outlined.KeyboardCommandKey, stringResource(R.string.cat_keyboard), cell) { onPage(Page.KEYBOARD) }
         Action(Icons.Outlined.SportsEsports, stringResource(R.string.cat_on_screen_keys), cell, active = gameOn) { onPage(Page.ON_SCREEN_KEYS) }
         Action(Icons.Outlined.Visibility, stringResource(R.string.view_only_toggle), cell, active = viewOnlyOn, onClick = onToggleViewOnly)
-        Action(Icons.Outlined.PictureInPictureAlt, "挂起后台", cell, onClick = onSuspend)
-        if (os == OsKind.WINDOWS) {
+        Action(Icons.Outlined.PictureInPictureAlt, stringResource(R.string.vi_suspend), cell, onClick = onSuspend)
+        if (powerEnabled) {
             Action(Icons.Outlined.PowerSettingsNew, stringResource(R.string.power_menu), cell) { onPage(Page.POWER) }
         }
         Action(Icons.AutoMirrored.Outlined.HelpOutline, stringResource(R.string.cat_help_info), cell) { onPage(Page.HELP) }
@@ -1914,23 +1967,41 @@ private fun SubPage(title: String, onBack: () -> Unit, content: @Composable () -
     content()
 }
 
-private data class Combo(val label: Int, val codes: List<String>)
+internal data class Combo(val label: Int, val codes: List<String>) {
+    fun keys(os: OsKind): String = codes.joinToString(" + ") {
+        VirtualKeys.label(it, shift = false, mac = os == OsKind.MAC)
+    }
+}
 
-private fun combos(os: OsKind): List<Combo> = when (os) {
+internal fun combos(os: OsKind): List<Combo> = when (os) {
+    OsKind.ANDROID, OsKind.IOS -> emptyList()
     OsKind.MAC -> listOf(
+        Combo(R.string.vi_region, listOf("MetaLeft", "ShiftLeft", "Digit4")),
+        Combo(R.string.vi_mac_full, listOf("MetaLeft", "ShiftLeft", "Digit3")),
         Combo(R.string.combo_cmd_tab, listOf("MetaLeft", "Tab")),
         Combo(R.string.combo_spotlight, listOf("MetaLeft", "Space")),
         Combo(R.string.combo_mission_control, listOf("ControlLeft", "ArrowUp")),
-        Combo(R.string.combo_cmd_w, listOf("MetaLeft", "KeyW")),
+        Combo(R.string.combo_close_window, listOf("MetaLeft", "KeyW")),
         Combo(R.string.combo_cmd_q, listOf("MetaLeft", "KeyQ")),
         Combo(R.string.combo_force_quit, listOf("MetaLeft", "AltLeft", "Escape")),
-        Combo(R.string.combo_lock_mac, listOf("ControlLeft", "MetaLeft", "KeyQ")),
+        Combo(R.string.combo_lock, listOf("ControlLeft", "MetaLeft", "KeyQ")),
         Combo(R.string.combo_screenshot_mac, listOf("MetaLeft", "ShiftLeft", "Digit5")),
-        Combo(R.string.combo_copy_mac, listOf("MetaLeft", "KeyC")),
-        Combo(R.string.combo_paste_mac, listOf("MetaLeft", "KeyV")),
-        Combo(R.string.combo_undo_mac, listOf("MetaLeft", "KeyZ")),
+        Combo(R.string.combo_copy, listOf("MetaLeft", "KeyC")),
+        Combo(R.string.combo_paste, listOf("MetaLeft", "KeyV")),
+        Combo(R.string.combo_undo, listOf("MetaLeft", "KeyZ")),
+    )
+    OsKind.LINUX -> listOf(
+        Combo(R.string.combo_print_screen, listOf("PrintScreen")),
+        Combo(R.string.combo_alt_tab, listOf("AltLeft", "Tab")),
+        Combo(R.string.combo_close_window, listOf("AltLeft", "F4")),
+        Combo(R.string.combo_copy, listOf("ControlLeft", "KeyC")),
+        Combo(R.string.combo_paste, listOf("ControlLeft", "KeyV")),
+        Combo(R.string.combo_undo, listOf("ControlLeft", "KeyZ")),
     )
     else -> listOf(
+        Combo(R.string.vi_region, listOf("MetaLeft", "ShiftLeft", "KeyS")),
+        Combo(R.string.vi_win_window, listOf("AltLeft", "PrintScreen")),
+        Combo(R.string.vi_win_full, listOf("MetaLeft", "PrintScreen")),
         Combo(R.string.combo_ctrl_alt_del, listOf("ControlLeft", "AltLeft", "Delete")),
         Combo(R.string.combo_alt_tab, listOf("AltLeft", "Tab")),
         Combo(R.string.combo_win, listOf("MetaLeft")),
@@ -1939,8 +2010,8 @@ private fun combos(os: OsKind): List<Combo> = when (os) {
         Combo(R.string.combo_win_desktop_left, listOf("ControlLeft", "MetaLeft", "ArrowLeft")),
         Combo(R.string.combo_win_desktop_right, listOf("ControlLeft", "MetaLeft", "ArrowRight")),
         Combo(R.string.combo_win_e, listOf("MetaLeft", "KeyE")),
-        Combo(R.string.combo_win_l, listOf("MetaLeft", "KeyL")),
-        Combo(R.string.combo_alt_f4, listOf("AltLeft", "F4")),
+        Combo(R.string.combo_lock, listOf("MetaLeft", "KeyL")),
+        Combo(R.string.combo_close_window, listOf("AltLeft", "F4")),
         Combo(R.string.combo_task_manager, listOf("ControlLeft", "ShiftLeft", "Escape")),
         Combo(R.string.combo_copy, listOf("ControlLeft", "KeyC")),
         Combo(R.string.combo_paste, listOf("ControlLeft", "KeyV")),
@@ -1956,7 +2027,7 @@ private fun SwapCtrlCommand(session: RemoteSession) {
     ListItem(
         headlineContent = { Text(stringResource(R.string.swap_ctrl_command)) },
         supportingContent = { Text(stringResource(R.string.swap_ctrl_command_desc)) },
-        trailingContent = { Switch(checked = on, onCheckedChange = session::setSwapCtrlCommand) },
+        trailingContent = { YunshuSwitch(checked = on, onCheckedChange = session::setSwapCtrlCommand) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier
             .fillMaxWidth()
@@ -1967,10 +2038,10 @@ private fun SwapCtrlCommand(session: RemoteSession) {
 }
 
 @Composable
-private fun Shortcuts(os: OsKind, onSend: (List<String>) -> Unit) {
-    combos(os).forEach { c ->
+private fun Shortcuts(os: OsKind, shortcuts: List<Combo>, onSend: (List<String>) -> Unit) {
+    shortcuts.forEach { c ->
         Text(
-            stringResource(c.label),
+            "${stringResource(c.label)} · ${c.keys(os)}",
             style = MaterialTheme.typography.bodyLarge,
             modifier = Modifier
                 .fillMaxWidth()
@@ -2052,30 +2123,26 @@ private fun Quality(session: RemoteSession) {
     val q by session.quality.collectAsState()
     val hello by session.hello.collectAsState()
     val encoder by session.encoder.collectAsState()
-    val current = Preset.match(q)
-    Preset.entries.forEach { p ->
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickable { session.setQuality(p.quality(q.codec, q.hdr)) }
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RadioButton(selected = p == current, onClick = null)
-            Spacer(Modifier.width(12.dp))
-            Column {
-                Text(presetName(p), style = MaterialTheme.typography.bodyLarge)
-                Text(presetDesc(p), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+    var sliderPos by remember(session, q) { mutableStateOf<Float?>(null) }
+    val previewKbps = sliderPos?.let(::sliderToKbps) ?: q.kbps
+    val preview = q.copy(kbps = previewKbps)
+    Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
+        QualityDeck(
+            selected = Preset.matchClarity(preview) ?: Preset.DEFAULT,
+            codec = q.codec.wire,
+            custom = preview.takeIf { Preset.match(it) == null },
+        ) { preset ->
+            sliderPos = null
+            session.setQuality(preset.quality(q.codec, q.hdr))
         }
     }
 
     HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
 
-    // 自定义帧率（30 / 60 / 90 / 120 fps）
+    // 可单独调节帧率，保留当前码率上限。
     Text(stringResource(R.string.quality_fps), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
     FlowRow(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(30, 60, 90, 120).forEach { fps ->
+        listOf(15, 24, 30, 60, 90, 120).forEach { fps ->
             FilterChip(
                 selected = q.fps == fps,
                 onClick = { session.setQuality(q.copy(fps = fps)) },
@@ -2085,8 +2152,6 @@ private fun Quality(session: RemoteSession) {
     }
 
     // 自定义码率上限（1 ~ 200 Mbps 对数滑块，兼顾低码率微调与 150~200 Mbps 极限画质）
-    var sliderPos by remember(q.kbps) { mutableFloatStateOf(kbpsToSlider(q.kbps)) }
-    val previewKbps = sliderToKbps(sliderPos)
     Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.quality_bitrate), style = MaterialTheme.typography.bodyMedium)
@@ -2097,11 +2162,14 @@ private fun Quality(session: RemoteSession) {
             )
         }
         Slider(
-            value = sliderPos,
+            value = sliderPos ?: kbpsToSlider(q.kbps),
             onValueChange = { sliderPos = it },
             onValueChangeFinished = {
-                val target = sliderToKbps(sliderPos)
-                if (target != q.kbps) session.setQuality(q.copy(kbps = target))
+                val target = sliderPos?.let(::sliderToKbps)
+                sliderPos = null
+                if (target != null && target != q.kbps && session.quality.value == q) {
+                    session.setQuality(q.copy(kbps = target))
+                }
             },
             valueRange = 0f..1f,
         )
@@ -2154,7 +2222,7 @@ private fun kbpsToSlider(kbps: Int): Float {
 private fun sliderToKbps(t: Float): Int {
     val raw = MIN_CUSTOM_KBPS * (MAX_CUSTOM_KBPS.toDouble() / MIN_CUSTOM_KBPS).pow(t.coerceIn(0f, 1f).toDouble())
     val step = when {
-        raw < 10_000 -> 500
+        raw < 10_000 -> 100
         raw < 50_000 -> 2_000
         else -> 5_000
     }
@@ -2263,7 +2331,7 @@ private fun VideoCategoryPage(
         }
     }
 
-    MenuSection(stringResource(R.string.menu_quality))
+    HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
     Quality(session)
 
     if (displays.size > 1) {
@@ -2323,11 +2391,11 @@ private fun MouseTouchCategoryPage(
     val lockable = os != OsKind.ANDROID && os != OsKind.IOS
 
     Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        ModeCard(Icons.Outlined.Mouse, stringResource(R.string.mode_trackpad), stringResource(R.string.mode_trackpad_short), mode == UiMode.TRACKPAD, Modifier.weight(1f)) {
+        ModeCard(Icons.Outlined.TouchApp, stringResource(R.string.mode_trackpad), stringResource(R.string.mode_trackpad_short), mode == UiMode.TRACKPAD, Modifier.weight(1f)) {
             onMode(UiMode.TRACKPAD)
         }
         ModeCard(
-            Icons.Outlined.TouchApp,
+            Icons.Outlined.Smartphone,
             stringResource(R.string.mode_touch),
             stringResource(if (os == OsKind.ANDROID) R.string.mode_touch_phone_short else R.string.mode_touch_short),
             mode == UiMode.TOUCH,
@@ -2459,10 +2527,11 @@ private fun KeyboardCategoryPage(
     onSendAction: (SystemAction) -> Unit,
     onClose: () -> Unit,
 ) {
-    if (os == OsKind.WINDOWS) {
-        MenuSection(stringResource(R.string.win_unlock_title))
+    if (os == OsKind.WINDOWS || os == OsKind.MAC) {
+        val title = stringResource(if (os == OsKind.MAC) R.string.mac_unlock_title else R.string.win_unlock_title)
+        MenuSection(title)
         MenuRow(
-            title = stringResource(R.string.win_unlock_title),
+            title = title,
             desc = stringResource(
                 when {
                     hasUnlockCred && autoUnlock -> R.string.win_unlock_status_auto
@@ -2480,6 +2549,7 @@ private fun KeyboardCategoryPage(
         desc = stringResource(R.string.auto_show_keyboard_desc),
         checked = settings.autoShowKeyboard,
     ) { v -> onUpdate { it.copy(autoShowKeyboard = v) } }
+    AutoKeyboardChoice(settings, onUpdate)
     ToggleRow(
         title = stringResource(R.string.external_keyboard_to_remote),
         desc = stringResource(
@@ -2498,12 +2568,14 @@ private fun KeyboardCategoryPage(
     ) { v -> onUpdate { it.copy(enableClipboardSync = v) } }
     ClipboardActions(session, onDone = onClose)
 
+    val shortcuts = remember(os) { combos(os) }
+    if (actions.isEmpty() && shortcuts.isEmpty()) return
     MenuSection(stringResource(R.string.menu_shortcuts))
     if (actions.isNotEmpty()) {
         SystemActions(actions, onSendAction)
     } else {
         if (os == OsKind.MAC) SwapCtrlCommand(session)
-        Shortcuts(os, onSendCombo)
+        Shortcuts(os, shortcuts, onSendCombo)
     }
 }
 
@@ -2549,7 +2621,7 @@ private fun ToggleRow(title: String, desc: String, checked: Boolean, enabled: Bo
     ListItem(
         headlineContent = { Text(title) },
         supportingContent = { Text(desc) },
-        trailingContent = { Switch(checked = checked, onCheckedChange = onChange, enabled = enabled) },
+        trailingContent = { YunshuSwitch(checked = checked, onCheckedChange = onChange, enabled = enabled) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier
             .fillMaxWidth()
@@ -2620,7 +2692,7 @@ private fun Privacy(
         supportingContent = {
             Text(hint, color = if (s == PrivacyState.FAILED) MaterialTheme.colorScheme.error else Color.Unspecified)
         },
-        trailingContent = { Switch(checked = s.active, onCheckedChange = session::setPrivacy, enabled = s.usable) },
+        trailingContent = { YunshuSwitch(checked = s.active, onCheckedChange = session::setPrivacy, enabled = s.usable) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier
             .fillMaxWidth()
@@ -2642,18 +2714,6 @@ private fun Privacy(
         )
     }
 }
-
-private data class ExtendPreset(val ratio: String, val spec: VirtualDisplaySpec)
-
-private val EXTEND_PRESETS = listOf(
-    ExtendPreset("16:10", VirtualDisplaySpec(1920, 1200)),
-    ExtendPreset("16:10", VirtualDisplaySpec(2560, 1600)),
-    ExtendPreset("16:9", VirtualDisplaySpec(1920, 1080)),
-    ExtendPreset("16:9", VirtualDisplaySpec(2560, 1440)),
-    ExtendPreset("4:3", VirtualDisplaySpec(1600, 1200)),
-    ExtendPreset("4:3", VirtualDisplaySpec(2048, 1536)),
-    ExtendPreset("3:2", VirtualDisplaySpec(1920, 1280)),
-)
 
 /**
  * 扩展虚拟显示器（无线副屏）：在对方电脑上额外新建一块指定分辨率/比例的虚拟显示器，
@@ -2679,9 +2739,6 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
     val cfg = LocalConfiguration.current
     val dm = ctx.resources.displayMetrics
     val defaultHz = remember(ctx, os) { if (os == OsKind.MAC) 60 else deviceMaxRefreshHz(ctx) }
-    val nativeSpec = remember(cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, currentSpec.hz, currentSpec.hidpi) {
-        VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = currentSpec.hz, hidpi = currentSpec.hidpi)
-    }
     LaunchedEffect(session, cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, defaultHz) {
         session.seedExtendSpec(VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = defaultHz))
     }
@@ -2705,7 +2762,7 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
             Text(hint, color = if (s == ExtendState.FAILED) MaterialTheme.colorScheme.error else Color.Unspecified)
         },
         trailingContent = {
-            Switch(
+            YunshuSwitch(
                 checked = s.active,
                 onCheckedChange = { on -> session.setExtend(if (on) currentSpec else null) },
                 enabled = s.usable,
@@ -2720,47 +2777,7 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
             .padding(horizontal = 8.dp),
     )
     if (s.usable) {
-        Text(
-            stringResource(R.string.extend_resolution),
-            style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
-        )
-        fun pick(spec: VirtualDisplaySpec) {
-            val next = spec.copy(hz = if (os == OsKind.MAC) 60 else currentSpec.hz, hidpi = if (os == OsKind.MAC) currentSpec.hidpi else false)
-            session.setExtendSpec(next)
-        }
-        FlowRow(
-            Modifier.padding(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            FilterChip(
-                selected = currentSpec.width == nativeSpec.width && currentSpec.height == nativeSpec.height,
-                onClick = { pick(nativeSpec) },
-                label = { Text(stringResource(R.string.extend_match_screen, nativeSpec.width, nativeSpec.height)) },
-            )
-            EXTEND_PRESETS.forEach { preset ->
-                if (preset.spec.width == nativeSpec.width && preset.spec.height == nativeSpec.height) return@forEach
-                val same = currentSpec.width == preset.spec.width && currentSpec.height == preset.spec.height
-                FilterChip(
-                    selected = same,
-                    onClick = { pick(preset.spec) },
-                    label = { Text("${preset.ratio} · ${preset.spec.width}×${preset.spec.height}") },
-                )
-            }
-            FilterChip(
-                selected = currentSpec.height > currentSpec.width,
-                onClick = { pick(currentSpec.swapped()) },
-                label = { Text(stringResource(R.string.extend_swap_orientation)) },
-            )
-            if (os == OsKind.MAC) {
-                FilterChip(
-                    selected = currentSpec.hidpi,
-                    onClick = { session.setExtendSpec(currentSpec.copy(hidpi = !currentSpec.hidpi)) },
-                    label = { Text(stringResource(R.string.extend_hidpi)) },
-                )
-            }
-        }
+        ExtendSizePicker(session, os)
         if (os != OsKind.MAC) {
             Text(
                 stringResource(R.string.extend_refresh_rate),
@@ -2839,13 +2856,29 @@ private fun SessionInfoSection(session: RemoteSession) {
     val app = AirhandApp.instance
     val ctx = LocalContext.current
     val safety by session.safety.collectAsState()
+    val stats by session.stats.collectAsState()
     val directDiag by session.directDiag.collectAsState()
-    Column(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val retrying by session.directRetrying.collectAsState()
+    val st = stats
+    val isRelayed = session.directAddr == null && (st == null || (!st.direct && st.pathKind == PathKind.RELAY))
+    val probing = retrying || directDiag?.stage in setOf("probing", "disco", "birthday")
+    Column(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         safety?.let {
             Text(
                 stringResource(R.string.session_safety, it),
                 style = MaterialTheme.typography.bodyMedium,
             )
+        }
+        if (isRelayed) {
+            FilledTonalButton(
+                onClick = { session.retryDirect(auto = false) },
+                enabled = !probing,
+                shape = RoundedCornerShape(999.dp),
+            ) {
+                Icon(Icons.Outlined.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(if (probing) R.string.p2p_retrying_direct else R.string.p2p_retry_direct))
+            }
         }
         directDiag?.let { d ->
             val summary = d.summary()
@@ -2917,7 +2950,14 @@ private fun GestureTips(mode: Gestures.Mode, onDone: () -> Unit) {
 // ───────────────────────────── 键盘上方的特殊键 / 手机导航键 ─────────────────────────────
 
 @Composable
-private fun KeysBar(kb: KeyboardController, os: OsKind, compact: Boolean = false, onHide: () -> Unit, modifier: Modifier) {
+private fun KeysBar(
+    kb: KeyboardController,
+    os: OsKind,
+    compact: Boolean,
+    onVirtualKeyboard: () -> Unit,
+    onHide: () -> Unit,
+    modifier: Modifier,
+) {
     val isDark = LocalAirhandDark.current
     val meta = if (os == OsKind.MAC) "⌘" else if (os == OsKind.ANDROID) "◯" else "Win"
     Column(modifier.fillMaxWidth().background(Brand.keyBarBgColor(isDark))) {
@@ -2957,6 +2997,9 @@ private fun KeysBar(kb: KeyboardController, os: OsKind, compact: Boolean = false
                     .height(20.dp)
                     .background(Brand.keyBarDividerColor(isDark)),
             )
+            // 键盘切换和收起固定在最右侧，滑到 F12 后也能直接切回虚拟键盘。
+            Spacer(Modifier.width(6.dp))
+            Key(stringResource(R.string.vi_keyboard), compact, accent = true, onClick = onVirtualKeyboard)
             IconButton(onClick = onHide, modifier = Modifier.size(if (compact) 36.dp else 44.dp)) {
                 Icon(Icons.Outlined.KeyboardHide, stringResource(R.string.hide_keyboard), tint = Brand.hudIconTint(isDark))
             }
@@ -2965,23 +3008,26 @@ private fun KeysBar(kb: KeyboardController, os: OsKind, compact: Boolean = false
 }
 
 @Composable
-private fun Key(label: String, compact: Boolean = false, onClick: () -> Unit) {
+private fun Key(label: String, compact: Boolean = false, accent: Boolean = false, onClick: () -> Unit) {
     val isDark = LocalAirhandDark.current
     val shape = RoundedCornerShape(9.dp)
+    val colors = MaterialTheme.colorScheme
     Box(
         Modifier
             .widthIn(min = if (compact) 38.dp else 42.dp)
             .height(if (compact) 28.dp else 34.dp)
             .clip(shape)
-            .background(Brand.keyCapBgColor(isDark))
-            .border(1.dp, Brand.keyCapBorderColor(isDark), shape)
+            .background(if (accent) colors.primaryContainer else Brand.keyCapBgColor(isDark))
+            .border(1.dp, if (accent) colors.primary.copy(alpha = .45f) else Brand.keyCapBorderColor(isDark), shape)
             .clickable(onClick = onClick)
             .padding(horizontal = if (compact) 8.dp else 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = Brand.keyCapTextColor(isDark),
+            color = if (accent) colors.onPrimaryContainer else Brand.keyCapTextColor(isDark),
+            maxLines = 1,
+            softWrap = false,
             fontSize = if (compact) 12.5.sp else 13.5.sp,
             fontWeight = FontWeight.Medium,
         )
@@ -3107,6 +3153,8 @@ private fun DropCategoryPage(session: RemoteSession) {
     // 双通道切换：0 = 当前远控直传（免配对），1 = ScanDrop 加密房间
     var channel by remember { mutableIntStateOf(0) }
     var pendingCamUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var burstMode by remember { mutableStateOf(false) }
+    val burstUris = remember { mutableStateListOf<android.net.Uri>() }
     var textDraft by remember { mutableStateOf("") }
     var sendingText by remember { mutableStateOf<String?>(null) }
     var optionsExpanded by remember { mutableStateOf(false) }
@@ -3165,19 +3213,17 @@ private fun DropCategoryPage(session: RemoteSession) {
         if (raw.isEmpty()) return@rememberLauncherForActivityResult
         when (val inv = QrInvite.parse(raw)) {
             is AirhandInvite.ScanDropRoom -> {
-                val err = airhandApp.scandrop.joinRoom(inv)
-                if (err != null) {
-                    android.widget.Toast.makeText(ctx, err, android.widget.Toast.LENGTH_SHORT).show()
-                } else {
-                    channel = 1
-                    android.widget.Toast.makeText(
-                        ctx,
-                        ctx.getString(R.string.scandrop_joined_notice, inv.roomId),
-                        android.widget.Toast.LENGTH_SHORT,
-                    ).show()
+                airhandApp.scandrop.joinScannedRoom(inv) { error ->
+                    if (error == null) channel = 1
+                    val message = error ?: ctx.getString(R.string.scandrop_joined_notice, inv.roomId)
+                    android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
             is AirhandInvite.ScanDropServer -> {
+                if (BuildConfig.LOCK_SERVERS || BuildConfig.AUTH_URL.isNotBlank()) {
+                    android.widget.Toast.makeText(ctx, R.string.qr_invalid, android.widget.Toast.LENGTH_SHORT).show()
+                    return@rememberLauncherForActivityResult
+                }
                 airhandApp.updateSettings(skipAutoSync = true) { it.copy(scandropUrl = inv.url) }
                 android.widget.Toast.makeText(ctx, R.string.qr_scandrop_imported, android.widget.Toast.LENGTH_SHORT).show()
             }
@@ -3187,30 +3233,15 @@ private fun DropCategoryPage(session: RemoteSession) {
         }
     }
 
-    val burstCamera = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        if (res.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val paths = res.data?.getStringArrayListExtra(BurstCameraActivity.EXTRA_BURST_PATHS).orEmpty()
-        val uris = paths.mapNotNull { p ->
-            val file = java.io.File(p)
-            if (file.isFile && file.length() > 0L) {
-                runCatching { ClipFiles.cameraDropUri(ctx, file) }.getOrNull()
-            } else {
-                null
-            }
-        }
-        if (uris.isNotEmpty()) {
-            val batch = if (uris.size > 1) {
-                java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
-            } else null
-            sendUris(uris, batch)
-        }
-    }
-
     val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = pendingCamUri
         pendingCamUri = null
         if (ok && uri != null) {
-            sendUris(listOf(uri), null)
+            if (burstMode) {
+                burstUris.add(uri)
+            } else {
+                sendUris(listOf(uri), null)
+            }
         }
     }
 
@@ -3232,36 +3263,37 @@ private fun DropCategoryPage(session: RemoteSession) {
         }
     }
 
-    fun launchSingleShotNow() {
+    fun launchCameraNow(isBurst: Boolean) {
+        burstMode = isBurst
         val file = ClipFiles.newCameraDropFile(ctx)
         val uri = ClipFiles.cameraDropUri(ctx, file)
         pendingCamUri = uri
         runCatching { takePicture.launch(uri) }.onFailure {
             pendingCamUri = null
-            android.widget.Toast.makeText(ctx, R.string.burst_camera_permission_denied, android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(ctx, R.string.qr_scanner_camera_denied, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
-    var pendingSingleShotPerm by remember { mutableStateOf(false) }
+    var pendingBurstAfterPerm by remember { mutableStateOf<Boolean?>(null) }
     val requestCameraPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val shouldShoot = pendingSingleShotPerm
-        pendingSingleShotPerm = false
-        if (granted && shouldShoot) {
-            launchSingleShotNow()
+        val burst = pendingBurstAfterPerm
+        pendingBurstAfterPerm = null
+        if (granted && burst != null) {
+            launchCameraNow(burst)
         } else if (!granted) {
-            android.widget.Toast.makeText(ctx, R.string.burst_camera_permission_denied, android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(ctx, R.string.qr_scanner_camera_denied, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun launchSingleShot() {
+    fun launchCamera(isBurst: Boolean) {
         val granted = androidx.core.content.ContextCompat.checkSelfPermission(
             ctx,
             android.Manifest.permission.CAMERA,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (granted) {
-            launchSingleShotNow()
+            launchCameraNow(isBurst)
         } else {
-            pendingSingleShotPerm = true
+            pendingBurstAfterPerm = isBurst
             requestCameraPerm.launch(android.Manifest.permission.CAMERA)
         }
     }
@@ -3359,7 +3391,7 @@ private fun DropCategoryPage(session: RemoteSession) {
 
             if (showExplorer || showTerminal) {
                 val sessionDev = remember(session.code) {
-                    airhandApp.devices.get(session.code) ?: SavedDevice(
+                    airhandApp.devices.get(session.code) ?: app.airhand.android.data.SavedDevice(
                         code = session.code,
                         alias = null,
                         hostName = session.hostName.value,
@@ -3370,7 +3402,7 @@ private fun DropCategoryPage(session: RemoteSession) {
                     )
                 }
                 if (showExplorer) {
-                    RemoteExplorerDialog(
+                    app.airhand.android.ui.RemoteExplorerDialog(
                         device = sessionDev,
                         onDismiss = { showExplorer = false },
                         onOpenTerminal = { cwd ->
@@ -3381,7 +3413,7 @@ private fun DropCategoryPage(session: RemoteSession) {
                     )
                 }
                 if (showTerminal) {
-                    RemoteTerminalDialog(
+                    app.airhand.android.ui.RemoteTerminalDialog(
                         device = sessionDev,
                         initialCwd = showTerminalCwd,
                         onDismiss = { showTerminal = false },
@@ -3424,7 +3456,7 @@ private fun DropCategoryPage(session: RemoteSession) {
                                 }
                             }
                             TextButton(
-                                onClick = { airhandApp.scandrop.disconnect() },
+                                onClick = { airhandApp.scandrop.disconnect(userInitiated = true) },
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             ) {
                                 Text(stringResource(R.string.scandrop_disconnect), color = MaterialTheme.colorScheme.error)
@@ -3451,20 +3483,13 @@ private fun DropCategoryPage(session: RemoteSession) {
                             }
                             if (settings.scandropUrl.isNotBlank()) {
                                 OutlinedButton(
-                                    onClick = {
-                                        val err = airhandApp.scandrop.createRoom(settings.scandropUrl)
-                                        if (err != null) {
-                                            android.widget.Toast.makeText(ctx, err, android.widget.Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            showRoomQr = true
-                                        }
-                                    },
+                                    onClick = { showRoomQr = true },
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Outlined.QrCode2, null, Modifier.size(16.dp))
                                     Spacer(Modifier.width(5.dp))
-                                    Text(stringResource(R.string.scandrop_create_room), maxLines = 1)
+                                    Text(stringResource(R.string.scandrop_share_room_qr), maxLines = 1)
                                 }
                             } else {
                                 OutlinedButton(
@@ -3528,7 +3553,7 @@ private fun DropCategoryPage(session: RemoteSession) {
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-                onClick = { launchSingleShot() },
+                onClick = { launchCamera(false) },
                 enabled = canSendCurrent,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f).height(42.dp),
@@ -3538,14 +3563,27 @@ private fun DropCategoryPage(session: RemoteSession) {
                 Text(stringResource(R.string.drop_single_shot), maxLines = 1)
             }
             OutlinedButton(
-                onClick = { burstCamera.launch(android.content.Intent(ctx, BurstCameraActivity::class.java)) },
+                onClick = { launchCamera(true) },
                 enabled = canSendCurrent,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.weight(1f).height(42.dp),
             ) {
-                Icon(Icons.Outlined.BurstMode, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(5.dp))
-                Text(stringResource(R.string.drop_burst_camera), maxLines = 1)
+                Text(stringResource(R.string.drop_burst_shot, burstUris.size), maxLines = 1)
+            }
+        }
+        if (burstUris.isNotEmpty()) {
+            Button(
+                onClick = {
+                    val list = burstUris.toList()
+                    burstUris.clear()
+                    burstMode = false
+                    val batch = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
+                    sendUris(list, batch)
+                },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.drop_burst_finish, burstUris.size))
             }
         }
 
@@ -3742,12 +3780,7 @@ private fun DropCategoryPage(session: RemoteSession) {
         }
     }
 
-    if (showRoomQr && dropState.qrUrl.isNotBlank()) {
-        QrShareDialog(
-            title = stringResource(R.string.scandrop_room_qr_title, dropState.roomId),
-            subtitle = stringResource(R.string.scandrop_room_qr_subtitle),
-            uri = dropState.qrUrl,
-            onDismiss = { showRoomQr = false },
-        )
+    if (showRoomQr) {
+        ScanDropRoomDialog { showRoomQr = false }
     }
 }

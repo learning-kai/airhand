@@ -18,6 +18,25 @@ export const SNAP = 1.04;
 const MAX_LONG = 3840;
 const MAX_SHORT = 2160;
 
+/** 副屏自动档共用一个缩放因子，保留控制端方向和宽高比。 */
+export function monitorSize(w: number, h: number) {
+  if (!(w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h))) return { width: 1920, height: 1080 };
+  const scale = Math.min(2560 / Math.max(w, h), Math.max(1, 480 / Math.min(w, h)));
+  const even = (v: number) => Math.max(480, Math.round(v * scale / 2) * 2);
+  return { width: even(w), height: even(h) };
+}
+
+export function validMonitorSide(value: number) {
+  return value >= 480 && value <= 3840 && value % 2 === 0;
+}
+
+/** 正常情况直接用解码帧；解码器把填充区也暴露出来时，用裁掉填充区的画布。 */
+export type VideoImage = VideoFrame | OffscreenCanvas;
+
+export function imageSize(image: VideoImage): [number, number] {
+  return "displayWidth" in image ? [image.displayWidth, image.displayHeight] : [image.width, image.height];
+}
+
 /** 被控端（桌面）按短边上限 `maxShort`（0 = 不限）编出来的尺寸，与 encoder::target_size 一致 */
 export function targetSize(w: number, h: number, maxShort: number): [number, number] {
   const short = Math.min(w, h);
@@ -36,11 +55,19 @@ export function targetSize(w: number, h: number, maxShort: number): [number, num
  * 对方的屏幕 `w`×`h`（物理像素）完整显示在 `vw`×`vh`（设备像素）的区域里，需要请求的短边上限。
  * 不用缩小时返回 0（不限）。被控端按它算出的宽高四舍五入之后也不会超出显示区域。
  */
-export function viewMaxShort(w: number, h: number, vw: number, vh: number): number {
+export function viewMaxShort(w: number, h: number, vw: number, vh: number, fill = false): number {
   if (!(w > 0 && h > 0 && vw > 0 && vh > 0)) return 0;
-  const s = Math.min(vw / w, vh / h);
+  const s = fill ? Math.max(vw / w, vh / h) : Math.min(vw / w, vh / h);
   if (s >= 1) return 0;
   return Math.max(MIN_VIEW_SHORT, Math.floor(Math.min(w, h) * s + 1e-6));
+}
+
+/** Fit the complete remote screen into a resizable desktop window, allowing for its toolbars. */
+export function aspectWindowSize(ratio: number, width: number, height: number, chromeW: number, chromeH: number) {
+  const availableW = width - chromeW, availableH = height - chromeH;
+  if (!Number.isFinite(ratio) || ratio <= 0 || availableW <= 0 || availableH <= 0) return null;
+  const h = Math.min(availableH, availableW / ratio);
+  return { width: Math.round(h * ratio + chromeW), height: Math.round(h + chromeH) };
 }
 
 /** 两个短边上限取较严的（0 = 不限） */
@@ -54,8 +81,14 @@ export function stricter(a: number, b: number): number {
  * 画面 `fw`×`fh` 在 `vw`×`vh` 的区域里显示多大（都是设备像素）：
  * 和区域差不多大（放大不到 SNAP）时 1:1（`exact`），否则等比缩放到正好放下。
  */
-export function fitSize(fw: number, fh: number, vw: number, vh: number): { w: number; h: number; exact: boolean } {
-  const s = Math.min(vw / fw, vh / fh);
+export function fitSize(
+  fw: number, fh: number, vw: number, vh: number, mode: "snap" | "fit" | "fill" = "snap",
+): { w: number; h: number; exact: boolean } {
+  const s = mode === "fill" ? Math.max(vw / fw, vh / fh) : Math.min(vw / fw, vh / fh);
+  // Phone viewports have no resizable window border. Use every available pixel even near 1:1.
+  if (mode !== "snap") {
+    return { w: Math.max(1, Math.round(fw * s)), h: Math.max(1, Math.round(fh * s)), exact: s === 1 };
+  }
   if (s >= 1 && s < SNAP) return { w: fw, h: fh, exact: true };
   return { w: Math.max(1, Math.floor(fw * s)), h: Math.max(1, Math.floor(fh * s)), exact: false };
 }

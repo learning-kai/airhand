@@ -1,3 +1,5 @@
+import { saveDownload, writeIosClipboard } from "../lib/download";
+import { IOS } from "../lib/ios";
 // 远端资源管理器弹窗：支持盘符/快捷目录、任意路径直达、上传/下载/新建文件夹/重命名/删除，
 // 以及常见格式（图片、文本/代码/日志/Markdown、PDF、音频、视频）的直接在线预览。
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -43,14 +45,10 @@ export function RemoteExplorerModal({
   target,
   onClose,
   onOpenTerminal,
-  dropDir,
-  onSelectDropDir,
 }: {
   target: RemoteTarget;
   onClose: () => void;
   onOpenTerminal?: (cwd: string) => void;
-  dropDir?: string;
-  onSelectDropDir?: (dir: string) => void;
 }) {
   const t = useT();
   const linkRef = useRef<RemoteToolLink | null>(null);
@@ -68,6 +66,12 @@ export function RemoteExplorerModal({
   const [listError, setListError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busyTask, setBusyTask] = useState<string | null>(null);
+  const [fsDialog, setFsDialog] = useState<
+    | { kind: "mkdir"; value: string }
+    | { kind: "rename"; entry: FsEntry; value: string }
+    | { kind: "delete"; entry: FsEntry }
+    | null
+  >(null);
   const [dragOver, setDragOver] = useState(false);
   const [preview, setPreview] = useState<PreviewState | null>(null);
 
@@ -209,14 +213,7 @@ export function RemoteExplorerModal({
         setBusyTask(t("explorer.downloading", { name: entry.name, pct }));
       });
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mimeForName(entry.name) });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = entry.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      await saveDownload(blob, entry.name);
       flashStatus(t("explorer.downloaded", { name: entry.name }));
     } catch (e) {
       setListError(errorText(e));
@@ -249,39 +246,49 @@ export function RemoteExplorerModal({
     }
   };
 
-  const createFolder = async () => {
-    const link = linkRef.current;
-    if (!link || !cwd) return;
-    const name = window.prompt(t("explorer.mkdirPrompt"))?.trim();
-    if (!name) return;
-    const r = await link.fsCall({ op: "mkdir", path: joinRemotePath(cwd, name, sep) });
-    if (r.kind === "err") setListError(r.message);
-    else {
-      flashStatus(t("explorer.created", { name }));
-      await loadDir(cwd);
-    }
+  const createFolder = () => {
+    if (!linkRef.current || !cwd) return;
+    setFsDialog({ kind: "mkdir", value: "" });
   };
 
-  const renameEntry = async (entry: FsEntry) => {
-    const link = linkRef.current;
-    if (!link) return;
-    const next = window.prompt(t("explorer.renamePrompt"), entry.name)?.trim();
-    if (!next || next === entry.name) return;
-    const baseDir = cwd || entry.path.slice(0, Math.max(0, entry.path.lastIndexOf(sep)));
-    const r = await link.fsCall({ op: "rename", from: entry.path, to: joinRemotePath(baseDir, next, sep) });
-    if (r.kind === "err") setListError(r.message);
-    else await loadDir(cwd);
+  const renameEntry = (entry: FsEntry) => {
+    if (!linkRef.current) return;
+    setFsDialog({ kind: "rename", entry, value: entry.name });
   };
 
-  const deleteEntry = async (entry: FsEntry) => {
+  const deleteEntry = (entry: FsEntry) => {
+    if (!linkRef.current) return;
+    setFsDialog({ kind: "delete", entry });
+  };
+
+  const submitFsDialog = async () => {
     const link = linkRef.current;
-    if (!link) return;
-    if (!window.confirm(t("explorer.deleteConfirm", { name: entry.name }))) return;
-    const r = await link.fsCall({ op: "delete", path: entry.path });
-    if (r.kind === "err") setListError(r.message);
-    else {
-      flashStatus(t("explorer.deleted", { name: entry.name }));
-      await loadDir(cwd);
+    const dlg = fsDialog;
+    if (!link || !dlg) return;
+    setFsDialog(null);
+    if (dlg.kind === "mkdir") {
+      const name = dlg.value.trim();
+      if (!name || !cwd) return;
+      const r = await link.fsCall({ op: "mkdir", path: joinRemotePath(cwd, name, sep) });
+      if (r.kind === "err") setListError(r.message);
+      else {
+        flashStatus(t("explorer.created", { name }));
+        await loadDir(cwd);
+      }
+    } else if (dlg.kind === "rename") {
+      const next = dlg.value.trim();
+      if (!next || next === dlg.entry.name) return;
+      const baseDir = cwd || dlg.entry.path.slice(0, Math.max(0, dlg.entry.path.lastIndexOf(sep)));
+      const r = await link.fsCall({ op: "rename", from: dlg.entry.path, to: joinRemotePath(baseDir, next, sep) });
+      if (r.kind === "err") setListError(r.message);
+      else await loadDir(cwd);
+    } else if (dlg.kind === "delete") {
+      const r = await link.fsCall({ op: "delete", path: dlg.entry.path });
+      if (r.kind === "err") setListError(r.message);
+      else {
+        flashStatus(t("explorer.deleted", { name: dlg.entry.name }));
+        await loadDir(cwd);
+      }
     }
   };
 
@@ -307,10 +314,13 @@ export function RemoteExplorerModal({
         role="dialog"
         aria-modal="true"
         style={{
-          width: "min(980px, 94vw)",
-          height: "min(680px, 88vh)",
+          width: IOS ? "100vw" : "min(980px, 94vw)",
+          height: IOS ? "var(--ios-height, 100dvh)" : "min(680px, 88vh)",
           maxWidth: "none",
           padding: 0,
+          paddingTop: IOS ? "env(safe-area-inset-top, 0px)" : 0,
+          paddingBottom: IOS ? "var(--safe-bottom, 0px)" : 0,
+          borderRadius: IOS ? 0 : undefined,
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
@@ -408,22 +418,6 @@ export function RemoteExplorerModal({
             <IconPlus size={13} />
             <span>{t("explorer.mkdir")}</span>
           </button>
-          {onSelectDropDir && (
-            <button
-              type="button"
-              className={`btn btn-sm ${dropDir && cwd && dropDir.trim().toLowerCase() === cwd.trim().toLowerCase() ? "btn-primary" : ""}`}
-              disabled={connecting || !cwd}
-              onClick={() => onSelectDropDir(cwd)}
-              title={cwd}
-            >
-              <IconFolder size={13} />
-              <span>
-                {dropDir && cwd && dropDir.trim().toLowerCase() === cwd.trim().toLowerCase()
-                  ? t("explorer.currentDropDir")
-                  : t("explorer.setDropDir")}
-              </span>
-            </button>
-          )}
           <button
             type="button"
             className="btn btn-sm btn-primary"
@@ -671,7 +665,7 @@ export function RemoteExplorerModal({
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
-                        void navigator.clipboard?.writeText(preview.text!);
+                        void writeIosClipboard(preview.text!);
                         flashStatus(t("sd.toastCopied"));
                       }}
                     >
@@ -771,6 +765,49 @@ export function RemoteExplorerModal({
             </div>
           )}
         </div>
+        {fsDialog && (
+          <div
+            className="modal-backdrop"
+            style={{ zIndex: 1300 }}
+            onPointerDown={(e) => e.target === e.currentTarget && setFsDialog(null)}
+          >
+            <div className="modal" style={{ maxWidth: 380 }}>
+              <h3>
+                {fsDialog.kind === "mkdir"
+                  ? t("explorer.mkdirPrompt")
+                  : fsDialog.kind === "rename"
+                    ? t("explorer.renamePrompt")
+                    : t("explorer.delete")}
+              </h3>
+              {fsDialog.kind === "delete" ? (
+                <p className="muted small">{t("explorer.deleteConfirm", { name: fsDialog.entry.name })}</p>
+              ) : (
+                <input
+                  className="sp-input"
+                  autoFocus
+                  value={fsDialog.value}
+                  onChange={(e) => setFsDialog({ ...fsDialog, value: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void submitFsDialog();
+                  }}
+                />
+              )}
+              <div className="modal-actions">
+                <button type="button" className="ghost-btn" onClick={() => setFsDialog(null)}>
+                  {t("confirm.cancel")}
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn compact"
+                  style={fsDialog.kind === "delete" ? { background: "var(--bad)" } : undefined}
+                  onClick={() => void submitFsDialog()}
+                >
+                  {fsDialog.kind === "delete" ? t("explorer.delete") : t("qr.importApply")}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -332,7 +332,7 @@ object ClipFiles {
 
     /**
      * 对方发来文件清单：
-     * * `isDrop == true`（电脑悬浮窗主动拖入）：不受剪贴板开关影响，始终自动下载保存到 `下载/Airhand` 并弹出提示。
+     * * `isDrop == true`（电脑悬浮窗主动拖入）：不受剪贴板开关影响，显示文件邀请，由接收方决定是否下载。
      * * `isDrop == false`（对方普通 Ctrl+C 复制）：受 `enableClipboardFileSync` 开关控制；
      *   关闭时直接拦截（作为旧版被控端的接收端兜底，不写剪贴板、不落盘、不弹窗、不发通知，仅应答 `filesReady` 防对端阻塞）。
      */
@@ -347,7 +347,7 @@ object ClipFiles {
         while (offers.size > 8) offers.keys.minOrNull()?.let { offers.remove(it) }
         val files = entries.filter { it.kind == "file" }
         runCatching {
-            if (files.isNotEmpty()) {
+            if (!isDrop && files.isNotEmpty()) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = ClipData.newUri(context.contentResolver, files[0].name, uri(context, key, files[0]))
                 for (f in files.drop(1)) clip.addItem(ClipData.Item(uri(context, key, f)))
@@ -376,11 +376,6 @@ object ClipFiles {
                 offerKey = key,
             )
             postIncomingBanner(recordId = recordId, title = title, offerKey = key, mimeType = mime)
-            val shouldAutoSave = isDrop || (entries.all { it.kind == "file" } && totalBytes in 0L..AUTO_SAVE_MAX_BYTES)
-            if (shouldAutoSave) {
-                save(context, key, recordId = recordId, openAfter = false, autoSave = true)
-                return
-            }
             mainHandler.post {
                 Toast.makeText(
                     context.applicationContext,
@@ -823,12 +818,9 @@ object ClipFiles {
         }
     }
 
-    private val camFileSeq = java.util.concurrent.atomic.AtomicInteger(0)
-
     fun newCameraDropFile(context: Context): File {
         val dir = dropCacheDir(context)
-        val seq = camFileSeq.incrementAndGet() and 0xffff
-        return File(dir, "cam_${System.currentTimeMillis()}_$seq.jpg")
+        return File(dir, "cam_${System.currentTimeMillis()}.jpg")
     }
 
     fun cameraDropUri(context: Context, file: File): Uri =

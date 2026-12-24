@@ -90,6 +90,23 @@ test("Mac 控制端按本地 Command 清理漏报的 keyup，不跟随远端映�
 const LOCK_SHORTCUT = { code: "KeyM", ctrlKey: true, altKey: true, shiftKey: true, metaKey: false, repeat: false };
 const ESC = { code: "Escape", repeat: false };
 
+test("Esc 关闭本地菜单后忽略单独的松开，画面内按下和松开照常发送", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: unknown[] = [];
+  const input = new RemoteInput(canvas, () => true, events => { sent.push(...events); });
+  input.interactive = true;
+  fire("keyup", ESC);
+  await Promise.resolve();
+  assert.deepEqual(sent, []);
+  fire("keydown", ESC);
+  fire("keyup", ESC);
+  await Promise.resolve();
+  assert.deepEqual(sent, [
+    { type: "key", code: "Escape", down: true },
+    { type: "key", code: "Escape", down: false },
+  ]);
+});
+
 test("pending input cannot leak into a replacement session", async () => {
   const batches: unknown[] = [];
   const input = new RemoteInput({ addEventListener() {} } as any, () => true, events => batches.push(events));

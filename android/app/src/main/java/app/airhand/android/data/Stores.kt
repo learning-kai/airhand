@@ -6,8 +6,6 @@ import android.provider.Settings as SystemSettings
 import android.util.AtomicFile
 import android.util.Log
 import app.airhand.android.BuildConfig
-import app.airhand.android.core.Codec
-import app.airhand.android.core.Quality
 import app.airhand.android.core.UpdateChannel
 import app.airhand.android.core.optStringOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +14,25 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
+
+internal fun scopedAccountFile(context: Context, name: String, enabled: Boolean, userId: String?): File {
+    if (!enabled) return File(context.filesDir, name)
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest((userId ?: "signed-out").toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    val stem = name.substringBeforeLast('.')
+    val extension = name.substringAfterLast('.', "")
+    val scopedName = if (extension.isEmpty()) "$stem-$digest" else "$stem-$digest.$extension"
+    return File(context.filesDir, scopedName)
+}
+
+internal fun migrateLegacyAccountFileOnce(context: Context, legacy: File, target: File, markerName: String) {
+    val marker = File(context.filesDir, markerName)
+    if (marker.exists()) return
+    if (!target.exists()) JsonFile.read(legacy)?.let { JsonFile.write(target, it) }
+    JsonFile.write(marker, "done")
+}
 
 /**
  * 应用的全部数据：都是 JSON 文件，放在应用自己的数据目录（`filesDir`）里。
@@ -42,7 +59,7 @@ internal object JsonFile {
     }
 }
 
-/** 操作方式：自动（电脑用触控板，手机用触屏）/ 触控板 / 触屏 */
+/** 默认手势方式。虚拟鼠标只在当前会话中打开。 */
 enum class TouchMode(val id: String) {
     AUTO("auto"), TRACKPAD("trackpad"), TOUCH("touch");
 
@@ -121,6 +138,8 @@ data class Settings(
     val navKeys: Boolean = true,
     /** 远程画面上方显示状态信息（走的路、编码格式、帧率、分辨率、码率、解码器、解码耗时、延迟、抖动、卡顿帧） */
     val showStats: Boolean = false,
+    /** 设备列表是否为同账号在线设备静默预载加密预览画面（可选设置，不唤醒休眠屏幕） */
+    val devicePreview: Boolean = true,
     /** 手机上的远程画面跟着手机的方向（重力感应）横 / 竖；关掉时跟着对方的画面走。菜单里都可以手动换 */
     val autoRotate: Boolean = true,
     /**
@@ -202,8 +221,10 @@ data class Settings(
     val scandropUrl: String = BuildConfig.DEFAULT_SCANDROP_URL,
     /** 开启声音时静音被控端本机扬声器，仅在控制端播放 */
     val muteHostAudio: Boolean = false,
-    /** 在电脑上点击输入框时，手机/平板自动弹出输入法软键盘（连接物理外接键盘且控制远端时自动避让） */
+    /** 点击远端输入框时自动显示键盘，外接键盘控制远端时避让。 */
     val autoShowKeyboard: Boolean = true,
+    /** 单独保存类型，关闭再开启自动弹出时仍记住选择。旧配置沿用系统输入法。 */
+    val autoUseVirtualKeyboard: Boolean = false,
     /** 会话内右侧/左侧浮动菜单圆钮静止后自动贴边收起为半透明小条，避免遮挡画面和误触 */
     val floatingHandleAutoHide: Boolean = true,
     /** 远控悬浮球/悬浮条不透明度（百分比 25..100，默认 85） */
@@ -212,14 +233,10 @@ data class Settings(
     val sessionMenuStyle: SessionMenuStyle = SessionMenuStyle.SHEET,
     /** 远控时切回桌面自动进入小窗（PiP）模式（手机与平板均支持） */
     val tabletAutoPip: Boolean = true,
-    /** 平板远控会话内隐藏顶部悬浮栏（持久化记住用户上次选择） */
-    val tabletTopBarHidden: Boolean = false,
-    /** 上次在远控会话里调整好的画质/码率/帧率参数（退出重连后直接沿用，不再重置为预设默认值） */
-    val lastQuality: Quality? = null,
     /** 远控切回桌面自动变小窗时强制保持横屏 16:9 比例 */
     val pipForceLandscape: Boolean = true,
     /** 界面外观主题：跟随系统（AUTO）/ 浅色（LIGHT）/ 深色（DARK） */
-    val themeMode: ThemeMode = ThemeMode.LIGHT,
+    val themeMode: ThemeMode = ThemeMode.AUTO,
     /** WebDAV 云同步配置（本地保存，密码绝不上传） */
     val webdavUrl: String = "",
     val webdavUser: String = "",
@@ -236,8 +253,12 @@ data class Settings(
     val webdavSyncSettings: Boolean = true,
     val webdavSourceProfile: String = WebDavSync.SOURCE_ALL,
     val webdavLastSyncAt: Long = 0L,
+    val pendingSettings: Set<String> = emptySet(),
+    val settingsRevision: Long = 0L,
     /** 账号云同步缓存的其他设备直连地址（含 Tailscale 100.x IP:port，供无 Root Android 扫描发现） */
     val cachedPeerDirectAddrs: List<String> = emptyList(),
+    /** 账号云同步缓存的桌面端 Tailscale 在线节点清单（JSON 字符串），供无 Root Android 完整扫描 Tailscale SSH 主机 */
+    val cachedTailscalePeersJson: String = "",
 ) {
     /** 为现在的服务器记下的指纹（换了服务器就不算） */
     val learnedFp: String? get() = trustedFp.takeIf { it.isNotBlank() && trustedServer.trim() == server.trim() }
@@ -260,6 +281,7 @@ data class Settings(
         .put("tvScale", tvScale.id)
         .put("navKeys", navKeys)
         .put("showStats", showStats)
+        .put("devicePreview", devicePreview)
         .put("autoRotate", autoRotate)
         .put("localCursorDuringDrag", localCursor)
         .put("reverseWheel", reverseWheel)
@@ -297,12 +319,11 @@ data class Settings(
         .put("scandropUrl", scandropUrl)
         .put("muteHostAudio", muteHostAudio)
         .put("autoShowKeyboard", autoShowKeyboard)
+        .put("autoUseVirtualKeyboard", autoUseVirtualKeyboard)
         .put("floatingHandleAutoHide", floatingHandleAutoHide)
         .put("floatingHandleOpacity", floatingHandleOpacity)
         .put("sessionMenuStyle", sessionMenuStyle.id)
         .put("tabletAutoPip", tabletAutoPip)
-        .put("tabletTopBarHidden", tabletTopBarHidden)
-        .apply { lastQuality?.let { put("lastQuality", it.toJson()) } }
         .put("pipForceLandscape", pipForceLandscape)
         .put("themeMode", themeMode.id)
         .put("webdavUrl", webdavUrl)
@@ -318,7 +339,10 @@ data class Settings(
         .put("webdavSyncSettings", webdavSyncSettings)
         .put("webdavSourceProfile", webdavSourceProfile)
         .put("webdavLastSyncAt", webdavLastSyncAt)
+        .put("pendingSettings", JSONArray(pendingSettings.toList()))
+        .put("settingsRevision", settingsRevision)
         .put("cachedPeerDirectAddrs", JSONArray(cachedPeerDirectAddrs))
+        .put("cachedTailscalePeersJson", cachedTailscalePeersJson)
 
     companion object {
         const val WHEEL_SPEED_MIN = 5
@@ -361,6 +385,7 @@ data class Settings(
                 tvScale = ScaleMode.of(o.optStringOrNull("tvScale")),
                 navKeys = o.optBoolean("navKeys", d.navKeys),
                 showStats = o.optBoolean("showStats", d.showStats),
+                devicePreview = o.optBoolean("devicePreview", d.devicePreview),
                 autoRotate = o.optBoolean("autoRotate", d.autoRotate),
                 // 旧版默认叠画两个光标，也会把默认值写入配置。升级后从单光标开始。
                 localCursor = o.optBoolean("localCursorDuringDrag", d.localCursor),
@@ -400,27 +425,12 @@ data class Settings(
                 scandropUrl = if (BuildConfig.LOCK_SERVERS) d.scandropUrl else o.optString("scandropUrl", d.scandropUrl).ifBlank { d.scandropUrl },
                 muteHostAudio = o.optBoolean("muteHostAudio", d.muteHostAudio),
                 autoShowKeyboard = o.optBoolean("autoShowKeyboard", d.autoShowKeyboard),
+                autoUseVirtualKeyboard = o.optBoolean("autoUseVirtualKeyboard", d.autoUseVirtualKeyboard),
                 floatingHandleAutoHide = o.optBoolean("floatingHandleAutoHide", d.floatingHandleAutoHide),
                 floatingHandleOpacity = o.optInt("floatingHandleOpacity", d.floatingHandleOpacity)
                     .coerceIn(FLOAT_OPACITY_MIN, FLOAT_OPACITY_MAX),
                 sessionMenuStyle = SessionMenuStyle.of(o.optStringOrNull("sessionMenuStyle")),
                 tabletAutoPip = o.optBoolean("tabletAutoPip", d.tabletAutoPip),
-                tabletTopBarHidden = o.optBoolean("tabletTopBarHidden", d.tabletTopBarHidden),
-                lastQuality = o.optJSONObject("lastQuality")?.let { q ->
-                    val fps = q.optInt("fps", 0)
-                    val kbps = q.optInt("bitrateKbps", 0)
-                    val maxShort = q.optInt("maxShort", 0)
-                    if (fps > 0 && kbps > 0 && maxShort >= 0) {
-                        Quality(
-                            fps = fps.coerceIn(1, 240),
-                            kbps = kbps.coerceIn(500, 100_000),
-                            maxShort = maxShort,
-                            adaptive = q.optBoolean("adaptive", true),
-                            codec = Codec.fromWire(q.optStringOrNull("codec")) ?: Codec.H264,
-                            hdr = q.optBoolean("hdr", false),
-                        )
-                    } else null
-                },
                 pipForceLandscape = o.optBoolean("pipForceLandscape", d.pipForceLandscape),
                 themeMode = ThemeMode.of(o.optStringOrNull("themeMode")),
                 webdavUrl = o.optString("webdavUrl", d.webdavUrl),
@@ -428,37 +438,70 @@ data class Settings(
                 webdavPassword = o.optString("webdavPassword", d.webdavPassword),
                 webdavRemoteFile = if (BuildConfig.AUTH_URL.isNotBlank()) WebDavSync.DEFAULT_REMOTE_FILE else o.optString("webdavRemoteFile", d.webdavRemoteFile).ifBlank { d.webdavRemoteFile },
                 webdavProfileId = o.optString("webdavProfileId", d.webdavProfileId),
-                webdavAutoSync = if (BuildConfig.AUTH_URL.isNotBlank()) true else o.optBoolean("webdavAutoSync", d.webdavAutoSync),
+                webdavAutoSync = o.optBoolean("webdavAutoSync", d.webdavAutoSync),
                 webdavAutoSyncIntervalMin = o.optInt("webdavAutoSyncIntervalMin", d.webdavAutoSyncIntervalMin).coerceAtLeast(0),
                 webdavBackupRetention = if (BuildConfig.AUTH_URL.isNotBlank()) 1 else o.optInt("webdavBackupRetention", d.webdavBackupRetention)
                     .coerceIn(WebDavSync.MIN_BACKUP_RETENTION, WebDavSync.MAX_BACKUP_RETENTION),
-                webdavSyncDevices = if (BuildConfig.AUTH_URL.isNotBlank()) true else o.optBoolean("webdavSyncDevices", d.webdavSyncDevices),
+                webdavSyncDevices = o.optBoolean("webdavSyncDevices", d.webdavSyncDevices),
                 webdavSyncServer = if (BuildConfig.LOCK_SERVERS || BuildConfig.AUTH_URL.isNotBlank()) false else o.optBoolean("webdavSyncServer", d.webdavSyncServer),
                 webdavSyncSettings = o.optBoolean("webdavSyncSettings", d.webdavSyncSettings),
                 webdavSourceProfile = if (BuildConfig.AUTH_URL.isNotBlank()) WebDavSync.SOURCE_ALL else o.optString("webdavSourceProfile", d.webdavSourceProfile).ifBlank { d.webdavSourceProfile },
                 webdavLastSyncAt = o.optLong("webdavLastSyncAt", 0L),
-                cachedPeerDirectAddrs = o.optJSONArray("cachedPeerDirectAddrs")?.let { arr ->
+                settingsRevision = o.optLong("settingsRevision", 0L),
+                pendingSettings = o.optJSONArray("pendingSettings")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { i -> arr.optString(i, "").takeIf { it.isNotBlank() } }.toSet()
+                } ?: emptySet(),
+                cachedPeerDirectAddrs = o.optJSONArray("cachedPeerDirectAddrs")?.takeIf { o.optBoolean("webdavSyncDevices", true) }?.let { arr ->
                     (0 until arr.length()).mapNotNull { i -> arr.optString(i, "").trim().takeIf { it.isNotEmpty() } }
                 } ?: emptyList(),
+                cachedTailscalePeersJson = if (o.optBoolean("webdavSyncDevices", true)) o.optString("cachedTailscalePeersJson", "") else "",
             )
         }
     }
 }
 
-class SettingsStore(context: Context) {
-    private val file = File(context.filesDir, "settings.json")
-    private val _flow = MutableStateFlow(load())
+class SettingsStore(
+    private val context: Context,
+    private val accountScoped: Boolean = false,
+    initialUserId: String? = null,
+) {
+    private val legacyFile = File(context.filesDir, "settings.json")
+    @Volatile private var accountId = initialUserId
+    private var file = scopedAccountFile(context, "settings.json", accountScoped, accountId)
+    private val _flow = MutableStateFlow(load(file))
     val flow: StateFlow<Settings> = _flow.asStateFlow()
     val value: Settings get() = _flow.value
 
     private val systemName: String = defaultDeviceName(context)
 
-    private fun load(): Settings =
-        JsonFile.read(file)?.let { runCatching { Settings.parse(JSONObject(it)) }.getOrNull() } ?: Settings()
+    init {
+        if (accountScoped && accountId != null) {
+            migrateLegacyAccountFileOnce(context, legacyFile, file, "settings-account-migration-v1")
+            _flow.value = load(file)
+        }
+    }
+
+    private fun load(target: File): Settings =
+        JsonFile.read(target)?.let { runCatching { Settings.parse(JSONObject(it)) }.getOrNull() } ?: Settings()
+
+    @Synchronized
+    fun switchAccount(userId: String?) {
+        if (!accountScoped || userId == accountId) return
+        val nextFile = scopedAccountFile(context, "settings.json", true, userId)
+        if (userId != null) {
+            migrateLegacyAccountFileOnce(context, legacyFile, nextFile, "settings-account-migration-v1")
+        }
+        accountId = userId
+        file = nextFile
+        _flow.value = load(nextFile)
+    }
 
     @Synchronized
     fun update(f: (Settings) -> Settings) {
         var next = f(_flow.value)
+        if (!next.webdavSyncDevices) {
+            next = next.copy(cachedPeerDirectAddrs = emptyList(), cachedTailscalePeersJson = "")
+        }
         if (BuildConfig.LOCK_SERVERS) {
             next = next.copy(
                 server = BuildConfig.DEFAULT_SERVER,
@@ -532,6 +575,8 @@ data class SavedDevice(
     val unlockAutoSubmit: Boolean = true,
     /** Windows 锁屏登录选项：自动识别（默认）/ 指定 PIN / 指定登录密码 */
     val unlockMethod: UnlockMethod = UnlockMethod.AUTO,
+    /** 设备分组名称（null 表示未分组，随账号同步） */
+    val group: String? = null,
 ) {
     fun title(): String = alias?.takeIf { it.isNotBlank() } ?: hostName.takeIf { it.isNotBlank() } ?: ""
 
@@ -547,6 +592,7 @@ data class SavedDevice(
         .put("autoUnlock", autoUnlock)
         .put("unlockAutoSubmit", unlockAutoSubmit)
         .put("unlockMethod", unlockMethod.wire)
+        .put("group", group ?: JSONObject.NULL)
 
     companion object {
         fun parse(o: JSONObject) = SavedDevice(
@@ -561,24 +607,44 @@ data class SavedDevice(
             autoUnlock = o.optBoolean("autoUnlock", false),
             unlockAutoSubmit = o.optBoolean("unlockAutoSubmit", true),
             unlockMethod = UnlockMethod.of(o.optStringOrNull("unlockMethod")),
+            group = o.optStringOrNull("group")?.trim()?.ifEmpty { null },
         )
     }
 }
 
 class DeviceStore(
     context: Context,
+    private val accountScoped: Boolean = false,
+    initialUserId: String? = null,
     private val onRemoved: (String) -> Unit = {},
     private val onCleared: () -> Unit = {},
     private val onChanged: () -> Unit = {},
 ) {
-    private val file = File(context.filesDir, "devices.json")
-    private val deletedFile = File(context.filesDir, "deleted_devices.json")
-    private val _flow = MutableStateFlow(load())
+    private val filesContext = context
+    private val legacyFile = File(context.filesDir, "devices.json")
+    private val legacyDeletedFile = File(context.filesDir, "deleted_devices.json")
+    @Volatile private var accountId = initialUserId
+    private var file = scopedAccountFile(context, "devices.json", accountScoped, accountId)
+    private var deletedFile = scopedAccountFile(context, "deleted_devices.json", accountScoped, accountId)
+    private val _flow = MutableStateFlow(load(file))
     val flow: StateFlow<List<SavedDevice>> = _flow.asStateFlow()
-    private val deleted = loadDeleted()
+    private var deleted = loadDeleted(deletedFile)
 
-    private fun loadDeleted(): MutableMap<String, Long> {
-        val text = JsonFile.read(deletedFile) ?: return HashMap()
+    init {
+        if (accountScoped && accountId != null) {
+            migrateLegacyAccountFileOnce(filesContext, legacyFile, file, "devices-account-migration-v1")
+            val marker = File(filesContext.filesDir, "deleted-devices-account-migration-v1")
+            if (!marker.exists()) {
+                if (!deletedFile.exists()) JsonFile.read(legacyDeletedFile)?.let { JsonFile.write(deletedFile, it) }
+                JsonFile.write(marker, "done")
+            }
+            deleted = loadDeleted(deletedFile)
+            _flow.value = load(file)
+        }
+    }
+
+    private fun loadDeleted(target: File): MutableMap<String, Long> {
+        val text = JsonFile.read(target) ?: return HashMap()
         return runCatching {
             val o = JSONObject(text)
             val m = HashMap<String, Long>()
@@ -629,10 +695,11 @@ class DeviceStore(
             resume = keepResume,
             lastUsed = maxOf(newest.lastUsed, older.lastUsed),
             hostKey = newest.hostKey?.takeIf { it.isNotBlank() } ?: older.hostKey,
-            swapCtrlCommand = newest.swapCtrlCommand,
-            autoUnlock = newest.autoUnlock,
+            swapCtrlCommand = newest.swapCtrlCommand || older.swapCtrlCommand,
+            autoUnlock = newest.autoUnlock || older.autoUnlock,
             unlockAutoSubmit = newest.unlockAutoSubmit,
             unlockMethod = if (newest.autoUnlock) newest.unlockMethod else older.unlockMethod,
+            group = newest.group?.takeIf { it.isNotBlank() } ?: older.group,
         )
     }
 
@@ -651,8 +718,8 @@ class DeviceStore(
         return out.sortedByDescending { it.lastUsed }.take(MAX)
     }
 
-    private fun load(): List<SavedDevice> {
-        val text = JsonFile.read(file) ?: return emptyList()
+    private fun load(target: File): List<SavedDevice> {
+        val text = JsonFile.read(target) ?: return emptyList()
         return dedup(
             runCatching {
                 val a = JSONArray(text)
@@ -667,6 +734,27 @@ class DeviceStore(
         _flow.value = sorted
         JsonFile.write(file, JSONArray(sorted.map { it.toJson() }).toString())
         if (notifyChange) onChanged()
+    }
+
+    /** Keep saved devices and deletion tombstones within the active account's local namespace. */
+    @Synchronized
+    fun switchAccount(userId: String?) {
+        if (!accountScoped || userId == accountId) return
+        val nextFile = scopedAccountFile(filesContext, "devices.json", true, userId)
+        val nextDeletedFile = scopedAccountFile(filesContext, "deleted_devices.json", true, userId)
+        if (userId != null) {
+            migrateLegacyAccountFileOnce(filesContext, legacyFile, nextFile, "devices-account-migration-v1")
+            val marker = File(filesContext.filesDir, "deleted-devices-account-migration-v1")
+            if (!marker.exists()) {
+                if (!nextDeletedFile.exists()) JsonFile.read(legacyDeletedFile)?.let { JsonFile.write(nextDeletedFile, it) }
+                JsonFile.write(marker, "done")
+            }
+        }
+        accountId = userId
+        file = nextFile
+        deletedFile = nextDeletedFile
+        deleted = loadDeleted(nextDeletedFile)
+        _flow.value = load(nextFile)
     }
 
     /** WebDAV 同步/恢复批量替换设备列表（不触发自动同步回环，不误删已有解锁凭据） */
@@ -711,7 +799,33 @@ class DeviceStore(
 
     @Synchronized
     fun rename(code: String, alias: String?) {
-        set(_flow.value.map { if (it.code == code) it.copy(alias = alias?.trim()?.ifEmpty { null }) else it })
+        val now = System.currentTimeMillis()
+        set(_flow.value.map {
+            if (it.code == code) it.copy(alias = alias?.trim()?.ifEmpty { null }, lastUsed = maxOf(it.lastUsed, now))
+            else it
+        })
+    }
+
+    @Synchronized
+    fun setGroup(code: String, group: String?) {
+        val clean = group?.trim()?.ifEmpty { null }
+        val now = System.currentTimeMillis()
+        set(_flow.value.map {
+            if (it.code == code) it.copy(group = clean, lastUsed = maxOf(it.lastUsed, now))
+            else it
+        })
+    }
+
+    @Synchronized
+    fun renameGroup(oldGroup: String, newGroup: String?) {
+        val src = oldGroup.trim()
+        if (src.isEmpty()) return
+        val dst = newGroup?.trim()?.ifEmpty { null }
+        val now = System.currentTimeMillis()
+        set(_flow.value.map {
+            if ((it.group?.trim() ?: "") == src) it.copy(group = dst, lastUsed = maxOf(it.lastUsed, now))
+            else it
+        })
     }
 
     @Synchronized
@@ -727,6 +841,7 @@ class DeviceStore(
         unlockMethod: UnlockMethod = UnlockMethod.AUTO,
         hostKey: String? = null,
         hostName: String = "",
+        hostOs: String = "Windows",
     ) {
         val now = System.currentTimeMillis()
         val cur = _flow.value
@@ -747,7 +862,7 @@ class DeviceStore(
             cur + SavedDevice(
                 code = code,
                 hostName = hostName,
-                hostOs = "Windows",
+                hostOs = hostOs,
                 lastUsed = now,
                 hostKey = hostKey?.takeIf { it.isNotBlank() },
                 autoUnlock = autoUnlock,
@@ -812,35 +927,27 @@ class HostCodeStore(context: Context) {
 }
 
 /** 配对过的一个控制端（`key`：它在端到端握手里的公钥；`since`：配对的时间，Unix 毫秒） */
-data class PairedDevice(val key: String, val name: String, val since: Long)
+data class PairedDevice(val key: String, val name: String, val since: Long, val accountId: String? = null)
 
 /**
  * 本机作为被控端的配对状态：配对码、有人多次输错之后暂停了没有、配对过的控制端。
  * JSON 的格式和 Rust 的 `airhand_link::host::PairingState` 一样：规则都在 Rust 那边，这里只保存和显示
  */
-data class Pairing(
-    val code: String,
-    val locked: Boolean,
-    val paired: List<PairedDevice>,
-    val permanentCode: String? = null,
-) {
+data class Pairing(val code: String, val locked: Boolean, val paired: List<PairedDevice>) {
     fun toJson(): JSONObject = JSONObject()
         .put("code", code)
         .put("locked", locked)
-        .put("paired", JSONArray(paired.map { JSONObject().put("key", it.key).put("name", it.name).put("since", it.since) }))
-        .apply { if (!permanentCode.isNullOrBlank()) put("permanent_code", permanentCode) }
+        .put("paired", JSONArray(paired.map { JSONObject().put("key", it.key).put("name", it.name).put("since", it.since).put("account_id", it.accountId ?: JSONObject.NULL) }))
 
     companion object {
         fun parse(o: JSONObject): Pairing {
             val list = o.optJSONArray("paired") ?: JSONArray()
-            val perm = if (o.isNull("permanent_code")) null else o.optString("permanent_code").trim().takeIf { it.length == 6 && it.all(Char::isDigit) }
             return Pairing(
                 code = o.optString("code"),
                 locked = o.optBoolean("locked"),
                 paired = (0 until list.length()).mapNotNull { i ->
-                    list.optJSONObject(i)?.let { PairedDevice(it.optString("key"), it.optString("name"), it.optLong("since")) }
+                    list.optJSONObject(i)?.let { PairedDevice(it.optString("key"), it.optString("name"), it.optLong("since"), it.opt("account_id") as? String) }
                 },
-                permanentCode = perm,
             )
         }
     }
@@ -869,39 +976,5 @@ class PairingStore(context: Context) {
     @Synchronized
     fun forget() {
         value?.let { save(it.copy(paired = emptyList())) }
-    }
-
-    /** 忘掉指定的单个已配对控制端（按公钥匹配，不影响其他已配对设备，也不更换配对码） */
-    @Synchronized
-    fun forgetOne(key: String) {
-        val target = key.trim().lowercase()
-        if (target.isEmpty()) return
-        value?.let { cur ->
-            val next = cur.paired.filterNot { it.key.trim().lowercase() == target }
-            if (next.size != cur.paired.size) save(cur.copy(paired = next))
-        }
-    }
-
-    /** 未在共享时直接设置或关闭 6 位永久连接码（与当前临时码相同时自动错开临时码） */
-    @Synchronized
-    fun setPermanentCode(raw: String?) {
-        val clean = raw?.filter(Char::isDigit)?.takeIf { it.isNotEmpty() }
-        if (clean != null && clean.length != 6) return
-        val cur = value ?: Pairing(code = "%06d".format((0..999_999).random()), locked = false, paired = emptyList())
-        val nextTemp = if (clean != null && clean == cur.code) {
-            generateSequence { "%06d".format((0..999_999).random()) }.first { it != clean }
-        } else {
-            cur.code
-        }
-        save(cur.copy(code = nextTemp, permanentCode = clean, locked = false))
-    }
-
-    /** 未在共享时直接随机生成一个新的 6 位永久连接码 */
-    @Synchronized
-    fun newPermanentCode() {
-        val cur = value ?: Pairing(code = "%06d".format((0..999_999).random()), locked = false, paired = emptyList())
-        val next = generateSequence { "%06d".format((0..999_999).random()) }
-            .first { it != cur.code && it != cur.permanentCode }
-        save(cur.copy(permanentCode = next, locked = false))
     }
 }

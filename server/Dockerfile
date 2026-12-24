@@ -2,7 +2,7 @@
 # ── 构建 ──────────────────────────────────────────────
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock LICENSE ./
 COPY crates ./crates
 COPY server ./server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -15,6 +15,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # 自己 mkdir 的属于你的用户，nonroot（65532）都写不进去，服务会因为写不了证书而退出。代价：data/ 里生成的文件在宿主机上属于 root。
 FROM gcr.io/distroless/cc-debian12
 COPY --from=builder /airhand-server /usr/local/bin/airhand-server
+COPY --from=builder /src/LICENSE /usr/share/doc/airhand-server/LICENSE
 ENV AIRHAND_LISTEN=0.0.0.0:4433 \
     AIRHAND_CERT=/data/cert.pem \
     AIRHAND_KEY=/data/key.pem \
