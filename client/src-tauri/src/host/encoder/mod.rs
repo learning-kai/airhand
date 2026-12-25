@@ -203,7 +203,7 @@ pub fn available_codecs() -> Vec<Codec> {
         .get_or_init(|| {
             #[allow(unused_mut)]
             let mut list = vec![Codec::H264];
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             for c in [Codec::H265, Codec::AV1] {
                 if has_hardware(c) {
                     list.push(c);

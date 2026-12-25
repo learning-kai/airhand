@@ -276,3 +276,24 @@ fn platform(key: &str, request: Operation) -> Result<Option<UnlockSecret>> {
         },
     }
 }
+
+#[cfg(target_os = "linux")]
+fn platform(key: &str, request: Operation) -> Result<Option<UnlockSecret>> {
+    const SERVICE: &str = "app.airhand.client.remote-unlock";
+    let entry = keyring::Entry::new(SERVICE, key)?;
+    match request {
+        Operation::Read => match entry.get_password() {
+            Ok(value) => Ok(Some(UnlockSecret(value))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+        Operation::Save(secret) => {
+            entry.set_password(&secret.0)?;
+            Ok(None)
+        }
+        Operation::Forget => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+    }
+}

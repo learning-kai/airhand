@@ -977,6 +977,19 @@
     <string name="qr_scanner_no_qr_in_image">No QR code found in the selected image</string>
     <string name="qr_scanner_camera_denied">Camera permission is needed to scan QR codes, or pick a QR screenshot from gallery</string>
     <string name="qr_scanner_grant_camera">Allow camera</string>
+    <string name="drop_burst_camera">Burst shot</string>
+    <string name="burst_camera_hint">Tap to shoot · Hold for burst</string>
+    <string name="burst_camera_count">%1$d photos</string>
+    <string name="burst_camera_shooting">Burst · %1$d</string>
+    <string name="burst_camera_send">Send (%1$d)</string>
+    <string name="burst_camera_clear">Clear</string>
+    <string name="burst_camera_switch">Switch camera</string>
+    <string name="burst_camera_limit_reached">Up to %1$d photos per burst</string>
+    <string name="burst_camera_discard_title">Discard burst photos?</string>
+    <string name="burst_camera_discard_message">%1$d captured photos haven\'t been sent yet. Discard them?</string>
+    <string name="burst_camera_discard_confirm">Discard</string>
+    <string name="burst_camera_keep_shooting">Keep shooting</string>
+    <string name="burst_camera_permission_denied">Camera permission is required for burst capture</string>
 
     <!-- Native ScanDrop, Transfer tab & reorganized menus -->
     <string name="tab_transfer">Transfer</string>

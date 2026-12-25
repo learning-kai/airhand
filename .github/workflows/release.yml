@@ -302,7 +302,6 @@ jobs:
       AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
       AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
       AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
-      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
