@@ -77,6 +77,10 @@ struct PunchSocket {
     masked_peers: Mutex<HashMap<SocketAddr, Instant>>,
     stun_active: AtomicUsize,
     stun_waiters: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
+    relay_probe_active: AtomicUsize,
+    relay_probe_waiters: Mutex<
+        HashMap<[u8; 8], oneshot::Sender<(airhand_proto::relay_fabric::RelayProbeResp, SocketAddr)>>,
+    >,
     disco_active: AtomicUsize,
     disco_sessions: Mutex<Vec<DiscoSession>>,
     /// 测试用：只往这个地址发，发给别处的悄悄丢掉（模拟直连断了）
@@ -299,6 +303,7 @@ impl AsyncUdpSocket for PunchSocket {
     ) -> Poll<io::Result<usize>> {
         let stun_on = self.stun_active.load(Ordering::Relaxed) > 0;
         let disco_on = self.disco_active.load(Ordering::Relaxed) > 0;
+        let relay_probe_on = self.relay_probe_active.load(Ordering::Relaxed) > 0;
 
         loop {
             let count = match self.inner.poll_recv(cx, bufs, meta) {
@@ -322,14 +327,29 @@ impl AsyncUdpSocket for PunchSocket {
                         meta[i].stride = new_stride;
                         len = new_len;
                         self.remember_masked(meta[i].addr);
-                    } else if (disco_on || stun_on) && len > 0 && (bufs[i][0] & 0xc0) != 0x40 {
+                    } else if (disco_on || stun_on || relay_probe_on)
+                        && len > 0
+                        && (bufs[i][0] & 0xc0) != 0x40
+                    {
                         let mut all_consumed = true;
                         let mut pos = 0usize;
                         while pos < len {
                             let end = (pos + stride).min(len);
                             let seg = &bufs[i][pos..end];
                             let mut consumed = false;
-                            if disco_on
+                            if relay_probe_on
+                                && airhand_proto::relay_fabric::looks_like_probe_resp(seg)
+                                && let Some(resp) =
+                                    airhand_proto::relay_fabric::decode_probe_resp(seg)
+                            {
+                                let mut waiters = self.relay_probe_waiters.lock().unwrap();
+                                if let Some(tx) = waiters.remove(&resp.nonce) {
+                                    self.relay_probe_active
+                                        .store(waiters.len(), Ordering::Relaxed);
+                                    let _ = tx.send((resp, crate::obfs::canonical_addr(meta[i].addr)));
+                                    consumed = true;
+                                }
+                            } else if disco_on
                                 && disco::looks_like_disco(seg)
                                 && self.handle_disco(seg, meta[i].addr)
                             {
@@ -356,6 +376,28 @@ impl AsyncUdpSocket for PunchSocket {
                     }
                 } else {
                     // 单包路径：
+                    // 0) 拦截同 socket 24B 边缘节点无状态探活回包（零锁快路径）
+                    if relay_probe_on
+                        && airhand_proto::relay_fabric::looks_like_probe_resp(&bufs[i][..len])
+                        && let Some(resp) =
+                            airhand_proto::relay_fabric::decode_probe_resp(&bufs[i][..len])
+                    {
+                        let matched = {
+                            let mut waiters = self.relay_probe_waiters.lock().unwrap();
+                            if let Some(tx) = waiters.remove(&resp.nonce) {
+                                self.relay_probe_active
+                                    .store(waiters.len(), Ordering::Relaxed);
+                                let _ = tx.send((resp, crate::obfs::canonical_addr(meta[i].addr)));
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if matched {
+                            continue;
+                        }
+                    }
+
                     // 1) 自动解开中转或 P2P 对端的 QUIC Long Header 伪装并登记该对端（双向兼容）
                     if let Some(plain_len) = crate::obfs::unmask_in_place(&mut bufs[i][..len]) {
                         meta[i].len = plain_len;
@@ -565,6 +607,40 @@ impl Punch {
         }
     }
 
+    /// 通过当前在用 socket 发送一帧 16B 边缘中转无状态探测包，并等待对应的 24B 回包
+    pub fn register_relay_probe(
+        &self,
+        nonce: [u8; 8],
+    ) -> oneshot::Receiver<(airhand_proto::relay_fabric::RelayProbeResp, SocketAddr)> {
+        let (tx, rx) = oneshot::channel();
+        let mut waiters = self.0.relay_probe_waiters.lock().unwrap();
+        waiters.insert(nonce, tx);
+        self.0
+            .relay_probe_active
+            .store(waiters.len(), Ordering::Relaxed);
+        rx
+    }
+
+    /// 清理超时的中转探测 nonce
+    pub fn unregister_relay_probe(&self, nonce: &[u8; 8]) {
+        let mut waiters = self.0.relay_probe_waiters.lock().unwrap();
+        if waiters.remove(nonce).is_some() {
+            self.0
+                .relay_probe_active
+                .store(waiters.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// 通过当前 NAT 映射 socket 向目标边缘节点发出一帧 16B 无状态探测包
+    pub fn send_relay_probe(
+        &self,
+        to: SocketAddr,
+        req: &airhand_proto::relay_fabric::RelayProbeReq,
+    ) {
+        let pkt = airhand_proto::relay_fabric::encode_probe_req(req);
+        self.send_raw(to, &pkt);
+    }
+
     /// 当前主 socket 是否绕过系统默认路由直接绑定了底层物理网卡（Windows/macOS 物理网卡或 Android 物理网络）
     pub(crate) fn bypasses_system_route(&self) -> bool {
         #[cfg(target_os = "android")]
@@ -664,6 +740,8 @@ fn wrap_socket(
         masked_peers: Mutex::new(initial_map),
         stun_active: AtomicUsize::new(0),
         stun_waiters: Mutex::default(),
+        relay_probe_active: AtomicUsize::new(0),
+        relay_probe_waiters: Mutex::default(),
         disco_active: AtomicUsize::new(0),
         disco_sessions: Mutex::default(),
         #[cfg(feature = "test-hooks")]
@@ -683,6 +761,8 @@ pub(crate) fn wrap_async_for_test(
         masked_peers: Mutex::default(),
         stun_active: AtomicUsize::new(0),
         stun_waiters: Mutex::default(),
+        relay_probe_active: AtomicUsize::new(0),
+        relay_probe_waiters: Mutex::default(),
         disco_active: AtomicUsize::new(0),
         disco_sessions: Mutex::default(),
         #[cfg(feature = "test-hooks")]

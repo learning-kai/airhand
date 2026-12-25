@@ -346,10 +346,19 @@ impl Broker {
     }
 
     pub(super) async fn relay_datagrams(self: Arc<Self>, conn: quinn::Connection, conn_id: u64) {
+        enum TargetKind {
+            Local {
+                conn: quinn::Connection,
+                assist: Option<Arc<AssistBudget>>,
+            },
+            Backbone {
+                peer_relay_id: u16,
+                relay_epoch: u32,
+            },
+        }
         struct Target {
-            conn: quinn::Connection,
+            kind: TargetKind,
             ended: watch::Receiver<bool>,
-            assist: Option<Arc<AssistBudget>>,
         }
         let mut peers = HashMap::<u64, Target>::new();
         let live = |ended: &watch::Receiver<bool>| matches!(ended.has_changed(), Ok(false));
@@ -359,19 +368,58 @@ impl Broker {
             };
             if !peers.get(&session_id).is_some_and(|t| live(&t.ended)) {
                 peers.retain(|_, t| live(&t.ended));
-                let found = self.sessions.lock().get(&session_id).and_then(|s| {
-                    Some(Target {
-                        conn: s.peer_of(conn_id)?.clone(),
-                        ended: s.ended.subscribe(),
-                        assist: s.assist.clone(),
+                let found = self
+                    .sessions
+                    .lock()
+                    .get(&session_id)
+                    .and_then(|s| {
+                        Some(Target {
+                            kind: TargetKind::Local {
+                                conn: s.peer_of(conn_id)?.clone(),
+                                assist: s.assist.clone(),
+                            },
+                            ended: s.ended.subscribe(),
+                        })
                     })
-                });
+                    .or_else(|| {
+                        self.edge_target_for(session_id, conn_id).map(|t| match t {
+                            super::fabric::EdgeForwardTarget::Local { peer, ended } => Target {
+                                kind: TargetKind::Local {
+                                    conn: peer,
+                                    assist: None,
+                                },
+                                ended,
+                            },
+                            super::fabric::EdgeForwardTarget::Backbone {
+                                peer_relay_id,
+                                relay_epoch,
+                                ended,
+                            } => Target {
+                                kind: TargetKind::Backbone {
+                                    peer_relay_id,
+                                    relay_epoch,
+                                },
+                                ended,
+                            },
+                        })
+                    });
                 let Some(target) = found else { continue };
                 peers.insert(session_id, target);
             }
-            let target = &peers[&session_id];
-            if target.assist.as_ref().is_none_or(|a| a.take(d.len())) {
-                Self::forward_datagram(&target.conn, d);
+            match &peers[&session_id].kind {
+                TargetKind::Local { conn: to, assist } => {
+                    if assist.as_ref().is_none_or(|a| a.take(d.len())) {
+                        Self::forward_datagram(to, d);
+                    }
+                }
+                TargetKind::Backbone {
+                    peer_relay_id,
+                    relay_epoch,
+                } => {
+                    if let Some(mesh) = &self.backbone {
+                        let _ = mesh.forward_datagram(*peer_relay_id, *relay_epoch, &d);
+                    }
+                }
             }
         }
     }
@@ -504,6 +552,45 @@ impl Broker {
                 bail!("session lane {lane:?} rejected: {why}");
             }
             None => {
+                // 回退查无状态边缘中转会话表（支持单跳边缘转发与 M4 两跳骨干转发）
+                if let Some(edge_target) = self.edge_target_for(session_id, conn_id) {
+                    return match edge_target {
+                        super::fabric::EdgeForwardTarget::Local { peer, ended } => {
+                            let open = async {
+                                let mut send = peer.open_uni().await?;
+                                send.set_priority(lane.priority())?;
+                                send.write_all(&h.encode()).await?;
+                                anyhow::Ok(send)
+                            };
+                            match timeout(HANDSHAKE_TIMEOUT, open).await {
+                                Ok(Ok(send)) => {
+                                    pipe(recv, send, ended, None, None).await;
+                                    Ok(())
+                                }
+                                r => {
+                                    reject(recv);
+                                    Err(anyhow!("can't open edge relay lane: {r:?}"))
+                                }
+                            }
+                        }
+                        super::fabric::EdgeForwardTarget::Backbone {
+                            peer_relay_id,
+                            relay_epoch,
+                            ended: _,
+                        } => {
+                            let Some(mesh) = &self.backbone else {
+                                reject(recv);
+                                bail!("backbone mesh not configured for two-hop session {session_id}");
+                            };
+                            let bhdr = airhand_proto::relay_fabric::BackboneStreamHeader {
+                                session_id,
+                                relay_epoch,
+                                lane: lane.number(),
+                            };
+                            mesh.forward_stream(peer_relay_id, bhdr, recv).await
+                        }
+                    };
+                }
                 reject(recv);
                 bail!("no such session on this connection: {session_id}");
             }

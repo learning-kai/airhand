@@ -1421,6 +1421,49 @@
               </div>
             </div>
           </div>
+
+          <!-- Global Relay Fabric Multi-Node Pool & Graceful Drain -->
+          <div class="panel" style="margin-top:16px;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Global Relay Fabric 多节点集群调度与优雅排空</h2>
+                <div class="panel-sub">统一管理全球边缘中转（Edge Relay）与协调器节点；点击“维护排空”将在 2 秒内通知节点停止接新流并触发存量会话 Make-Before-Break 热迁移</div>
+              </div>
+              <div class="row small text-2" id="fabric-summary-badge">节点数 0 · 骨干边 0</div>
+            </div>
+            <div class="table-wrap" style="margin-bottom:14px;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID / 节点</th>
+                    <th>区域 / 角色</th>
+                    <th>拨号地址</th>
+                    <th>实时吞吐 / 负载</th>
+                    <th>状态</th>
+                    <th style="text-align:right;">调度操作</th>
+                  </tr>
+                </thead>
+                <tbody id="fabric-relays-body"></tbody>
+              </table>
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; padding-top:10px; border-top:1px solid var(--border);">
+              <input class="input" id="rf-id" type="number" min="1" max="65535" placeholder="节点 ID (留空自动)" />
+              <input class="input" id="rf-name" placeholder="节点名称 (如 Tokyo-Edge)" />
+              <input class="input" id="rf-region" placeholder="区域 (如 jp-tok / cn-sh)" />
+              <input class="input" id="rf-addrs" placeholder="地址 host:port (逗号分隔)" />
+              <input class="input" id="rf-fp" placeholder="64位证书 SHA-256 指纹" />
+              <input class="input" id="rf-cap" type="number" min="10" value="1000" placeholder="带宽上限 Mbps" />
+              <select class="input" id="rf-mode">
+                <option value="relay">relay (无状态边缘)</option>
+                <option value="hybrid">hybrid (控制+中转)</option>
+                <option value="signal">signal (纯协调器)</option>
+              </select>
+              <label class="row small" style="gap:6px; align-items:center; padding:0 6px;">
+                <input type="checkbox" id="rf-backbone" /> 支持两跳骨干
+              </label>
+              <button class="btn btn-primary btn-sm" onclick="saveRelayNode()">保存节点</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -2405,6 +2448,7 @@
         } else if (currentTab === "billing") {
           renderBillingTab();
         }
+        renderRelayFabricPanel(t);
         renderUnifiedAudit();
         if (overviewData) renderHealthKv();
         $("topo-tick-stamp").textContent = t.connected
@@ -2412,6 +2456,99 @@
           : (t.ever_connected ? `STALE (${t.stale_sec}s AGO)` : "NO RELAY CONNECTED");
       } catch (_) {
         // Ignore transient polling failures before auth or during reload
+      }
+    }
+
+    function renderRelayFabricPanel(t) {
+      const tbody = $("fabric-relays-body");
+      const badge = $("fabric-summary-badge");
+      if (!tbody) return;
+      const relays = (t && Array.isArray(t.relays)) ? t.relays : [];
+      const backbone = (t && Array.isArray(t.backbone)) ? t.backbone : [];
+      if (badge) {
+        const onlineCnt = relays.filter(r => r.online).length;
+        badge.textContent = `节点 ${onlineCnt}/${relays.length} 在线 · 骨干边 ${backbone.length}`;
+      }
+      if (!relays.length) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-2 small" style="text-align:center; padding:18px;">尚未登记多节点中转池，可在下方表单添加边缘节点（Edge Relay）或协调器</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = relays.map(r => {
+        const loadPct = ((Number(r.load_pct_x100 || 0)) / 100).toFixed(1);
+        const curMbps = Number(r.current_mbps || 0).toFixed(1);
+        const capMbps = Number(r.bandwidth_cap_mbps || 1000);
+        const addrs = Array.isArray(r.addrs) ? r.addrs.join(", ") : "";
+        const stateBadge = r.draining
+          ? `<span class="badge badge-warn">排空中 (Draining)</span>`
+          : (r.online ? `<span class="badge badge-lan">在线</span>` : `<span class="badge">离线/待机</span>`);
+        const bbTag = r.supports_backbone ? `<span class="badge badge-p2p" style="margin-left:4px;">Backbone</span>` : "";
+        const drainBtn = r.draining
+          ? `<button class="btn btn-sm" onclick="toggleRelayDrain(${r.id}, false)">恢复接流</button>`
+          : `<button class="btn btn-sm" onclick="toggleRelayDrain(${r.id}, true)">维护排空</button>`;
+        return `<tr>
+          <td><div class="mono" style="font-weight:600;">#${r.id} ${esc(r.name || "")}</div><div class="mono small text-2">${esc((r.cert_fp || "").slice(0, 16))}${r.cert_fp ? "…" : "未固定指纹"}</div></td>
+          <td><div>${esc(r.region || "default")}</div><div class="small text-2 mono">${esc(r.mode || "hybrid")}${bbTag}</div></td>
+          <td class="mono small">${esc(addrs || "-")}</td>
+          <td class="mono small">${curMbps} / ${capMbps} Mbps (${loadPct}%) · ${r.active_sessions || 0} 会话</td>
+          <td>${stateBadge}</td>
+          <td style="text-align:right; white-space:nowrap;">${drainBtn} <button class="btn btn-sm" onclick="deleteRelayNode(${r.id})">删除</button></td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function saveRelayNode() {
+      const idRaw = ($("rf-id")?.value || "").trim();
+      const payload = {
+        id: idRaw ? Number(idRaw) : 0,
+        name: ($("rf-name")?.value || "").trim(),
+        region: ($("rf-region")?.value || "").trim() || "default",
+        addrs: ($("rf-addrs")?.value || "").trim(),
+        cert_fp: ($("rf-fp")?.value || "").trim(),
+        bandwidth_cap_mbps: Number($("rf-cap")?.value || 1000),
+        mode: $("rf-mode")?.value || "relay",
+        supports_backbone: !!$("rf-backbone")?.checked,
+        supports_tcp443: true,
+      };
+      if (!payload.addrs) {
+        toast("请填写拨号地址", "例如 203.0.113.10:4433", "err");
+        return;
+      }
+      try {
+        const res = await api("POST", "/v1/admin/relays/upsert", payload);
+        if (telemetryData) {
+          telemetryData.relays = res.relays || [];
+          telemetryData.backbone = res.backbone || [];
+        }
+        renderRelayFabricPanel(res);
+        toast("中转节点已保存", `节点 #${res.id} 已加入全球调度池`, "ok");
+        if ($("rf-id")) $("rf-id").value = "";
+        if ($("rf-name")) $("rf-name").value = "";
+        if ($("rf-addrs")) $("rf-addrs").value = "";
+        if ($("rf-fp")) $("rf-fp").value = "";
+      } catch (e) {
+        toast("保存节点失败", String(e?.message || e), "err");
+      }
+    }
+
+    async function toggleRelayDrain(id, draining) {
+      try {
+        const res = await api("POST", "/v1/admin/relays/drain", { id, draining });
+        if (telemetryData) telemetryData.relays = res.relays || [];
+        renderRelayFabricPanel(res);
+        toast(draining ? "已触发优雅排空" : "节点已恢复接流", `节点 #${id}`, "ok");
+      } catch (e) {
+        toast("操作失败", String(e?.message || e), "err");
+      }
+    }
+
+    async function deleteRelayNode(id) {
+      try {
+        const res = await api("POST", "/v1/admin/relays/delete", { id });
+        if (telemetryData) telemetryData.relays = res.relays || [];
+        renderRelayFabricPanel(res);
+        toast("节点已移除", `节点 #${id}`, "ok");
+      } catch (e) {
+        toast("删除失败", String(e?.message || e), "err");
       }
     }
 

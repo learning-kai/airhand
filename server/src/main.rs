@@ -22,8 +22,10 @@
 //! 子命令：
 //! * `airhand-server invite <public_addr> [server_name]`  只读读取当前证书指纹，输出 `airhand://` 配置码与终端二维码（不影响正在运行的服务）
 
+mod backbone;
 mod broker;
 mod codes;
+mod ticket;
 mod tls;
 
 use std::net::SocketAddr;
@@ -31,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use airhand_proto::ALPN;
+use airhand_proto::{ALPN, BACKBONE_ALPN, RELAY_EDGE_ALPN};
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
@@ -71,9 +73,9 @@ fn env_path(key: &str, default: PathBuf) -> PathBuf {
 /// 这里的值兜底那些不发保活的连接。
 pub fn transport_config() -> TransportConfig {
     let mut t = TransportConfig::default();
-    // 双向流只有信令流；会话的通道是单向流，控制和大块通道每端各一条，
+    // 双向流只有信令流（以及复用边缘连接时多次出示票据）；会话的通道是单向流，控制和大块通道每端各一条，
     // 画面每帧一条（每个会话每端同时开着的不超过 MAX_FRAME_STREAMS 条）
-    t.max_concurrent_bidi_streams(VarInt::from_u32(1));
+    t.max_concurrent_bidi_streams(VarInt::from_u32(8));
     t.max_concurrent_uni_streams(VarInt::from_u32(1024));
     t.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(4)));
@@ -104,20 +106,32 @@ pub fn transport_config() -> TransportConfig {
 /// 服务端 UDP 包装层：
 /// 1. 清零出站 ECN 位，避免校园网/老旧网关丢弃带 ECT(0) 的握手回包；
 /// 2. 自动识别经 `airhand_link::obfs` 伪装的 QUIC Long Header 握手包并用同等伪装回复握手阶段，
-///    同时对明文客户端和进入 1-RTT 后的所有媒体数据包零开销原样直通（100% 兼容官方 v0.4.1 客户端）。
+///    同时对明文客户端和进入 1-RTT 后的所有媒体数据包零开销原样直通（100% 兼容官方 v0.4.1 客户端）；
+/// 3. **M1 无状态 16B→24B 物理层探活原地秒回**：拦截 `[0x00, b'a', b'h', b'r']` 探测包，
+///    无锁读取 [`broker::fabric::ProbeMetrics`] 原子水位并原地回传 24B 响应，绝不进入 QUIC 协议栈。
 #[derive(Debug)]
 struct ServerUdpSocket {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     masked_peers: std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>,
+    probe_metrics: Arc<broker::fabric::ProbeMetrics>,
 }
 
 impl ServerUdpSocket {
     const MASK_TTL: Duration = Duration::from_secs(60);
 
+    #[allow(dead_code)]
     fn new(inner: Arc<dyn quinn::AsyncUdpSocket>) -> Arc<Self> {
+        Self::new_with_metrics(inner, broker::fabric::ProbeMetrics::new(1, false))
+    }
+
+    fn new_with_metrics(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        probe_metrics: Arc<broker::fabric::ProbeMetrics>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             masked_peers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            probe_metrics,
         })
     }
 
@@ -198,18 +212,50 @@ impl quinn::AsyncUdpSocket for ServerUdpSocket {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        let count = match self.inner.poll_recv(cx, bufs, meta) {
-            std::task::Poll::Ready(Ok(n)) => n,
-            other => return other,
-        };
-        for i in 0..count {
-            let len = meta[i].len.min(bufs[i].len());
-            if let Some(plain_len) = airhand_link::obfs::unmask_in_place(&mut bufs[i][..len]) {
-                meta[i].len = plain_len;
-                self.remember_masked(meta[i].addr);
+        loop {
+            let count = match self.inner.poll_recv(cx, bufs, meta) {
+                std::task::Poll::Ready(Ok(n)) => n,
+                other => return other,
+            };
+            if count == 0 {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            let mut kept = 0usize;
+            for i in 0..count {
+                let mut len = meta[i].len.min(bufs[i].len());
+                // M1 无状态 16B→24B 边缘节点探活快路径（首字节 0x00 与 QUIC 完全正交，零堆分配原地秒回）
+                if let Some(req) =
+                    airhand_proto::relay_fabric::decode_probe_req(&bufs[i][..len])
+                {
+                    let resp = self.probe_metrics.build_probe_resp(req.nonce);
+                    let wire = airhand_proto::relay_fabric::encode_probe_resp(&resp);
+                    let _ = self.inner.try_send(&quinn::udp::Transmit {
+                        destination: meta[i].addr,
+                        ecn: None,
+                        contents: &wire,
+                        segment_size: None,
+                        src_ip: meta[i].dst_ip,
+                    });
+                    continue;
+                }
+                if let Some(plain_len) = airhand_link::obfs::unmask_in_place(&mut bufs[i][..len]) {
+                    meta[i].len = plain_len;
+                    len = plain_len;
+                    self.remember_masked(meta[i].addr);
+                }
+                if kept != i {
+                    let copy_len = len.min(bufs[kept].len());
+                    let (left, right) = bufs.split_at_mut(i);
+                    left[kept][..copy_len].copy_from_slice(&right[0][..copy_len]);
+                    meta[kept] = meta[i];
+                    meta[kept].len = copy_len;
+                }
+                kept += 1;
+            }
+            if kept > 0 {
+                return std::task::Poll::Ready(Ok(kept));
             }
         }
-        std::task::Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -239,7 +285,7 @@ pub fn server_config(
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .context("the certificate and private key don't match")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec(), RELAY_EDGE_ALPN.to_vec(), BACKBONE_ALPN.to_vec()];
     tls.max_early_data_size = 0;
 
     let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
@@ -309,15 +355,83 @@ async fn main() -> Result<()> {
         _ => Some(broker::Config::DEFAULT_FILE_LIMIT),
     };
 
-    // Require account authorization before creating the public UDP listener.
-    let broker = broker::Broker::new(broker::Config {
-        max_sessions_per_host: max_sessions,
-        db: Some(db_path),
-        max_conns_per_ip,
-        new_codes_per_ip,
-        connects_per_minute,
-        file_limit,
-    })?;
+    let mode_arg = args.iter().skip(1).find_map(|a| a.strip_prefix("--mode="));
+    let mode_raw = mode_arg
+        .map(str::to_string)
+        .or_else(|| opt_env("AIRHAND_SERVER_MODE"))
+        .unwrap_or_else(|| "hybrid".to_string());
+    let server_mode = broker::fabric::ServerMode::parse(&mode_raw)?;
+    let relay_id: u16 = opt_env("AIRHAND_RELAY_ID")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    let backbone_peers = match opt_env("AIRHAND_BACKBONE_PEERS") {
+        Some(raw) => backbone::parse_backbone_peers(&raw)?,
+        None => Vec::new(),
+    };
+    let supports_backbone = !backbone_peers.is_empty()
+        || opt_env("AIRHAND_BACKBONE_ENABLE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let backbone_mesh = if server_mode.is_edge_relay() && supports_backbone {
+        Some(backbone::BackboneMesh::new(relay_id, backbone_peers))
+    } else {
+        None
+    };
+
+    let ticket_key_path = env_path(
+        "AIRHAND_TICKET_KEY",
+        cert_path
+            .parent()
+            .map(|d| d.join("ticket_ed25519.pkcs8"))
+            .unwrap_or_else(|| data_dir.join("ticket_ed25519.pkcs8")),
+    );
+    let ticket_authority = if server_mode.is_coordinator() {
+        let auth = match opt_env("AIRHAND_TICKET_SEED_HEX") {
+            Some(seed) => ticket::TicketAuthority::from_seed_hex(&seed)?,
+            None => ticket::TicketAuthority::load_or_generate(&ticket_key_path)?,
+        };
+        info!(
+            "Relay Fabric Ed25519 ticket pubkey: {}",
+            auth.public_key_hex()
+        );
+        Some(Arc::new(auth))
+    } else {
+        None
+    };
+    let ticket_verifier = if server_mode.is_edge_relay() {
+        if let Some(pub_hex) = opt_env("AIRHAND_TICKET_PUBKEY_HEX") {
+            Some(Arc::new(ticket::TicketVerifier::from_hex(&pub_hex)?))
+        } else if let Some(auth) = &ticket_authority {
+            Some(Arc::new(auth.verifier()))
+        } else {
+            anyhow::bail!(
+                "AIRHAND_TICKET_PUBKEY_HEX is required when running in --mode=relay (stateless edge)"
+            );
+        }
+    } else {
+        None
+    };
+
+    let probe_metrics = broker::fabric::ProbeMetrics::new(relay_id, supports_backbone);
+
+    // Require account authorization before creating the public UDP listener (skipped in stateless relay mode).
+    let broker = broker::Broker::new_with_fabric(
+        broker::Config {
+            max_sessions_per_host: max_sessions,
+            db: server_mode.is_coordinator().then_some(db_path),
+            max_conns_per_ip,
+            new_codes_per_ip,
+            connects_per_minute,
+            file_limit,
+        },
+        broker::FabricConfig {
+            mode: server_mode,
+            relay_id,
+            probe_metrics: probe_metrics.clone(),
+            ticket_authority,
+            ticket_verifier,
+            backbone: backbone_mesh.clone(),
+        },
+    )?;
 
     let cert = tls::load_or_generate(&cert_path, &key_path, &names)?;
     info!("Certificate SHA-256 fingerprint: {}", cert.fingerprint);
@@ -327,10 +441,11 @@ async fn main() -> Result<()> {
     let socket = airhand_link::udp::bind(listen, false)
         .with_context(|| format!("can't listen on {listen}"))?;
     let runtime = quinn::default_runtime().context("no async runtime")?;
-    let wrapped = ServerUdpSocket::new(
+    let wrapped = ServerUdpSocket::new_with_metrics(
         runtime
             .wrap_udp_socket(socket)
             .with_context(|| format!("can't wrap UDP socket on {listen}"))?,
+        probe_metrics,
     );
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
@@ -340,7 +455,10 @@ async fn main() -> Result<()> {
     )
     .with_context(|| format!("can't listen on {listen}"))?;
     info!(
-        "AirHand server started on udp://{listen} (ECN-safe + DPI-camouflage auto-detect), up to {max_sessions} sessions per host"
+        mode = server_mode.as_str(),
+        relay_id,
+        supports_backbone,
+        "AirHand server started on udp://{listen} (ECN-safe + DPI-camouflage + 16B/24B probe responder), up to {max_sessions} sessions per host"
     );
     match file_limit {
         None => info!("clipboard files: no limit on what the relay carries"),
@@ -352,6 +470,23 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(broker.clone().janitor());
+    if let Some(mesh) = backbone_mesh {
+        tokio::spawn(mesh.maintain_loop());
+    }
+    // Unix SIGUSR1：零中断优雅排空切换（toggle draining 并通知存量会话热迁）
+    #[cfg(unix)]
+    {
+        let broker_drain = broker.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut usr1) = signal(SignalKind::user_defined1()) {
+                while usr1.recv().await.is_some() {
+                    let next = !broker_drain.probe_metrics().is_draining();
+                    broker_drain.set_draining(next);
+                }
+            }
+        });
+    }
     {
         let broker = broker.clone();
         tokio::spawn(async move {
@@ -361,11 +496,12 @@ async fn main() -> Result<()> {
                 tick.tick().await;
                 let st = broker.stats();
                 info!(
-                    "status: {} host(s) online, {} session(s) ({} still starting), {} fixed control code(s), \
+                    "status: {} host(s) online, {} session(s) ({} still starting), {} edge session(s), {} fixed control code(s), \
                      {} retired control code(s), {} of clipboard files relayed since startup",
                     st.hosts,
                     st.sessions,
                     st.starting,
+                    broker.edge_session_count(),
                     st.fixed,
                     st.retired,
                     format_size(broker.relayed_file_bytes())
@@ -711,6 +847,600 @@ mod size_tests {
         let qr = render_qr_terminal(&inv.to_uri()).unwrap();
         assert!(qr.lines().count() > 10);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1 端到端验证：真实 `ServerUdpSocket` + `quinn::Endpoint` 在 `poll_recv` 原地秒回 16B→24B 探活包，
+    /// 携带实时负载、CPU、会话数与骨干能力，并在切换 `draining` 后立即向探测端反映排空状态。
+    #[tokio::test]
+    async fn server_udp_socket_answers_stateless_16b_probe_with_live_metrics_and_draining() {
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "airhand-probe-e2e-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let cert = tls::load_or_generate(
+            &dir.join("cert.pem"),
+            &dir.join("key.pem"),
+            &["localhost".into(), "airhand".into()],
+        )
+        .unwrap();
+        let metrics = broker::fabric::ProbeMetrics::new(42, true);
+        metrics.load_bps_pct_x100.store(3450, Ordering::Relaxed);
+        metrics.cpu_pct_x100.store(1200, Ordering::Relaxed);
+        metrics.active_sessions.store(9, Ordering::Relaxed);
+
+        let sock = airhand_link::udp::bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let wrapped = ServerUdpSocket::new_with_metrics(
+            runtime.wrap_udp_socket(sock).unwrap(),
+            metrics.clone(),
+        );
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config(cert.chain, cert.key).unwrap()),
+            wrapped,
+            runtime,
+        )
+        .unwrap();
+        let server_addr = endpoint.local_addr().unwrap();
+
+        let desc = airhand_proto::relay_fabric::RelayDescriptor {
+            id: 42,
+            name: "edge-42".into(),
+            region: "cn-east".into(),
+            addrs: vec![server_addr.to_string()],
+            cert_fp: [0u8; 32],
+            bandwidth_cap_mbps: 1000,
+            load_pct_x100: 0,
+            draining: false,
+            supports_tcp443: false,
+            supports_backbone: true,
+        };
+        let prober = airhand_link::relay_probe::RelayProber::new(
+            airhand_link::relay_probe::ProbeConfig {
+                burst_count: 3,
+                burst_spacing: Duration::from_millis(10),
+                probe_timeout: Duration::from_millis(200),
+                tcp_probe_timeout: Duration::from_millis(100),
+                max_concurrency: 4,
+                bypass_tun: false,
+            },
+        );
+
+        let res1 = prober.probe_relay(&desc).await;
+        assert!(res1.reachable());
+        assert_eq!(res1.sample.relay_id, 42);
+        assert_eq!(res1.sample.load_pct_x100, 3450);
+        assert_eq!(res1.cpu_pct_x100, 1200);
+        assert_eq!(res1.active_sessions, 9);
+        assert!(!res1.sample.draining);
+        assert!(res1.supports_backbone);
+
+        // 动态切入 draining 排空态后，下一次探活必须立即返回 draining = true
+        metrics.draining.store(true, Ordering::Relaxed);
+        let res2 = prober.probe_relay(&desc).await;
+        assert!(res2.reachable());
+        assert!(res2.sample.draining);
+
+        endpoint.close(VarInt::from_u32(0), b"done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M2 端到端验证：纯无状态边缘中转（`ServerMode::Relay`，零 SQLite / 零 Auth 回源）
+    /// 仅持 Ed25519 公钥本地验签准入 Host 与 Controller，并零拷贝双向转发单向流与数据报。
+    #[tokio::test]
+    async fn stateless_edge_relay_accepts_ed25519_tickets_and_relays_streams_and_datagrams() {
+        let dir = std::env::temp_dir().join(format!(
+            "airhand-edge-e2e-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let cert = tls::load_or_generate(
+            &dir.join("cert.pem"),
+            &dir.join("key.pem"),
+            &["localhost".into(), "airhand".into()],
+        )
+        .unwrap();
+        let fp = airhand_link::net::parse_fingerprint(&cert.fingerprint)
+            .unwrap()
+            .unwrap();
+
+        let authority = ticket::TicketAuthority::generate().unwrap();
+        let verifier = Arc::new(authority.verifier());
+
+        // 注意：完全不设 AIRHAND_AUTH_URL，直接以纯无状态 Relay 模式启动！
+        let edge_broker = broker::Broker::new_with_fabric(
+            broker::Config {
+                max_sessions_per_host: 8,
+                db: None,
+                max_conns_per_ip: 64,
+                new_codes_per_ip: 30,
+                connects_per_minute: 30,
+                file_limit: None,
+            },
+            broker::FabricConfig {
+                mode: broker::fabric::ServerMode::Relay,
+                relay_id: 7,
+                probe_metrics: broker::fabric::ProbeMetrics::new(7, false),
+                ticket_authority: None,
+                ticket_verifier: Some(verifier),
+                backbone: None,
+            },
+        )
+        .unwrap();
+
+        let sock = airhand_link::udp::bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let wrapped = ServerUdpSocket::new_with_metrics(
+            runtime.wrap_udp_socket(sock).unwrap(),
+            edge_broker.probe_metrics().clone(),
+        );
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config(cert.chain, cert.key).unwrap()),
+            wrapped,
+            runtime,
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+
+        let ep_srv = endpoint.clone();
+        let b_srv = edge_broker.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Some(inc) = ep_srv.accept().await {
+                tokio::spawn(b_srv.clone().handle_incoming(inc));
+            }
+        });
+
+        let desc = airhand_proto::relay_fabric::RelayDescriptor {
+            id: 7,
+            name: "edge-7".into(),
+            region: "jp-tok".into(),
+            addrs: vec![addr.to_string()],
+            cert_fp: fp,
+            bandwidth_cap_mbps: 1000,
+            load_pct_x100: 0,
+            draining: false,
+            supports_tcp443: false,
+            supports_backbone: false,
+        };
+
+        let session_id = 0x1122_3344_5566_7788u64;
+        let (host_ticket, ctrl_ticket) = authority.issue_pair(
+            session_id,
+            1,
+            airhand_proto::relay_fabric::RelayRoute::SingleHop { relay_id: 7 },
+            0,
+            60,
+        );
+
+        let host_pool = airhand_link::relay_pool::RelayPool::new();
+        let ctrl_pool = airhand_link::relay_pool::RelayPool::new();
+        let host_sess = host_pool
+            .present_ticket(&desc, host_ticket, "host-pc", "linux")
+            .await
+            .unwrap();
+        let ctrl_sess = ctrl_pool
+            .present_ticket(&desc, ctrl_ticket, "ctrl-mac", "macos")
+            .await
+            .unwrap();
+        assert_eq!(host_sess.session_id, session_id);
+        assert_eq!(ctrl_sess.session_id, session_id);
+        assert_eq!(edge_broker.edge_session_count(), 1);
+
+        // 1. 验证数据报双向透传
+        let mut dgram = airhand_proto::datagram::header(session_id, airhand_proto::datagram::AUDIO).to_vec();
+        dgram.extend_from_slice(b"edge-audio-payload");
+        host_sess.conn.send_datagram(bytes::Bytes::from(dgram.clone())).unwrap();
+        let got_dgram = tokio::time::timeout(Duration::from_secs(2), ctrl_sess.conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_dgram.as_ref(), dgram.as_slice());
+
+        // 2. 验证单向媒体流零拷贝透传
+        let hdr = airhand_proto::SessionHeader {
+            session_id,
+            lane: airhand_proto::SessionLane::Video(0),
+        };
+        let mut send_uni = host_sess.conn.open_uni().await.unwrap();
+        send_uni.write_all(&hdr.encode()).await.unwrap();
+        send_uni.write_all(b"edge-video-frame").await.unwrap();
+        send_uni.finish().unwrap();
+
+        let mut recv_uni = tokio::time::timeout(Duration::from_secs(2), ctrl_sess.conn.accept_uni())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got_hdr = [0u8; airhand_proto::SessionHeader::LEN];
+        recv_uni.read_exact(&mut got_hdr).await.unwrap();
+        assert_eq!(airhand_proto::SessionHeader::decode(&got_hdr), Some(hdr));
+        let payload = recv_uni.read_to_end(1024).await.unwrap();
+        assert_eq!(payload, b"edge-video-frame");
+
+        srv_task.abort();
+        endpoint.close(VarInt::from_u32(0), b"done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M2/M3/M4 端到端验证：协调器接收 Host 与 Controller 的 `ProbeVector` 及 `RequestRelayMigrate`，
+    /// 通过 `RouteSolver` 自动选出两跳骨干最优路径（Argo 模式），向两端下发带有效 Ed25519 票据的 `RelaySwitch`。
+    #[tokio::test]
+    async fn coordinator_solves_probe_vectors_and_dispatches_relay_switch_on_migrate() {
+        use airhand_proto::relay_fabric::{
+            BackboneEdge, MigrateReason, ProbeProto, ProbeSample, ProbeVector, RelayDescriptor,
+            RelayRoute,
+        };
+        use airhand_proto::signal::{ClientMsg, ServerMsg};
+
+        let dir = std::env::temp_dir().join(format!(
+            "airhand-coord-e2e-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let cert = tls::load_or_generate(
+            &dir.join("cert.pem"),
+            &dir.join("key.pem"),
+            &["localhost".into(), "airhand".into()],
+        )
+        .unwrap();
+
+        let authority = Arc::new(ticket::TicketAuthority::generate().unwrap());
+        let verifier = authority.verifier();
+        let coord_broker = broker::Broker::new_for_test_with_fabric(
+            broker::Config {
+                max_sessions_per_host: 8,
+                db: None,
+                max_conns_per_ip: 64,
+                new_codes_per_ip: 30,
+                connects_per_minute: 30,
+                file_limit: None,
+            },
+            broker::FabricConfig {
+                mode: broker::fabric::ServerMode::Signal,
+                relay_id: 1,
+                probe_metrics: broker::fabric::ProbeMetrics::new(1, false),
+                ticket_authority: Some(authority.clone()),
+                ticket_verifier: None,
+                backbone: None,
+            },
+        )
+        .unwrap();
+
+        // 注入 2 台具备骨干互联能力的边缘节点（节点 10 在上海、节点 20 在东京，骨干专线 25ms）
+        let relays = vec![
+            RelayDescriptor {
+                id: 10,
+                name: "shanghai".into(),
+                region: "cn-sh".into(),
+                addrs: vec!["203.0.113.10:4433".into()],
+                cert_fp: [0x10u8; 32],
+                bandwidth_cap_mbps: 1000,
+                load_pct_x100: 1000,
+                draining: false,
+                supports_tcp443: true,
+                supports_backbone: true,
+            },
+            RelayDescriptor {
+                id: 20,
+                name: "tokyo".into(),
+                region: "jp-tok".into(),
+                addrs: vec!["198.51.100.20:4433".into()],
+                cert_fp: [0x20u8; 32],
+                bandwidth_cap_mbps: 1000,
+                load_pct_x100: 1000,
+                draining: false,
+                supports_tcp443: true,
+                supports_backbone: true,
+            },
+        ];
+        let backbone = vec![BackboneEdge {
+            from_relay: 10,
+            to_relay: 20,
+            rtt_ms_x10: 250, // 25.0ms 骨干专线
+            jitter_ms_x10: 10,
+            loss_pct_x100: 0,
+            load_pct_x100: 500,
+        }];
+        coord_broker.update_relay_directory(relays, backbone);
+
+        let sock = airhand_link::udp::bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let wrapped = ServerUdpSocket::new_with_metrics(
+            runtime.wrap_udp_socket(sock).unwrap(),
+            coord_broker.probe_metrics().clone(),
+        );
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config(cert.chain, cert.key).unwrap()),
+            wrapped,
+            runtime,
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+
+        let ep_srv = endpoint.clone();
+        let b_srv = coord_broker.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Some(inc) = ep_srv.accept().await {
+                tokio::spawn(b_srv.clone().handle_incoming(inc));
+            }
+        });
+
+        let cfg = airhand_link::LinkConfig::new(addr.to_string(), &cert.fingerprint, "node", "linux")
+            .unwrap();
+        let mut host_sig = airhand_link::net::connect_signal(
+            &cfg,
+            airhand_proto::Role::Host,
+            Some(&ClientMsg::Register {
+                reclaim: None,
+                keep: false,
+                rekey: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Host 先收到 RelayDirectory + Registered
+        let mut hbuf = Vec::new();
+        let mut host_code = 0u32;
+        let mut saw_dir = false;
+        for _ in 0..2 {
+            let msg: ServerMsg = airhand_link::wire::read_msg(
+                &mut host_sig.recv,
+                airhand_proto::MAX_SIGNAL_MSG,
+                &mut hbuf,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            match msg {
+                ServerMsg::RelayDirectory { relays, .. } => {
+                    assert_eq!(relays.len(), 2);
+                    saw_dir = true;
+                }
+                ServerMsg::Registered { code, .. } => host_code = code,
+                other => panic!("unexpected host msg: {other:?}"),
+            }
+        }
+        assert!(saw_dir && host_code != 0);
+
+        // Host 上报探测向量：到上海 10ms，到东京绕公网 180ms
+        airhand_link::wire::write_msg(
+            &mut host_sig.send,
+            &ClientMsg::ReportProbeVector {
+                vector: ProbeVector {
+                    measured_at_unix_ms: 1000,
+                    samples: vec![
+                        ProbeSample {
+                            relay_id: 10,
+                            rtt_ms_x10: 100,
+                            jitter_ms_x10: 5,
+                            loss_pct_x100: 0,
+                            proto: ProbeProto::UdpPlain,
+                            ipv6: false,
+                            load_pct_x100: 1000,
+                            draining: false,
+                        },
+                        ProbeSample {
+                            relay_id: 20,
+                            rtt_ms_x10: 1800,
+                            jitter_ms_x10: 100,
+                            loss_pct_x100: 200,
+                            proto: ProbeProto::UdpPlain,
+                            ipv6: false,
+                            load_pct_x100: 1000,
+                            draining: false,
+                        },
+                    ],
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut ctrl_sig =
+            airhand_link::net::connect_signal(&cfg, airhand_proto::Role::Controller, None)
+                .await
+                .unwrap();
+        let mut cbuf = Vec::new();
+        // Controller 收到 RelayDirectory
+        let first_c: ServerMsg = airhand_link::wire::read_msg(
+            &mut ctrl_sig.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut cbuf,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(first_c, ServerMsg::RelayDirectory { .. }));
+
+        // Controller 上报探测向量：到东京 12ms，到上海绕公网 190ms
+        airhand_link::wire::write_msg(
+            &mut ctrl_sig.send,
+            &ClientMsg::ReportProbeVector {
+                vector: ProbeVector {
+                    measured_at_unix_ms: 1000,
+                    samples: vec![
+                        ProbeSample {
+                            relay_id: 10,
+                            rtt_ms_x10: 1900,
+                            jitter_ms_x10: 100,
+                            loss_pct_x100: 200,
+                            proto: ProbeProto::UdpPlain,
+                            ipv6: false,
+                            load_pct_x100: 1000,
+                            draining: false,
+                        },
+                        ProbeSample {
+                            relay_id: 20,
+                            rtt_ms_x10: 120,
+                            jitter_ms_x10: 5,
+                            loss_pct_x100: 0,
+                            proto: ProbeProto::UdpPlain,
+                            ipv6: false,
+                            load_pct_x100: 1000,
+                            draining: false,
+                        },
+                    ],
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        // 稍等控制面落入探测向量，随后 Controller 发起 Connect
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        airhand_link::wire::write_msg(
+            &mut ctrl_sig.send,
+            &ClientMsg::Connect {
+                req_id: 1,
+                code: host_code,
+                resume: None,
+                init: vec![1, 2, 3],
+                relay_token: Some("test-account-token".to_string().into()),
+                assist_lookup: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Controller 应收到 ConnectResult + RelaySwitch(BackboneTwoHop { 10, 20 })
+        let grant_msg: ServerMsg = airhand_link::wire::read_msg(
+            &mut ctrl_sig.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut cbuf,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let session_id = match grant_msg {
+            ServerMsg::ConnectResult {
+                grant: Some(g), ..
+            } => g.session_id,
+            other => panic!("expected ConnectResult grant, got {other:?}"),
+        };
+
+        let ctrl_switch: ServerMsg = tokio::time::timeout(
+            Duration::from_secs(2),
+            airhand_link::wire::read_msg(
+                &mut ctrl_sig.recv,
+                airhand_proto::MAX_SIGNAL_MSG,
+                &mut cbuf,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let (c_epoch, c_ticket, c_route) = match ctrl_switch {
+            ServerMsg::RelaySwitch {
+                session_id: sid,
+                relay_epoch,
+                ticket,
+                target,
+                route,
+            } => {
+                assert_eq!(sid, session_id);
+                assert_eq!(target.id, 20);
+                (relay_epoch, ticket, route)
+            }
+            other => panic!("expected RelaySwitch for controller, got {other:?}"),
+        };
+        assert_eq!(
+            c_route,
+            RelayRoute::BackboneTwoHop {
+                host_relay_id: 10,
+                ctrl_relay_id: 20
+            }
+        );
+        assert!(verifier.verify(&c_ticket, 20).is_ok());
+
+        // Host 应收到 Incoming + 配套 RelaySwitch（指向节点 10，对端 20）
+        let inc_msg: ServerMsg = airhand_link::wire::read_msg(
+            &mut host_sig.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut hbuf,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(inc_msg, ServerMsg::Incoming { .. }));
+        let host_switch: ServerMsg = tokio::time::timeout(
+            Duration::from_secs(2),
+            airhand_link::wire::read_msg(
+                &mut host_sig.recv,
+                airhand_proto::MAX_SIGNAL_MSG,
+                &mut hbuf,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        match host_switch {
+            ServerMsg::RelaySwitch {
+                session_id: sid,
+                relay_epoch,
+                ticket,
+                target,
+                route,
+            } => {
+                assert_eq!(sid, session_id);
+                assert_eq!(relay_epoch, c_epoch);
+                assert_eq!(target.id, 10);
+                assert_eq!(route, c_route);
+                assert!(verifier.verify(&ticket, 10).is_ok());
+            }
+            other => panic!("expected RelaySwitch for host, got {other:?}"),
+        }
+
+        // Controller 主动发起 RequestRelayMigrate（模拟节点 20 排空）：协调器必须递增 epoch 切回单跳节点 10！
+        airhand_link::wire::write_msg(
+            &mut ctrl_sig.send,
+            &ClientMsg::RequestRelayMigrate {
+                session_id,
+                current_epoch: c_epoch,
+                current_relay_id: 20,
+                reason: MigrateReason::Draining,
+                vector: ProbeVector::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let migrated: ServerMsg = tokio::time::timeout(
+            Duration::from_secs(2),
+            airhand_link::wire::read_msg(
+                &mut ctrl_sig.recv,
+                airhand_proto::MAX_SIGNAL_MSG,
+                &mut cbuf,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        match migrated {
+            ServerMsg::RelaySwitch {
+                relay_epoch,
+                target,
+                route,
+                ticket,
+                ..
+            } => {
+                assert_eq!(relay_epoch, c_epoch + 1);
+                assert_eq!(target.id, 10);
+                assert_eq!(route, RelayRoute::SingleHop { relay_id: 10 });
+                assert!(verifier.verify(&ticket, 10).is_ok());
+            }
+            other => panic!("expected migrated RelaySwitch, got {other:?}"),
+        }
+
+        srv_task.abort();
+        endpoint.close(VarInt::from_u32(0), b"done");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -224,6 +224,31 @@ impl Broker {
                 ClientMsg::SessionTelemetry { .. } => {
                     continue;
                 }
+                ClientMsg::ReportProbeVector { vector } => {
+                    self.record_probe_vector(conn_id, vector);
+                    continue;
+                }
+                ClientMsg::RequestRelayMigrate {
+                    session_id,
+                    current_epoch,
+                    current_relay_id,
+                    reason,
+                    vector,
+                } => {
+                    self.handle_migrate_request(
+                        conn_id,
+                        session_id,
+                        current_epoch,
+                        current_relay_id,
+                        reason,
+                        vector,
+                    );
+                    continue;
+                }
+                ClientMsg::PresentRelayTicket { ticket } => {
+                    self.handle_present_ticket(conn_id, host.conn, host.tx, ticket);
+                    continue;
+                }
                 _ => {}
             }
             match (msg, *code) {
@@ -649,6 +674,34 @@ impl Broker {
                     let _ = tx.send(ServerMsg::AccountRoom { room });
                     continue;
                 }
+                match msg {
+                    ClientMsg::ReportProbeVector { vector } => {
+                        self.record_probe_vector(conn_id, vector);
+                        continue;
+                    }
+                    ClientMsg::RequestRelayMigrate {
+                        session_id,
+                        current_epoch,
+                        current_relay_id,
+                        reason,
+                        vector,
+                    } => {
+                        self.handle_migrate_request(
+                            conn_id,
+                            session_id,
+                            current_epoch,
+                            current_relay_id,
+                            reason,
+                            vector,
+                        );
+                        continue;
+                    }
+                    ClientMsg::PresentRelayTicket { ticket } => {
+                        self.handle_present_ticket(conn_id, &tx.conn, &tx, ticket);
+                        continue;
+                    }
+                    _ => {}
+                }
                 let ClientMsg::Connect {
                     req_id,
                     code,
@@ -700,8 +753,18 @@ impl Broker {
                     }
                     info!(%peer, code, "connect request refused: {}", denied.describe());
                 }
-                let result = result.map_err(Denied::error);
-                let _ = tx.send(ServerMsg::connect_result(req_id, result));
+                let route_info = result.as_ref().ok().map(|(_, info)| info.clone());
+                let grant_res = result.map(|(grant, _)| grant).map_err(Denied::error);
+                let _ = tx.send(ServerMsg::connect_result(req_id, grant_res));
+                if let Some((session_id, host_conn_id, host_tx)) = route_info {
+                    self.register_session_route(
+                        session_id,
+                        host_conn_id,
+                        host_tx,
+                        conn_id,
+                        tx.clone(),
+                    );
+                }
             }
             anyhow::Ok(())
         }
@@ -898,7 +961,7 @@ impl Broker {
         init: Vec<u8>,
         waiting: &mut Vec<u32>,
         assisted_host: Option<u64>,
-    ) -> Result<SessionGrant, Denied> {
+    ) -> Result<(SessionGrant, (u64, u64, SignalTx)), Denied> {
         let hosts = self.hosts.lock();
         if let Some(expected) = assisted_host
             && hosts.get(&code).map(|host| host.conn_id) != Some(expected)
@@ -942,14 +1005,19 @@ impl Broker {
         }
         self.connects.hit(source);
         info!(session_id, "{label}: session created");
-        Ok(SessionGrant {
-            assisted: assisted_host.map(|_| true),
-            session_id,
-            host_name: host.name.clone(),
-            host_os: host.os.clone(),
-            resume: self.resume_token(code, &host.secrets.cur),
-            observed: observed(&ctrl.tx.conn),
-        })
+        let host_conn_id = host.conn_id;
+        let host_tx = host.tx.clone();
+        Ok((
+            SessionGrant {
+                assisted: assisted_host.map(|_| true),
+                session_id,
+                host_name: host.name.clone(),
+                host_os: host.os.clone(),
+                resume: self.resume_token(code, &host.secrets.cur),
+                observed: observed(&ctrl.tx.conn),
+            },
+            (session_id, host_conn_id, host_tx),
+        ))
     }
 
     /// 记下 `ctrl` 在等 `code` 上线（调用方持有 hosts 锁，所以不会错过同时发生的上线）。

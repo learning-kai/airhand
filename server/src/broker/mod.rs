@@ -73,6 +73,7 @@ use tracing::{debug, info, warn};
 
 use crate::codes::{Barrier, Bindings};
 
+pub mod fabric;
 mod limits;
 mod lock;
 mod presence;
@@ -98,6 +99,16 @@ trait RelayAuthorizer: Send + Sync {
         _token: String,
     ) -> Pin<Box<dyn Future<Output = Option<VerifiedAccount>> + Send>> {
         Box::pin(async { None })
+    }
+}
+
+/// 纯无状态边缘中转模式使用的空鉴权器（边缘节点仅靠 Ed25519 票据本地验签，无需回源 Auth）
+struct NoopRelayAuthorizer;
+
+impl RelayAuthorizer for NoopRelayAuthorizer {
+    #[cfg(test)]
+    fn allowed(&self, _token: Option<String>) -> AuthFuture {
+        Box::pin(async { false })
     }
 }
 
@@ -445,11 +456,47 @@ impl SignalTx {
     }
 }
 
+/// Relay Fabric 运行配置（M1–M4）
+pub struct FabricConfig {
+    pub mode: fabric::ServerMode,
+    pub relay_id: u16,
+    pub probe_metrics: Arc<fabric::ProbeMetrics>,
+    pub ticket_authority: Option<Arc<crate::ticket::TicketAuthority>>,
+    pub ticket_verifier: Option<Arc<crate::ticket::TicketVerifier>>,
+    pub backbone: Option<Arc<crate::backbone::BackboneMesh>>,
+}
+
+impl Default for FabricConfig {
+    fn default() -> Self {
+        let authority = Arc::new(
+            crate::ticket::TicketAuthority::generate()
+                .expect("Ed25519 keypair generation"),
+        );
+        let verifier = Arc::new(authority.verifier());
+        Self {
+            mode: fabric::ServerMode::Hybrid,
+            relay_id: 1,
+            probe_metrics: fabric::ProbeMetrics::new(1, false),
+            ticket_authority: Some(authority),
+            ticket_verifier: Some(verifier),
+            backbone: None,
+        }
+    }
+}
+
 pub struct Broker {
     cfg: Config,
     relay_authorizer: Arc<dyn RelayAuthorizer>,
     /// 给控制码密钥签名的服务器密钥（随数据库保存，见 [`Bindings::server_key`]）
     key: [u8; 32],
+    /// Global Relay Fabric 运行模式、节点号、票据签发/验签器与骨干网格
+    pub(crate) mode: fabric::ServerMode,
+    pub(crate) relay_id: u16,
+    pub(crate) probe_metrics: Arc<fabric::ProbeMetrics>,
+    pub(crate) ticket_authority: Option<Arc<crate::ticket::TicketAuthority>>,
+    pub(crate) ticket_verifier: Option<Arc<crate::ticket::TicketVerifier>>,
+    pub(crate) backbone: Option<Arc<crate::backbone::BackboneMesh>>,
+    fabric: Mutex<fabric::FabricState>,
     // 锁的先后见模块说明的"锁"（按字段的顺序排）
     /// 在线的被控端（控制码 → 登记）
     hosts: Ranked<HashMap<u32, HostEntry>>,
@@ -518,19 +565,46 @@ async fn writer_loop(
 
 impl Broker {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
-        let authorizer = HttpRelayAuthorizer::from_env()?;
-        Self::new_with_authorizer(cfg, Arc::new(authorizer))
+        Self::new_with_fabric(cfg, FabricConfig::default())
+    }
+
+    /// 按指定 Relay Fabric 模式初始化 Broker：
+    /// * `Hybrid` / `Signal`：连接 `AIRHAND_AUTH_URL` / `AIRHAND_AUTH_LOCAL_PORT` 与 SQLite 绑定库；
+    /// * `Relay`（纯无状态边缘节点）：无需 `AIRHAND_AUTH_URL`、无需 SQLite，仅依赖 Ed25519 公钥本地验签！
+    pub fn new_with_fabric(mut cfg: Config, fabric_cfg: FabricConfig) -> Result<Arc<Self>> {
+        let authorizer: Arc<dyn RelayAuthorizer> = if fabric_cfg.mode == fabric::ServerMode::Relay {
+            cfg.db = None;
+            Arc::new(NoopRelayAuthorizer)
+        } else {
+            Arc::new(HttpRelayAuthorizer::from_env()?)
+        };
+        Self::new_with_authorizer_and_fabric(cfg, authorizer, fabric_cfg)
     }
 
     fn new_with_authorizer(
         cfg: Config,
         relay_authorizer: Arc<dyn RelayAuthorizer>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_authorizer_and_fabric(cfg, relay_authorizer, FabricConfig::default())
+    }
+
+    fn new_with_authorizer_and_fabric(
+        cfg: Config,
+        relay_authorizer: Arc<dyn RelayAuthorizer>,
+        fabric_cfg: FabricConfig,
+    ) -> Result<Arc<Self>> {
         let bindings = Bindings::open(cfg.db.as_deref())?;
         Ok(Arc::new(Self {
             cfg,
             relay_authorizer,
             key: bindings.server_key(),
+            mode: fabric_cfg.mode,
+            relay_id: fabric_cfg.relay_id,
+            probe_metrics: fabric_cfg.probe_metrics,
+            ticket_authority: fabric_cfg.ticket_authority,
+            ticket_verifier: fabric_cfg.ticket_verifier,
+            backbone: fabric_cfg.backbone,
+            fabric: Mutex::default(),
             hosts: Ranked::default_with(Rank::Hosts),
             reserved: Ranked::default_with(Rank::Reserved),
             sessions: Ranked::default_with(Rank::Sessions),
@@ -551,6 +625,30 @@ impl Broker {
     #[cfg(test)]
     pub(super) fn new_for_test(cfg: Config) -> Result<Arc<Self>> {
         Self::new_with_authorizer(cfg, Arc::new(TestRelayAuthorizer(true)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test_with_fabric(
+        cfg: Config,
+        fabric_cfg: FabricConfig,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_authorizer_and_fabric(cfg, Arc::new(TestRelayAuthorizer(true)), fabric_cfg)
+    }
+
+    pub fn mode(&self) -> fabric::ServerMode {
+        self.mode
+    }
+
+    pub fn relay_id(&self) -> u16 {
+        self.relay_id
+    }
+
+    pub fn probe_metrics(&self) -> &Arc<fabric::ProbeMetrics> {
+        &self.probe_metrics
+    }
+
+    pub fn ticket_authority(&self) -> Option<&Arc<crate::ticket::TicketAuthority>> {
+        self.ticket_authority.as_ref()
     }
 
     async fn verify_account(&self, token: String) -> Option<VerifiedAccount> {
@@ -607,6 +705,7 @@ impl Broker {
             let now = Instant::now();
             self.expire_reserved(now);
             self.expire_sessions(now);
+            self.expire_edge_sessions(now);
             {
                 let mut state = self.direct_rendezvous.lock().unwrap();
                 let expired: Vec<_> = state
@@ -686,6 +785,29 @@ impl Broker {
                 return;
             }
         };
+
+        // M4 节点间骨干网隧道分流（ALPN == BACKBONE_ALPN）
+        let alpn_is_backbone = conn
+            .handshake_data()
+            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|d| d.protocol)
+            .is_some_and(|p| p.as_slice() == airhand_proto::BACKBONE_ALPN);
+        if alpn_is_backbone {
+            if let Some(mesh) = self.backbone.clone() {
+                let broker_s = self.clone();
+                let broker_d = self.clone();
+                mesh.serve_inbound(
+                    conn,
+                    move |hdr, recv| broker_s.deliver_backbone_stream(hdr, recv),
+                    move |epoch, payload| broker_d.deliver_backbone_datagram(epoch, payload),
+                )
+                .await;
+            } else {
+                conn.close(VarInt::from_u32(close::SIGNAL), b"backbone not enabled");
+            }
+            return;
+        }
+
         // 握手完成之后才算（地址已经验证过，伪造源地址占不了别人的名额）
         let Some(_slot) = self.admit(limiter_key(peer.ip())) else {
             info!(%peer, "too many connections from this network, refusing");
@@ -761,6 +883,13 @@ impl Broker {
         let acceptor = tokio::spawn(self.clone().accept_lanes(conn.clone(), conn_id, role));
         let datagrams = tokio::spawn(self.clone().relay_datagrams(conn.clone(), conn_id));
 
+        // 协调器模式且配置了多节点中转池时，主动下发目录供客户端并发探测
+        if self.mode.is_coordinator()
+            && let Some(dir_msg) = self.relay_directory_snapshot()
+        {
+            let _ = tx.send(dir_msg);
+        }
+
         // 被控端注册到的控制码：断开时按它直接找到自己的登记，不用遍历所有被控端
         let mut host_code = None;
         let res = match role {
@@ -784,6 +913,7 @@ impl Broker {
         acceptor.abort();
         datagrams.abort();
         writer.abort();
+        self.cleanup_conn_fabric(conn_id);
         if let Some(code) = host_code {
             self.unregister(conn_id, code);
         }

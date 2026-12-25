@@ -21,6 +21,7 @@ bytes = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 serde_json = "1"
 rand = "0.9"
+ring = "0.17"
 sha2 = "0.10"
 # 终端打印配置二维码（纯 Rust，不依赖图片库）
 qrcode = { version = "0.14", default-features = false }

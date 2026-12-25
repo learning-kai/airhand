@@ -1266,7 +1266,7 @@ pub(super) async fn run(
                 .load(Ordering::Relaxed)
                 .then(|| mic_paths.direct())
                 .flatten();
-            let conn = direct.as_ref().unwrap_or(mic_paths.relay());
+            let conn = direct.unwrap_or_else(|| mic_paths.relay());
             if let Err(e) = conn.send_datagram(d) {
                 debug!(sid, "dropped a microphone packet: {e}");
             }

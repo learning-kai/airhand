@@ -313,11 +313,22 @@ fn tls_client_config(
 }
 
 /// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
-fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
-    let tls = tls_client_config(expected, seen, ALPN.to_vec())?;
+fn client_config_with_alpns(
+    expected: Option<[u8; 32]>,
+    seen: Arc<Seen>,
+    alpns: Vec<Vec<u8>>,
+) -> Result<ClientConfig> {
+    let first = alpns.first().cloned().unwrap_or_else(|| ALPN.to_vec());
+    let mut tls = tls_client_config(expected, seen, first)?;
+    tls.alpn_protocols = alpns;
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(Arc::new(transport_config()));
     Ok(cfg)
+}
+
+/// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
+fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
+    client_config_with_alpns(expected, seen, vec![ALPN.to_vec()])
 }
 
 /// 解析服务器地址，返回 (全部地址，按连接的先后排好, SNI)。
@@ -570,6 +581,171 @@ async fn connect_any(
                 if let Some(cand) = next.next() {
                     spawn(&mut tasks, cand);
                 }
+            }
+        }
+    }
+}
+
+/// 连接到无状态边缘中转节点（Edge Relay）：
+/// * 强制校验节点 32 字节 SHA-256 证书指纹（拒绝任何不匹配证书，防止伪造中转）；
+/// * 支持同时声明 `RELAY_EDGE_ALPN` 与 `ALPN`（兼容 `relay` 与 `hybrid` 两种服务端模式）；
+/// * 自动继承双栈 Happy Eyeballs、ECN 清零、DPI 伪装与 TCP/TLS 443 兜底能力。
+pub(crate) async fn connect_pinned_edge(
+    raw_addrs: &[String],
+    expected_fp: [u8; 32],
+    alpns: Vec<Vec<u8>>,
+    routes: Option<PhysicalRoutes>,
+) -> std::result::Result<(Endpoint, Punch, Connection), Problem> {
+    let mut resolved: Vec<RelayAddress> = Vec::new();
+    let mut sni: Option<String> = None;
+    for raw in raw_addrs {
+        if let Ok(sa) = raw.parse::<SocketAddr>() {
+            if !crate::nic::is_fake_ip(sa.ip()) && !resolved.iter().any(|(a, _)| *a == sa) {
+                resolved.push((sa, routes));
+            }
+            continue;
+        }
+        if let Ok((addrs, host_sni)) = resolve(raw).await {
+            if sni.is_none() {
+                sni = Some(host_sni);
+            }
+            for sa in addrs {
+                if !resolved.iter().any(|(a, _)| *a == sa) {
+                    resolved.push((sa, routes));
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return Err(Problem::ServerUnreachable {
+            detail: format!("no usable address for edge relay ({raw_addrs:?})"),
+        });
+    }
+    let sni: Arc<str> = sni.unwrap_or_else(|| "airhand".to_string()).into();
+    let mismatch = Arc::new(AtomicBool::new(false));
+    let mut tasks: JoinSet<Result<Attempt>> = JoinSet::new();
+    let mut candidates: Vec<(RelayAddress, AttemptMode)> = Vec::new();
+    for &a in &resolved {
+        candidates.push((a, AttemptMode::UdpPlain));
+    }
+    for &a in &resolved {
+        if !crate::direct::is_tailscale_ip(a.0.ip()) {
+            candidates.push((a, AttemptMode::UdpMasked));
+        }
+    }
+    for &a in &resolved {
+        if !crate::direct::is_tailscale_ip(a.0.ip()) {
+            candidates.push((a, AttemptMode::TcpTlsFallback));
+        }
+    }
+    let mut next = candidates.into_iter().peekable();
+    let spawn_one = |tasks: &mut JoinSet<Result<Attempt>>,
+                     (addr_route, mode): (RelayAddress, AttemptMode),
+                     alpns: Vec<Vec<u8>>,
+                     sni: Arc<str>,
+                     mismatch: Arc<AtomicBool>| {
+        tasks.spawn(async move {
+            let (addr, phys) = addr_route;
+            let seen = Arc::new(Seen::default());
+            let (socket, punch, runtime) = match mode {
+                AttemptMode::UdpPlain | AttemptMode::UdpMasked => {
+                    let masked = matches!(mode, AttemptMode::UdpMasked);
+                    if crate::direct::is_tailscale_ip(addr.ip()) {
+                        crate::direct::bind_system_route(addr)?
+                    } else {
+                        crate::direct::bind_relay(addr, masked, phys)?
+                    }
+                }
+                AttemptMode::TcpTlsFallback => {
+                    let tcp_seen = Arc::new(Seen::default());
+                    let tls_cfg = Arc::new(tls_client_config(
+                        Some(expected_fp),
+                        tcp_seen.clone(),
+                        crate::tcp_fallback::TCP_TUNNEL_ALPN.to_vec(),
+                    )?);
+                    let tcp_sock =
+                        crate::tcp_fallback::client::TcpTlsSocket::connect(addr, &sni, tls_cfg)
+                            .await
+                            .inspect_err(|_| {
+                                if tcp_seen.mismatch.load(Ordering::Relaxed) {
+                                    mismatch.store(true, Ordering::Relaxed);
+                                }
+                            })?;
+                    let (_, punch, runtime) = crate::direct::bind_relay(addr, false, None)?;
+                    (tcp_sock as Arc<dyn quinn::AsyncUdpSocket>, punch, runtime)
+                }
+            };
+            let mut endpoint = Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(),
+                None,
+                socket,
+                runtime,
+            )?;
+            endpoint.set_default_client_config(client_config_with_alpns(
+                Some(expected_fp),
+                seen.clone(),
+                alpns,
+            )?);
+            let res = endpoint.connect(addr, &sni)?.await;
+            if seen.mismatch.load(Ordering::Relaxed) {
+                mismatch.store(true, Ordering::Relaxed);
+            }
+            let conn = res.with_context(|| format!("can't connect to edge relay {addr}"))?;
+            let fp = seen
+                .fp
+                .lock()
+                .unwrap()
+                .ok_or_else(|| anyhow!("{addr} didn't present a certificate"))?;
+            Ok((endpoint, punch, conn, fp))
+        });
+    };
+
+    if let Some(first) = next.next() {
+        spawn_one(&mut tasks, first, alpns.clone(), sni.clone(), mismatch.clone());
+    }
+    let deadline = tokio::time::sleep(CONNECT_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut last_err: Option<anyhow::Error> = None;
+    let won = loop {
+        let wait = match next.peek().map(|&(_, mode)| mode) {
+            Some(AttemptMode::UdpMasked) => Duration::from_millis(450),
+            Some(AttemptMode::TcpTlsFallback) => Duration::from_millis(850),
+            _ => Duration::from_millis(200),
+        };
+        let stagger = tokio::time::sleep(wait);
+        tokio::select! {
+            _ = &mut deadline => {
+                break Err(last_err.unwrap_or_else(|| anyhow!("timed out connecting to edge relay")));
+            }
+            Some(done) = tasks.join_next() => match done {
+                Ok(Ok(attempt)) => break Ok(attempt),
+                Ok(Err(e)) => {
+                    if mismatch.load(Ordering::Relaxed) {
+                        break Err(e);
+                    }
+                    last_err = Some(e);
+                    match next.next() {
+                        Some(c) => spawn_one(&mut tasks, c, alpns.clone(), sni.clone(), mismatch.clone()),
+                        None if tasks.is_empty() => break Err(last_err.unwrap()),
+                        None => {}
+                    }
+                }
+                Err(e) => break Err(anyhow!("edge relay attempt failed: {e}")),
+            },
+            _ = stagger, if next.peek().is_some() => {
+                if let Some(c) = next.next() {
+                    spawn_one(&mut tasks, c, alpns.clone(), sni.clone(), mismatch.clone());
+                }
+            }
+        }
+    };
+    match won {
+        Ok((ep, punch, conn, _fp)) => Ok((ep, punch, conn)),
+        Err(e) => {
+            if mismatch.load(Ordering::Relaxed) {
+                Err(Problem::CertMismatch)
+            } else {
+                Err(Problem::from_error(e, |detail| Problem::ServerUnreachable { detail }))
             }
         }
     }

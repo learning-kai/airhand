@@ -226,6 +226,8 @@ _TELEMETRY_STATE: dict = {
     "active_meta": {},
     "relay_online": False,
 }
+_TELEMETRY_NODES: dict[int, dict[str, Any]] = {}
+AIRHAND_TICKET_PUBKEY_HEX = (os.environ.get("AIRHAND_TICKET_PUBKEY_HEX") or "").strip()
 
 
 # ==============================================================================
@@ -496,6 +498,19 @@ def init_db() -> sqlite3.Connection:
                     detail TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_telemetry_events_ts ON telemetry_events(ts DESC);
+                CREATE TABLE IF NOT EXISTS relay_nodes (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    region TEXT NOT NULL DEFAULT '',
+                    addrs_json TEXT NOT NULL DEFAULT '[]',
+                    cert_fp TEXT NOT NULL DEFAULT '',
+                    bandwidth_cap_mbps INTEGER NOT NULL DEFAULT 1000,
+                    mode TEXT NOT NULL DEFAULT 'hybrid',
+                    supports_tcp443 INTEGER NOT NULL DEFAULT 1,
+                    supports_backbone INTEGER NOT NULL DEFAULT 0,
+                    draining INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                );
                 """
             )
             try:
@@ -512,6 +527,142 @@ def init_db() -> sqlite3.Connection:
                 )
             _DB.commit()
         return _DB
+
+
+def normalize_relay_addrs(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw]
+    elif isinstance(raw, str):
+        items = [x.strip() for x in raw.replace("\n", ",").split(",")]
+    else:
+        items = []
+    out: list[str] = []
+    for item in items:
+        if item and item not in out:
+            out.append(item[:160])
+    return out
+
+
+def list_relay_pool(db: sqlite3.Connection) -> dict[str, Any]:
+    """Return merged static + live telemetry directory for all Relay Fabric nodes."""
+    t_now = now_ms()
+    rows = db.execute(
+        "SELECT id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, mode, "
+        "supports_tcp443, supports_backbone, draining, updated_at "
+        "FROM relay_nodes ORDER BY id ASC"
+    ).fetchall()
+
+    relays_out: list[dict[str, Any]] = []
+    backbone_map: dict[tuple[int, int], dict[str, Any]] = {}
+    coordinators: list[dict[str, Any]] = []
+
+    for r in rows:
+        rid = int(r["id"])
+        try:
+            addrs = json.loads(r["addrs_json"]) if r["addrs_json"] else []
+            if not isinstance(addrs, list):
+                addrs = []
+        except Exception:
+            addrs = []
+        live = _TELEMETRY_NODES.get(rid) or {}
+        last_ms = int(live.get("last_report_ms", 0) or 0)
+        online = last_ms > 0 and (t_now - last_ms) <= TELEMETRY_STALE_MS
+        cap_mbps = max(1, int(r["bandwidth_cap_mbps"] or 1000))
+        cur_mbps = float(live.get("relay_mbps", 0.0) or 0.0) if online else 0.0
+        reported_load = int(live.get("load_pct_x100", 0) or 0) if online else 0
+        computed_load = min(10_000, int(round((cur_mbps / cap_mbps) * 10_000))) if online else 0
+        load_pct_x100 = max(reported_load, computed_load)
+        mode = str(r["mode"] or "hybrid").strip().lower()
+        draining = bool(r["draining"]) or (bool(live.get("draining")) if online else False)
+
+        node_obj = {
+            "id": rid,
+            "name": str(r["name"] or f"Relay-{rid}"),
+            "region": str(r["region"] or "default"),
+            "addrs": addrs,
+            "cert_fp": str(r["cert_fp"] or "").strip().lower(),
+            "bandwidth_cap_mbps": cap_mbps,
+            "mode": mode,
+            "supports_tcp443": bool(r["supports_tcp443"]),
+            "supports_backbone": bool(r["supports_backbone"]),
+            "draining": draining,
+            "online": online,
+            "current_mbps": round(cur_mbps, 2),
+            "load_pct_x100": load_pct_x100,
+            "cpu_pct_x100": int(live.get("cpu_pct_x100", 0) or 0) if online else 0,
+            "active_sessions": int(live.get("active_sessions", 0) or 0) if online else 0,
+            "hosts_online": int(live.get("hosts_online", 0) or 0) if online else 0,
+            "uptime_sec": int(live.get("uptime_sec", 0) or 0) if online else 0,
+            "last_report_ms": last_ms,
+            "updated_at": int(r["updated_at"] or 0),
+        }
+        relays_out.append(node_obj)
+        if mode in ("hybrid", "signal") and addrs:
+            coordinators.append({
+                "id": rid,
+                "name": node_obj["name"],
+                "region": node_obj["region"],
+                "addrs": addrs,
+                "cert_fp": node_obj["cert_fp"],
+                "online": online,
+            })
+        if online:
+            for edge in live.get("backbone_edges") or []:
+                if not isinstance(edge, dict):
+                    continue
+                fr = int(edge.get("from_relay", rid) or rid)
+                to = int(edge.get("to_relay", 0) or 0)
+                if fr > 0 and to > 0 and fr != to:
+                    backbone_map[(fr, to)] = {
+                        "from_relay": fr,
+                        "to_relay": to,
+                        "rtt_ms_x10": int(edge.get("rtt_ms_x10", 0) or 0),
+                        "jitter_ms_x10": int(edge.get("jitter_ms_x10", 0) or 0),
+                        "loss_pct_x100": int(edge.get("loss_pct_x100", 0) or 0),
+                        "load_pct_x100": int(edge.get("load_pct_x100", 0) or 0),
+                    }
+
+    # Backward compatibility: when relay_nodes is empty, synthesize default server from client_server_config
+    if not relays_out:
+        cfg = client_server_config(db)
+        if cfg["server"]:
+            relays_out.append({
+                "id": 1,
+                "name": "Default Relay",
+                "region": "default",
+                "addrs": [cfg["server"]],
+                "cert_fp": cfg["server_fp"].lower(),
+                "bandwidth_cap_mbps": 1000,
+                "mode": "hybrid",
+                "supports_tcp443": True,
+                "supports_backbone": False,
+                "draining": False,
+                "online": bool(_TELEMETRY_STATE.get("relay_online")),
+                "current_mbps": float(_TELEMETRY_STATE.get("current_relay_mbps", 0.0) or 0.0),
+                "load_pct_x100": 0,
+                "cpu_pct_x100": 0,
+                "active_sessions": 0,
+                "hosts_online": 0,
+                "uptime_sec": 0,
+                "last_report_ms": int(_TELEMETRY_STATE.get("last_report_ms", 0) or 0),
+                "updated_at": 0,
+            })
+            coordinators.append({
+                "id": 1,
+                "name": "Default Relay",
+                "region": "default",
+                "addrs": [cfg["server"]],
+                "cert_fp": cfg["server_fp"].lower(),
+                "online": bool(_TELEMETRY_STATE.get("relay_online")),
+            })
+
+    ticket_pubkey = get_setting(db, "ticket_pubkey_hex", AIRHAND_TICKET_PUBKEY_HEX).strip()
+    return {
+        "relays": relays_out,
+        "backbone": list(backbone_map.values()),
+        "coordinators": coordinators,
+        "ticket_pubkey_hex": ticket_pubkey,
+    }
 
 
 def get_allow_registration(db: sqlite3.Connection) -> bool:
@@ -842,6 +993,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                     self.send_json(err[0], {"ok": False, "error": err[1]})
                     return
                 assert user is not None and sess is not None
+                pool = list_relay_pool(db)
                 self.send_json(
                     200,
                     {
@@ -852,8 +1004,13 @@ class AuthHandler(BaseHTTPRequestHandler):
                         "password_set": bool(user["password_hash"]),
                         "expires_at": sess["expires_at"],
                         "server_config": client_server_config(db),
+                        "relay_pool": pool["relays"],
+                        "coordinators": pool["coordinators"],
                     },
                 )
+                return
+            if path == "/v1/relays":
+                self.handle_relays_directory(db)
                 return
             if path == "/v1/admin/bootstrap":
                 self.handle_admin_bootstrap(db)
@@ -872,6 +1029,9 @@ class AuthHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/admin/telemetry":
                 self.handle_admin_telemetry(db)
+                return
+            if path == "/v1/admin/relays":
+                self.handle_admin_relays_list(db)
                 return
             if path == "/v1/admin/backup":
                 self.handle_admin_backup(db)
@@ -1023,6 +1183,15 @@ class AuthHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/admin/maintenance/prune":
                 self.handle_admin_maintenance_prune(db, body)
+                return
+            if path == "/v1/admin/relays/upsert":
+                self.handle_admin_relays_upsert(db, body)
+                return
+            if path == "/v1/admin/relays/drain":
+                self.handle_admin_relays_drain(db, body)
+                return
+            if path == "/v1/admin/relays/delete":
+                self.handle_admin_relays_delete(db, body)
                 return
             if path == "/v1/telemetry/report":
                 self.handle_telemetry_report(db, body)
@@ -2585,7 +2754,231 @@ class AuthHandler(BaseHTTPRequestHandler):
             "hosts": raw_hosts,
             "sessions": raw_sessions,
         }
-        self.send_json(200, {"ok": True})
+
+        # Multi-node Relay Fabric per-node telemetry bucket & draining sync
+        relay_id = max(1, _nonneg_int(body.get("relay_id", 1)))
+        node_mode = str(body.get("mode") or "hybrid").strip().lower()
+        if node_mode not in ("hybrid", "signal", "relay"):
+            node_mode = "hybrid"
+        node_region = str(body.get("region") or "").strip()[:64]
+        node_cert_fp = str(body.get("cert_fp") or "").strip().lower()[:128]
+        node_cap_mbps = max(1, _nonneg_int(body.get("bandwidth_cap_mbps", 1000)) or 1000)
+        node_load_x100 = min(10_000, _nonneg_int(body.get("load_pct_x100", 0)))
+        node_cpu_x100 = min(10_000, _nonneg_int(body.get("cpu_pct_x100", 0)))
+        raw_backbone = body.get("backbone_edges") if isinstance(body.get("backbone_edges"), list) else []
+
+        prev_node = _TELEMETRY_NODES.get(relay_id) or {}
+        prev_node_tot = int(prev_node.get("total_relay_bytes", 0) or 0)
+        prev_node_ms = int(prev_node.get("last_report_ms", 0) or 0)
+        cur_node_tot = tot_v + tot_f + tot_a + tot_c
+        if prev_node_ms > 0 and (t_now - prev_node_ms) <= 60_000 and cur_node_tot >= prev_node_tot:
+            ndt = max(0.2, (t_now - prev_node_ms) / 1000.0)
+            node_mbps = round(((cur_node_tot - prev_node_tot) * 8.0) / (ndt * 1_000_000.0), 2)
+        else:
+            node_mbps = relay_mbps
+
+        _TELEMETRY_NODES[relay_id] = {
+            "relay_id": relay_id,
+            "last_report_ms": t_now,
+            "total_relay_bytes": cur_node_tot,
+            "relay_mbps": node_mbps,
+            "load_pct_x100": node_load_x100,
+            "cpu_pct_x100": node_cpu_x100,
+            "active_sessions": _nonneg_int(body.get("sessions_active", len(raw_sessions))),
+            "hosts_online": _nonneg_int(body.get("hosts_online", len(raw_hosts))),
+            "uptime_sec": _nonneg_int(body.get("uptime_sec", 0)),
+            "draining": bool(body.get("draining", False)),
+            "backbone_edges": raw_backbone,
+            "relay_addr": relay_addr,
+            "mode": node_mode,
+        }
+
+        # Auto-register unreported nodes so newly joined Edge Relays appear immediately in Admin UI
+        existing_node = db.execute("SELECT id, draining FROM relay_nodes WHERE id = ?", (relay_id,)).fetchone()
+        if existing_node is None and relay_addr:
+            db.execute(
+                "INSERT INTO relay_nodes (id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, "
+                "mode, supports_tcp443, supports_backbone, draining, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    relay_id,
+                    server_name or f"Relay-{relay_id}",
+                    node_region or "default",
+                    json.dumps([relay_addr]),
+                    node_cert_fp,
+                    node_cap_mbps,
+                    node_mode,
+                    1 if body.get("supports_tcp443", True) else 0,
+                    1 if (body.get("supports_backbone") or bool(raw_backbone)) else 0,
+                    1 if body.get("draining", False) else 0,
+                    t_now,
+                ),
+            )
+            db.commit()
+            node_draining = bool(body.get("draining", False))
+        elif existing_node is not None:
+            node_draining = bool(existing_node["draining"])
+        else:
+            node_draining = bool(body.get("draining", False))
+
+        pool = list_relay_pool(db)
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "relay_id": relay_id,
+                "draining": node_draining,
+                "relays": pool["relays"],
+                "backbone": pool["backbone"],
+            },
+        )
+
+    def handle_relays_directory(self, db: sqlite3.Connection) -> None:
+        # Accessible to authenticated users (Bearer token) or trusted telemetry nodes
+        if not self._is_telemetry_authorized():
+            user, _sess, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
+            if err or user is None:
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+        pool = list_relay_pool(db)
+        self.send_json(200, {"ok": True, **pool})
+
+    def handle_admin_relays_list(self, db: sqlite3.Connection) -> None:
+        if self._auth_admin(db) is None:
+            return
+        pool = list_relay_pool(db)
+        self.send_json(200, {"ok": True, **pool})
+
+    def handle_admin_relays_upsert(self, db: sqlite3.Connection, body: dict) -> None:
+        actor = self._auth_admin(db)
+        if actor is None:
+            return
+        try:
+            rid = int(body.get("id", 0) or 0)
+        except Exception:
+            rid = 0
+        if rid <= 0 or rid > 65535:
+            row = db.execute("SELECT COALESCE(MAX(id), 0) AS m FROM relay_nodes").fetchone()
+            rid = int(row["m"]) + 1 if row is not None else 1
+        name = str(body.get("name") or f"Relay-{rid}").strip()[:64]
+        region = str(body.get("region") or "default").strip()[:64]
+        addrs = normalize_relay_addrs(body.get("addrs"))
+        if not addrs:
+            self.send_json(400, {"ok": False, "error": "addrs_required"})
+            return
+        cert_fp = str(body.get("cert_fp") or "").strip().lower().replace(":", "").replace(" ", "")
+        if cert_fp and (len(cert_fp) != 64 or any(c not in "0123456789abcdef" for c in cert_fp)):
+            self.send_json(400, {"ok": False, "error": "invalid_cert_fp"})
+            return
+        try:
+            cap_mbps = max(10, min(100_000, int(body.get("bandwidth_cap_mbps", 1000) or 1000)))
+        except Exception:
+            cap_mbps = 1000
+        mode = str(body.get("mode") or "hybrid").strip().lower()
+        if mode not in ("hybrid", "signal", "relay"):
+            self.send_json(400, {"ok": False, "error": "invalid_mode"})
+            return
+        supports_tcp443 = 1 if body.get("supports_tcp443", True) else 0
+        supports_backbone = 1 if body.get("supports_backbone", False) else 0
+        draining = 1 if body.get("draining", False) else 0
+        t_now = now_ms()
+        db.execute(
+            """
+            INSERT INTO relay_nodes (
+                id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, mode,
+                supports_tcp443, supports_backbone, draining, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                region = excluded.region,
+                addrs_json = excluded.addrs_json,
+                cert_fp = excluded.cert_fp,
+                bandwidth_cap_mbps = excluded.bandwidth_cap_mbps,
+                mode = excluded.mode,
+                supports_tcp443 = excluded.supports_tcp443,
+                supports_backbone = excluded.supports_backbone,
+                draining = excluded.draining,
+                updated_at = excluded.updated_at
+            """,
+            (
+                rid,
+                name,
+                region,
+                json.dumps(addrs),
+                cert_fp,
+                cap_mbps,
+                mode,
+                supports_tcp443,
+                supports_backbone,
+                draining,
+                t_now,
+            ),
+        )
+        db.commit()
+        record_audit(
+            db,
+            actor,
+            "relay.upsert",
+            f"relay:{rid}",
+            self.client_ip(),
+            f"{name} ({region}, {mode}, {cap_mbps}Mbps, addrs={','.join(addrs)})",
+        )
+        pool = list_relay_pool(db)
+        self.send_json(200, {"ok": True, "id": rid, **pool})
+
+    def handle_admin_relays_drain(self, db: sqlite3.Connection, body: dict) -> None:
+        actor = self._auth_admin(db)
+        if actor is None:
+            return
+        try:
+            rid = int(body.get("id", 0) or 0)
+        except Exception:
+            rid = 0
+        row = db.execute("SELECT id, name, region FROM relay_nodes WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            self.send_json(404, {"ok": False, "error": "relay_not_found"})
+            return
+        draining = 1 if bool(body.get("draining", True)) else 0
+        t_now = now_ms()
+        db.execute("UPDATE relay_nodes SET draining = ?, updated_at = ? WHERE id = ?", (draining, t_now, rid))
+        self._record_telemetry_event(
+            db,
+            t_now,
+            "warn" if draining else "info",
+            "relay.drain" if draining else "relay.resume",
+            f"节点 #{rid} ({row['name']}) {'进入优雅排空维护态' if draining else '恢复正常接流'}",
+            f"区域 {row['region']}，操作人 {actor}",
+        )
+        db.commit()
+        record_audit(
+            db,
+            actor,
+            "relay.drain" if draining else "relay.resume",
+            f"relay:{rid}",
+            self.client_ip(),
+            f"draining={bool(draining)}",
+            level="warn" if draining else "info",
+        )
+        pool = list_relay_pool(db)
+        self.send_json(200, {"ok": True, "id": rid, "draining": bool(draining), **pool})
+
+    def handle_admin_relays_delete(self, db: sqlite3.Connection, body: dict) -> None:
+        actor = self._auth_admin(db)
+        if actor is None:
+            return
+        try:
+            rid = int(body.get("id", 0) or 0)
+        except Exception:
+            rid = 0
+        cur = db.execute("DELETE FROM relay_nodes WHERE id = ?", (rid,))
+        db.commit()
+        _TELEMETRY_NODES.pop(rid, None)
+        if cur.rowcount == 0:
+            self.send_json(404, {"ok": False, "error": "relay_not_found"})
+            return
+        record_audit(db, actor, "relay.delete", f"relay:{rid}", self.client_ip(), "deleted")
+        pool = list_relay_pool(db)
+        self.send_json(200, {"ok": True, "id": rid, **pool})
 
     def handle_admin_telemetry(self, db: sqlite3.Connection) -> None:
         if self._auth_admin(db) is None:
@@ -2753,6 +3146,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             "total_relay_bytes": int(snap.get("total_relay_bytes", 0) or 0) if ever_connected else 0,
         }
 
+        pool = list_relay_pool(db)
         self.send_json(
             200,
             {
@@ -2763,6 +3157,9 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "stale_sec": stale_sec,
                 "telemetry_token_set": bool(TELEMETRY_TOKEN),
                 "relay": relay_summary,
+                "relays": pool["relays"],
+                "backbone": pool["backbone"],
+                "coordinators": pool["coordinators"],
                 "hosts": hosts_out,
                 "sessions": sessions_out,
                 "hourly_24h": hourly_24h,

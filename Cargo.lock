@@ -157,6 +157,7 @@ dependencies = [
  "quinn",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rusqlite",
  "rustls",
  "serde_json",

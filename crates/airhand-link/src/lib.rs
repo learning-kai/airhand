@@ -74,6 +74,10 @@ pub mod rate_control;
 #[cfg(feature = "client")]
 pub mod refs;
 #[cfg(feature = "client")]
+pub mod relay_pool;
+#[cfg(feature = "client")]
+pub mod relay_probe;
+#[cfg(feature = "client")]
 pub mod secure;
 #[cfg(feature = "client")]
 pub mod tasks;

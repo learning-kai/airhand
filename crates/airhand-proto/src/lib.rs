@@ -36,6 +36,7 @@ pub mod framing;
 pub mod handshake;
 pub mod input_dgram;
 pub mod media;
+pub mod relay_fabric;
 pub mod remote;
 pub mod session;
 pub mod signal;
@@ -57,6 +58,10 @@ pub const ALPN: &[u8] = b"airhand/1";
 pub const DIRECT_ALPN: &[u8] = b"airhand-direct/1";
 /// 无中转直连监听 QUIC ALPN（局域网 / Tailscale 直连，不经过中转信令）。
 pub const LAN_ALPN: &[u8] = b"airhand-lan/1";
+/// 无状态边缘中转节点接入 ALPN（凭控制面 Ed25519 Ticket 接入，不走控制码注册）。
+pub const RELAY_EDGE_ALPN: &[u8] = b"airhand-edge/1";
+/// 边缘中转节点间常驻 BBR 骨干互连 ALPN（用于两跳 Argo 路由与互测矩阵）。
+pub const BACKBONE_ALPN: &[u8] = b"airhand-backbone/1";
 
 /// 控制码范围：6 位数字，首位不为 0。
 pub const CODE_MIN: u32 = 100_000;

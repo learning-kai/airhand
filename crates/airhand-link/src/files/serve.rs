@@ -482,7 +482,7 @@ async fn send_file(
                     return Err(FileError::TooLarge.into());
                 }
             }
-            inner.paths.relay().clone()
+            inner.paths.relay()
         }
     };
     let s = stream.insert(

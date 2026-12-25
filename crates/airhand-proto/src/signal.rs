@@ -299,6 +299,32 @@ pub enum ClientMsg {
         #[n(4)]
         direct_bytes: u64,
     },
+    /// 客户端向控制面上报对全网边缘中转池的实时物理层探测向量（用于联合路由求解）
+    #[n(25)]
+    ReportProbeVector {
+        #[n(0)]
+        vector: crate::relay_fabric::ProbeVector,
+    },
+    /// 会话运行中请求控制面重新求解并签发新代际边缘中转票据（Make-Before-Break 热切）
+    #[n(26)]
+    RequestRelayMigrate {
+        #[n(0)]
+        session_id: u64,
+        #[n(1)]
+        current_epoch: u32,
+        #[n(2)]
+        current_relay_id: u16,
+        #[n(3)]
+        reason: crate::relay_fabric::MigrateReason,
+        #[n(4)]
+        vector: crate::relay_fabric::ProbeVector,
+    },
+    /// 向无状态边缘中转节点出示控制面签发的 Ed25519 中转票据
+    #[n(27)]
+    PresentRelayTicket {
+        #[n(0)]
+        ticket: crate::relay_fabric::RelayTicket,
+    },
 }
 
 /// Account-scoped room identifier and encryption key, returned over pinned TLS.
@@ -473,6 +499,40 @@ pub enum ServerMsg {
     /// [`ClientMsg::WatchDevices`] 当前订阅的完整快照。
     #[n(6)]
     DevicePresence(#[n(0)] DevicePresence),
+    /// 控制面向客户端下发全网边缘中转节点目录与骨干互测矩阵
+    #[n(25)]
+    RelayDirectory {
+        #[n(0)]
+        generation: u64,
+        #[n(1)]
+        relays: Vec<crate::relay_fabric::RelayDescriptor>,
+        #[n(2)]
+        backbone: Vec<crate::relay_fabric::BackboneEdge>,
+    },
+    /// 控制面向会话两端下发联合求解后的最优边缘中转路径与 Ed25519 票据（建连或热迁移通用）
+    #[n(26)]
+    RelaySwitch {
+        #[n(0)]
+        session_id: u64,
+        #[n(1)]
+        relay_epoch: u32,
+        #[n(2)]
+        ticket: crate::relay_fabric::RelayTicket,
+        #[n(3)]
+        target: crate::relay_fabric::RelayDescriptor,
+        #[n(4)]
+        route: crate::relay_fabric::RelayRoute,
+    },
+    /// 无状态边缘中转节点对 [`ClientMsg::PresentRelayTicket`] 的验签准入应答
+    #[n(27)]
+    TicketAccepted {
+        #[n(0)]
+        session_id: u64,
+        #[n(1)]
+        relay_epoch: u32,
+        #[n(2)]
+        peer_ready: bool,
+    },
 }
 
 impl ServerMsg {

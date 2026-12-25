@@ -166,7 +166,8 @@ pub(crate) async fn run(s: Session) {
         let mesh_port = mesh
             .as_ref()
             .and_then(|(ep, _)| ep.local_addr().ok().map(|a| a.port()));
-        let ours = candidates(&endpoint, &punch, paths.relay(), observed, offer.round, mesh_port).await;
+        let relay_conn = paths.relay();
+        let ours = candidates(&endpoint, &punch, &relay_conn, observed, offer.round, mesh_port).await;
         // 先注册 Disco 会话再发 answer：被控端一收到就会发 Disco Ping，确保首包即秒回 Pong
         let (disco_rx, disco_guard) = punch.register_disco(offer.cert, offer.round, false);
         let mesh_disco = mesh

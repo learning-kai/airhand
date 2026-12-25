@@ -363,7 +363,7 @@ async fn try_write_fec(
         };
         if cross_path && is_parity {
             match send_datagram_with_headroom(
-                relay,
+                &relay,
                 payload.clone(),
                 RELAY_PARITY_HEADROOM,
                 Duration::ZERO,
@@ -532,6 +532,19 @@ async fn write_frames(
         // 纯中转、直连写入失败回退、或 300ms 软切换重叠期：同时向中转发一份（同一密文计数，接收端去重）。
         // 绝不因中转瞬时开流超时而终止整个会话（仅当中转连接确实已关闭时才向上报错）。
         if !sent_direct || also_relay {
+            // M3 Make-Before-Break 热迁移重叠期：异步双发一份到新边缘中转（同一密文计数，接收端自动去重）
+            if let Some(migrating) = paths.migrating_relay() {
+                let m_sealed = sealed.clone();
+                tokio::spawn(async move {
+                    let dl = Instant::now() + RELAY_MIRROR_TIMEOUT;
+                    if let Ok(Ok(mut s)) =
+                        tokio::time::timeout_at(dl, open_lane(&migrating, session_id, lane)).await
+                    {
+                        let _ = write_frame(&mut s, m_sealed, dl).await;
+                    }
+                });
+            }
+            let relay_conn = paths.relay();
             let timeout = if sent_direct {
                 RELAY_MIRROR_TIMEOUT
             } else {
@@ -539,19 +552,19 @@ async fn write_frames(
             };
             let deadline = Instant::now() + timeout;
             let opened =
-                tokio::time::timeout_at(deadline, open_lane(paths.relay(), session_id, lane)).await;
+                tokio::time::timeout_at(deadline, open_lane(&relay_conn, session_id, lane)).await;
             match opened {
                 Ok(Ok(mut s)) => match write_frame(&mut s, sealed, deadline).await {
                     Ok(()) => streams.add(seq, s),
-                    Err(e) if paths.relay().close_reason().is_some() => return Err(e),
+                    Err(e) if relay_conn.close_reason().is_some() => return Err(e),
                     Err(e) => debug!(stream, seq, "a video frame couldn't be written: {e:#}"),
                 },
-                Ok(Err(e)) if paths.relay().close_reason().is_some() => return Err(e),
+                Ok(Err(e)) if relay_conn.close_reason().is_some() => return Err(e),
                 Ok(Err(e)) => {
                     debug!(stream, seq, "couldn't open relay video lane: {e:#}");
                 }
                 Err(_) => {
-                    if let Some(reason) = paths.relay().close_reason() {
+                    if let Some(reason) = relay_conn.close_reason() {
                         return Err(reason.into());
                     }
                     debug!(
@@ -604,10 +617,14 @@ async fn write_audio(
         // 声音带宽极小：直连通着时双路并发镜像发送（同一密文计数，接收端防重放窗口自动去重），
         // 避免中转 ⇄ 直连切换或单路瞬时拥塞相互拖累，消除音频爆音/断层。
         let d = Bytes::from(sealer.seal_datagram(session_id, datagram::AUDIO, &plain)?);
+        if let Some(migrating) = paths.migrating_relay() {
+            let _ = migrating.send_datagram(d.clone());
+        }
+        let relay_conn = paths.relay();
         if let Some(direct) = paths.additional_direct() {
             let (direct_res, relay_res) = tokio::join!(
                 send_datagram(&direct, d.clone(), AUDIO_WAIT_DUAL),
-                send_datagram(paths.relay(), d, AUDIO_WAIT_DUAL),
+                send_datagram(&relay_conn, d, AUDIO_WAIT_DUAL),
             );
             if let Err(e) = direct_res {
                 debug!("dropped an audio packet on direct path: {e}");
@@ -623,7 +640,7 @@ async fn write_audio(
             } else {
                 AUDIO_WAIT
             };
-            match send_datagram(paths.relay(), d, wait).await {
+            match send_datagram(&relay_conn, d, wait).await {
                 Ok(()) => {}
                 Err(SendDatagramError::ConnectionLost(e)) => return Err(e.into()),
                 Err(e) => debug!("dropped an audio packet on relay path: {e}"),
