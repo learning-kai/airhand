@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "airhand"
-version = "0.5.0"
+version = "1.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "airhand-ios",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-ios"
-version = "0.5.0"
+version = "1.1.0"
 dependencies = [
  "airhand-link",
  "airhand-mobile",

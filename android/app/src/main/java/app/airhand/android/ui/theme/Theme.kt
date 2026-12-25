@@ -61,6 +61,8 @@ object Brand {
     fun hudTextSecondary(dark: Boolean): Color = if (dark) Color(0xFFC8D1E6) else Color(0xFF334155)
     fun hudIconTint(dark: Boolean): Color = if (dark) Color(0xFFE6ECFA) else Color(0xFF0F172A)
     fun hudIconBg(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0F172A).copy(alpha = 0.08f)
+    /** 设备硬件插画底板：对应桌面端 --plate-bg（深色 #101114 / 浅色 #f8f9fb） */
+    fun plateBg(dark: Boolean): Color = if (dark) Color(0xFF101114) else Color(0xFFF8F9FB)
     fun sheetGlassColor(dark: Boolean): Color = if (dark) Color(0xD8131724) else Color(0xD6FFFFFF)
     fun sheetBorderColor(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.20f) else Color(0xB3CBD5E1)
     fun keyBarBgColor(dark: Boolean): Color = if (dark) Color(0xD2111521) else Color(0xD2EEF2F9)

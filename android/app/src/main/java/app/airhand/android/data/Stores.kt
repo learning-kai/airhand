@@ -233,6 +233,8 @@ data class Settings(
     val sessionMenuStyle: SessionMenuStyle = SessionMenuStyle.SHEET,
     /** 远控时切回桌面自动进入小窗（PiP）模式（手机与平板均支持） */
     val tabletAutoPip: Boolean = true,
+    /** 平板远控时隐藏顶部悬浮栏，避免遮挡画面 */
+    val tabletTopBarHidden: Boolean = false,
     /** 远控切回桌面自动变小窗时强制保持横屏 16:9 比例 */
     val pipForceLandscape: Boolean = true,
     /** 界面外观主题：跟随系统（AUTO）/ 浅色（LIGHT）/ 深色（DARK） */
@@ -324,6 +326,7 @@ data class Settings(
         .put("floatingHandleOpacity", floatingHandleOpacity)
         .put("sessionMenuStyle", sessionMenuStyle.id)
         .put("tabletAutoPip", tabletAutoPip)
+        .put("tabletTopBarHidden", tabletTopBarHidden)
         .put("pipForceLandscape", pipForceLandscape)
         .put("themeMode", themeMode.id)
         .put("webdavUrl", webdavUrl)
@@ -431,6 +434,7 @@ data class Settings(
                     .coerceIn(FLOAT_OPACITY_MIN, FLOAT_OPACITY_MAX),
                 sessionMenuStyle = SessionMenuStyle.of(o.optStringOrNull("sessionMenuStyle")),
                 tabletAutoPip = o.optBoolean("tabletAutoPip", d.tabletAutoPip),
+                tabletTopBarHidden = o.optBoolean("tabletTopBarHidden", d.tabletTopBarHidden),
                 pipForceLandscape = o.optBoolean("pipForceLandscape", d.pipForceLandscape),
                 themeMode = ThemeMode.of(o.optStringOrNull("themeMode")),
                 webdavUrl = o.optString("webdavUrl", d.webdavUrl),

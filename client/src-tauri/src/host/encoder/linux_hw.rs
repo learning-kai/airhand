@@ -61,6 +61,7 @@ fn probe_backend(codec: Codec) -> Option<ProbedEncoder> {
         Codec::H264 => ("h264_nvenc", "Linux NVENC H.264", "h264_vaapi", "Linux VA-API H.264"),
         Codec::H265 => ("hevc_nvenc", "Linux NVENC H.265", "hevc_vaapi", "Linux VA-API H.265"),
         Codec::AV1 => ("av1_nvenc", "Linux NVENC AV1", "av1_vaapi", "Linux VA-API AV1"),
+        Codec::Unknown(_) => return None,
     };
 
     if has_nvidia && list.contains(nv_name) {
@@ -241,6 +242,7 @@ fn spawn_ffmpeg(
         Codec::H264 => "h264",
         Codec::H265 => "hevc",
         Codec::AV1 => "ivf",
+        Codec::Unknown(_) => bail!("unsupported codec {codec:?} for Linux hardware encoder"),
     };
     cmd.args(["-f", out_fmt, "pipe:1"]);
     cmd.stdin(Stdio::piped())
@@ -305,6 +307,7 @@ fn is_keyframe_annexb(codec: Codec, data: &[u8]) -> bool {
                 }
             }
             Codec::AV1 => return true,
+            Codec::Unknown(_) => return false,
         }
         i += start_len + 1;
     }
