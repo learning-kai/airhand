@@ -24,10 +24,14 @@ import type { RemoteSession } from "./session";
 import {
   THEME_MODES,
   THEME_STORAGE_KEY,
+  UI_SCALE_STORAGE_KEY,
   applyThemeDom,
+  applyUiScaleDom,
   broadcastThemeToNative,
   loadThemeMode,
+  loadUiScale,
   type ThemeMode,
+  type UiScale,
 } from "./theme";
 
 /** "new" = 新建连接标签，"grid" = 多屏总览，其余为会话 id */
@@ -131,6 +135,8 @@ interface State {
   scrollStyle: ScrollStyle;
   /** 界面外观主题：跟随系统（auto）/ 浅色（light）/ 深色（dark） */
   themeMode: ThemeMode;
+  /** 桌面端界面字号缩放：紧凑（compact）/ 舒适（comfortable，默认）/ 偏大（large） */
+  uiScale: UiScale;
   /** 播放远程声音时是否默认静音被控端本机扬声器（所有会话通用） */
   muteHostAudio: boolean;
   /** 连接远程设备时是否自动双向同步剪贴板（所有会话通用，默认开启，可在设置与会话工具栏切换） */
@@ -376,6 +382,7 @@ let state: State = {
   decoders: ["h264"],
   immersive: false,
   ...loadPreferences(),
+  uiScale: applyUiScaleDom(loadUiScale()),
   skipRelayOnboarding: loadSkipRelayOnboarding(),
 };
 
@@ -529,6 +536,17 @@ export const store = {
     if (changed) set({ themeMode });
     if (broadcast && changed) notePreferenceChange("shared.themeMode", "desktop.themeMode");
     if (broadcast && changed) broadcastThemeToNative(themeMode);
+  },
+  /** 桌面端界面字号：紧凑 / 舒适 / 偏大，立即更新 DOM 与 localStorage */
+  setUiScale: (uiScale: UiScale) => {
+    const changed = uiScale !== state.uiScale;
+    try {
+      globalThis.localStorage?.setItem(UI_SCALE_STORAGE_KEY, uiScale);
+    } catch {
+      // ignore
+    }
+    applyUiScaleDom(uiScale);
+    if (changed) set({ uiScale });
   },
   /** 静音被控端本机扬声器（仅控制端播放）：记下来供新会话复用 */
   setMuteHostAudio: (muteHostAudio: boolean) => {

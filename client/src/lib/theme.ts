@@ -1,15 +1,37 @@
 import { IOS } from "./ios";
-// 主题系统：支持跟随系统（auto）、浅色（light）、深色（dark），并在主窗口与 ScanDrop 浮窗之间实时同步。
+// 主题与字号系统：支持跟随系统（auto）、浅色（light）、深色（dark）以及三档桌面字号（compact / comfortable / large）。
 export const THEME_MODES = ["auto", "light", "dark"] as const;
 export type ThemeMode = (typeof THEME_MODES)[number];
 export type ResolvedTheme = "light" | "dark";
 
+export const UI_SCALES = ["compact", "comfortable", "large"] as const;
+export type UiScale = (typeof UI_SCALES)[number];
+
 export const THEME_STORAGE_KEY = "airhand.theme";
+export const UI_SCALE_STORAGE_KEY = "airhand.uiScale";
 
 declare global {
   interface Window {
     __AIRHAND_THEME__?: string;
   }
+}
+
+export function loadUiScale(): UiScale {
+  try {
+    const raw = globalThis.localStorage?.getItem(UI_SCALE_STORAGE_KEY);
+    const saved = UI_SCALES.find((m) => m === raw);
+    if (saved) return saved;
+  } catch {
+    // ignore
+  }
+  return "comfortable";
+}
+
+export function applyUiScaleDom(scale: UiScale): UiScale {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.uiScale = scale;
+  }
+  return scale;
 }
 
 export function loadThemeMode(): ThemeMode {

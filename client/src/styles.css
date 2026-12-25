@@ -76,8 +76,21 @@
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
   --shadow-soft: 0 2px 8px rgba(0, 0, 0, 0.28);
   --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
-  --titlebar-h: 40px;
-  --toolbar-h: 46px;
+  --titlebar-h: 44px;
+  --toolbar-h: 48px;
+  /* 桌面端字号阶梯（默认 comfortable 舒适清晰，可通过 data-ui-scale 实时切换 compact / comfortable / large） */
+  --font-body: 14.5px;
+  --font-nav: 14px;
+  --font-sm: 13.5px;
+  --font-xs: 12.5px;
+  --font-cap: 12px;
+  --font-pill: 12px;
+  --font-btn: 13.5px;
+  --font-btn-sm: 13px;
+  --font-btn-xs: 12.5px;
+  --font-input: 13.5px;
+  --font-code: 24px;
+  --desk-side-w: 238px;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --surface-card: var(--bg-surface);
   --surface-sidebar: var(--bg-rail);
@@ -91,10 +104,42 @@
   font-family:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI",
     "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  font-size: 14px;
+  font-size: var(--font-body);
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
+}
+
+:root[data-ui-scale="compact"] {
+  --titlebar-h: 40px;
+  --font-body: 13.5px;
+  --font-nav: 13px;
+  --font-sm: 12.5px;
+  --font-xs: 11.5px;
+  --font-cap: 11px;
+  --font-pill: 11px;
+  --font-btn: 12.5px;
+  --font-btn-sm: 12px;
+  --font-btn-xs: 11.5px;
+  --font-input: 12.5px;
+  --font-code: 21px;
+  --desk-side-w: 224px;
+}
+
+:root[data-ui-scale="large"] {
+  --titlebar-h: 48px;
+  --font-body: 16px;
+  --font-nav: 15.5px;
+  --font-sm: 15px;
+  --font-xs: 13.5px;
+  --font-cap: 13px;
+  --font-pill: 13px;
+  --font-btn: 15px;
+  --font-btn-sm: 14px;
+  --font-btn-xs: 13.5px;
+  --font-input: 15px;
+  --font-code: 26px;
+  --desk-side-w: 254px;
 }
 
 /* Airhand Client Studio · Ceramic Daylight White (陶瓷日间白 · 默认主视觉) */
@@ -209,7 +254,7 @@ h3 {
   color: var(--text-2);
 }
 .small {
-  font-size: 12px;
+  font-size: var(--font-sm);
 }
 .block {
   display: block;
@@ -217,7 +262,7 @@ h3 {
 }
 .mono {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--font-sm);
 }
 .ellipsis {
   min-width: 0;
@@ -6693,10 +6738,10 @@ html[data-os="win"] .settings-modal {
   gap: 8px;
 }
 .studio-xs {
-  font-size: 11px;
+  font-size: var(--font-xs);
 }
 .studio-sm {
-  font-size: 12px;
+  font-size: var(--font-sm);
 }
 .studio-t2 {
   color: var(--ink-2);
@@ -6713,23 +6758,22 @@ html[data-os="win"] .settings-modal {
   text-overflow: ellipsis;
 }
 .studio-cap {
-  font-size: 10.5px;
+  font-size: var(--font-cap);
   font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--ink-3);
+  letter-spacing: 0.02em;
+  color: var(--ink-2);
 }
 .studio-vsep {
   width: 1px;
-  height: 36px;
+  height: 40px;
   background: var(--border);
   flex-shrink: 0;
 }
 
-/* 40px Studio Titlebar */
+/* Studio Titlebar */
 .titlebar.desk-titlebar {
-  height: 40px;
-  min-height: 40px;
+  height: var(--titlebar-h);
+  min-height: var(--titlebar-h);
   background: var(--bg-surface) !important;
   border-bottom: 1px solid var(--border) !important;
   padding: 0 4px 0 0;
@@ -6759,31 +6803,31 @@ html[data-os="win"] .settings-modal {
   width: 100%;
   background: var(--bg-canvas);
   color: var(--ink);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: var(--font-body);
+  line-height: 1.5;
 }
 .desk-side {
-  width: 224px;
+  width: var(--desk-side-w);
   flex-shrink: 0;
   background: var(--bg-rail);
   border-right: 1px solid var(--border);
-  padding: 12px 10px;
+  padding: 14px 12px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
 }
 .desk-nav-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 7px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-2);
-  font-size: 12.5px;
+  font-size: var(--font-nav);
   font-weight: 500;
   cursor: pointer;
   width: 100%;
@@ -6806,10 +6850,10 @@ html[data-os="win"] .settings-modal {
   min-width: 0;
   height: 100%;
   overflow-y: auto;
-  padding: 16px 20px;
+  padding: 18px 22px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   background: var(--bg-canvas);
 }
 
@@ -6833,14 +6877,14 @@ html[data-os="win"] .settings-modal {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 7px;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--font-btn);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -6855,16 +6899,16 @@ html[data-os="win"] .settings-modal {
   transform: scale(0.985);
 }
 .studio-btn-sm {
-  height: 26px;
-  padding: 0 9px;
-  font-size: 11.5px;
-  border-radius: 6px;
+  height: 30px;
+  padding: 0 11px;
+  font-size: var(--font-btn-sm);
+  border-radius: 7px;
 }
 .studio-btn-xs {
-  height: 22px;
-  padding: 0 7px;
-  font-size: 11px;
-  border-radius: 5px;
+  height: 26px;
+  padding: 0 9px;
+  font-size: var(--font-btn-xs);
+  border-radius: 6px;
 }
 .studio-btn-primary {
   background: var(--studio-accent);
@@ -6903,14 +6947,14 @@ html[data-os="win"] .settings-modal {
 /* Studio Inputs & Segmented Controls */
 .studio-input {
   width: 100%;
-  height: 30px;
+  height: 34px;
   background: var(--bg-surface);
   color: var(--ink);
   border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 0 10px;
+  border-radius: 8px;
+  padding: 0 11px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--font-input);
   outline: none;
   transition: border-color 140ms cubic-bezier(0.2, 0, 0, 1), box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
 }
@@ -6922,7 +6966,7 @@ html[data-os="win"] .settings-modal {
   display: inline-flex;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   padding: 2px;
   gap: 2px;
 }
@@ -6930,13 +6974,13 @@ html[data-os="win"] .settings-modal {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
   border: none;
   background: transparent;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--font-btn-sm);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -6956,11 +7000,11 @@ html[data-os="win"] .settings-modal {
 .studio-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 20px;
-  padding: 0 7px;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
   border-radius: 99px;
-  font-size: 10.5px;
+  font-size: var(--font-pill);
   font-weight: 600;
   border: 1px solid var(--border);
   background: var(--bg-subtle);
@@ -7085,12 +7129,11 @@ table.spec-table {
   text-align: left;
 }
 table.spec-table th {
-  font-size: 10.5px;
+  font-size: var(--font-cap);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--ink-3);
-  padding: 8px 10px;
+  letter-spacing: 0.02em;
+  color: var(--ink-2);
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-rail);
   white-space: nowrap;

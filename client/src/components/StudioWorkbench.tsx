@@ -78,6 +78,7 @@ export function StudioWorkbench() {
   const app = useStore((s) => s.app);
   const tray = useStore((s) => s.tray);
   const server = useStore((s) => s.server);
+  const serverProblem = useStore((s) => s.serverProblem);
   const status = useStore(serverStatus);
   const draft = useStore((s) => s.draft);
   const decoders = useStore((s) => s.decoders);
@@ -312,10 +313,29 @@ export function StudioWorkbench() {
     }
   };
 
-  const handleQuickConnect = async () => {
-    const raw = quickInput.trim();
+  const handleQuickConnect = async (overrideRaw?: string) => {
+    const raw = (overrideRaw ?? quickInput).trim();
     if (!raw) return;
     setQuickNotice(null);
+
+    // 小白一键支持：若粘贴的是 airhand://server?... 服务器配置码，直接导入并连接！
+    if (/^airhand:\/\/server\b/i.test(raw) && api.parseServerInvite && (api.saveServers || api.saveServer)) {
+      try {
+        const inv = await api.parseServerInvite(raw);
+        const profile = { name: inv.name || inv.addr, addr: inv.addr, fp: inv.fp };
+        const existing = app?.servers ?? [];
+        const nextList = [...existing.filter((s) => s.addr !== profile.addr), profile];
+        const next = api.saveServers
+          ? await api.saveServers(nextList, profile.addr)
+          : await api.saveServer!(profile.addr, profile.fp);
+        if (next) store.setApp(next);
+        setQuickInput("");
+        setQuickNotice({ ok: true, text: `已导入并切换到中转服务器：${profile.name}（${profile.addr}）` });
+      } catch (ex) {
+        setQuickNotice({ ok: false, text: errorText(ex) });
+      }
+      return;
+    }
 
     const parsed = parseQuickTarget(raw, quickMode === "direct");
     if (parsed.kind === "invalid") {
@@ -352,6 +372,23 @@ export function StudioWorkbench() {
       viewOnly: quickMode === "viewOnly",
       pairing: effectivePairing,
     });
+  };
+
+  const handlePasteAndConnect = async () => {
+    try {
+      const text = api.localClipboardText
+        ? await api.localClipboardText()
+        : await navigator.clipboard.readText();
+      const trimmed = text.trim();
+      if (!trimmed) {
+        setQuickNotice({ ok: false, text: "剪贴板为空，请先复制对方的 6 位连接码或邀请链接" });
+        return;
+      }
+      setQuickInput(trimmed);
+      await handleQuickConnect(trimmed);
+    } catch {
+      setQuickNotice({ ok: false, text: "无法读取剪贴板，请直接按 Ctrl+V 粘贴到输入框" });
+    }
   };
 
   const handlePairingRetry = async (overridePairing?: string) => {
@@ -449,32 +486,78 @@ export function StudioWorkbench() {
   const directAddrs = tray?.directAddrs && tray.directAddrs.length > 0 ? tray.directAddrs : (app?.directAddrs ?? []);
   const unattendedOn = tray ? (tray.preventSleep ?? tray.autostart ?? false) : false;
 
+  const hasConfiguredServer = !!(app?.server?.trim() || app?.activeServer?.trim());
+  const showOfflineDiag = status === "offline" && hasConfiguredServer && !app?.addressesLocked;
+  const offlineDiagInfo = (() => {
+    const p = serverProblem;
+    if (!p) {
+      return {
+        title: "中转服务器当前离线",
+        tips: [
+          `正在自动重连当前服务器（${app?.server || app?.activeServer}），请稍候几秒。`,
+          "如果长时间无法上线，请确认服务器已开机且防火墙已放行 UDP 4433（或 TCP 443）。",
+          "两台设备在同一 Wi-Fi 下？无需中转服务器，直接点右侧「局域网发现」即可免服务器直连。",
+        ],
+        detail: null as string | null,
+      };
+    }
+    if (p.kind === "certMismatch") {
+      return {
+        title: "服务器证书已变更（指纹不匹配）",
+        tips: [
+          "服务器可能刚重装或更换了 TLS 证书，为防中间人劫持，AirHand 已暂停自动连接。",
+          "请点右侧「去服务器设置」，清空旧证书指纹或重新导入新配置码，保存后即可恢复在线。",
+        ],
+        detail: problemText(p),
+      };
+    }
+    if (p.kind === "incompatible") {
+      return {
+        title: "客户端与服务器协议版本不匹配",
+        tips: [
+          `当前客户端协议 v${p.client}，服务器协议 v${p.server}。`,
+          p.server > p.client ? "请升级本机 AirHand 客户端到最新版本。" : "请升级你的 airhand-server 服务端到最新版本。",
+        ],
+        detail: problemText(p),
+      };
+    }
+    return {
+      title: `连不上中转服务器（${app?.server || app?.activeServer}）`,
+      tips: [
+        "1. 确认中转服务器进程正在运行，且云安全组 / 防火墙已放行 UDP 4433 端口。",
+        "2. 如果开了 Clash / VPN 全局代理，建议将服务器地址加入直连（DIRECT）规则或暂时关闭 TUN 测试。",
+        "3. 同一 Wi-Fi / 局域网内不需要中转服务器，可直接点「局域网发现」免服务器秒连。",
+      ],
+      detail: problemText(p),
+    };
+  })();
+
   return (
     <div className="desk-main">
-      {app !== null && !app.server?.trim() && !app.activeServer?.trim() && (
+      {app !== null && !hasConfiguredServer && (
         <div
           className="studio-card-subtle studio-row-b"
-          style={{ padding: "10px 14px", borderColor: "var(--studio-relay-bd)", gap: 12 }}
+          style={{ padding: "12px 16px", borderColor: "var(--studio-relay-bd)", gap: 12, flexWrap: "wrap" }}
           role="status"
         >
           <div className="studio-row" style={{ gap: 8, minWidth: 0 }}>
-            <IconWarn size={15} />
+            <IconWarn size={16} />
             <span className="studio-sm">
-              尚未配置中转服务器：配置后即可用 6 位码跨网远控；同一 Wi-Fi 下也可直接点「局域网发现」免服务器直连。
+              尚未配置中转服务器：配置后即可用 6 位连接码跨网远控；同一 Wi-Fi 下也可直接点「局域网发现」免服务器直连。
             </span>
           </div>
-          <div className="studio-row" style={{ gap: 6, flexShrink: 0 }}>
+          <div className="studio-row" style={{ gap: 8, flexShrink: 0 }}>
             <button
               type="button"
-              className="studio-btn studio-btn-primary studio-btn-xs"
-              onClick={() => store.setNavPage("settings")}
+              className="studio-btn studio-btn-primary studio-btn-sm"
+              onClick={() => store.openSettings("server")}
             >
               去配置服务器
             </button>
             {api.kind === "desktop" && (
               <button
                 type="button"
-                className="studio-btn studio-btn-xs"
+                className="studio-btn studio-btn-sm"
                 disabled={scanningLan}
                 onClick={() => void scanLan()}
               >
@@ -482,6 +565,44 @@ export function StudioWorkbench() {
               </button>
             )}
           </div>
+        </div>
+      )}
+      {showOfflineDiag && (
+        <div className="offline-diag-card" role="alert">
+          <div className="offline-diag-head">
+            <div className="offline-diag-title">
+              <IconWarn size={16} />
+              <span>{offlineDiagInfo.title}</span>
+            </div>
+            <div className="studio-row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="studio-btn studio-btn-primary studio-btn-sm"
+                onClick={() => store.openSettings("server")}
+              >
+                检查 / 更换服务器
+              </button>
+              {api.kind === "desktop" && (
+                <button
+                  type="button"
+                  className="studio-btn studio-btn-sm"
+                  disabled={scanningLan}
+                  onClick={() => void scanLan()}
+                >
+                  <IconRefresh size={13} />
+                  <span>{scanningLan ? "扫描中..." : "局域网免服务器直连"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+          <ul className="offline-diag-tips">
+            {offlineDiagInfo.tips.map((tip, idx) => (
+              <li key={idx}>{tip}</li>
+            ))}
+          </ul>
+          {offlineDiagInfo.detail && (
+            <div className="offline-diag-detail mono">诊断信息：{offlineDiagInfo.detail}</div>
+          )}
         </div>
       )}
       {clipHint && (
@@ -555,37 +676,37 @@ export function StudioWorkbench() {
       {/* 1. Host Access Card (1:1 with airhand_client_studio.html) */}
       <div className="studio-card studio-row-b" style={{ flexWrap: "wrap", gap: 14 }}>
         <div className="studio-row" style={{ gap: 16, flexWrap: "wrap" }}>
-          <div className="studio-col" style={{ gap: 3 }}>
-            <span className="studio-cap">本机被控 ID</span>
-            <div className="studio-row">
-              <span className="mono" style={{ fontSize: 20, fontWeight: 700, letterSpacing: "0.04em" }}>
+          <div className="studio-col" style={{ gap: 4 }}>
+            <span className="studio-cap">让别人控制这台电脑 · 本机连接码</span>
+            <div className="studio-row" style={{ flexWrap: "wrap" }}>
+              <span className="mono" style={{ fontSize: "var(--font-code)", fontWeight: 700, letterSpacing: "0.05em" }}>
                 {tray?.hostCode != null ? formatCode6(tray.hostCode) : "— — —"}
               </span>
               {tray?.hostCode != null && (
-                <button type="button" className="studio-btn studio-btn-xs" onClick={() => void copyHostId()}>
-                  {copiedId ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  <span>{copiedId ? "已复制" : "复制"}</span>
+                <button type="button" className="studio-btn studio-btn-sm" onClick={() => void copyHostId()}>
+                  {copiedId ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                  <span>{copiedId ? "已复制" : "复制码"}</span>
                 </button>
               )}
               {(tray?.hostCode != null || directAddrs.length > 0) && (
                 <button
                   type="button"
-                  className="studio-btn studio-btn-primary studio-btn-xs"
+                  className="studio-btn studio-btn-primary studio-btn-sm"
                   onClick={() => void copyHostInvite()}
-                  title={t("wb.inviteCopied")}
+                  title="复制本机连接码与配对码，直接发给微信/QQ好友就能连"
                 >
-                  {copiedInvite ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  <span>{copiedInvite ? "已复制邀请" : t("wb.copyInvite")}</span>
+                  {copiedInvite ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                  <span>{copiedInvite ? "已复制，发给对方即可" : "一键复制邀请"}</span>
                 </button>
               )}
               <button
                 type="button"
-                className="studio-btn studio-btn-xs"
+                className="studio-btn studio-btn-sm"
                 onClick={() => void openHostQrModal()}
                 title={t("qr.hostTitle")}
               >
-                <IconQr size={12} />
-                <span>{t("hostCard.scanPair")}</span>
+                <IconQr size={13} />
+                <span>手机扫码连本机</span>
               </button>
             </div>
           </div>
@@ -660,12 +781,18 @@ export function StudioWorkbench() {
           )}
           <div style={{ textAlign: "right" }}>
             <div className="studio-row" style={{ justifyContent: "flex-end", gap: 6 }}>
-              <span className={`studio-pill ${hostStatusPill.cls}`}>
+              <button
+                type="button"
+                className={`studio-pill ${hostStatusPill.cls}`}
+                disabled={!!app?.addressesLocked}
+                onClick={() => !app?.addressesLocked && store.openSettings("server")}
+                title={status === "offline" ? "点击排查离线原因或更换服务器" : "点击管理中转服务器"}
+              >
                 <span className="studio-led" style={{ background: hostStatusPill.col }} />
                 <span>{hostStatusPill.label}</span>
-              </span>
+              </button>
             </div>
-            <div className="mono studio-xs studio-t3" style={{ marginTop: 3 }}>
+            <div className="mono studio-xs studio-t3" style={{ marginTop: 4 }}>
               {directAddrs[0] || app?.hostname || t("common.thisComputer")}
             </div>
           </div>
@@ -674,26 +801,26 @@ export function StudioWorkbench() {
 
       {/* 2. Quick Connect & Filter Bar (1:1 with airhand_client_studio.html) */}
       <div className="studio-card-subtle studio-row-b" style={{ flexWrap: "wrap", gap: 8 }}>
-        <div className="studio-row" style={{ flex: 1, minWidth: 260 }}>
+        <div className="studio-row" style={{ flex: 1, minWidth: 300, flexWrap: "wrap" }}>
           <input
             ref={quickInputRef}
             className="studio-input mono"
-            style={{ maxWidth: 290, flex: 1 }}
+            style={{ maxWidth: 340, minWidth: 210, flex: 1 }}
             value={quickInput}
             onChange={(e) => setQuickInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleQuickConnect();
             }}
-            placeholder={quickMode === "direct" ? "输入 IP:端口 (如 192.168.1.8)" : t("wb.quickPlaceholder")}
+            placeholder={quickMode === "direct" ? "输入局域网 IP (如 192.168.1.8)" : "输入对方 6 位连接码，或粘贴邀请/配置码"}
           />
           <select
             className="studio-input"
-            style={{ width: 124 }}
+            style={{ width: 132 }}
             value={quickMode}
             onChange={(e) => setQuickMode(e.target.value as QuickMode)}
           >
             <option value="control">远程控屏</option>
-            <option value="viewOnly">仅观察模式</option>
+            <option value="viewOnly">仅观看画面</option>
             <option value="direct">局域网直连</option>
           </select>
           <button
@@ -702,8 +829,18 @@ export function StudioWorkbench() {
             disabled={busy || !quickInput.trim()}
             onClick={() => void handleQuickConnect()}
           >
-            <IconBolt size={13} />
+            <IconBolt size={14} />
             <span>{busy ? "连接中..." : "发起连接"}</span>
+          </button>
+          <button
+            type="button"
+            className="studio-btn studio-btn-sm"
+            disabled={busy}
+            onClick={() => void handlePasteAndConnect()}
+            title="自动读取剪贴板里的 6 位连接码、邀请链接或服务器配置码"
+          >
+            <IconCopy size={13} />
+            <span>粘贴并连接</span>
           </button>
           {api.kind === "desktop" && (
             <button
@@ -711,9 +848,9 @@ export function StudioWorkbench() {
               className="studio-btn studio-btn-sm"
               disabled={scanningLan}
               onClick={() => void scanLan()}
-              title="扫描局域网 Airhand 主机"
+              title="扫描同一 Wi-Fi / 局域网内的其他 AirHand 设备"
             >
-              <IconRefresh size={12} />
+              <IconRefresh size={13} />
               <span>{scanningLan ? "扫描中..." : "局域网发现"}</span>
             </button>
           )}
@@ -940,44 +1077,58 @@ export function StudioWorkbench() {
 
       {/* 3. Device Fleet + Right 330px Split Inspector (1:1 with airhand_client_studio.html) */}
       {devices.length === 0 ? (
-        <div className="studio-card studio-col" style={{ alignItems: "center", padding: "30px 20px", textAlign: "center", gap: 12 }}>
-          <div className="studio-hw-plate" style={{ width: 200, height: 96 }}>
-            <DeviceArtwork kind="workstation" live={true} className="studio-hw-art" />
+        <div className="studio-card studio-col" style={{ alignItems: "center", padding: "28px 22px", textAlign: "center", gap: 14 }}>
+          <div className="fw-600" style={{ fontSize: 17 }}>
+            3 步开始远程控制，零门槛上手
           </div>
-          <div className="fw-600" style={{ fontSize: 15 }}>
-            {t("wb.emptyTitle")}
+          <div className="studio-sm studio-t2" style={{ maxWidth: 540, lineHeight: 1.6 }}>
+            不需要复杂配置：连过一次的电脑或手机会自动保存在这里，以后点一下卡片就能直接控屏。
           </div>
-          <div className="studio-xs studio-t3" style={{ maxWidth: 440, lineHeight: 1.55 }}>
-            {t("wb.emptySubtitle")}
+          <div className="beginner-steps-grid">
+            <div className="beginner-step-item">
+              <span className="beginner-step-num">1</span>
+              <div className="beginner-step-title">在对方设备打开 AirHand</div>
+              <div className="beginner-step-desc">对方打开软件后，顶部就能看到它的 6 位连接码；也可以让对方点「一键复制邀请」发给你。</div>
+            </div>
+            <div className="beginner-step-item">
+              <span className="beginner-step-num">2</span>
+              <div className="beginner-step-title">粘贴或输入 6 位连接码</div>
+              <div className="beginner-step-desc">点上方「粘贴并连接」，或直接输入 6 位数字按回车。同一 Wi-Fi 下也可以直接点下方「扫局域网」。</div>
+            </div>
+            <div className="beginner-step-item">
+              <span className="beginner-step-num">3</span>
+              <div className="beginner-step-title">首次核对配对码，永久免输</div>
+              <div className="beginner-step-desc">第一次连接时输入对方屏幕上的 6 位配对码完成信任，之后自动记住，随时一键直连。</div>
+            </div>
           </div>
-          <div className="studio-row" style={{ flexWrap: "wrap", justifyContent: "center", gap: 8, marginTop: 4 }}>
+          <div className="studio-row" style={{ flexWrap: "wrap", justifyContent: "center", gap: 10, marginTop: 4 }}>
+            <button
+              type="button"
+              className="studio-btn studio-btn-primary"
+              onClick={() => void handlePasteAndConnect()}
+            >
+              <IconCopy size={14} />
+              <span>粘贴连接码 / 邀请并连接</span>
+            </button>
             {api.kind === "desktop" && (
               <button
                 type="button"
-                className="studio-btn studio-btn-primary studio-btn-sm"
+                className="studio-btn"
                 disabled={scanningLan}
                 onClick={() => void scanLan()}
               >
-                <IconRefresh size={13} />
-                <span>{scanningLan ? "扫描中..." : t("wb.emptyScanLan")}</span>
+                <IconRefresh size={14} />
+                <span>{scanningLan ? "扫描中..." : "扫描同一 Wi-Fi 下的设备"}</span>
               </button>
             )}
-            <button
-              type="button"
-              className="studio-btn studio-btn-sm"
-              onClick={() => quickInputRef.current?.focus()}
-            >
-              <IconBolt size={13} />
-              <span>{t("wb.emptyFocusInput")}</span>
-            </button>
             {(tray?.hostCode != null || directAddrs.length > 0) && (
               <button
                 type="button"
-                className="studio-btn studio-btn-sm"
+                className="studio-btn"
                 onClick={() => void copyHostInvite()}
               >
-                <IconCopy size={13} />
-                <span>{t("wb.emptyCopySelf")}</span>
+                <IconCopy size={14} />
+                <span>复制本机邀请发给对方</span>
               </button>
             )}
           </div>
@@ -1289,7 +1440,7 @@ function StudioDeviceCard({
         )}
         <span
           className={`studio-pill ${isOnline ? "pill-p2p" : ""}`}
-          style={{ position: "absolute", top: 6, right: 6, height: 18, fontSize: 9.5 }}
+          style={{ position: "absolute", top: 6, right: 6 }}
         >
           <span
             className="studio-led"

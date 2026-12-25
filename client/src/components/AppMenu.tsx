@@ -34,7 +34,7 @@ import { OS } from "../lib/platform";
 import { formatScanDropServerInvite, formatWebDavInvite, parseAnyInvite } from "../lib/qrInvite";
 import { exportFrontendPrefs, serverStatus, store, useStore, type SettingsTab } from "../lib/store";
 import { clearDevicePreviews } from "../lib/devicePreview";
-import { THEME_MODES, type ThemeMode } from "../lib/theme";
+import { THEME_MODES, UI_SCALES, type ThemeMode, type UiScale } from "../lib/theme";
 import { AccountSettingsTab } from "./AccountSettingsTab";
 import {
   IconCheck,
@@ -229,6 +229,37 @@ export function ThemeSwitch() {
           onClick={() => store.setThemeMode(m)}
         >
           {t(`theme.${m}` as const)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function UiScaleSwitch() {
+  const t = useT();
+  const scale = useStore((s) => s.uiScale);
+  return (
+    <div
+      className="segmented lang-switch sliding"
+      role="group"
+      aria-label={t("menu.uiScale")}
+      style={
+        {
+          "--seg-count": UI_SCALES.length,
+          "--seg-idx": Math.max(0, UI_SCALES.indexOf(scale)),
+        } as React.CSSProperties
+      }
+    >
+      <span className="seg-thumb" aria-hidden="true" />
+      {UI_SCALES.map((sc: UiScale) => (
+        <button
+          key={sc}
+          type="button"
+          className={scale === sc ? "active" : ""}
+          aria-pressed={scale === sc}
+          onClick={() => store.setUiScale(sc)}
+        >
+          {t(`uiScale.${sc}` as const)}
         </button>
       ))}
     </div>
@@ -456,6 +487,12 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
           <span className="st-row-label">{t("menu.theme")}</span>
           <ThemeSwitch />
         </div>
+        {!IOS && (
+          <div className="st-row">
+            <span className="st-row-label">{t("menu.uiScale")}</span>
+            <UiScaleSwitch />
+          </div>
+        )}
         <div className="st-row">
           <span className="st-row-label">{t("menu.language")}</span>
           <LangSwitch />

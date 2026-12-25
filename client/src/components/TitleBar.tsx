@@ -81,17 +81,17 @@ export function TitleBar() {
       {isWorkbench ? (
         <div className="studio-row" style={{ gap: 8, paddingLeft: NATIVE_WINDOW_BUTTONS ? 0 : 12 }} data-tauri-drag-region>
           <span className="studio-brand-mark" aria-hidden="true">
-            <Logo size={15} />
+            <Logo size={16} />
           </span>
-          <span className="fw-600 studio-sm" data-tauri-drag-region>Airhand Desktop</span>
+          <span className="fw-600 studio-sm" data-tauri-drag-region>AirHand</span>
           <button
             type="button"
             className="studio-pill"
             disabled={serverLocked}
             onClick={() => !serverLocked && store.openSettings("server")}
-            title={serverLocked ? "私有专享节点" : app?.server || t("server.title")}
+            title={serverLocked ? "私有专享节点" : app?.server ? `点击管理中转服务器：${app.server}` : "点击配置中转服务器"}
           >
-            {serverLocked ? "私有专享节点" : app?.server || "LAN 直连"}
+            {serverLocked ? "私有专享节点" : app?.server || "未配置中转 · 点此配置"}
           </button>
         </div>
       ) : (
@@ -111,10 +111,22 @@ export function TitleBar() {
         {!authLocked && <HostConnectedIndicator />}
         {isWorkbench ? (
           <>
-            <span className={`studio-pill ${pillCls}`}>
+            <button
+              type="button"
+              className={`studio-pill ${pillCls}`}
+              disabled={serverLocked}
+              onClick={() => !serverLocked && store.openSettings("server")}
+              title={
+                status === "connected"
+                  ? `已连接中转服务器${app?.server ? `（${app.server}）` : ""}，点击管理`
+                  : status === "connecting"
+                    ? "正在连接中转服务器，点击查看详情"
+                    : "服务器当前离线，点击排查原因或更换服务器"
+              }
+            >
               <span className="studio-led" style={{ background: ledCol }} />
               <span className="mono">{t(`server.short.${status}`)}</span>
-            </span>
+            </button>
             {api.scandrop && (
               <button
                 type="button"
@@ -128,9 +140,9 @@ export function TitleBar() {
               type="button"
               className="studio-btn studio-btn-xs"
               onClick={() => store.setThemeMode(resolvedTheme === "light" ? "dark" : "light")}
-              title={resolvedTheme === "light" ? "切换到 Carbon Dark" : "切换到 Ceramic Daylight"}
+              title={resolvedTheme === "light" ? "切换到深色模式" : "切换到浅色模式"}
             >
-              <IconMoon size={12} />
+              <IconMoon size={13} />
               <span>{resolvedTheme === "light" ? "深色" : "浅色"}</span>
             </button>
           </>

@@ -58,11 +58,11 @@ export default {
   "server.copyInvite": "复制配置码",
   "server.copiedInvite": "已复制配置码",
   "server.shareHint": "手机端可扫码直接导入，电脑端复制配置码粘贴即可连接",
-  "server.onboardingTitle": "连接到中转服务器",
-  "server.onboardingSubtitle": "粘贴部署者发来的配置码，即可立即开始远程控制",
-  "server.onboardingManual": "我有自建服务器地址（手动填写）",
-  "server.tofuWarn": "未固定证书指纹：首次连接时自动信任",
-  "server.skipDirectOnly": "跳过，仅使用局域网 / Tailscale 直连",
+  "server.onboardingTitle": "第一步：连接中转服务器",
+  "server.onboardingSubtitle": "粘贴朋友或服务器管理员发来的配置码，即可跨网用 6 位码远程控制；如果两台设备在同一 Wi-Fi 下，也可以直接跳过。",
+  "server.onboardingManual": "我有服务器地址，手动填写",
+  "server.tofuWarn": "未填证书指纹：首次连接时会自动记住并信任该服务器",
+  "server.skipDirectOnly": "同一 Wi-Fi / 局域网使用：跳过配置直接进入",
 
 
   // 设置（标签栏右侧的齿轮）
@@ -75,6 +75,10 @@ export default {
   "theme.auto": "跟随系统",
   "theme.light": "浅色",
   "theme.dark": "深色",
+  "menu.uiScale": "界面字号",
+  "uiScale.compact": "紧凑",
+  "uiScale.comfortable": "舒适",
+  "uiScale.large": "偏大",
   "menu.language": "语言",
   "menu.config": "配置文件",
   "menu.configHint": "设置和我的设备都保存在这个文件里",

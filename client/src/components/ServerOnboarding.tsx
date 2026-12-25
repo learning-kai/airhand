@@ -212,10 +212,11 @@ export function ServerOnboarding() {
             </div>
           </form>
         )}
-        <div className="onboarding-divider">
+        <div className="onboarding-divider" style={{ marginTop: 14 }}>
           <button
             type="button"
-            className="link-btn"
+            className="studio-btn"
+            style={{ width: "100%" }}
             disabled={saving}
             onClick={() => store.setSkipRelayOnboarding(true)}
           >

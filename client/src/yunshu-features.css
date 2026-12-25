@@ -364,20 +364,20 @@
 }
 
 .studio-group-pill > span {
-  font-size: 10.5px;
-  opacity: 0.72;
+  font-size: var(--font-cap);
+  opacity: 0.78;
 }
 
 .studio-group-tag {
   flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--font-cap);
   font-weight: 550;
-  max-width: 78px;
+  max-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -418,4 +418,101 @@
 .stage-overlay > .overlay-card {
   position: relative;
   z-index: 1;
+}
+
+/* ───────── 4. 离线智能诊断卡 & 小白三步上手卡 ───────── */
+.offline-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--studio-alert-bg);
+  border: 1px solid var(--studio-alert-bd);
+  color: var(--ink);
+}
+
+.offline-diag-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.offline-diag-title {
+  font-size: var(--font-body);
+  font-weight: 650;
+  color: var(--studio-alert);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.offline-diag-tips {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--font-sm);
+  color: var(--ink-2);
+  line-height: 1.55;
+}
+
+.offline-diag-detail {
+  font-size: var(--font-xs);
+  color: var(--ink-3);
+  word-break: break-all;
+}
+
+.beginner-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  max-width: 780px;
+  text-align: left;
+  margin-top: 6px;
+}
+
+@media (max-width: 780px) {
+  .beginner-steps-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.beginner-step-item {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.beginner-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 99px;
+  background: var(--studio-accent);
+  color: var(--studio-accent-fg);
+  font-size: var(--font-xs);
+  font-weight: 700;
+}
+
+.beginner-step-title {
+  font-size: var(--font-sm);
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.beginner-step-desc {
+  font-size: var(--font-xs);
+  color: var(--ink-2);
+  line-height: 1.55;
 }
