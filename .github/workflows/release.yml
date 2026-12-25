@@ -48,13 +48,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER }}
-  AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP }}
   # 自动更新从这个仓库的 Releases 取新版本（见文件开头）
   AIRHAND_UPDATE_REPO: ${{ github.repository }}
   CARGO_TERM_COLOR: always
-  # macOS / iOS 用的 Xcode（xcode-27 机器上装着的版本之一），和开发时用的一致
-  XCODE_VERSION: "27.2"
 
 defaults:
   run:
@@ -73,6 +69,9 @@ jobs:
 
       - name: Parse tag, check variables
         id: meta
+        env:
+          AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
+          AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
         run: |
           tag="$GITHUB_REF_NAME"
           # 只认 rc：Android 的 versionCode 按这个规则算（android/app/build.gradle.kts）
@@ -85,14 +84,14 @@ jobs:
           if [ -n "${BASH_REMATCH[2]}" ]; then prerelease=true; else prerelease=false; fi
 
           if [ -z "$AIRHAND_SERVER" ]; then
-            echo "::error::Repository variable AIRHAND_SERVER is not set (Settings → Secrets and variables → Actions → Variables)"
-            exit 1
-          fi
-          # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
-          fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
-          if [[ ! "$fp_digits" =~ ^[0-9A-Fa-f]{64}$ ]]; then
-            echo "::error::Repository variable AIRHAND_SERVER_FP must be the server certificate's SHA-256 fingerprint (64 hex digits)"
-            exit 1
+            echo "::warning::AIRHAND_SERVER is not set in Secrets or Variables; building without a built-in default relay server"
+          elif [ -n "$AIRHAND_SERVER_FP" ]; then
+            # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
+            fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
+            if [[ ! "$fp_digits" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+              echo "::error::AIRHAND_SERVER_FP must be the server certificate's SHA-256 fingerprint (64 hex digits)"
+              exit 1
+            fi
           fi
 
           src="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
@@ -105,7 +104,7 @@ jobs:
           {
             echo "### Airhand $version"
             echo "- Pre-release: $prerelease"
-            echo "- Server: \`$AIRHAND_SERVER\`"
+            echo "- Server configured: $([ -n "$AIRHAND_SERVER" ] && echo yes || echo no)"
             echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -118,6 +117,12 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
+      AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
+      AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
+      AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
+      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
@@ -178,6 +183,12 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       DEBIAN_FRONTEND: noninteractive
+      AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
+      AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
+      AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
+      AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
+      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - name: Install build dependencies
         run: |
@@ -229,19 +240,21 @@ jobs:
             target: aarch64-apple-darwin
           - arch: x64
             target: x86_64-apple-darwin
-    # Xcode 27 只有 Apple 芯片的机器：Intel 版在上面交叉编译。Xcode 27 的 SDK 仍然能编 x86_64（部署目标低于
-    # macOS 27 即可，这里是 13）；C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
+      AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
+      AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
+      AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
+      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Select Xcode
-        run: |
-          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-          xcodebuild -version
+      - name: Check Xcode
+        run: xcodebuild -version
 
       - uses: actions/setup-node@v6
         with:
@@ -284,6 +297,12 @@ jobs:
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
+      AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
+      AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
+      AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
+      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
@@ -346,18 +365,20 @@ jobs:
   ios:
     name: iOS
     needs: prepare
-    # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），macos-15 默认的 Xcode 16.4 编不过；和开发时一样用 Xcode 27
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
+      AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
+      AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
+      AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Select Xcode
-        run: |
-          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-          xcodebuild -version
+      - name: Check Xcode
+        run: xcodebuild -version
 
       - uses: dtolnay/rust-toolchain@stable
         with:
