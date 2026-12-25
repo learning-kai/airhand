@@ -11,9 +11,12 @@
 # 所以改文件名时要一起改客户端（client/src-tauri/src/update/、android/.../core/Update.kt、ios/Airhand/Core/Updater.swift）。
 # Android 的自动更新要求每次用同一个密钥签名（配置下面的 ANDROID_KEYSTORE_*），否则系统装不上。
 #
-# 需要在仓库 Settings → Secrets and variables → Actions 里配置：
-#   Variables（必需）：AIRHAND_SERVER     中转服务器地址，如 relay.example.com:4433
-#                      AIRHAND_SERVER_FP  服务器证书的 SHA-256 指纹（64 位十六进制）
+# 需要在仓库 Settings → Secrets and variables → Actions → Secrets 里配置（日志自动打码，不留在源码里）：
+#   Secrets（推荐）：  AIRHAND_SERVER             中转服务器地址，如 relay.example.com:4433
+#                      AIRHAND_SERVER_FP          服务器证书的 SHA-256 指纹（64 位十六进制）
+#                      AIRHAND_SCANDROP_URL       可选，内置 ScanDrop 默认地址
+#                      AIRHAND_AUTH_URL           可选，账号认证服务 HTTPS 地址
+#                      AIRHAND_LOCK_SERVERS       可选，true 时锁定上述服务器地址
 #   Secrets（可选，Android 发布签名；不配置时用一次性的调试密钥签名，装不上覆盖旧版本）：
 #                      ANDROID_KEYSTORE_BASE64    keystore 文件的 base64（base64 -w0 release.jks）
 #                      ANDROID_KEYSTORE_PASSWORD  keystore 密码
@@ -67,11 +70,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Parse tag, check variables
+      - name: Parse tag, check secrets
         id: meta
         env:
           AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
           AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+          AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
         run: |
           tag="$GITHUB_REF_NAME"
           # 只认 rc：Android 的 versionCode 按这个规则算（android/app/build.gradle.kts）
@@ -84,7 +88,7 @@ jobs:
           if [ -n "${BASH_REMATCH[2]}" ]; then prerelease=true; else prerelease=false; fi
 
           if [ -z "$AIRHAND_SERVER" ]; then
-            echo "::warning::AIRHAND_SERVER is not set in Secrets or Variables; building without a built-in default relay server"
+            echo "::warning::AIRHAND_SERVER is not set in Secrets; building without a built-in default relay server"
           elif [ -n "$AIRHAND_SERVER_FP" ]; then
             # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
             fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
@@ -105,6 +109,8 @@ jobs:
             echo "### Airhand $version"
             echo "- Pre-release: $prerelease"
             echo "- Server configured: $([ -n "$AIRHAND_SERVER" ] && echo yes || echo no)"
+            echo "- Fingerprint pinned: $([ -n "$AIRHAND_SERVER_FP" ] && echo yes || echo no)"
+            echo "- ScanDrop configured: $([ -n "$AIRHAND_SCANDROP_URL" ] && echo yes || echo no)"
             echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`"
           } >> "$GITHUB_STEP_SUMMARY"
 

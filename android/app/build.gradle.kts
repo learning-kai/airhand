@@ -4,6 +4,48 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+import java.net.URI
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+
+abstract class GenerateNetworkSecurityConfigTask : DefaultTask() {
+    @get:Input
+    abstract val cleartextHost: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val xmlDir = outputDir.get().asFile.resolve("xml")
+        xmlDir.mkdirs()
+        val host = cleartextHost.get().trim()
+        val domainBlock = if (host.isNotEmpty()) {
+            val escaped = host
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            "    <domain-config cleartextTrafficPermitted=\"true\">\n" +
+                "        <domain includeSubdomains=\"false\">$escaped</domain>\n" +
+                "    </domain-config>\n"
+        } else {
+            ""
+        }
+        xmlDir.resolve("network_security_config.xml").writeText(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+                "<network-security-config>\n" +
+                "    <base-config cleartextTrafficPermitted=\"false\" />\n" +
+                domainBlock +
+                "</network-security-config>\n",
+            Charsets.UTF_8,
+        )
+    }
+}
+
 // 产品版本与桌面客户端一致（client/src-tauri/tauri.conf.json）；发布时 CI 按 tag 改写（.github/scripts/set-version.mjs）
 val appVersion = "1.1.1"
 
@@ -205,6 +247,24 @@ android {
     }
 }
 
+val cleartextScandropHost: String = run {
+    if (!defaultScandropUrl.startsWith("http://", ignoreCase = true)) return@run ""
+    runCatching { URI(defaultScandropUrl).host }.getOrNull().orEmpty().trim().trim('[', ']')
+}
+
+androidComponents {
+    onVariants { variant ->
+        val taskName = "generate${variant.name.replaceFirstChar { it.uppercase() }}NetworkSecurityConfig"
+        val taskProvider = tasks.register<GenerateNetworkSecurityConfigTask>(taskName) {
+            cleartextHost.set(cleartextScandropHost)
+        }
+        variant.sources.res?.addGeneratedSourceDirectory(
+            taskProvider,
+            GenerateNetworkSecurityConfigTask::outputDir,
+        )
+    }
+}
+
 base {
     archivesName.set("Airhand-$appVersion")
 }
@@ -222,6 +282,7 @@ val cargoBuild by tasks.registering(Exec::class) {
     inputs.property("abis", rustAbis)
     inputs.property("relayServer", defaultServer)
     inputs.property("relayFingerprint", defaultFingerprint)
+    inputs.property("scandropUrl", defaultScandropUrl)
     outputs.dir(outDir)
     doFirst {
         environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
@@ -230,6 +291,7 @@ val cargoBuild by tasks.registering(Exec::class) {
         // The shared Rust relay-token allowlist must use the same address and pin as BuildConfig.
         environment("AIRHAND_SERVER", defaultServer)
         environment("AIRHAND_SERVER_FP", defaultFingerprint)
+        environment("AIRHAND_SCANDROP_URL", defaultScandropUrl)
     }
     val args = mutableListOf("cargo", "ndk")
     rustAbis.forEach { args += listOf("-t", it) }

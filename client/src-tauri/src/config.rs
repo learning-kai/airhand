@@ -2867,7 +2867,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("airhand-srv-{}", rand::random::<u64>()));
         let file = root.join(FILE_NAME);
         let _guard = use_test_file(&file);
-        let fp = "55eb6103075a55d9cf97e3ca91bfcca36094dbdb4aee5ba070c2552541f94b47";
+        let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert!(save_server("203.0.113.10:4433", "not-a-fp").is_err());
         if addresses_locked() {
             assert!(save_server("203.0.113.10:4433", fp).is_err());
