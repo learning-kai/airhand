@@ -122,7 +122,6 @@ jobs:
       AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
       AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
       AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
-      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
@@ -188,14 +187,13 @@ jobs:
       AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
       AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
       AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
-      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - name: Install build dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git file build-essential cmake pkg-config nasm \
-            libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libssl-dev libdbus-1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libxdo-dev libpulse-dev libpipewire-0.3-dev
 
       - uses: actions/checkout@v6
@@ -249,7 +247,6 @@ jobs:
       AIRHAND_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
       AIRHAND_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
       AIRHAND_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
-      AIRHAND_UPDATE_TOKEN: ${{ secrets.AIRHAND_UPDATE_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
