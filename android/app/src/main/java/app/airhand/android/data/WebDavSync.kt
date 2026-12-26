@@ -189,7 +189,7 @@ object WebDavSync {
     private fun accountSyncMode(): Boolean = BuildConfig.AUTH_URL.isNotBlank()
 
     private fun accountRepoUrl(): String {
-        val base = BuildConfig.AUTH_URL.trimEnd('/')
+        val base = EndpointFailover.activeAuthUrl().trimEnd('/')
         require(base.isNotEmpty()) { "AUTH:not_configured" }
         return "$base/v1/repo/$DEFAULT_REMOTE_FILE"
     }

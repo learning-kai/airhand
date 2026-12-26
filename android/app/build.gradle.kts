@@ -105,12 +105,14 @@ val defaultScandropUrl = when {
     rawScandropUrl.contains("://") -> rawScandropUrl
     else -> "https://$rawScandropUrl"
 }
+val rawDefaultServers = setting("airhand.servers", "AIRHAND_SERVERS", "airhand.edition.servers")?.trim() ?: ""
 val rawAuthUrl = setting("airhand.authUrl", "AIRHAND_AUTH_URL", "airhand.edition.authUrl")?.trim() ?: ""
-val defaultAuthUrl = when {
-    rawAuthUrl.isEmpty() -> ""
-    rawAuthUrl.contains("://") -> rawAuthUrl.trimEnd('/')
-    else -> "https://${rawAuthUrl.trimEnd('/')}"
-}
+val defaultAuthUrlsList = rawAuthUrl
+    .split(',')
+    .map { it.trim().trimEnd('/') }
+    .filter { it.isNotEmpty() }
+    .map { if (it.contains("://")) it else "https://$it" }
+val defaultAuthUrl = defaultAuthUrlsList.joinToString(",")
 val lockServers = boolSetting("airhand.lockServers", "AIRHAND_LOCK_SERVERS", "airhand.edition.lockServers", default = false)
 run {
     // 指纹写错了在构建时就报错（规则与 airhand_link::net::parse_fingerprint 相同）
@@ -127,12 +129,14 @@ run {
         require(digits == 64) {
             "Locked builds require a 64-digit AIRHAND_SERVER_FP certificate fingerprint"
         }
-        val authAuthority = defaultAuthUrl.removePrefix("https://").substringBefore('/')
-        require(defaultAuthUrl.startsWith("https://") && authAuthority.isNotBlank()
-            && '@' !in authAuthority
-            && defaultAuthUrl.none { it.isWhitespace() || it.code in 0x7f..0x9f
-                || it == '?' || it == '#' || it == '\\' }) {
-            "Locked builds require an HTTPS AIRHAND_AUTH_URL"
+        require(defaultAuthUrlsList.isNotEmpty() && defaultAuthUrlsList.all { u ->
+            val authAuthority = u.removePrefix("https://").substringBefore('/')
+            u.startsWith("https://") && authAuthority.isNotBlank()
+                && '@' !in authAuthority
+                && u.none { it.isWhitespace() || it.code in 0x7f..0x9f
+                    || it == '?' || it == '#' || it == '\\' }
+        }) {
+            "Locked builds require one or more HTTPS AIRHAND_AUTH_URL entries"
         }
     }
 }
@@ -175,6 +179,7 @@ android {
         versionName = appVersion
         buildConfigField("String", "DEFAULT_SERVER", "\"${defaultServer.replace("\"", "")}\"")
         buildConfigField("String", "DEFAULT_SERVER_FP", "\"${defaultFingerprint.trim()}\"")
+        buildConfigField("String", "DEFAULT_SERVERS", "\"${rawDefaultServers.replace("\"", "")}\"")
         buildConfigField("String", "DEFAULT_SCANDROP_URL", "\"${defaultScandropUrl.replace("\"", "")}\"")
         buildConfigField("String", "AUTH_URL", "\"${defaultAuthUrl.replace("\"", "")}\"")
         buildConfigField("boolean", "LOCK_SERVERS", lockServers.toString())

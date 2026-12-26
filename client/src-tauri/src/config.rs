@@ -61,7 +61,13 @@ pub const DEFAULT_SCANDROP_URL: &str = match option_env!("AIRHAND_SCANDROP_URL")
     _ => airhand_link::edition::EDITION_SCANDROP_URL,
 };
 
-/// 编译进程序的默认账号登录与云同步服务地址（公开版为空，私有定制版固定为专属后端）。
+/// 编译进程序的多协调器地址串（可选，逗号分隔 `host1:4433#fp1,host2:4433#fp2`），用于双机无主多活故障转移。
+pub const DEFAULT_SERVERS: &str = match option_env!("AIRHAND_SERVERS") {
+    Some(v) if !v.is_empty() => v,
+    _ => "",
+};
+
+/// 编译进程序的默认账号登录与云同步服务地址（支持逗号分隔多入口，公开版为空，私有定制版固定为专属后端）。
 pub const DEFAULT_AUTH_URL: &str = match option_env!("AIRHAND_AUTH_URL") {
     Some(v) if !v.is_empty() => v,
     _ => airhand_link::edition::EDITION_AUTH_URL,
@@ -74,10 +80,174 @@ pub const LOCK_SERVERS: bool = match option_env!("AIRHAND_LOCK_SERVERS") {
     _ => airhand_link::edition::EDITION_LOCK_SERVERS,
 };
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedCoordinator {
+    server: String,
+    #[serde(default)]
+    fingerprint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct EndpointFailoverState {
+    #[serde(default)]
+    auth_urls: Vec<String>,
+    #[serde(default)]
+    active_auth_idx: usize,
+    #[serde(default)]
+    coordinators: Vec<PersistedCoordinator>,
+}
+
+fn failover_state_path() -> PathBuf {
+    dir().join("endpoints-state.json")
+}
+
+fn failover_state() -> &'static Mutex<EndpointFailoverState> {
+    static STATE: OnceLock<Mutex<EndpointFailoverState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let loaded = std::fs::read_to_string(failover_state_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<EndpointFailoverState>(&s).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn save_failover_state(st: &EndpointFailoverState) {
+    let path = failover_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(st) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn parse_auth_urls_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let u = normalize_scandrop_url_default(part.trim())
+            .trim_end_matches('/')
+            .to_string();
+        if !u.is_empty() && !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// 返回全部可用认证入口，按上次健康节点优先排序（支持 `/v1/me` 动态覆盖与磁盘持久化记忆）。
+pub fn auth_urls() -> Vec<String> {
+    let st = failover_state().lock().unwrap_or_else(|e| e.into_inner());
+    let base: Vec<String> = if !st.auth_urls.is_empty() {
+        st.auth_urls.clone()
+    } else {
+        parse_auth_urls_csv(DEFAULT_AUTH_URL)
+    };
+    if base.len() <= 1 {
+        return base;
+    }
+    let start = st.active_auth_idx % base.len();
+    let mut rotated = Vec::with_capacity(base.len());
+    for i in 0..base.len() {
+        rotated.push(base[(start + i) % base.len()].clone());
+    }
+    rotated
+}
+
 pub fn auth_url() -> String {
-    normalize_scandrop_url_default(DEFAULT_AUTH_URL)
-        .trim_end_matches('/')
-        .to_string()
+    auth_urls().into_iter().next().unwrap_or_default()
+}
+
+/// 记录本次健康响应的认证入口下标并持久化，避免旧节点永久退役后每次冷启动都等超时。
+pub fn record_healthy_auth_url(url: &str) {
+    let norm = url.trim().trim_end_matches('/');
+    if norm.is_empty() {
+        return;
+    }
+    let mut st = failover_state().lock().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<String> = if !st.auth_urls.is_empty() {
+        st.auth_urls.clone()
+    } else {
+        parse_auth_urls_csv(DEFAULT_AUTH_URL)
+    };
+    if let Some(pos) = list.iter().position(|u| u == norm) {
+        if st.active_auth_idx != pos {
+            st.active_auth_idx = pos;
+            save_failover_state(&st);
+        }
+    }
+}
+
+/// 收到 `/v1/me` 下发的最新 `auth_urls` 与 `coordinators` 时动态刷新本地持久化列表，无需重新发包即可平滑退役旧节点。
+pub fn update_dynamic_endpoints(
+    new_auth_urls: Option<Vec<String>>,
+    new_coordinators: Option<Vec<(String, String)>>,
+) {
+    let mut st = failover_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    if let Some(urls) = new_auth_urls {
+        let cleaned: Vec<String> = urls
+            .into_iter()
+            .map(|u| normalize_scandrop_url_default(u.trim()).trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !cleaned.is_empty() && st.auth_urls != cleaned {
+            let cur_url = st.auth_urls.get(st.active_auth_idx).cloned();
+            st.auth_urls = cleaned;
+            st.active_auth_idx = cur_url
+                .and_then(|u| st.auth_urls.iter().position(|x| x == &u))
+                .unwrap_or(0);
+            changed = true;
+        }
+    }
+    if let Some(coords) = new_coordinators {
+        let cleaned: Vec<PersistedCoordinator> = coords
+            .into_iter()
+            .filter(|(s, _)| !s.trim().is_empty())
+            .map(|(s, fp)| PersistedCoordinator {
+                server: s.trim().to_string(),
+                fingerprint: fp.trim().to_string(),
+            })
+            .collect();
+        if !cleaned.is_empty() && st.coordinators != cleaned {
+            st.coordinators = cleaned;
+            changed = true;
+        }
+    }
+    if changed {
+        save_failover_state(&st);
+    }
+}
+
+/// 返回除 `primary_server` 之外的备用协调器列表（优先取 `/v1/me` 动态下发列表，其次取编译期 `AIRHAND_SERVERS`）。
+pub fn fallback_coordinators_for(primary_server: &str) -> Vec<airhand_link::net::CoordinatorEndpoint> {
+    let st = failover_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(primary_server.trim().to_string());
+    if !st.coordinators.is_empty() {
+        for c in &st.coordinators {
+            let s = c.server.trim();
+            if s.is_empty() || !seen.insert(s.to_string()) {
+                continue;
+            }
+            let fp = airhand_link::net::parse_fingerprint(&c.fingerprint).ok().flatten();
+            out.push(airhand_link::net::CoordinatorEndpoint {
+                server: s.to_string(),
+                fingerprint: fp,
+            });
+        }
+    } else if !DEFAULT_SERVERS.is_empty() {
+        for ep in airhand_link::net::parse_servers_spec(DEFAULT_SERVERS) {
+            if seen.insert(ep.server.clone()) {
+                out.push(ep);
+            }
+        }
+    }
+    out
 }
 
 pub fn auth_required() -> bool {
@@ -246,8 +416,6 @@ impl Default for Settings {
             server_fp: default_fp,
             servers: default_servers,
             active_server: default_addr,
-            fallback_coordinators: Vec::new(),
-            preferred_coordinator: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(windows)]
             network_interface: None,
             autostart: true,
@@ -567,8 +735,13 @@ fn build_server_runtime_from_list(
     let (name, os) = crate::sysinfo::host_identity();
     let mut link = LinkConfig::new(active.addr.clone(), &active.fp, name, os)?
         .with_store(Arc::new(FileTrust::default()));
-    if link.matches_pinned_relay(DEFAULT_SERVER, DEFAULT_SERVER_FP) && auth_required() {
-        link.relay_token = Some(Arc::new(crate::account::current_token));
+    let is_first_party = link.matches_pinned_relay(DEFAULT_SERVER, DEFAULT_SERVER_FP)
+        || LOCK_SERVERS;
+    if is_first_party {
+        link = link.with_fallbacks(fallback_coordinators_for(&active.addr));
+        if auth_required() {
+            link.relay_token = Some(Arc::new(crate::account::current_token));
+        }
     }
     #[cfg(windows)]
     let link = LinkConfig {

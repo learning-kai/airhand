@@ -21,6 +21,7 @@ import android.os.PowerManager
 import android.util.Log
 import app.airhand.android.AirhandApp
 import app.airhand.android.BuildConfig
+import app.airhand.android.data.EndpointFailover
 import app.airhand.android.R
 import app.airhand.android.controller.ControllerClient
 import app.airhand.android.core.ClipFiles
@@ -136,6 +137,10 @@ class HostService : Service() {
             .put("identity", app.settings.identity())
             // 配对码、配对过的控制端（没有的话 Rust 生成配对码，用 pairing 事件交回来保存）
             .put("pairing", app.pairing.value?.toJson() ?: JSONObject.NULL)
+        if (BuildConfig.LOCK_SERVERS || s.server == BuildConfig.DEFAULT_SERVER) {
+            val fallbacks = EndpointFailover.fallbackServersJson(s.server)
+            if (fallbacks.length() > 0) cfg.put("fallbackServers", fallbacks)
+        }
         val h = try {
             Native.hostStart(cfg.toString())
         } catch (e: IllegalArgumentException) {

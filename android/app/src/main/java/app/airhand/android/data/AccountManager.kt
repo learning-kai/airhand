@@ -120,8 +120,12 @@ class AccountManager(
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<AccountState> = _state.asStateFlow()
 
+    init {
+        EndpointFailover.init(context)
+    }
+
     val enabled: Boolean get() = BuildConfig.AUTH_URL.isNotBlank()
-    val baseUrl: String get() = BuildConfig.AUTH_URL.trimEnd('/')
+    val baseUrl: String get() = EndpointFailover.activeAuthUrl()
 
     private fun loadInitialState(): AccountState {
         if (!enabled) return AccountState(enabled = false, loggedIn = true)
@@ -499,8 +503,8 @@ class AccountManager(
         headers: Map<String, String> = emptyMap(),
         readTimeoutMs: Int = REQUEST_TIMEOUT_MS,
     ): JsonResponse {
-        require(baseUrl.isNotEmpty()) { "AUTH:not_configured" }
-        val url = URL("$baseUrl$path")
+        val bases = EndpointFailover.authUrls()
+        require(bases.isNotEmpty()) { "AUTH:not_configured" }
         val payload = body?.toString()?.toByteArray(Charsets.UTF_8)
 
         val devName = runCatching { deviceNameProvider().trim().ifBlank { "Android" }.take(64) }
@@ -510,8 +514,8 @@ class AccountManager(
 
         fun readAll(stream: java.io.InputStream): String =
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                val buffer = CharArray(8192)
                 val result = StringBuilder()
+                val buffer = CharArray(4096)
                 while (true) {
                     val n = reader.read(buffer)
                     if (n < 0) break
@@ -521,7 +525,7 @@ class AccountManager(
                 result.toString()
             }
 
-        fun execute(direct: Boolean): JsonResponse {
+        fun execute(url: URL, direct: Boolean): JsonResponse {
             val conn = if (direct) {
                 DirectNetwork.openConnection(url)
             } else {
@@ -552,8 +556,6 @@ class AccountManager(
                 } else {
                     runCatching { conn.inputStream }.getOrElse { conn.errorStream }
                 }
-                // 2xx 读包中途断流必须抛出 IOException 触发回退/离线宽限，绝不能吞成空 JSON 误踢下线；
-                // 401/403 等错误状态则宽容读取错误体，确保显式鉴权拒绝不会退化成网络错误。
                 val text = if (stream != null) {
                     if (code in 200..299) {
                         readAll(stream)
@@ -575,22 +577,42 @@ class AccountManager(
                 resp.code in 300..399 ||
                 (resp.code == 403 && !resp.validJson)
 
-        val primary = try {
-            execute(direct = true)
-        } catch (first: Exception) {
-            return try {
-                execute(direct = false)
-            } catch (_: Exception) {
-                throw IllegalStateException("AUTH:network_error", first)
+        fun isGatewayFailoverCode(code: Int): Boolean = code == 502 || code == 503 || code == 504
+
+        var lastError: Exception? = null
+        var lastResp: JsonResponse? = null
+        for (base in bases) {
+            val url = URL("$base$path")
+            val attempt = try {
+                val primary = execute(url, direct = true)
+                if (shouldRetryViaSystemRoute(primary)) {
+                    val fb = runCatching { execute(url, direct = false) }.getOrNull()
+                    if (fb != null && (!shouldRetryViaSystemRoute(fb) || fb.validJson)) fb else primary
+                } else {
+                    primary
+                }
+            } catch (first: Exception) {
+                try {
+                    execute(url, direct = false)
+                } catch (_: Exception) {
+                    lastError = first
+                    null
+                }
+            }
+            if (attempt != null) {
+                if (isGatewayFailoverCode(attempt.code)) {
+                    lastResp = attempt
+                    continue
+                }
+                EndpointFailover.recordHealthyAuthUrl(base)
+                if (method == "GET" && path == "/v1/me" && attempt.code == 200 && attempt.validJson) {
+                    EndpointFailover.updateFromMeResponse(attempt.json)
+                }
+                return attempt
             }
         }
-        if (shouldRetryViaSystemRoute(primary)) {
-            val fallback = runCatching { execute(direct = false) }.getOrNull()
-            if (fallback != null && (!shouldRetryViaSystemRoute(fallback) || fallback.validJson)) {
-                return fallback
-            }
-        }
-        return primary
+        if (lastResp != null) return lastResp
+        throw IllegalStateException("AUTH:network_error", lastError)
     }
 
     private fun parseAndStoreSession(res: JSONObject): AccountState {

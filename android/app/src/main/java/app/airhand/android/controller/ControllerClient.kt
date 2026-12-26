@@ -15,6 +15,7 @@ import app.airhand.android.core.PathKind
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
 import app.airhand.android.data.Settings
+import app.airhand.android.data.EndpointFailover
 import app.airhand.android.data.SettingsStore
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -170,6 +171,10 @@ class ControllerClient(
             .put("os", osName())
             // 本机的端到端加密身份：配对过的电脑靠它认出本机
             .put("identity", settings.identity())
+        if (BuildConfig.LOCK_SERVERS || s.server == BuildConfig.DEFAULT_SERVER) {
+            val fallbacks = EndpointFailover.fallbackServersJson(s.server)
+            if (fallbacks.length() > 0) cfg.put("fallbackServers", fallbacks)
+        }
         firstPartyRelayToken(
             server = s.server,
             fingerprint = s.fingerprint,

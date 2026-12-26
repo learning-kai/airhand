@@ -868,60 +868,13 @@ fn request_json_with_date(
     bearer: Option<&str>,
     body: Option<&Value>,
 ) -> Result<(u16, Value, Option<i64>)> {
-    let base = api_base()?;
-    let url = format!("{base}{path}");
+    let bases = crate::config::auth_urls();
+    if bases.is_empty() {
+        bail!("auth_not_configured");
+    }
     let payload = body.map(|v| serde_json::to_string(v)).transpose()?;
-
     let dev_name_hdr = url_encode_component(&current_device_name());
     let platform_hdr = current_platform_str();
-    let send_once = |agent: &ureq::Agent| -> Result<(u16, String, Option<i64>)> {
-        let mut resp = match method {
-            "GET" => {
-                let mut r = agent
-                    .get(&url)
-                    .header("X-Airhand-Device", &dev_name_hdr)
-                    .header("X-Airhand-Platform", platform_hdr);
-                if let Some(tok) = bearer {
-                    r = r.header("Authorization", &format!("Bearer {tok}"));
-                    if path == "/v1/me" {
-                        r = r.header("X-Yunshu-Pairing", "1");
-                    }
-                }
-                r.call()?
-            }
-            "POST" => {
-                let mut r = agent
-                    .post(&url)
-                    .header("Content-Type", "application/json; charset=utf-8")
-                    .header("X-Airhand-Device", &dev_name_hdr)
-                    .header("X-Airhand-Platform", platform_hdr);
-                if let Some(tok) = bearer {
-                    r = r.header("Authorization", &format!("Bearer {tok}"));
-                }
-                r.send(payload.as_deref().unwrap_or("{}").as_bytes())?
-            }
-            other => bail!("unsupported method {other}"),
-        };
-        let status = resp.status().as_u16();
-        let server_now_ms = resp
-            .headers()
-            .get("date")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_http_date_ms);
-        // 2xx 读包中途断流/超时必须视为网络异常（触发代理回退或离线宽限），绝不能吞成空响应误判 invalid_response 踢下线；
-        // 非 2xx（尤其是 401/403）则宽容读取错误体，避免显式鉴权拒绝退化成离线宽限。
-        let body_res = resp
-            .body_mut()
-            .with_config()
-            .limit(1024 * 1024)
-            .read_to_string();
-        let text = if (200..=299).contains(&status) {
-            body_res?
-        } else {
-            body_res.unwrap_or_default()
-        };
-        Ok((status, text, server_now_ms))
-    };
 
     let parse_resp = |(status, text, server_now_ms): (u16, String, Option<i64>)| {
         let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -932,23 +885,94 @@ fn request_json_with_date(
             || (300..=399).contains(&status)
             || (status == 403 && !val.is_object())
     };
+    // 仅对网关/源站不可达（502/503/504）或网络错误触发跨入口故障转移，绝不重放 4xx 业务/鉴权错误
+    let is_gateway_failover_status = |status: u16| matches!(status, 502 | 503 | 504);
 
-    let primary = match send_once(&direct_agent()) {
-        Ok(res) => parse_resp(res),
-        Err(_) => match send_once(&system_proxy_agent()) {
-            Ok(res) => return Ok(parse_resp(res)),
-            Err(_) => bail!("AUTH:network_error"),
-        },
-    };
-    if should_retry_via_proxy(primary.0, &primary.1)
-        && let Ok(fallback_raw) = send_once(&system_proxy_agent())
-    {
-        let fallback = parse_resp(fallback_raw);
-        if !should_retry_via_proxy(fallback.0, &fallback.1) || fallback.1.is_object() {
-            return Ok(fallback);
+    let mut last_resp: Option<(u16, Value, Option<i64>)> = None;
+    for base in &bases {
+        let url = format!("{base}{path}");
+        let send_once = |agent: &ureq::Agent| -> Result<(u16, String, Option<i64>)> {
+            let mut resp = match method {
+                "GET" => {
+                    let mut r = agent
+                        .get(&url)
+                        .header("X-Airhand-Device", &dev_name_hdr)
+                        .header("X-Airhand-Platform", platform_hdr);
+                    if let Some(tok) = bearer {
+                        r = r.header("Authorization", &format!("Bearer {tok}"));
+                        if path == "/v1/me" {
+                            r = r.header("X-Yunshu-Pairing", "1");
+                        }
+                    }
+                    r.call()?
+                }
+                "POST" => {
+                    let mut r = agent
+                        .post(&url)
+                        .header("Content-Type", "application/json; charset=utf-8")
+                        .header("X-Airhand-Device", &dev_name_hdr)
+                        .header("X-Airhand-Platform", platform_hdr);
+                    if let Some(tok) = bearer {
+                        r = r.header("Authorization", &format!("Bearer {tok}"));
+                    }
+                    r.send(payload.as_deref().unwrap_or("{}").as_bytes())?
+                }
+                other => bail!("unsupported method {other}"),
+            };
+            let status = resp.status().as_u16();
+            let server_now_ms = resp
+                .headers()
+                .get("date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date_ms);
+            let body_res = resp
+                .body_mut()
+                .with_config()
+                .limit(1024 * 1024)
+                .read_to_string();
+            let text = if (200..=299).contains(&status) {
+                body_res?
+            } else {
+                body_res.unwrap_or_default()
+            };
+            Ok((status, text, server_now_ms))
+        };
+
+        let attempt = match send_once(&direct_agent()) {
+            Ok(res) => {
+                let primary = parse_resp(res);
+                if should_retry_via_proxy(primary.0, &primary.1) {
+                    match send_once(&system_proxy_agent()) {
+                        Ok(fb_raw) => {
+                            let fb = parse_resp(fb_raw);
+                            if !should_retry_via_proxy(fb.0, &fb.1) || fb.1.is_object() {
+                                Some(fb)
+                            } else {
+                                Some(primary)
+                            }
+                        }
+                        Err(_) => Some(primary),
+                    }
+                } else {
+                    Some(primary)
+                }
+            }
+            Err(_) => send_once(&system_proxy_agent()).ok().map(parse_resp),
+        };
+
+        if let Some(res) = attempt {
+            if is_gateway_failover_status(res.0) {
+                last_resp = Some(res);
+                continue;
+            }
+            crate::config::record_healthy_auth_url(base);
+            return Ok(res);
         }
     }
-    Ok(primary)
+    if let Some(res) = last_resp {
+        return Ok(res);
+    }
+    bail!("AUTH:network_error")
 }
 
 /// 仅当服务端明确返回 401，或返回合法 JSON 对象的 403 时才视作真实鉴权拒绝，防止代理/WAF/认证门户 HTML 403 误踢下线。
@@ -1448,6 +1472,34 @@ fn apply_verification(session: &mut AccountSession, val: &Value, now: i64) -> bo
         .filter(|s| !s.is_empty())
     {
         session.phone = phone.to_owned();
+    }
+    let dyn_auth_urls = val
+        .get("server_config")
+        .and_then(|sc| sc.get("auth_urls"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        });
+    let dyn_coordinators = val
+        .get("coordinators")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let addr = c
+                        .get("addrs")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)?;
+                    let fp = c.get("cert_fp").and_then(Value::as_str).unwrap_or("");
+                    Some((addr.to_string(), fp.to_string()))
+                })
+                .collect::<Vec<_>>()
+        });
+    if dyn_auth_urls.is_some() || dyn_coordinators.is_some() {
+        crate::config::update_dynamic_endpoints(dyn_auth_urls, dyn_coordinators);
     }
     if let Some(ps) = val.get("password_set").and_then(Value::as_bool) {
         session.password_set = ps;
