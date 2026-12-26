@@ -212,7 +212,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [powerOpen, setPowerOpen] = useState(false);
   const [railOpen, setRailOpen] = useState(false);
   const autoKeyboard = useStore(st => st.autoKeyboard);
-  const [keyboard, setKeyboard] = useState<{ mode: Exclude<AutoKeyboard, "off">; automatic: boolean } | null>(null);
+  type KeyboardMode = Exclude<AutoKeyboard, "off" | "system">;
+  const [keyboard, setKeyboard] = useState<{ mode: KeyboardMode; automatic: boolean } | null>(null);
+  const [imeFocusTick, setImeFocusTick] = useState(0);
   const keyboardOpen = keyboard !== null;
   const isDesktopHost = s.hostPlatform !== "android" && s.hostPlatform !== "ios";
   const initialMode = IOS && isDesktopHost ? "trackpad" : "touch";
@@ -261,7 +263,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const toggleKeyboard = (ime = false) => {
     setMenu(null);
     setRailOpen(false);
-    setKeyboard(current => current ? null : { mode: ime ? "system" : "virtual", automatic: false });
+    setKeyboard(current => current ? null : { mode: ime ? "compose" : "virtual", automatic: false });
     if (keyboardOpen) s.focus();
   };
   const toggleViewOnly = () => {
@@ -380,7 +382,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const inputCovered = dialogOpen || menu !== null;
   useEffect(() => {
     const closeAutomatic = () => setKeyboard(current => current?.automatic ? null : current);
-    if (!allowInput || !supportsTextFocus || autoKeyboard === "off") {
+    // 桌面端的旧默认 "system" 现在表示“电脑输入法直输”（隐藏输入框接收本机输入法上屏文字）。
+    const autoMode: KeyboardMode | "off" =
+      autoKeyboard === "system" ? (IOS ? "compose" : "ime") : autoKeyboard;
+    if (!allowInput || !supportsTextFocus || autoMode === "off" || (!IOS && autoMode === "direct")) {
       closeAutomatic();
       return;
     }
@@ -394,7 +399,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
       const app = store.get();
       if (s.state !== "live" || s.viewOnly || s.pointerLocked || inputCovered || railOpen ||
           app.settingsTab || app.confirm || app.qrModal || document.hidden || !document.hasFocus()) return;
-      setKeyboard(current => current ?? { mode: autoKeyboard, automatic: true });
+      setKeyboard(current => current ?? { mode: autoMode, automatic: true });
+      // 远端又聚焦到输入框时，把焦点还给隐藏的输入法输入框（用户可能刚点过画面）。
+      setImeFocusTick(t => t + 1);
     });
   }, [s, s.sid, allowInput, supportsTextFocus, autoKeyboard, inputCovered, railOpen]);
 
@@ -1372,9 +1379,14 @@ export function SessionView({ s }: { s: RemoteSession }) {
         </PhoneSessionControls>}
       </div>
       {IOS && allowInput && !keyboardOpen && <PhoneNavigation s={s} covered={inputCovered} />}
-      {allowInput && keyboardOpen && s.sid !== null && <VirtualKeyboard key={s.id + "-" + s.sid}
-        session={s} sid={s.sid} startWithIme={keyboard.mode === "system"} onClose={() => toggleKeyboard()}
-        combos={isDesktopHost ? combosFor(s.hostPlatform, s.hostOs) : []} />}
+      {allowInput && keyboardOpen && s.sid !== null && (() => {
+        const bare = keyboard.mode === "ime";
+        return <VirtualKeyboard key={s.id + "-" + s.sid + (bare ? "-ime" : "")}
+          session={s} sid={s.sid} startWithIme={keyboard.mode !== "virtual"}
+          direct={keyboard.mode === "direct" || bare} bare={bare} focusTick={imeFocusTick}
+          onClose={() => toggleKeyboard()}
+          combos={isDesktopHost ? combosFor(s.hostPlatform, s.hostOs) : []} />;
+      })()}
     </div>
   );
 }

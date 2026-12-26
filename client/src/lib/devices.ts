@@ -101,6 +101,18 @@ export function dedupDevices(list: SavedDevice[]): SavedDevice[] {
   return sortDevices(out).slice(0, MAX_DEVICES);
 }
 
+/** 合并“同账号在线设备”和“我的设备”：按控制码 / hostKey 去重，已经保存的在线设备不重复出现。 */
+export function withAccountHosts(devices: SavedDevice[], hosts: SavedDevice[]): SavedDevice[] {
+  const extra: SavedDevice[] = [];
+  for (const host of hosts) {
+    if (!host.code) continue;
+    if (devices.some((d) => isSameDevice(d, host))) continue;
+    if (extra.some((h) => isSameDevice(h, host))) continue;
+    extra.push(host);
+  }
+  return [...extra, ...devices];
+}
+
 /** 连上了：记下（或更新）这台电脑。按 code 或 hostKey 自动去重合并（配对中转 / 局域网 / Tailscale 指向同一台设备不重复生成） */
 export function remember(
   list: SavedDevice[],

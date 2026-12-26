@@ -1651,7 +1651,7 @@ pub fn select_settings(
             .max_by_key(|p| p.updated_at)
             .and_then(|p| p.shared.clone())
     });
-    let desktop = primary.and_then(|p| p.desktop.clone()).or_else(|| {
+    let mut desktop = primary.and_then(|p| p.desktop.clone()).or_else(|| {
         if source_profile == SOURCE_ALL {
             doc.profiles
                 .values()
@@ -1662,8 +1662,25 @@ pub fn select_settings(
             None
         }
     });
+    if let Some(obj) = desktop.as_mut().and_then(Value::as_object_mut) {
+        for key in DEVICE_LOCAL_DESKTOP_SETTINGS {
+            obj.remove(*key);
+        }
+    }
     (server, shared, desktop)
 }
+
+/// 只属于某台电脑本机的设置：锁屏、防睡眠、暂停隔空投送、ScanDrop 地址/热键/保留天数。
+/// 这些值来自那台电脑的 `config.toml`，随云同步带到别的设备会强行改掉对方本机的行为
+/// （例如把另一台电脑的“结束远程后自动锁屏”打开），所以既不发布，也不应用。
+pub(crate) const DEVICE_LOCAL_DESKTOP_SETTINGS: &[&str] = &[
+    "lockOnEnd",
+    "preventSleep",
+    "pauseAwdl",
+    "scandropUrl",
+    "scandropHotkey",
+    "dropTempDays",
+];
 
 /// Merge changes to unrelated fields while keeping edits still queued on this device.
 fn account_preferences(
@@ -1700,6 +1717,10 @@ fn account_preferences(
             if let Some(value) = shared.get(key) {
                 obj.insert(key.into(), value.clone());
             }
+        }
+        // 旧版同步文档里可能还留着其他电脑的本机设置，一律不应用。
+        for key in DEVICE_LOCAL_DESKTOP_SETTINGS {
+            obj.remove(*key);
         }
     }
     let filtered = |mut section: Value, name: &str| {
@@ -1738,7 +1759,6 @@ pub fn build_local_profile(
         crate::config::server_profiles()
     };
     let settings = crate::config::settings();
-    let drop_cfg = crate::config::drop_settings();
 
     let mut desktop_obj = frontend
         .desktop
@@ -1750,30 +1770,15 @@ pub fn build_local_profile(
         "language".into(),
         Value::String(crate::i18n::current().code().to_string()),
     );
-    desktop_obj.insert("lockOnEnd".into(), Value::Bool(settings.lock_on_end));
-    desktop_obj.insert("preventSleep".into(), Value::Bool(settings.prevent_sleep));
-    desktop_obj.insert("pauseAwdl".into(), Value::Bool(settings.pause_awdl));
     desktop_obj.insert(
         "updateChannel".into(),
         serde_json::to_value(settings.update_channel).unwrap_or(Value::String("stable".into())),
     );
     desktop_obj.insert("checkUpdates".into(), Value::Bool(settings.check_updates));
-    if !locked {
-        desktop_obj.insert(
-            "scandropUrl".into(),
-            Value::String(drop_cfg.scandrop_url.clone()),
-        );
-    } else {
-        desktop_obj.remove("scandropUrl");
+    // 锁屏 / 防睡眠 / 暂停隔空投送 / ScanDrop 是本机设置，不随云同步发布（见 DEVICE_LOCAL_DESKTOP_SETTINGS）。
+    for key in DEVICE_LOCAL_DESKTOP_SETTINGS {
+        desktop_obj.remove(*key);
     }
-    desktop_obj.insert(
-        "scandropHotkey".into(),
-        Value::String(drop_cfg.scandrop_hotkey.clone()),
-    );
-    desktop_obj.insert(
-        "dropTempDays".into(),
-        Value::Number(drop_cfg.drop_temp_days.into()),
-    );
 
     let self_devices: Vec<SyncDevice> = local_devices
         .iter()
@@ -2218,6 +2223,44 @@ mod tests {
         let (shared, desktop) = account_preferences(&doc, &[]);
         assert_eq!(shared.unwrap()["autoClipboardSync"], false);
         assert_eq!(desktop.unwrap(), serde_json::json!({"themeMode":"dark","autoKeyboard":"virtual"}));
+    }
+
+    #[test]
+    fn device_local_desktop_settings_never_reach_other_devices() {
+        // 旧版同步文档里带着锁屏 / 防睡眠 / 快传等本机设置，同步时必须丢弃。
+        let doc: SyncDocument = serde_json::from_value(serde_json::json!({
+            "preferences": {
+                "shared": {"themeMode": "dark"},
+                "desktop": {
+                    "themeMode": "light", "autoKeyboard": "virtual", "enhance": "medium",
+                    "lockOnEnd": true, "preventSleep": true, "pauseAwdl": true,
+                    "scandropUrl": "https://drop.example", "scandropHotkey": "Ctrl+Alt+D",
+                    "dropTempDays": 7, "updateChannel": "stable", "checkUpdates": true
+                }
+            },
+            "profiles": {"pc": {"profileId": "pc", "updatedAt": 1, "desktop": {
+                "themeMode": "light", "lockOnEnd": true, "preventSleep": true,
+                "pauseAwdl": true, "scandropUrl": "https://drop.example",
+                "scandropHotkey": "Ctrl+Alt+D", "dropTempDays": 7
+            }}}
+        })).unwrap();
+
+        let (_, merged) = account_preferences(&doc, &[]);
+        let merged = merged.unwrap();
+        for key in DEVICE_LOCAL_DESKTOP_SETTINGS {
+            assert!(merged.get(*key).is_none(), "account sync leaked {key}");
+        }
+        assert_eq!(merged["themeMode"], "dark");
+        assert_eq!(merged["autoKeyboard"], "virtual");
+        assert_eq!(merged["enhance"], "medium");
+        assert_eq!(merged["updateChannel"], "stable");
+
+        let (_, _, legacy) = select_settings(&doc, "pc");
+        let legacy = legacy.unwrap();
+        for key in DEVICE_LOCAL_DESKTOP_SETTINGS {
+            assert!(legacy.get(*key).is_none(), "legacy sync leaked {key}");
+        }
+        assert_eq!(legacy["themeMode"], "light");
     }
 
     #[test]

@@ -152,7 +152,14 @@ interface State {
 }
 
 const MAX_RECENT = 8;
-export type AutoKeyboard = "off" | "system" | "virtual";
+// "system" is the pre-0.9.34 platform default. New explicit choices are
+// unambiguous when shared by a phone and a desktop.
+// "ime": 电脑上直接用本机输入法打字（隐藏的输入框接收输入法的上屏文字，不显示外置输入框）。
+export type AutoKeyboard = "off" | "system" | "virtual" | "direct" | "compose" | "ime";
+function isAutoKeyboard(value: unknown): value is AutoKeyboard {
+  return value === "off" || value === "system" || value === "virtual" ||
+    value === "direct" || value === "compose" || value === "ime";
+}
 const AUTO_KEYBOARD_KEY = "airhand.autoKeyboard";
 const ENHANCE_KEY = "airhand.enhance";
 const LOCAL_CURSOR_KEY = "airhand.localCursor";

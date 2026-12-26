@@ -17,6 +17,7 @@ import {
   remember,
   renameDevice,
   restoreDevice,
+  withAccountHosts,
 } from "../src/lib/devices.ts";
 
 test("remote terminals and device tools select the peer's operating system", () => {
@@ -189,4 +190,20 @@ test("配对中转、局域网、Tailscale 连接到同一 hostKey 设备自动�
   assert.equal(merged.length, 1);
   assert.equal(merged[0].code, "632971");
   assert.equal(merged[0].lastUsed, 2000);
+});
+
+test("同账号在线设备与已保存设备按控制码 / hostKey 去重后合并", () => {
+  const saved = [
+    { ...seen("482913", "STUDIO-PC"), hostKey: "aa".repeat(32), lastUsed: 100 },
+    { ...seen("10.0.0.8:4434", "STUDIO-PC"), hostKey: "aa".repeat(32), lastUsed: 50 },
+  ];
+  const online = [
+    { ...seen("731205", "OFFICE-PC"), hostKey: "bb".repeat(32), lastUsed: 0 },
+    { ...seen("482913", "STUDIO-PC"), hostKey: "aa".repeat(32), lastUsed: 0 },
+    { ...seen("731205", "OFFICE-PC"), hostKey: "bb".repeat(32), lastUsed: 0 },
+    { ...seen("999999", "NO-KEY"), hostKey: null, lastUsed: 0 },
+    { ...seen("", "WAITING"), hostKey: null, lastUsed: 0 },
+  ];
+  const merged = withAccountHosts(saved, online);
+  assert.deepEqual(merged.map((d) => d.code), ["731205", "999999", "482913", "10.0.0.8:4434"]);
 });
