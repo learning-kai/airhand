@@ -522,7 +522,7 @@ mod tests {
                 os: "Windows".into(),
                 safety: "482-913".into(),
                 account_id: None,
-                rotate_control_code_after_session: false,
+                rotate_pairing_code_after_session: false,
                 admission: airhand_link::host::Admission::Paired,
                 settings: Default::default(),
                 audio: false,

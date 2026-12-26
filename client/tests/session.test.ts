@@ -373,6 +373,42 @@ test("画面增强：只给正在操作的会话，关着时不发显示区域�
   assert.deepEqual(plain(layouts.at(-1)), [null, "medium"]);
 });
 
+test("手机完整显示和铺满切换时立即使用新视口，保留远程画面中心", () => {
+  const { session: s } = sessionHarness();
+  let fit = true;
+  const host = {
+    scrollLeft: 0, scrollTop: 0,
+    classList: { toggle(name: string, on: boolean) { if (name === "safe-fit") fit = on; } },
+    getBoundingClientRect: () => fit
+      ? { left: 0, top: 60, width: 400, height: 700 }
+      : { left: 0, top: 0, width: 400, height: 800 },
+  };
+  const screen = fakeCanvas();
+  screen.getBoundingClientRect = () => {
+    const width = parseFloat(screen.style.width), height = parseFloat(screen.style.height);
+    const box = host.getBoundingClientRect();
+    return {
+      left: Math.max(0, (box.width - width) / 2) - host.scrollLeft,
+      top: box.top + Math.max(0, (box.height - height) / 2) - host.scrollTop,
+      width, height,
+    };
+  };
+  Object.assign(s, {
+    scaleMode: "fit", zoom: 1, hostEl: host, screen, phoneViewport: true,
+    frames: [{ w: 1600, h: 1000 }], applyCursor() {},
+  });
+  s.layout();
+  s.setScaleMode("fill");
+  assert.deepEqual(plain(s.viewport), { w: 400, h: 800 });
+  assert.equal(screen.style.width, "1280px");
+  assert.equal(host.scrollLeft, 440);
+  assert.equal(host.scrollTop, 0);
+  s.setScaleMode("fit");
+  assert.deepEqual(plain(s.viewport), { w: 400, h: 700 });
+  assert.equal(screen.style.width, "400px");
+  assert.equal(host.scrollLeft, 0);
+});
+
 test("720p 本地放大保留可见区域中心，不要求被控端改传 4K", () => {
   const h = sessionHarness();
   const s = h.session;

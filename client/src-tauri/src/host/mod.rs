@@ -246,7 +246,6 @@ impl HostService {
         });
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
-        gate.set_commands(cmd.clone());
         let reload = Arc::new(tokio::sync::Notify::new());
         let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx, reload.clone()));
         Self {
@@ -483,7 +482,7 @@ impl HostEvents for TrayStatus {
     }
 
     fn kicked(&self, cmd: HostCmd) {
-        // 手动换码时轮换配对码，已撤销访客凭据的自动换码无需重复轮换
+        // 用户手动更换控制码时，同时更新配对码。
         if cmd == HostCmd::NewCode {
             self.gate.reset();
         }
@@ -521,6 +520,13 @@ mod tests {
         events.registered(first, true).await;
         assert_eq!(next_start.current_for(&server_key), Some(first));
         assert_eq!(hub.borrow().host.code, Some(123_456));
+
+        // 访客离开后，托盘和下次注册仍使用原控制码。
+        let previous_pin = hub.borrow().host.pairing.clone();
+        events.gate.guest_pairing_session_ended();
+        assert_ne!(hub.borrow().host.pairing, previous_pin);
+        assert_eq!(hub.borrow().host.code, Some(first.code));
+        assert_eq!(next_start.current_for(&server_key), Some(first));
 
         // 断开所有控制端之后服务器换了密钥
         let rekeyed = Reclaim {

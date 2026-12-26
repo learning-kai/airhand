@@ -181,7 +181,7 @@ impl Hosting {
             #[cfg(windows)]
             Hosting::Service(link) => link.send(match cmd {
                 HostCmd::KickAll => winsvc::ipc::ToAgent::KickAll,
-                HostCmd::NewCode | HostCmd::GuestDisconnected => winsvc::ipc::ToAgent::NewCode,
+                HostCmd::NewCode => winsvc::ipc::ToAgent::NewCode,
             }),
         }
     }

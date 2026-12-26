@@ -60,6 +60,8 @@
 //! 被控端一开始就保持着，本机屏幕不会在重连的间隙露出来。
 
 mod cursor;
+#[cfg(any(target_os = "ios", test))]
+pub mod ios_lifecycle;
 mod link;
 mod queue;
 mod receiver;

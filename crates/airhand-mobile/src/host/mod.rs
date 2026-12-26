@@ -185,7 +185,6 @@ pub(crate) struct Info {
 /// 会话之间共享的东西
 pub(crate) struct Shared {
     direct: Mutex<Option<airhand_link::direct_listen::DirectProbe>>,
-    commands: mpsc::UnboundedSender<HostCmd>,
     direct_listener: OnceLock<Weak<DirectListener>>,
     pub info: Mutex<Info>,
     pub events: Arc<Queue<String>>,
@@ -320,9 +319,8 @@ impl Gate for Shared {
         Box::pin(self.pairing.approve(request))
     }
 
-    fn guest_session_ended(&self) {
+    fn guest_pairing_session_ended(&self) {
         self.pairing.rotate_shared_code();
-        let _ = self.commands.send(HostCmd::GuestDisconnected);
     }
 }
 
@@ -346,7 +344,6 @@ impl Host {
         let (cmd, mut rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             direct: Default::default(),
-            commands: cmd.clone(),
             direct_listener: OnceLock::new(),
             info: Mutex::new(Info {
                 hostname: cfg.link.name.clone(),

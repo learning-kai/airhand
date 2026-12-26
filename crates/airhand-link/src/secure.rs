@@ -876,9 +876,9 @@ pub trait Gate: Send + Sync + 'static {
         Box::pin(async move { approved })
     }
 
-    /// Revoke temporary sharing credentials after a confirmed guest session,
+    /// Rotate the pairing code after a confirmed cross-account session ends,
     /// including task cancellation and transport failures.
-    fn guest_session_ended(&self) {}
+    fn guest_pairing_session_ended(&self) {}
 }
 
 /// 被控端为什么让这个控制端进来
@@ -894,9 +894,8 @@ pub enum Admission {
 /// [`Confirm`]，在那之前不能显示"谁在连"
 pub struct Responded {
     pub secured: Secured,
-    /// A different-account confirmed session should rotate the host code when
-    /// it ends.
-    pub rotate_control_code_after_session: bool,
+    /// A confirmed cross-account session rotates the pairing code when it ends.
+    pub rotate_pairing_code_after_session: bool,
     /// 控制通道上被控端 → 控制端的发送端（已经发出了决定，计数接着往下数）
     pub sealer: Sealer,
     /// 控制通道上控制端 → 被控端的接收端（下一帧是确认，计数 0）
@@ -1171,7 +1170,7 @@ where
     Ok((
         Responded {
             secured,
-            rotate_control_code_after_session: p.gate.account_binding_required() && !same_account,
+            rotate_pairing_code_after_session: p.gate.account_binding_required() && !same_account,
             sealer,
             opener,
             intro,

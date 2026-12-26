@@ -415,8 +415,8 @@ pub struct Admitted {
     pub safety: String,
     /// Account identity authenticated inside the Noise introduction.
     pub account_id: Option<String>,
-    /// Rotate the control code after a confirmed session from another account.
-    pub rotate_control_code_after_session: bool,
+    /// Rotate the pairing code after a confirmed session from another account.
+    pub rotate_pairing_code_after_session: bool,
     /// 为什么让它进来（刚配对的还是配对过的）
     pub admission: Admission,
     /// 开始时的画质（已经做过范围校验）：编码管线一开始就按它建
@@ -480,7 +480,7 @@ impl HostStreams {
             os: r.intro.os.chars().take(64).collect(),
             safety: r.secured.safety.clone(),
             account_id: r.intro.account_id.clone(),
-            rotate_control_code_after_session: r.rotate_control_code_after_session,
+            rotate_pairing_code_after_session: r.rotate_pairing_code_after_session,
             admission: r.admission,
             settings: r.intro.settings.sanitized(),
             audio: r.intro.audio,
@@ -564,7 +564,7 @@ impl HostStreams {
         })));
         // 读任务：读一帧不是取消安全的，单独放在一个任务里，通过信箱交给会话。
         // 控制端的控制通道握手时已经等到了的（Noise_XX）先放进去，没等到的（Noise_IK）之后从信箱来
-        let mut control = Merge::new(SessionLane::Control, r.opener, inbox.control);
+        let mut control = Merge::control(r.opener, inbox.control, inc.direct_only);
         if let Some(s) = control_in {
             control.add(
                 s,

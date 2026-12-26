@@ -88,8 +88,13 @@ fn clear_approvals(st: &mut Inner) {
 }
 
 /// 新的配对码：[`airhand_proto::PAIRING_DIGITS`] 位随机数字
-fn new_code() -> String {
-    format!("{:06}", rand::random_range(0..1_000_000u32))
+fn new_code(previous: &str) -> String {
+    loop {
+        let code = format!("{:06}", rand::random_range(0..1_000_000u32));
+        if code != previous {
+            return code;
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -133,7 +138,7 @@ impl Pairing {
         let pairing = Self {
             state: Mutex::new(Inner {
                 saved: PairingState {
-                    code: code.unwrap_or_else(new_code),
+                    code: code.unwrap_or_else(|| new_code("")),
                     // 新的配对码不会是暂停的
                     locked: locked && !fresh,
                     paired,
@@ -165,7 +170,7 @@ impl Pairing {
     pub fn new_code(&self) {
         let mut st = self.lock();
         clear_approvals(&mut st);
-        st.saved.code = new_code();
+        st.saved.code = new_code(&st.saved.code);
         st.saved.locked = false;
         st.failures = 0;
         st.pending = 0;
@@ -193,7 +198,7 @@ impl Pairing {
         let mut st = self.lock();
         clear_approvals(&mut st);
         st.saved = PairingState {
-            code: new_code(),
+            code: new_code(&st.saved.code),
             locked: false,
             paired: Vec::new(),
         };
@@ -275,7 +280,7 @@ impl Pairing {
     pub fn rotate_shared_code(&self) {
         let mut st = self.lock();
         clear_approvals(&mut st);
-        st.saved.code = new_code();
+        st.saved.code = new_code(&st.saved.code);
         st.saved.locked = false;
         st.saved.paired.retain(|p| p.account_id.is_some());
         st.failures = 0;

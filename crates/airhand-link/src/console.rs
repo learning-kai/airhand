@@ -376,6 +376,8 @@ where
                 },
                 _ = ping.tick() => (WsMessage::Ping, None),
             };
+            #[cfg(target_os = "ios")]
+            crate::controller::ios_lifecycle::APP_SWITCH.wait_for_webkit().await;
             if let Err(e) = sink.send(msg).await {
                 debug!("sending to the console failed: {e}");
                 return;

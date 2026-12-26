@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use airhand_link::host::{Admitted, Gate, Pairing, PairingState, PairingStore};
 use airhand_link::secure::{Identity, PairingApproval, PairingAttempt, hex};
@@ -21,7 +21,6 @@ pub struct DesktopGate {
     identity: Identity,
     pairing: Pairing,
     hub: StatusHub,
-    commands: OnceLock<tokio::sync::mpsc::UnboundedSender<airhand_link::host::HostCmd>>,
 }
 
 /// 配对状态写进 config.toml，托盘里显示配对码、暂停了没有、配对过几个
@@ -92,7 +91,6 @@ impl DesktopGate {
             identity,
             pairing,
             hub,
-            commands: OnceLock::new(),
         })
     }
 
@@ -113,10 +111,6 @@ impl DesktopGate {
         } else {
             self.pairing.reset();
         }
-    }
-
-    pub fn set_commands(&self, commands: tokio::sync::mpsc::UnboundedSender<airhand_link::host::HostCmd>) {
-        let _ = self.commands.set(commands);
     }
 
     pub fn decide_pairing(&self, id: u64, approved: bool) {
@@ -177,13 +171,9 @@ impl Gate for DesktopGate {
         Box::pin(self.pairing.approve(request))
     }
 
-    fn guest_session_ended(&self) {
+    fn guest_pairing_session_ended(&self) {
         self.pairing.rotate_shared_code();
-        if let Some(commands) = self.commands.get() {
-            let _ = commands.send(airhand_link::host::HostCmd::GuestDisconnected);
-        }
     }
-
 }
 
 #[cfg(test)]
@@ -251,6 +241,22 @@ mod tests {
         gate.new_pairing_code();
         assert!(!hub.borrow().host.pairing_locked);
         assert_ne!(hub.borrow().host.pairing.as_deref(), Some(code.as_str()));
+    }
+
+    /// 跨账号会话结束仅轮换配对码，并保留同账号设备信任。
+    #[test]
+    fn ending_guest_session_rotates_pairing_code_and_keeps_account_trust() {
+        let hub = crate::status::new_hub();
+        let gate = DesktopGate::load(hub);
+        let key = *Identity::generate().public();
+        let attempt = gate.begin_pairing().unwrap();
+        assert!(attempt.complete_for_account(key, "account device", Some("account-a"), true));
+        let previous_code = gate.pairing.state().code;
+
+        gate.guest_pairing_session_ended();
+
+        assert_ne!(gate.pairing.state().code, previous_code);
+        assert!(gate.is_known_for_account(&key, Some("account-a")));
     }
 
     /// 托盘里的配对过几个跟着变；更换控制码时全部忘掉

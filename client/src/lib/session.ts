@@ -1268,14 +1268,17 @@ export class RemoteSession {
     this.scaleMode = m;
     this.zoom = nextZoom;
     host?.classList.toggle("native", this.nativeScale);
+    // Measure the new phone viewport before laying out the frame and requesting a resolution.
+    if (this.phoneViewport) host?.classList.toggle("safe-fit", m === "fit");
     this.layout();
     this.updateView(true);
     if (host && m === "fit") {
       host.scrollLeft = host.scrollTop = 0;
     } else if (host && beforeHost && focus) {
+      const viewport = host.getBoundingClientRect();
       const after = this.screen.getBoundingClientRect();
-      host.scrollLeft += after.left + focus.x * after.width - (beforeHost.left + beforeHost.width / 2);
-      host.scrollTop += after.top + focus.y * after.height - (beforeHost.top + beforeHost.height / 2);
+      host.scrollLeft += after.left + focus.x * after.width - (viewport.left + viewport.width / 2);
+      host.scrollTop += after.top + focus.y * after.height - (viewport.top + viewport.height / 2);
     }
     this.emit();
   }

@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.DisplayCutout
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -312,11 +313,12 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
             getLocationInWindow(windowLocation)
             val x = windowLocation[0]
             val y = windowLocation[1]
+            val safe = if (Build.VERSION.SDK_INT >= 28) safeInsets(cutout) else ScreenMargins()
             val obstruction = ScreenMargins(
-                (cutout?.safeInsetLeft ?: 0) - x,
-                (cutout?.safeInsetTop ?: 0) - y,
-                (cutout?.safeInsetRight ?: 0) - (rootView.width - x - width),
-                (cutout?.safeInsetBottom ?: 0) - (rootView.height - y - height),
+                safe.left - x,
+                safe.top - y,
+                safe.right - (rootView.width - x - width),
+                safe.bottom - (rootView.height - y - height),
             )
             val radius = if (Build.VERSION.SDK_INT >= 31) {
                 (RoundedCorner.POSITION_TOP_LEFT..RoundedCorner.POSITION_BOTTOM_LEFT)
@@ -330,6 +332,17 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         margins = next
         if (changed || resetZoom) fit()
         if (changed || resized) host.onViewportChanged()
+    }
+
+    @RequiresApi(28)
+    private fun safeInsets(cutout: DisplayCutout?): ScreenMargins {
+        if (cutout == null) return ScreenMargins()
+        return ScreenMargins(
+            left = cutout.safeInsetLeft,
+            top = cutout.safeInsetTop,
+            right = cutout.safeInsetRight,
+            bottom = cutout.safeInsetBottom,
+        )
     }
 
     /** 画面恢复为没有放大时的样子（按 [scaleMode]） */

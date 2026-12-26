@@ -85,7 +85,7 @@ async fn establish_inner(
     };
     let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
     let input_dgram = InputDatagramSender::new(session_id, paths.clone(), secured.input.sealer);
-    let mut control_merge = Merge::new(SessionLane::Control, done.opener, inbox.control);
+    let mut control_merge = Merge::control(done.opener, inbox.control, direct_only);
     control_merge.add(
         control_in,
         if direct_only { Via::Direct } else { Via::Relay },

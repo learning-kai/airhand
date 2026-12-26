@@ -53,6 +53,14 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(25);
 /// 已经出过画面的纯局域网会话没有备用路，完全收不到数据时提早重新发现。
 const LAN_SILENCE: Duration = Duration::from_secs(5);
 const HANDOFF_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+
+fn switching_apps() -> bool {
+    #[cfg(target_os = "ios")]
+    return super::ios_lifecycle::APP_SWITCH.in_transition();
+    #[cfg(not(target_os = "ios"))]
+    false
+}
+
 /// 没有新的画面确认时，最近的一个隔这么久重发一次、一共重发这么多次（见 [`Feedback`]）
 const ACK_REPEAT: Duration = Duration::from_millis(30);
 const ACK_REPEATS: u8 = 3;
@@ -161,7 +169,7 @@ impl Feedback {
                 self.ping();
                 tokio::time::sleep(HANDOFF_PROBE_INTERVAL).await;
             }
-            if stats.lock().unwrap().last_msg <= started {
+            if stats.lock().unwrap().last_msg <= started && !switching_apps() {
                 return;
             }
         }
@@ -1123,7 +1131,7 @@ pub(super) async fn run(
                 let lan_only = paths_ticker.is_direct_only()
                     && paths_ticker.direct_path_kind() == crate::direct::PathKind::Lan;
                 // 后台挂起后先让读取任务处理积压的回声，避免刚回到前台就误断。
-                let timeout = if lan_only && s.total > 0 && dt < 2.0 {
+                let timeout = if lan_only && s.total > 0 && dt < 2.0 && !switching_apps() {
                     LAN_SILENCE
                 } else {
                     HOST_TIMEOUT

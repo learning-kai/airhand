@@ -393,7 +393,7 @@ where
     let completion = SessionCompletion {
         gate,
         confirmed: io.incoming.confirmation_flag(),
-        rotate: admitted.rotate_control_code_after_session,
+        rotate_pairing_code: admitted.rotate_pairing_code_after_session,
     };
     let result = drive(
         session_id,
@@ -416,13 +416,13 @@ where
 struct SessionCompletion<'a> {
     gate: &'a dyn Gate,
     confirmed: Arc<AtomicBool>,
-    rotate: bool,
+    rotate_pairing_code: bool,
 }
 
 impl Drop for SessionCompletion<'_> {
     fn drop(&mut self) {
-        if self.rotate && self.confirmed.load(Ordering::Acquire) {
-            self.gate.guest_session_ended();
+        if self.rotate_pairing_code && self.confirmed.load(Ordering::Acquire) {
+            self.gate.guest_pairing_session_ended();
         }
     }
 }
@@ -623,7 +623,7 @@ mod tests {
             os: "test".into(),
             safety: "000-000".into(),
             account_id: None,
-            rotate_control_code_after_session: false,
+            rotate_pairing_code_after_session: false,
             admission,
             settings: QualitySettings::default(),
             audio: true,
@@ -919,7 +919,7 @@ mod tests {
             fn is_known(&self, _: &airhand_proto::handshake::PublicKey) -> bool {
                 false
             }
-            fn guest_session_ended(&self) {
+            fn guest_pairing_session_ended(&self) {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -928,7 +928,7 @@ mod tests {
             drop(SessionCompletion {
                 gate: &gate,
                 confirmed: Arc::new(AtomicBool::new(confirmed)),
-                rotate,
+                rotate_pairing_code: rotate,
             });
         }
         assert_eq!(gate.0.load(Ordering::Relaxed), 1);
