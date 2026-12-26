@@ -550,5 +550,286 @@ class RelayFabricTests(unittest.TestCase):
             self.assertNotEqual(l1["current"], l0["current"])
 
 
+
+
+class D1GatewayAndFailoverTests(unittest.TestCase):
+    """End-to-end tests for D1Connection dual-URL failover, DB-backed repo_files, internal codes sync, and /v1/me URL lists."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import base64
+        import sqlite3
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        cls._mem_db = sqlite3.connect(":memory:", check_same_thread=False)
+        cls._mem_db.row_factory = sqlite3.Row
+        cls._mem_lock = threading.Lock()
+        cls._d1_token = "test-d1-gateway-secret-token"
+        cls._fail_hits = 0
+        cls._ok_hits = 0
+
+        class FailingGatewayHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cls._fail_hits += 1
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": false, "error": "simulated_edge_outage"}')
+
+        class MockD1GatewayHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self._send(200, {"ok": True})
+                    return
+                self._send(404, {"ok": False, "error": "not_found"})
+
+            def do_POST(self):
+                cls._ok_hits += 1
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {cls._d1_token}":
+                    self._send(401, {"ok": False, "error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                stmts = body.get("statements") or []
+                results = []
+                with cls._mem_lock:
+                    try:
+                        for st in stmts:
+                            sql = st["sql"]
+                            raw_params = st.get("params") or []
+                            params = []
+                            for v in raw_params:
+                                if isinstance(v, dict) and "$blob" in v:
+                                    params.append(base64.b64decode(v["$blob"]))
+                                else:
+                                    params.append(v)
+                            cur = cls._mem_db.execute(sql, params)
+                            rows = []
+                            if cur.description:
+                                cols = [d[0] for d in cur.description]
+                                for r in cur.fetchall():
+                                    row_obj = {}
+                                    for idx, col in enumerate(cols):
+                                        val = r[idx]
+                                        if isinstance(val, (bytes, bytearray)):
+                                            row_obj[col] = {"$blob": base64.b64encode(bytes(val)).decode("ascii")}
+                                        else:
+                                            row_obj[col] = val
+                                    rows.append(row_obj)
+                            results.append({
+                                "results": rows,
+                                "meta": {
+                                    "changes": cur.rowcount if cur.rowcount is not None else 0,
+                                    "last_row_id": cur.lastrowid,
+                                },
+                            })
+                        cls._mem_db.commit()
+                    except Exception as exc:
+                        cls._mem_db.rollback()
+                        self._send(400, {"ok": False, "error": str(exc)})
+                        return
+                self._send(200, {"ok": True, "results": results})
+
+        cls._fail_srv = ThreadingHTTPServer(("127.0.0.1", 0), FailingGatewayHandler)
+        cls._fail_port = cls._fail_srv.server_address[1]
+        cls._fail_thread = threading.Thread(target=cls._fail_srv.serve_forever, daemon=True)
+        cls._fail_thread.start()
+
+        cls._ok_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockD1GatewayHandler)
+        cls._ok_port = cls._ok_srv.server_address[1]
+        cls._ok_thread = threading.Thread(target=cls._ok_srv.serve_forever, daemon=True)
+        cls._ok_thread.start()
+
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="airhand-d1-test-")
+        os.environ["D1_GATEWAY_URLS"] = f"http://127.0.0.1:{cls._fail_port},http://127.0.0.1:{cls._ok_port}"
+        os.environ["D1_GATEWAY_TOKEN"] = cls._d1_token
+        os.environ["TELEMETRY_TOKEN"] = "test-d1-telemetry-token"
+        os.environ["CLIENT_AUTH_URLS"] = "https://auth-a.example.com/airhand-auth,https://auth-b.example.com/airhand-auth"
+        os.environ["CLIENT_SCANDROP_URLS"] = "https://drop-a.example.com,https://drop-b.example.com"
+
+        spec = importlib.util.spec_from_file_location(
+            "airhand_auth_server_d1_test",
+            str(Path(__file__).with_name("server.py")),
+        )
+        assert spec is not None and spec.loader is not None
+        os.environ["AUTH_DATA_DIR"] = cls._tmpdir.name
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+        cls.mod.init_db()
+        cls.httpd = cls.mod.HardenedThreadingHTTPServer(("127.0.0.1", 0), cls.mod.AuthHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls._thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls._thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls._fail_srv.shutdown()
+        cls._fail_srv.server_close()
+        cls._ok_srv.shutdown()
+        cls._ok_srv.server_close()
+        cls._mem_db.close()
+        cls._tmpdir.cleanup()
+        for k in ("D1_GATEWAY_URLS", "D1_GATEWAY_TOKEN", "TELEMETRY_TOKEN", "CLIENT_AUTH_URLS", "CLIENT_SCANDROP_URLS"):
+            os.environ.pop(k, None)
+
+    def _req(self, method: str, path: str, body: bytes | str | dict | None = None, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        req_headers = {}
+        payload: bytes | None = None
+        if isinstance(body, dict):
+            req_headers["Content-Type"] = "application/json"
+            payload = json.dumps(body).encode("utf-8")
+        elif isinstance(body, str):
+            payload = body.encode("utf-8")
+        elif isinstance(body, bytes):
+            payload = body
+        if headers:
+            req_headers.update(headers)
+        conn.request(method, path, body=payload, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        return resp.status, raw
+
+    def test_d1_dual_url_failover_and_repo_files_crud_and_me_urls(self) -> None:
+        self.assertGreater(self._fail_hits, 0, "primary failing gateway should have been attempted")
+        self.assertGreater(self._ok_hits, 0, "secondary healthy gateway should have served queries")
+
+        with self.mod._DB_LOCK:
+            db = self.mod.init_db()
+            now_m = self.mod.now_ms()
+            uid = "usr_d1_sync_1"
+            db.execute(
+                "INSERT OR REPLACE INTO users (id, email, password_hash, created_at, disabled) VALUES (?, ?, ?, ?, 0)",
+                (uid, "d1user@example.com", "", now_m),
+            )
+            db.commit()
+            user_row = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            sess = self.mod.create_session(db, user_row, "MacBook", "macos", "127.0.0.1")
+            token = sess["access_token"]
+
+        auth_hdr = {"Authorization": f"Bearer {token}"}
+
+        # 1. /v1/me exposes auth_urls and scandrop_urls for dynamic failover
+        st, raw = self._req("GET", "/v1/me", headers=auth_hdr)
+        self.assertEqual(st, 200, raw)
+        me = json.loads(raw.decode("utf-8"))
+        self.assertEqual(
+            me.get("server_config", {}).get("auth_urls"),
+            ["https://auth-a.example.com/airhand-auth", "https://auth-b.example.com/airhand-auth"],
+        )
+        self.assertEqual(
+            me.get("server_config", {}).get("scandrop_urls"),
+            ["https://drop-a.example.com", "https://drop-b.example.com"],
+        )
+
+        # 2. DB-backed /v1/repo/airhand-sync.json PUT -> GET -> PROPFIND -> DELETE (zero local disk write)
+        sync_payload = json.dumps({"version": 2, "devices": [{"code": 123456, "name": "Studio"}]}).encode("utf-8")
+        st, _ = self._req("PUT", "/v1/repo/airhand-sync.json", body=sync_payload, headers=auth_hdr)
+        self.assertIn(st, (200, 201, 204))
+
+        st, got = self._req("GET", "/v1/repo/airhand-sync.json", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        self.assertEqual(got, sync_payload)
+        self.assertFalse((Path(self._tmpdir.name) / "repo" / uid / "airhand-sync.json").exists())
+
+        st, prop = self._req("PROPFIND", "/v1/repo/", headers=auth_hdr)
+        self.assertEqual(st, 207)
+        self.assertIn(b"airhand-sync.json", prop)
+
+        st, _ = self._req("DELETE", "/v1/repo/airhand-sync.json", headers=auth_hdr)
+        self.assertIn(st, (200, 204))
+        st, _ = self._req("GET", "/v1/repo/airhand-sync.json", headers=auth_hdr)
+        self.assertEqual(st, 404)
+
+    def test_internal_codes_snapshot_and_batch_if_absent(self) -> None:
+        tel_hdr = {"X-Telemetry-Token": "test-d1-telemetry-token"}
+
+        # Unauthorized rejected
+        st, _ = self._req("GET", "/v1/internal/codes/snapshot")
+        self.assertEqual(st, 401)
+
+        # Initial snapshot generates stable 64-hex server_key_hex
+        st, raw1 = self._req("GET", "/v1/internal/codes/snapshot", headers=tel_hdr)
+        self.assertEqual(st, 200, raw1)
+        snap1 = json.loads(raw1.decode("utf-8"))
+        self.assertEqual(len(snap1["server_key_hex"]), 64)
+
+        st, raw2 = self._req("GET", "/v1/internal/codes/snapshot", headers=tel_hdr)
+        snap2 = json.loads(raw2.decode("utf-8"))
+        self.assertEqual(snap1["server_key_hex"], snap2["server_key_hex"])
+
+        # Batch insert with if_absent=True: first node wins, second node cannot overwrite
+        h1 = "11" * 32
+        h2 = "22" * 32
+        st, _ = self._req(
+            "POST",
+            "/v1/internal/codes/batch",
+            body={
+                "items": [
+                    {"code": 654321, "state": "bound", "secret_hash": h1, "prev_hash": None, "last_seen": 1000, "if_absent": True}
+                ]
+            },
+            headers=tel_hdr,
+        )
+        self.assertEqual(st, 200)
+
+        st, _ = self._req(
+            "POST",
+            "/v1/internal/codes/batch",
+            body={
+                "items": [
+                    {"code": 654321, "state": "bound", "secret_hash": h2, "prev_hash": None, "last_seen": 2000, "if_absent": True}
+                ]
+            },
+            headers=tel_hdr,
+        )
+        self.assertEqual(st, 200)
+
+        st, raw3 = self._req("GET", "/v1/internal/codes/snapshot", headers=tel_hdr)
+        snap3 = json.loads(raw3.decode("utf-8"))
+        entry = next(b for b in snap3["fixed_codes"] if b["code"] == 654321)
+        self.assertEqual(entry["secret_hash"], h1, "if_absent=True must not overwrite existing binding")
+
+        # Explicit update (if_absent omitted/False) updates secret_hash + prev_hash, and retire moves to retired_codes
+        st, _ = self._req(
+            "POST",
+            "/v1/internal/codes/batch",
+            body={
+                "items": [
+                    {"code": 654321, "state": "bound", "secret_hash": h2, "prev_hash": h1, "last_seen": 3000},
+                    {"code": 999888, "state": "retired", "retired_at": 4000},
+                ]
+            },
+            headers=tel_hdr,
+        )
+        self.assertEqual(st, 200)
+
+        st, raw4 = self._req("GET", "/v1/internal/codes/snapshot", headers=tel_hdr)
+        snap4 = json.loads(raw4.decode("utf-8"))
+        entry2 = next(b for b in snap4["fixed_codes"] if b["code"] == 654321)
+        self.assertEqual(entry2["secret_hash"], h2)
+        self.assertEqual(entry2["prev_hash"], h1)
+        retired = next(r for r in snap4["retired_codes"] if r["code"] == 999888)
+        self.assertEqual(retired["retired_at"], 4000)
+
+
 if __name__ == "__main__":
     unittest.main()

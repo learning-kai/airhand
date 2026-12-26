@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "airhand-d1-gateway",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  // Bind dual independent custom domains so expiring either domain never severs D1 access:
+  //   - airhand-db.skyhold.cloud (Aliyun / CN)
+  //   - db.854146601.xyz         (Overseas / Primary fallback)
+  "routes": [
+    { "pattern": "airhand-db.skyhold.cloud", "custom_domain": true },
+    { "pattern": "db.854146601.xyz", "custom_domain": true }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "airhand-shared-db",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ]
+}

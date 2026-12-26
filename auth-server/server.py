@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import base64
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -115,19 +117,46 @@ TELEMETRY_STALE_MS = 12_000
 AIRHAND_SERVER = (os.environ.get("AIRHAND_SERVER") or os.environ.get("RELAY_SERVER") or "").strip()
 AIRHAND_SERVER_FP = (os.environ.get("AIRHAND_SERVER_FP") or os.environ.get("RELAY_SERVER_FP") or "").strip()
 AIRHAND_SCANDROP_URL = (os.environ.get("AIRHAND_SCANDROP_URL") or os.environ.get("SCANDROP_URL") or "").strip()
+CLIENT_AUTH_URLS = [u.strip().rstrip("/") for u in (os.environ.get("CLIENT_AUTH_URLS") or "").split(",") if u.strip()]
+CLIENT_SCANDROP_URLS = [u.strip() for u in (os.environ.get("CLIENT_SCANDROP_URLS") or "").split(",") if u.strip()]
+D1_GATEWAY_URL = (os.environ.get("D1_GATEWAY_URLS") or os.environ.get("D1_GATEWAY_URL") or "").strip()
+D1_GATEWAY_TOKEN = (os.environ.get("D1_GATEWAY_TOKEN") or "").strip()
 
 
-def client_server_config(db: sqlite3.Connection | None = None) -> dict[str, str]:
+def _parse_csv_urls(raw: str, fallback: list[str]) -> list[str]:
+    vals = [u.strip() for u in (raw or "").split(",") if u.strip()]
+    return vals if vals else list(fallback)
+
+
+def client_server_config(db: Any | None = None) -> dict[str, Any]:
     if db is not None:
-        srv = get_setting(db, "client_server_addr", AIRHAND_SERVER).strip() or AIRHAND_SERVER
-        fp = get_setting(db, "client_server_fp", AIRHAND_SERVER_FP).strip() or AIRHAND_SERVER_FP
-        sd = get_setting(db, "client_scandrop_url", AIRHAND_SCANDROP_URL).strip()
-        return {"server": srv, "server_fp": fp, "scandrop_url": sd}
-    return {
+        rows = db.execute(
+            "SELECT key, value FROM settings WHERE key IN ('client_server_addr','client_server_fp','client_scandrop_url','client_auth_urls','client_scandrop_urls')"
+        ).fetchall()
+        kv = {r["key"]: str(r["value"] or "").strip() for r in rows}
+        srv = kv.get("client_server_addr") or AIRHAND_SERVER
+        fp = kv.get("client_server_fp") or AIRHAND_SERVER_FP
+        sd = kv.get("client_scandrop_url") or AIRHAND_SCANDROP_URL
+        auth_urls = _parse_csv_urls(kv.get("client_auth_urls", ""), CLIENT_AUTH_URLS)
+        scandrop_urls = _parse_csv_urls(kv.get("client_scandrop_urls", ""), CLIENT_SCANDROP_URLS)
+        if sd and sd not in scandrop_urls:
+            scandrop_urls = [sd] + scandrop_urls
+        out: dict[str, Any] = {"server": srv, "server_fp": fp, "scandrop_url": sd}
+        if auth_urls:
+            out["auth_urls"] = auth_urls
+        if scandrop_urls:
+            out["scandrop_urls"] = scandrop_urls
+        return out
+    out = {
         "server": AIRHAND_SERVER,
         "server_fp": AIRHAND_SERVER_FP,
         "scandrop_url": AIRHAND_SCANDROP_URL,
     }
+    if CLIENT_AUTH_URLS:
+        out["auth_urls"] = list(CLIENT_AUTH_URLS)
+    if CLIENT_SCANDROP_URLS:
+        out["scandrop_urls"] = list(CLIENT_SCANDROP_URLS)
+    return out
 
 
 def get_maintenance_mode(db: sqlite3.Connection) -> bool:
@@ -398,10 +427,311 @@ def send_verification_email(to_email: str, code: str, purpose: str) -> None:
     log.warning("MAIL NOT CONFIGURED (dev fallback) -> email=%s purpose=%s code=%s", to_email, purpose, code)
 
 
+
 # ==============================================================================
-# SQLite Storage
+# Zero-Dependency Cloudflare D1 HTTP Gateway Adapter (Active-Active Shared DB)
 # ==============================================================================
-def get_db() -> sqlite3.Connection:
+class D1Row:
+    """sqlite3.Row-compatible mapping + positional row."""
+
+    __slots__ = ("_cols", "_vals", "_map")
+
+    def __init__(self, row: dict[str, Any]):
+        self._cols = list(row.keys())
+        self._vals = [_d1_decode_val(row[k]) for k in self._cols]
+        self._map = dict(zip(self._cols, self._vals))
+
+    def keys(self) -> list[str]:
+        return list(self._cols)
+
+    def __getitem__(self, key: str | int) -> Any:
+        if isinstance(key, int):
+            return self._vals[key]
+        return self._map[key]
+
+    def __iter__(self):
+        return iter(self._vals)
+
+    def __len__(self) -> int:
+        return len(self._vals)
+
+
+def _d1_encode_param(v: Any) -> Any:
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return {"$blob": base64.b64encode(bytes(v)).decode("ascii")}
+    return v
+
+
+def _d1_decode_val(v: Any) -> Any:
+    if isinstance(v, dict) and set(v.keys()) == {"$blob"} and isinstance(v["$blob"], str):
+        return base64.b64decode(v["$blob"])
+    return v
+
+
+class D1Cursor:
+    def __init__(self, rows: list[D1Row], changes: int = 0, lastrowid: int = 0):
+        self._rows = rows
+        self._idx = 0
+        self.rowcount = changes
+        self.lastrowid = lastrowid
+
+    def fetchone(self) -> D1Row | None:
+        if self._idx >= len(self._rows):
+            return None
+        r = self._rows[self._idx]
+        self._idx += 1
+        return r
+
+    def fetchall(self) -> list[D1Row]:
+        rem = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return rem
+
+
+def _split_sql_script(script: str) -> list[str]:
+    stmts: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    for line in script.splitlines():
+        s = line.strip()
+        if not in_sq and (not s or s.startswith("--")):
+            continue
+        for ch in line:
+            if ch == "'":
+                in_sq = not in_sq
+            cur.append(ch)
+            if ch == ";" and not in_sq:
+                stmt = "".join(cur).strip().rstrip(";").strip()
+                if stmt:
+                    stmts.append(stmt)
+                cur = []
+        cur.append("\n")
+    tail = "".join(cur).strip().rstrip(";").strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+class D1Connection:
+    """Keep-alive HTTPS adapter to airhand-d1-gateway with dual-URL failover."""
+
+    def __init__(self, urls: list[str], token: str, timeout: float = 12.0):
+        self._urls = [u.strip().rstrip("/") for u in urls if u.strip()]
+        if not self._urls:
+            raise ValueError("D1Connection requires at least one gateway URL")
+        self._token = token
+        self._timeout = timeout
+        self._active_idx = 0
+        self._conns: dict[int, http.client.HTTPConnection] = {}
+
+    def _get_conn(self, idx: int) -> tuple[http.client.HTTPConnection, str]:
+        parsed = urllib.parse.urlsplit(self._urls[idx])
+        base_path = parsed.path.rstrip("/")
+        conn = self._conns.get(idx)
+        if conn is None:
+            if parsed.scheme == "http":
+                conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=self._timeout)
+            else:
+                conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=self._timeout)
+            self._conns[idx] = conn
+        return conn, f"{base_path}/sql"
+
+    def _drop_conn(self, idx: int) -> None:
+        c = self._conns.pop(idx, None)
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _post_batch(self, statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        payload = json.dumps({"statements": statements}, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+        n = len(self._urls)
+        last_err: Exception | None = None
+        for attempt in range(max(2, n * 2)):
+            idx = (self._active_idx + attempt) % n if n > 1 else 0
+            try:
+                conn, path = self._get_conn(idx)
+                conn.request("POST", path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status in (502, 503, 504):
+                    self._drop_conn(idx)
+                    last_err = sqlite3.OperationalError(f"D1 gateway HTTP {resp.status}")
+                    continue
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+                if resp.status == 200 and data.get("ok"):
+                    self._active_idx = idx
+                    return data.get("results") or []
+                err_msg = str(data.get("error") or f"D1 HTTP {resp.status}")
+                upper = err_msg.upper()
+                if "UNIQUE" in upper or "PRIMARY KEY" in upper or "FOREIGN KEY" in upper or "CONSTRAINT" in upper:
+                    raise sqlite3.IntegrityError(err_msg)
+                raise sqlite3.OperationalError(err_msg)
+            except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
+                if "D1 gateway HTTP" not in str(exc):
+                    raise
+                last_err = exc
+            except Exception as exc:
+                self._drop_conn(idx)
+                last_err = exc
+        raise sqlite3.OperationalError(f"D1 gateway unreachable: {last_err}")
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> D1Cursor:
+        clean = sql.strip()
+        if clean.upper().startswith("PRAGMA "):
+            return D1Cursor([])
+        res = self._post_batch([{"sql": clean, "params": [_d1_encode_param(x) for x in params]}])
+        first = res[0] if res else {}
+        rows = [D1Row(r) for r in (first.get("results") or [])]
+        meta = first.get("meta") or {}
+        return D1Cursor(rows, int(meta.get("changes") or 0), int(meta.get("last_row_id") or 0))
+
+    def executescript(self, script: str) -> None:
+        stmts = [s for s in _split_sql_script(script) if not s.upper().startswith("PRAGMA ")]
+        if not stmts:
+            return
+        for i in range(0, len(stmts), 100):
+            chunk = [{"sql": s, "params": []} for s in stmts[i : i + 100]]
+            self._post_batch(chunk)
+
+    def batch(self, statements: list[tuple[str, tuple[Any, ...] | list[Any]]]) -> list[D1Cursor]:
+        if not statements:
+            return []
+        payload = [{"sql": s.strip(), "params": [_d1_encode_param(x) for x in p]} for s, p in statements]
+        results = self._post_batch(payload)
+        out: list[D1Cursor] = []
+        for item in results:
+            rows = [D1Row(r) for r in (item.get("results") or [])]
+            meta = item.get("meta") or {}
+            out.append(D1Cursor(rows, int(meta.get("changes") or 0), int(meta.get("last_row_id") or 0)))
+        return out
+
+    def commit(self) -> None:
+        pass
+
+    def close(self) -> None:
+        for idx in list(self._conns.keys()):
+            self._drop_conn(idx)
+
+
+def is_d1_db(db: Any) -> bool:
+    return isinstance(db, D1Connection)
+
+
+def db_batch(db: Any, statements: list[tuple[str, tuple[Any, ...] | list[Any]]]) -> list[Any]:
+    if not statements:
+        return []
+    if isinstance(db, D1Connection):
+        return db.batch(statements)
+    out = []
+    for sql, params in statements:
+        out.append(db.execute(sql, params))
+    db.commit()
+    return out
+
+
+def repo_get(db: Any, uid: str, filename: str) -> tuple[bytes, int] | None:
+    row = db.execute(
+        "SELECT content, updated_at FROM repo_files WHERE user_id = ? AND filename = ?",
+        (uid, filename),
+    ).fetchone()
+    if row is not None:
+        return str(row["content"]).encode("utf-8"), int(row["updated_at"])
+    if not is_d1_db(db):
+        fp = REPO_DIR / uid / filename
+        if fp.is_file():
+            st = fp.stat()
+            return fp.read_bytes(), int(st.st_mtime * 1000)
+    return None
+
+
+def repo_list(db: Any, uid: str) -> list[tuple[str, int]]:
+    rows = db.execute(
+        "SELECT filename, LENGTH(CAST(content AS BLOB)) AS sz FROM repo_files WHERE user_id = ? ORDER BY filename ASC",
+        (uid,),
+    ).fetchall()
+    found = {str(r["filename"]): int(r["sz"] or 0) for r in rows}
+    if not is_d1_db(db):
+        udir = REPO_DIR / uid
+        if udir.is_dir():
+            for fp in sorted(udir.iterdir()):
+                if fp.is_file() and SAFE_REPO_FILE_RE.match(fp.name) and fp.name not in found:
+                    found[fp.name] = fp.stat().st_size
+    return sorted(found.items())
+
+
+def repo_all_sync_sizes(db: Any) -> dict[str, int]:
+    rows = db.execute(
+        "SELECT user_id, LENGTH(CAST(content AS BLOB)) AS sz FROM repo_files WHERE filename = 'airhand-sync.json'"
+    ).fetchall()
+    out = {str(r["user_id"]): int(r["sz"] or 0) for r in rows}
+    if not is_d1_db(db) and REPO_DIR.is_dir():
+        for udir in REPO_DIR.iterdir():
+            if udir.is_dir() and udir.name not in out:
+                sf = udir / "airhand-sync.json"
+                if sf.is_file():
+                    out[udir.name] = sf.stat().st_size
+    return out
+
+
+def repo_put(db: Any, uid: str, filename: str, data: bytes) -> tuple[bool, str]:
+    existing = repo_list(db, uid)
+    exists = any(name == filename for name, _ in existing)
+    if not exists and len(existing) >= MAX_REPO_FILES:
+        return False, "repo_file_limit_exceeded"
+    other_total = sum(sz for name, sz in existing if name != filename)
+    if other_total + len(data) > MAX_REPO_TOTAL_BYTES:
+        return False, "repo_quota_exceeded"
+    content = data.decode("utf-8", errors="replace")
+    db.execute(
+        "INSERT INTO repo_files (user_id, filename, content, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(user_id, filename) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
+        (uid, filename, content, now_ms()),
+    )
+    db.commit()
+    return True, ""
+
+
+def repo_delete(db: Any, uid: str, filename: str | None = None) -> None:
+    if filename is None:
+        db.execute("DELETE FROM repo_files WHERE user_id = ?", (uid,))
+    else:
+        db.execute("DELETE FROM repo_files WHERE user_id = ? AND filename = ?", (uid, filename))
+    db.commit()
+    if not is_d1_db(db):
+        if filename is None:
+            udir = REPO_DIR / uid
+            if udir.is_dir():
+                for fp in udir.iterdir():
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+                try:
+                    udir.rmdir()
+                except OSError:
+                    pass
+        else:
+            fp = REPO_DIR / uid / filename
+            if fp.is_file():
+                fp.unlink(missing_ok=True)
+
+
+# ==============================================================================
+# SQLite / D1 Storage
+# ==============================================================================
+def get_db() -> Any:
+    d1_urls = [u.strip() for u in (os.environ.get("D1_GATEWAY_URLS") or os.environ.get("D1_GATEWAY_URL") or D1_GATEWAY_URL).split(",") if u.strip()]
+    d1_tok = (os.environ.get("D1_GATEWAY_TOKEN") or D1_GATEWAY_TOKEN).strip()
+    if d1_urls and d1_tok:
+        log.info("Using Cloudflare D1 gateway (%d endpoint(s)): %s", len(d1_urls), d1_urls[0])
+        return D1Connection(d1_urls, d1_tok)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     REPO_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -539,6 +869,27 @@ def init_db() -> sqlite3.Connection:
                     supports_backbone INTEGER NOT NULL DEFAULT 0,
                     draining INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS repo_files (
+                    user_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, filename)
+                );
+                CREATE TABLE IF NOT EXISTS fixed_codes (
+                    code INTEGER PRIMARY KEY,
+                    secret_hash TEXT NOT NULL,
+                    prev_hash TEXT,
+                    last_seen INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS retired_codes (
+                    code INTEGER PRIMARY KEY,
+                    retired_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS code_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 );
                 """
             )
@@ -1089,6 +1440,9 @@ class AuthHandler(BaseHTTPRequestHandler):
             if path == "/v1/relays":
                 self.handle_relays_directory(db)
                 return
+            if path == "/v1/internal/codes/snapshot":
+                self.handle_internal_codes_snapshot(db)
+                return
             if path == "/v1/admin/bootstrap":
                 self.handle_admin_bootstrap(db)
                 return
@@ -1291,6 +1645,9 @@ class AuthHandler(BaseHTTPRequestHandler):
             if path == "/v1/telemetry/report":
                 self.handle_telemetry_report(db, body)
                 return
+            if path == "/v1/internal/codes/batch":
+                self.handle_internal_codes_batch(db, body)
+                return
         self.send_json(404, {"ok": False, "error": "not_found"})
 
     def do_PUT(self) -> None:
@@ -1335,16 +1692,15 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>"
                 "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
             ]
-            user_dir = REPO_DIR / user["id"]
-            if user_dir.is_dir():
-                for fpath in sorted(user_dir.iterdir()):
-                    if fpath.is_file() and SAFE_REPO_FILE_RE.match(fpath.name):
-                        st = fpath.stat()
-                        items.append(
-                            f"<d:response><d:href>/v1/repo/{fpath.name}</d:href>"
-                            f"<d:propstat><d:prop><d:getcontentlength>{st.st_size}</d:getcontentlength></d:prop>"
-                            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-                        )
+            with _DB_LOCK:
+                entries = repo_list(init_db(), user["id"])
+            for fname, fsize in entries:
+                if SAFE_REPO_FILE_RE.match(fname):
+                    items.append(
+                        f"<d:response><d:href>/v1/repo/{fname}</d:href>"
+                        f"<d:propstat><d:prop><d:getcontentlength>{fsize}</d:getcontentlength></d:prop>"
+                        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                    )
             xml = (
                 '<?xml version="1.0" encoding="utf-8"?>'
                 '<d:multistatus xmlns:d="DAV:">'
@@ -1938,13 +2294,13 @@ class AuthHandler(BaseHTTPRequestHandler):
         synced_users = 0
         new_users_7d = 0
         cutoff_7d = t - 7 * 86_400 * 1000
+        sync_sizes = repo_all_sync_sizes(db)
         for r in user_rows:
             active_cnt = int(r["active_sessions"] or 0)
             total_active_sessions += active_cnt
             if r["created_at"] >= cutoff_7d:
                 new_users_7d += 1
-            sync_file = REPO_DIR / r["id"] / "airhand-sync.json"
-            sync_bytes = sync_file.stat().st_size if sync_file.is_file() else 0
+            sync_bytes = sync_sizes.get(r["id"], 0)
             if sync_bytes > 0:
                 synced_users += 1
                 total_sync_bytes += sync_bytes
@@ -2070,15 +2426,15 @@ class AuthHandler(BaseHTTPRequestHandler):
             }
             for r in sess_rows
         ]
-        sync_file = REPO_DIR / uid / "airhand-sync.json"
+        sync_row = repo_get(db, uid, "airhand-sync.json")
         sync_info: dict[str, Any] = {"exists": False, "bytes": 0, "updated_at": 0, "device_count": 0}
-        if sync_file.is_file():
-            st = sync_file.stat()
+        if sync_row is not None:
+            raw_bytes, upd_at = sync_row
             sync_info["exists"] = True
-            sync_info["bytes"] = st.st_size
-            sync_info["updated_at"] = int(st.st_mtime * 1000)
+            sync_info["bytes"] = len(raw_bytes)
+            sync_info["updated_at"] = upd_at
             try:
-                parsed = json.loads(sync_file.read_text(encoding="utf-8"))
+                parsed = json.loads(raw_bytes.decode("utf-8"))
                 devs = parsed.get("devices") if isinstance(parsed, dict) else None
                 if isinstance(devs, list):
                     sync_info["device_count"] = len(devs)
@@ -2209,9 +2565,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         if u is None:
             self.send_json(404, {"ok": False, "error": "not_found"})
             return
-        sync_file = REPO_DIR / uid / "airhand-sync.json"
-        if sync_file.is_file():
-            sync_file.unlink()
+        repo_delete(db, uid, "airhand-sync.json")
         record_audit(db, adm["email"], "admin.clear_sync", u["email"], self.client_ip(), "清空云同步配置", "warn")
         self.send_json(200, {"ok": True})
 
@@ -2221,19 +2575,19 @@ class AuthHandler(BaseHTTPRequestHandler):
             return
         uid = str(body.get("user_id") or "").strip()
         code = str(body.get("code") or "").strip()
-        sync_file = REPO_DIR / uid / "airhand-sync.json"
-        if not uid or not code or not sync_file.is_file():
+        sync_row = repo_get(db, uid, "airhand-sync.json") if (uid and code) else None
+        if sync_row is None:
             self.send_json(404, {"ok": False, "error": "not_found"})
             return
         try:
-            parsed = json.loads(sync_file.read_text(encoding="utf-8"))
+            parsed = json.loads(sync_row[0].decode("utf-8"))
             devs = parsed.get("devices") if isinstance(parsed, dict) else None
             if not isinstance(devs, list):
                 self.send_json(400, {"ok": False, "error": "invalid_sync_file"})
                 return
             before = len(devs)
             parsed["devices"] = [d for d in devs if not (isinstance(d, dict) and str(d.get("code") or "").strip() == code)]
-            sync_file.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+            repo_put(db, uid, "airhand-sync.json", json.dumps(parsed, ensure_ascii=False, indent=2).encode("utf-8"))
             record_audit(db, adm["email"], "admin.sync_remove_device", f"{uid}#{code}", self.client_ip(), f"从云同步移除设备 #{code}", "warn")
             self.send_json(200, {"ok": True, "removed": before - len(parsed["devices"])})
         except Exception as exc:
@@ -2511,17 +2865,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         db.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM users WHERE id = ?", (uid,))
         db.commit()
-        user_dir = REPO_DIR / uid
-        if user_dir.is_dir():
-            for fp in user_dir.iterdir():
-                try:
-                    fp.unlink()
-                except OSError:
-                    pass
-            try:
-                user_dir.rmdir()
-            except OSError:
-                pass
+        repo_delete(db, uid, None)
         record_audit(db, adm["email"], "admin.user_delete", u["email"] if u else uid, self.client_ip(), "永久删除账号与云同步", "danger")
         self.send_json(200, {"ok": True})
 
@@ -2564,7 +2908,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True})
 
     # --- Per-User Single-File Cloud Sync (/v1/repo/<filename>) ---
-    def _repo_path(self, path: str) -> tuple[Path | None, tuple[int, str] | None]:
+    def _repo_auth(self, path: str) -> tuple[tuple[str, str] | None, tuple[int, str] | None]:
         with _DB_LOCK:
             db = init_db()
             user, _, err = authenticate_bearer(db, self.headers.get("Authorization"), self.client_ip())
@@ -2574,55 +2918,147 @@ class AuthHandler(BaseHTTPRequestHandler):
         filename = path[len("/v1/repo/") :].strip("/")
         if not SAFE_REPO_FILE_RE.match(filename):
             return None, (400, "invalid_filename")
-        user_dir = REPO_DIR / user["id"]
-        user_dir.mkdir(parents=True, exist_ok=True)
-        return user_dir / filename, None
+        return (user["id"], filename), None
 
     def handle_repo_get(self, path: str) -> None:
-        target, err = self._repo_path(path)
+        target, err = self._repo_auth(path)
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
         assert target is not None
-        if not target.is_file():
+        uid, filename = target
+        with _DB_LOCK:
+            found = repo_get(init_db(), uid, filename)
+        if found is None:
             self.send_json(404, {"ok": False, "error": "not_found"})
             return
-        self.send_bytes(200, target.read_bytes(), "application/json; charset=utf-8")
+        self.send_bytes(200, found[0], "application/json; charset=utf-8")
 
     def handle_repo_put(self, path: str) -> None:
-        target, err = self._repo_path(path)
+        target, err = self._repo_auth(path)
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
         assert target is not None
+        uid, filename = target
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length < 0 or length > MAX_REPO_BYTES:
             self.send_json(413, {"ok": False, "error": "payload_too_large"})
             return
-        user_dir = target.parent
-        existing_files = [p for p in user_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
-        if not target.is_file() and len(existing_files) >= MAX_REPO_FILES:
-            self.send_json(413, {"ok": False, "error": "repo_file_limit_exceeded"})
-            return
-        existing_total = sum(p.stat().st_size for p in existing_files if p != target)
-        if existing_total + length > MAX_REPO_TOTAL_BYTES:
-            self.send_json(413, {"ok": False, "error": "repo_quota_exceeded"})
-            return
         data = self.rfile.read(length) if length > 0 else b""
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(target)
+        with _DB_LOCK:
+            ok, reason = repo_put(init_db(), uid, filename, data)
+        if not ok:
+            self.send_json(413, {"ok": False, "error": reason})
+            return
         self.send_bytes(204, b"")
 
     def handle_repo_delete(self, path: str) -> None:
-        target, err = self._repo_path(path)
+        target, err = self._repo_auth(path)
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
         assert target is not None
-        if target.is_file():
-            target.unlink(missing_ok=True)
+        uid, filename = target
+        with _DB_LOCK:
+            repo_delete(init_db(), uid, filename)
         self.send_bytes(204, b"")
+
+    # --- Internal Fixed Control Codes Sync (/v1/internal/codes/{snapshot,batch}) ---
+    def handle_internal_codes_snapshot(self, db: Any) -> None:
+        if not self._is_telemetry_authorized():
+            self.send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        row = db.execute("SELECT value FROM code_meta WHERE key = 'server_key'").fetchone()
+        if row is None or len(str(row["value"]).strip()) != 64:
+            generated = secrets.token_hex(32)
+            db.execute("INSERT OR IGNORE INTO code_meta (key, value) VALUES ('server_key', ?)", (generated,))
+            db.commit()
+            row = db.execute("SELECT value FROM code_meta WHERE key = 'server_key'").fetchone()
+        server_key_hex = str(row["value"]).strip() if row is not None else secrets.token_hex(32)
+        fixed_rows = db.execute(
+            "SELECT code, secret_hash, prev_hash, last_seen FROM fixed_codes ORDER BY code ASC"
+        ).fetchall()
+        retired_rows = db.execute(
+            "SELECT code, retired_at FROM retired_codes ORDER BY code ASC"
+        ).fetchall()
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "server_key_hex": server_key_hex,
+                "fixed_codes": [
+                    {
+                        "code": int(r["code"]),
+                        "secret_hash": str(r["secret_hash"]),
+                        "prev_hash": str(r["prev_hash"]) if r["prev_hash"] is not None else None,
+                        "last_seen": int(r["last_seen"]),
+                    }
+                    for r in fixed_rows
+                ],
+                "retired_codes": [
+                    {"code": int(r["code"]), "retired_at": int(r["retired_at"])}
+                    for r in retired_rows
+                ],
+            },
+        )
+
+    def handle_internal_codes_batch(self, db: Any, body: dict[str, Any]) -> None:
+        if not self._is_telemetry_authorized():
+            self.send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        items = body.get("items")
+        if not isinstance(items, list) or len(items) > 500:
+            self.send_json(400, {"ok": False, "error": "invalid_items"})
+            return
+        stmts: list[tuple[str, tuple[Any, ...]]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                code = int(item.get("code"))
+            except (TypeError, ValueError):
+                continue
+            state = str(item.get("state") or "").strip().lower()
+            if state == "bound":
+                secret_hash = str(item.get("secret_hash") or "").strip()
+                prev_hash = item.get("prev_hash")
+                prev_val = str(prev_hash).strip() if prev_hash is not None else None
+                last_seen = int(item.get("last_seen") or int(time.time()))
+                if not secret_hash:
+                    continue
+                stmts.append(("DELETE FROM retired_codes WHERE code = ?", (code,)))
+                if item.get("if_absent"):
+                    stmts.append(
+                        (
+                            "INSERT OR IGNORE INTO fixed_codes (code, secret_hash, prev_hash, last_seen) VALUES (?, ?, ?, ?)",
+                            (code, secret_hash, prev_val, last_seen),
+                        )
+                    )
+                else:
+                    stmts.append(
+                        (
+                            "INSERT INTO fixed_codes (code, secret_hash, prev_hash, last_seen) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(code) DO UPDATE SET secret_hash=excluded.secret_hash, prev_hash=excluded.prev_hash, last_seen=excluded.last_seen",
+                            (code, secret_hash, prev_val, last_seen),
+                        )
+                    )
+            elif state == "retired":
+                retired_at = int(item.get("retired_at") or int(time.time()))
+                stmts.append(("DELETE FROM fixed_codes WHERE code = ?", (code,)))
+                stmts.append(
+                    (
+                        "INSERT INTO retired_codes (code, retired_at) VALUES (?, ?) "
+                        "ON CONFLICT(code) DO UPDATE SET retired_at=excluded.retired_at",
+                        (code, retired_at),
+                    )
+                )
+            elif state == "deleted":
+                stmts.append(("DELETE FROM fixed_codes WHERE code = ?", (code,)))
+                stmts.append(("DELETE FROM retired_codes WHERE code = ?", (code,)))
+        if stmts:
+            db_batch(db, stmts)
+        self.send_json(200, {"ok": True, "applied": len(items)})
 
 
     def _record_telemetry_event(
