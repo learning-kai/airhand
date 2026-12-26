@@ -60,10 +60,47 @@ pub enum Owner {
     Other,
 }
 
+/// 远端共享控制码同步配置（通过本机或对端 auth-server 代理写入 Cloudflare D1）
+#[derive(Clone, Debug)]
+pub struct RemoteSyncConfig {
+    pub base_url: String,
+    pub token: String,
+}
+
+impl RemoteSyncConfig {
+    pub fn from_env() -> Option<Self> {
+        let base_url = std::env::var("AIRHAND_CODES_SYNC_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))?;
+        let token = std::env::var("AIRHAND_CODES_SYNC_TOKEN")
+            .or_else(|_| std::env::var("AIRHAND_TELEMETRY_TOKEN"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        Some(Self { base_url, token })
+    }
+}
+
+/// 从远端 `/v1/internal/codes/snapshot` 拉取到的权威快照
+pub struct RemoteSnapshot {
+    pub server_key: [u8; 32],
+    entries: HashMap<u32, Binding>,
+    retired: HashMap<u32, i64>,
+}
+
+#[derive(Clone)]
+struct RemoteDirty {
+    row: Option<Row>,
+    if_absent: bool,
+}
+
 #[derive(Default)]
 struct Writes {
-    /// `None`：两张表里都没有这个控制码了
+    /// `None`：两张表里都没有这个控制码了（写本地 SQLite）
     dirty: HashMap<u32, Option<Row>>,
+    /// 待推送至远端共享存储的变更（不阻塞本地 SQLite 落盘屏障）
+    remote_dirty: HashMap<u32, RemoteDirty>,
     /// 排进来的最后一次写入的序号
     queued: u64,
     writing: bool,
@@ -82,7 +119,153 @@ pub struct Bindings {
     /// 作废了的控制码和作废的时间（[`Bindings::retire`]）。和 `entries` 不会有同一个控制码
     retired: HashMap<u32, i64>,
     store: Option<Arc<Store>>,
+    remote: Option<RemoteSyncConfig>,
     key: [u8; 32],
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn remote_http_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build(),
+    )
+}
+
+/// 从 auth-server 拉取全局权威 `server_key` 与所有固定/作废控制码
+pub fn fetch_remote_snapshot(cfg: &RemoteSyncConfig) -> Result<RemoteSnapshot> {
+    let agent = remote_http_agent();
+    let url = format!("{}/v1/internal/codes/snapshot", cfg.base_url);
+    let mut resp = agent
+        .get(&url)
+        .header("X-Telemetry-Token", &cfg.token)
+        .call()
+        .with_context(|| format!("GET {url} failed"))?;
+    let body_str = resp.body_mut().read_to_string()?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body_str).context("invalid JSON from codes snapshot")?;
+    if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        bail!("codes snapshot returned not-ok: {body_str}");
+    }
+    let key_hex = v
+        .get("server_key_hex")
+        .and_then(|x| x.as_str())
+        .context("missing server_key_hex in codes snapshot")?;
+    let key_bytes = hex_decode(key_hex).context("invalid server_key_hex")?;
+    let server_key = <[u8; 32]>::try_from(key_bytes.as_slice())
+        .context("server_key_hex must be 32 bytes")?;
+
+    let mut entries = HashMap::new();
+    if let Some(arr) = v.get("fixed_codes").and_then(|x| x.as_array()) {
+        for item in arr {
+            let Some(code) = item.get("code").and_then(|x| x.as_u64()).map(|x| x as u32) else {
+                continue;
+            };
+            let Some(hash) = item
+                .get("secret_hash")
+                .and_then(|x| x.as_str())
+                .and_then(hex_decode)
+            else {
+                continue;
+            };
+            let prev = item
+                .get("prev_hash")
+                .and_then(|x| x.as_str())
+                .and_then(hex_decode);
+            let last_seen = item.get("last_seen").and_then(|x| x.as_i64()).unwrap_or(0);
+            entries.insert(code, Binding { hash, prev, last_seen });
+        }
+    }
+
+    let mut retired = HashMap::new();
+    if let Some(arr) = v.get("retired_codes").and_then(|x| x.as_array()) {
+        for item in arr {
+            let Some(code) = item.get("code").and_then(|x| x.as_u64()).map(|x| x as u32) else {
+                continue;
+            };
+            let retired_at = item.get("retired_at").and_then(|x| x.as_i64()).unwrap_or(0);
+            retired.insert(code, retired_at);
+        }
+    }
+
+    Ok(RemoteSnapshot {
+        server_key,
+        entries,
+        retired,
+    })
+}
+
+fn push_remote_batch(
+    agent: &ureq::Agent,
+    cfg: &RemoteSyncConfig,
+    batch: &HashMap<u32, RemoteDirty>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let url = format!("{}/v1/internal/codes/batch", cfg.base_url);
+    let mut all_items = Vec::with_capacity(batch.len());
+    for (code, dirty) in batch {
+        let obj = match &dirty.row {
+            Some(Row::Bound(b)) => serde_json::json!({
+                "code": code,
+                "state": "bound",
+                "secret_hash": hex_encode(&b.hash),
+                "prev_hash": b.prev.as_deref().map(hex_encode),
+                "last_seen": b.last_seen,
+                "if_absent": dirty.if_absent,
+            }),
+            Some(Row::Retired(at)) => serde_json::json!({
+                "code": code,
+                "state": "retired",
+                "retired_at": at,
+            }),
+            None => serde_json::json!({
+                "code": code,
+                "state": "deleted",
+            }),
+        };
+        all_items.push(obj);
+    }
+    for chunk in all_items.chunks(400) {
+        let payload = serde_json::json!({ "items": chunk }).to_string();
+        let mut resp = agent
+            .post(&url)
+            .header("X-Telemetry-Token", &cfg.token)
+            .header("Content-Type", "application/json")
+            .send(payload.as_bytes())
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status();
+        if status.as_u16() >= 300 {
+            let txt = resp.body_mut().read_to_string().unwrap_or_default();
+            bail!("POST {url} returned HTTP {}: {txt}", status.as_u16());
+        }
+    }
+    Ok(())
 }
 
 /// 等到某一时刻之前排进来的写入都落盘（[`Bindings::barrier`]）
@@ -198,74 +381,102 @@ fn load_key(db: &Connection) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-fn writer(mut db: Connection, store: Arc<Store>) {
+fn writer(mut db: Connection, store: Arc<Store>, remote: Option<RemoteSyncConfig>) {
+    let agent = remote.as_ref().map(|_| remote_http_agent());
     loop {
-        let (batch, upto) = {
+        let (batch, remote_batch, upto) = {
             let mut s = store.state.lock().unwrap();
-            while s.dirty.is_empty() && !s.stop {
+            while s.dirty.is_empty() && s.remote_dirty.is_empty() && !s.stop {
                 s = store.cv.wait(s).unwrap();
             }
-            if s.dirty.is_empty() && s.stop {
+            if s.dirty.is_empty() && s.remote_dirty.is_empty() && s.stop {
                 break;
             }
             s.writing = true;
-            (std::mem::take(&mut s.dirty), s.queued)
+            (
+                std::mem::take(&mut s.dirty),
+                std::mem::take(&mut s.remote_dirty),
+                s.queued,
+            )
         };
-        let result = (|| -> rusqlite::Result<()> {
-            let tx = db.transaction()?;
-            // 每个控制码两张表都写：从一张换到另一张（作废、作废了的分给新的被控端）在同一个事务里
-            for (code, row) in &batch {
-                if !matches!(row, Some(Row::Bound(_))) {
-                    tx.execute("DELETE FROM fixed_codes WHERE code = ?1", [code])?;
-                }
-                if !matches!(row, Some(Row::Retired(_))) {
-                    tx.execute("DELETE FROM retired_codes WHERE code = ?1", [code])?;
-                }
-                match row {
-                    Some(Row::Bound(b)) => {
-                        tx.execute(
-                        "INSERT INTO fixed_codes (code, secret_hash, prev_hash, last_seen) VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (code) DO UPDATE SET secret_hash = excluded.secret_hash,
-                           prev_hash = excluded.prev_hash, last_seen = excluded.last_seen",
-                        params![code, &b.hash, &b.prev, b.last_seen])?;
+        let result = if batch.is_empty() {
+            Ok(())
+        } else {
+            (|| -> rusqlite::Result<()> {
+                let tx = db.transaction()?;
+                // 每个控制码两张表都写：从一张换到另一张（作废、作废了的分给新的被控端）在同一个事务里
+                for (code, row) in &batch {
+                    if !matches!(row, Some(Row::Bound(_))) {
+                        tx.execute("DELETE FROM fixed_codes WHERE code = ?1", [code])?;
                     }
-                    Some(Row::Retired(at)) => {
-                        tx.execute(
-                            "INSERT INTO retired_codes (code, retired_at) VALUES (?1, ?2)
-                             ON CONFLICT (code) DO UPDATE SET retired_at = excluded.retired_at",
-                            params![code, at],
-                        )?;
+                    if !matches!(row, Some(Row::Retired(_))) {
+                        tx.execute("DELETE FROM retired_codes WHERE code = ?1", [code])?;
                     }
-                    None => {}
+                    match row {
+                        Some(Row::Bound(b)) => {
+                            tx.execute(
+                            "INSERT INTO fixed_codes (code, secret_hash, prev_hash, last_seen) VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT (code) DO UPDATE SET secret_hash = excluded.secret_hash,
+                               prev_hash = excluded.prev_hash, last_seen = excluded.last_seen",
+                            params![code, &b.hash, &b.prev, b.last_seen])?;
+                        }
+                        Some(Row::Retired(at)) => {
+                            tx.execute(
+                                "INSERT INTO retired_codes (code, retired_at) VALUES (?1, ?2)
+                                 ON CONFLICT (code) DO UPDATE SET retired_at = excluded.retired_at",
+                                params![code, at],
+                            )?;
+                        }
+                        None => {}
+                    }
+                }
+                tx.commit()
+            })()
+        };
+        let local_failed = result.is_err();
+        {
+            let mut s = store.state.lock().unwrap();
+            s.writing = false;
+            match result {
+                // 这一批包含了 upto 之前排进来的全部写入（同一个控制码只留最新的值）
+                Ok(()) => {
+                    store.committed.send_modify(|c| *c = (*c).max(upto));
+                }
+                Err(e) => {
+                    warn!(
+                        "control code database: write failed ({e}); the changes are still in effect in memory, retrying"
+                    );
+                    if s.stop {
+                        store.cv.notify_all();
+                        break;
+                    }
+                    for (code, b) in batch {
+                        s.dirty.entry(code).or_insert(b);
+                    }
                 }
             }
-            tx.commit()
-        })();
-        let failed = result.is_err();
-        let mut s = store.state.lock().unwrap();
-        s.writing = false;
-        match result {
-            // 这一批包含了 upto 之前排进来的全部写入（同一个控制码只留最新的值）
-            Ok(()) => {
-                store.committed.send_modify(|c| *c = (*c).max(upto));
-            }
-            Err(e) => {
-                warn!(
-                    "control code database: write failed ({e}); the changes are still in effect in memory, retrying"
-                );
-                if s.stop {
-                    store.cv.notify_all();
-                    break;
-                }
-                for (code, b) in batch {
-                    s.dirty.entry(code).or_insert(b);
+            store.cv.notify_all();
+        }
+        let mut remote_failed = false;
+        if let (Some(rcfg), Some(ag)) = (&remote, &agent) {
+            if !remote_batch.is_empty() {
+                if let Err(e) = push_remote_batch(ag, rcfg, &remote_batch) {
+                    warn!("remote codes sync push failed ({e}); will retry");
+                    remote_failed = true;
+                    let mut s = store.state.lock().unwrap();
+                    if s.stop {
+                        break;
+                    }
+                    for (code, item) in remote_batch {
+                        s.remote_dirty.entry(code).or_insert(item);
+                    }
                 }
             }
         }
-        store.cv.notify_all();
-        drop(s);
-        if failed {
+        if local_failed {
             std::thread::sleep(Duration::from_millis(250));
+        } else if remote_failed {
+            std::thread::sleep(Duration::from_millis(1000));
         }
     }
 }
@@ -274,19 +485,75 @@ impl Bindings {
     /// `None` 显式选择内存模式；配置了数据库时，任何初始化错误都必须阻止启动。
     /// 否则空绑定表会把已有控制码重新分配，新的服务器密钥也会使旧凭证失效。
     pub fn open(path: Option<&Path>) -> Result<Self> {
+        Self::open_with_remote(path, None)
+    }
+
+    pub fn open_with_remote(path: Option<&Path>, remote: Option<RemoteSyncConfig>) -> Result<Self> {
         let Some(path) = path else {
             return Ok(Self {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
                 store: None,
+                remote: None,
                 key: rand::random(),
             });
         };
-        let ((entries, retired), key, db) = open(path)
+        let ((mut entries, mut retired), mut key, db) = open(path)
             .and_then(|db| Ok((load(&db)?, load_key(&db)?, db)))
             .with_context(|| {
                 format!("can't load control code ownership from {}", path.display())
             })?;
+        if let Some(rcfg) = &remote {
+            match fetch_remote_snapshot(rcfg) {
+                Ok(snap) => {
+                    if snap.server_key != key {
+                        key = snap.server_key;
+                        if let Err(e) = db.execute(
+                            "INSERT INTO meta (key, value) VALUES ('server_key', ?1)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            [key.as_slice()],
+                        ) {
+                            warn!("failed to mirror authoritative server_key to local cache: {e}");
+                        }
+                    }
+                    let mut merged_fixed = 0usize;
+                    let mut merged_retired = 0usize;
+                    for (code, b) in snap.entries {
+                        if !snap.retired.contains_key(&code) {
+                            let replace = entries
+                                .get(&code)
+                                .is_none_or(|cur| b.last_seen >= cur.last_seen);
+                            if replace {
+                                retired.remove(&code);
+                                entries.insert(code, b);
+                                merged_fixed += 1;
+                            }
+                        }
+                    }
+                    for (code, at) in snap.retired {
+                        let should_retire = entries.get(&code).is_none_or(|cur| at >= cur.last_seen);
+                        if should_retire {
+                            entries.remove(&code);
+                            retired.insert(code, at);
+                            merged_retired += 1;
+                        }
+                    }
+                    info!(
+                        "remote codes sync ({}) loaded: merged {} fixed, {} retired (total: {} fixed, {} retired)",
+                        rcfg.base_url,
+                        merged_fixed,
+                        merged_retired,
+                        entries.len(),
+                        retired.len()
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "remote codes sync startup fetch failed ({e}); continuing with local SQLite cache"
+                    );
+                }
+            }
+        }
         info!(
             "control code database {}: {} fixed control code(s), {} retired control code(s)",
             path.display(),
@@ -299,16 +566,88 @@ impl Bindings {
             committed: watch::Sender::new(0),
         });
         let worker = store.clone();
+        let worker_remote = remote.clone();
         std::thread::Builder::new()
             .name("airhand-codes".into())
-            .spawn(move || writer(db, worker))
+            .spawn(move || writer(db, worker, worker_remote))
             .context("can't start the code persistence worker")?;
         Ok(Self {
             entries,
             retired,
             store: Some(store),
+            remote,
             key,
         })
+    }
+
+    pub fn remote_config(&self) -> Option<&RemoteSyncConfig> {
+        self.remote.as_ref()
+    }
+
+    /// 合并远端快照：跳过本地尚未落盘或尚未推送的脏控制码，将新学到的记录同步写回本地 SQLite 缓存
+    pub fn merge_remote_snapshot(&mut self, snap: RemoteSnapshot) -> usize {
+        let mut pending_local: Vec<u32> = Vec::new();
+        let locked_dirty: std::collections::HashSet<u32> = self
+            .store
+            .as_ref()
+            .map(|st| {
+                let s = st.state.lock().unwrap();
+                s.dirty
+                    .keys()
+                    .chain(s.remote_dirty.keys())
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (code, b) in snap.entries {
+            if locked_dirty.contains(&code) || snap.retired.contains_key(&code) {
+                continue;
+            }
+            let changed = match self.entries.get(&code) {
+                None => true,
+                Some(cur) => {
+                    b.last_seen > cur.last_seen
+                        || (b.last_seen == cur.last_seen && (b.hash != cur.hash || b.prev != cur.prev))
+                }
+            };
+            if changed {
+                self.retired.remove(&code);
+                self.entries.insert(code, b);
+                pending_local.push(code);
+            }
+        }
+        for (code, at) in snap.retired {
+            if locked_dirty.contains(&code) {
+                continue;
+            }
+            let should_retire = match (self.entries.get(&code), self.retired.get(&code)) {
+                (Some(cur), _) => at >= cur.last_seen,
+                (None, Some(&cur_at)) => at > cur_at,
+                (None, None) => true,
+            };
+            if should_retire {
+                self.entries.remove(&code);
+                self.retired.insert(code, at);
+                pending_local.push(code);
+            }
+        }
+        if !pending_local.is_empty() {
+            if let Some(store) = &self.store {
+                let mut s = store.state.lock().unwrap();
+                for code in &pending_local {
+                    let row = match (self.entries.get(code), self.retired.get(code)) {
+                        (Some(b), _) => Some(Row::Bound(b.clone())),
+                        (None, Some(at)) => Some(Row::Retired(*at)),
+                        (None, None) => None,
+                    };
+                    s.queued += 1;
+                    s.dirty.insert(*code, row);
+                }
+                store.cv.notify_one();
+            }
+        }
+        pending_local.len()
     }
 
     /// 服务器自己的密钥（随数据库保存；没有数据库时每次启动随机生成）
@@ -368,6 +707,10 @@ impl Bindings {
     }
 
     fn persist(&self, code: u32) {
+        self.persist_with_flag(code, false);
+    }
+
+    fn persist_with_flag(&self, code: u32, if_absent: bool) {
         if let Some(store) = &self.store {
             let row = match (self.entries.get(&code), self.retired.get(&code)) {
                 (Some(b), _) => Some(Row::Bound(b.clone())),
@@ -376,7 +719,10 @@ impl Bindings {
             };
             let mut s = store.state.lock().unwrap();
             s.queued += 1;
-            s.dirty.insert(code, row);
+            s.dirty.insert(code, row.clone());
+            if self.remote.is_some() {
+                s.remote_dirty.insert(code, RemoteDirty { row, if_absent });
+            }
             store.cv.notify_one();
         }
     }
@@ -385,6 +731,7 @@ impl Bindings {
     /// 返回绑定有没有实质的变化（新绑定、换了密钥）：有的话调用方要等它落盘（[`Bindings::barrier`]）
     /// 再告诉被控端，否则服务器崩溃之后被控端拿着新密钥也取不回控制码。作废了的控制码分给它时，作废的记录随之去掉
     pub fn bind(&mut self, code: u32, secret: &[u8; 16], prev: Option<&[u8; 16]>) -> bool {
+        let was_absent = !self.entries.contains_key(&code) && !self.retired.contains_key(&code);
         self.retired.remove(&code);
         let hash = secret_hash(secret);
         let changed = self.entries.get(&code).is_none_or(|b| b.hash != hash);
@@ -396,7 +743,7 @@ impl Bindings {
                 last_seen: now(),
             },
         );
-        self.persist(code);
+        self.persist_with_flag(code, was_absent);
         changed
     }
 
@@ -715,4 +1062,91 @@ mod tests {
         assert_eq!(v, SCHEMA_VERSION);
         assert_eq!(rows(&path, 123456), (1, 0));
     }
+
+    #[tokio::test]
+    async fn remote_sync_shares_server_key_and_merges_cross_node_bindings() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let shared_key_hex = "ab".repeat(32);
+        let shared_state: Arc<Mutex<HashMap<u32, serde_json::Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state_srv = shared_state.clone();
+        let key_srv = shared_key_hex.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 8192];
+                let Ok(n) = stream.read(&mut buf) else { continue };
+                if n == 0 { continue; }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /v1/internal/codes/snapshot") {
+                    let guard = state_srv.lock().unwrap();
+                    let fixed: Vec<_> = guard.values().cloned().collect();
+                    serde_json::json!({
+                        "ok": true,
+                        "server_key_hex": key_srv,
+                        "fixed_codes": fixed,
+                        "retired_codes": []
+                    }).to_string()
+                } else if first_line.starts_with("POST /v1/internal/codes/batch") {
+                    if let Some(pos) = req.find("\r\n\r\n") {
+                        let body = &req[pos + 4..];
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                                let mut guard = state_srv.lock().unwrap();
+                                for item in items {
+                                    if item.get("state").and_then(|x| x.as_str()) == Some("bound") {
+                                        if let Some(code) = item.get("code").and_then(|x| x.as_u64()) {
+                                            let if_absent = item.get("if_absent").and_then(|x| x.as_bool()).unwrap_or(false);
+                                            if !if_absent || !guard.contains_key(&(code as u32)) {
+                                                guard.insert(code as u32, item.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    r#"{"ok":true,"applied":1}"#.to_string()
+                } else {
+                    r#"{"ok":false}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let rcfg = RemoteSyncConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            token: "unit-test-token".into(),
+        };
+
+        // Node A opens and binds code 456789
+        let path_a = temp();
+        let mut node_a = Bindings::open_with_remote(Some(&path_a), Some(rcfg.clone())).unwrap();
+        assert_eq!(node_a.server_key(), [0xab; 32]);
+        let secret = [0x42u8; 16];
+        assert!(node_a.bind(456789, &secret, None));
+        assert!(node_a.barrier().wait(Duration::from_secs(2)).await);
+        // Allow background writer thread a moment to finish HTTP POST
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Node B opens against the same remote gateway -> inherits identical server_key and code 456789
+        let path_b = temp();
+        let node_b = Bindings::open_with_remote(Some(&path_b), Some(rcfg)).unwrap();
+        assert_eq!(node_b.server_key(), node_a.server_key());
+        assert_eq!(node_b.check(456789, &secret), Owner::Current);
+
+        let _ = std::fs::remove_dir_all(path_a.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path_b.parent().unwrap());
+    }
+
 }

@@ -433,6 +433,7 @@ async fn main() -> Result<()> {
             backbone: backbone_mesh.clone(),
         },
     )?;
+    broker.spawn_codes_sync();
 
     let cert = tls::load_or_generate(&cert_path, &key_path, &names)?;
     info!("Certificate SHA-256 fingerprint: {}", cert.fingerprint);

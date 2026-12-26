@@ -535,6 +535,7 @@ pub struct Broker {
     blocked_ips: Mutex<std::collections::HashSet<std::net::IpAddr>>,
     /// 管理员动态下发的中继文件上限覆盖：`-1` 沿用启动配置，`-2` 不限，`>=0` 字节上限
     file_limit_override: std::sync::atomic::AtomicI64,
+    last_remote_codes_pull_ms: AtomicU64,
 }
 
 /// 实时遥测快照（推送给 auth-server 管理控制台）
@@ -692,7 +693,12 @@ impl Broker {
         relay_authorizer: Arc<dyn RelayAuthorizer>,
         fabric_cfg: FabricConfig,
     ) -> Result<Arc<Self>> {
-        let bindings = Bindings::open(cfg.db.as_deref())?;
+        let remote_sync = cfg
+            .db
+            .is_some()
+            .then(crate::codes::RemoteSyncConfig::from_env)
+            .flatten();
+        let bindings = Bindings::open_with_remote(cfg.db.as_deref(), remote_sync)?;
         Ok(Arc::new(Self {
             cfg,
             relay_authorizer,
@@ -727,6 +733,7 @@ impl Broker {
             sessions_ended: AtomicU64::new(0),
             blocked_ips: Mutex::default(),
             file_limit_override: std::sync::atomic::AtomicI64::new(-1),
+            last_remote_codes_pull_ms: AtomicU64::new(0),
         }))
     }
 
@@ -741,6 +748,59 @@ impl Broker {
         fabric_cfg: FabricConfig,
     ) -> Result<Arc<Self>> {
         Self::new_with_authorizer_and_fabric(cfg, Arc::new(TestRelayAuthorizer(true)), fabric_cfg)
+    }
+
+    /// 启动后台定期控制码快照同步任务（仅当配置了 AIRHAND_CODES_SYNC_URL 时生效）
+    pub fn spawn_codes_sync(self: &Arc<Self>) {
+        if self.bindings.lock().remote_config().is_none() {
+            return;
+        }
+        let broker = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // 跳过启动即刻 tick（启动时已拉过一次）
+            loop {
+                ticker.tick().await;
+                broker.refresh_codes_from_remote(Duration::from_secs(10)).await;
+            }
+        });
+    }
+
+    /// 按需/定期拉取远端共享控制码快照，受 min_interval 节流保护，避免高频回源
+    pub(super) async fn refresh_codes_from_remote(&self, min_interval: Duration) {
+        let Some(cfg) = self.bindings.lock().remote_config().cloned() else {
+            return;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let min_ms = min_interval.as_millis() as u64;
+        let prev = self.last_remote_codes_pull_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < min_ms {
+            return;
+        }
+        if self
+            .last_remote_codes_pull_ms
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || crate::codes::fetch_remote_snapshot(&cfg)).await {
+            Ok(Ok(snap)) => {
+                let merged = self.bindings.lock().merge_remote_snapshot(snap);
+                if merged > 0 {
+                    info!("remote codes sync: merged {merged} updated control code(s)");
+                }
+            }
+            Ok(Err(e)) => {
+                warn!("remote codes sync pull failed: {e}");
+            }
+            Err(e) => {
+                warn!("remote codes sync task join failed: {e}");
+            }
+        }
     }
 
     pub fn mode(&self) -> fabric::ServerMode {

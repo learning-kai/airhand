@@ -277,6 +277,16 @@ impl Broker {
                     },
                     None,
                 ) => {
+                    if let Some(r) = reclaim.filter(|r| (CODE_MIN..=CODE_MAX).contains(&r.code)) {
+                        let needs_pull = {
+                            let bindings = self.bindings.lock();
+                            bindings.remote_config().is_some()
+                                && matches!(bindings.check(r.code, &r.secret), Owner::Other)
+                        };
+                        if needs_pull {
+                            self.refresh_codes_from_remote(Duration::from_secs(5)).await;
+                        }
+                    }
                     let (got, barrier) = match self.register(host, reclaim, keep, rekey) {
                         Ok(r) => r,
                         Err(refused) => {
