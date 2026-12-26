@@ -662,8 +662,15 @@ impl ControllerService {
             .as_deref()
             .filter(|key| !key.trim().is_empty())
             .and_then(secure::unhex32);
-        if let Some(saved_host_key) =
-            saved_host_key.filter(|key| key != self.inner.identity.public())
+        let broker_online = self.inner.live.lock().unwrap().is_some();
+
+        // Only use standalone zero-relay LAN direct discovery when the broker is unavailable.
+        // When a relay broker is connected, prefer the original dual-leg relay-first connect path:
+        // instant first frame (~200-400ms) + full background P2P punching + seamless hot upgrade
+        // + zero-disconnect fallback to relay on P2P drops.
+        if !broker_online
+            && let Some(saved_host_key) =
+                saved_host_key.filter(|key| key != self.inner.identity.public())
         {
             let discovery_deadline = (TokioInstant::now() + DIRECT_DISCOVERY_BUDGET).min(deadline);
             let hint = self
@@ -742,6 +749,24 @@ impl ControllerService {
         }
         let code = resolved_code.as_deref().unwrap_or(code);
         let parsed_code = airhand_proto::parse_code(code).ok_or(Problem::InvalidCode)?;
+
+        // Fast dual-leg path (original AirHand algorithm): connect via relay immediately,
+        // launching full background STUN/NAT4/Disco/DPI-masked P2P punching with seamless failover.
+        // Fall back to pre-session DirectRendezvous only if the account is strictly P2P-only
+        // (`Problem::DirectRequired`).
+        if broker_online {
+            match tokio::time::timeout_at(
+                handshake_deadline,
+                self.connect_via_relay(code, opts.clone(), ui.clone(), frontend, None),
+            )
+            .await
+            {
+                Ok(Err(Problem::DirectRequired)) => {}
+                Ok(result) => return result,
+                Err(_) => return Err(Problem::ServerTimeout),
+            }
+        }
+
         let mut rendezvous_host = None;
         let lookup_live = self
             .inner
