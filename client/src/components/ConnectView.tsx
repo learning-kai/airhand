@@ -985,6 +985,11 @@ function ThisPcPanel({ onShowQr }: { onShowQr: () => void }) {
               <div className="uu-inline-row">
                 <label className="st-row-main" htmlFor={sleepSwitchId}>
                   <span className="st-row-title">{t("tray.preventSleep")}</span>
+                  <span className="st-row-hint">
+                    {/^[ -]+$/.test(t("tray.preventSleep"))
+                      ? "Recommended for unattended access so your PC stays reachable"
+                      : "出门远控建议开启，防止电脑自动休眠后连不上"}
+                  </span>
                 </label>
                 <input
                   id={sleepSwitchId}

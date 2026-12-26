@@ -66,7 +66,7 @@
     <string name="device_ungrouped">Ungrouped</string>
     <string name="device_edit_group">Edit group</string>
     <string name="connect_title">Connect to a device</string>
-    <string name="connect_hint">6-digit code · Direct preferred</string>
+    <string name="connect_hint">Open AirHand on your PC to see its 6-digit code, or scan its QR</string>
     <string name="connect_paste">Paste code</string>
     <string name="connect_no_code_in_clipboard">There\'s no control code on the clipboard</string>
     <string name="my_devices">My devices</string>

@@ -66,7 +66,7 @@
     <string name="device_ungrouped">未分类</string>
     <string name="device_edit_group">编辑分组</string>
     <string name="connect_title">连接设备</string>
-    <string name="connect_hint">输入对方屏幕上的 6 位控制码，或点右侧扫码一键连接</string>
+    <string name="connect_hint">打开对方电脑上的 AirHand 即可看到 6 位控制码，或直接扫码连接</string>
     <string name="connect_paste">粘贴控制码</string>
     <string name="connect_no_code_in_clipboard">剪贴板里没有控制码</string>
     <string name="my_devices">我的设备</string>

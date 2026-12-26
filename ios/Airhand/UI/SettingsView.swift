@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var confirmForget = false
     @State private var confirmClear = false
     @State private var showTips = false
+    @State private var showAdvancedServer = false
     @State private var hostCode = SavedHostCode.load()
     @State private var paired = PairingFile.pairedCount
 
@@ -35,28 +36,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 4) {
-                        TextField(L.t("server_address"), text: $server, prompt: Text("relay.example.com:4433"))
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        if let e = serverError { Text(e).font(.caption).foregroundStyle(Theme.bad) }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        TextField(L.t("server_fingerprint"), text: $fingerprint, prompt: Text(L.t("server_fingerprint")), axis: .vertical)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(.callout.monospaced())
-                        if let e = fpError {
-                            Text(e).font(.caption).foregroundStyle(Theme.bad)
-                        } else if fingerprint.isEmpty {
-                            Text(app.settings.trustFp.map { L.t("fingerprint_learned", String($0.prefix(12))) } ?? L.t("fingerprint_none"))
-                                .font(.caption).foregroundStyle(Theme.sub)
-                        }
-                    }
-                } header: {
-                    Text(L.t("settings_server"))
-                } footer: {
-                    Text(L.t("fingerprint_hint"))
-                }
-
                 Section(L.t("settings_this_device")) {
                     VStack(alignment: .leading, spacing: 4) {
                         TextField(L.t("device_name"), text: $name, prompt: Text(AppModel.deviceName(AppSettings())))
@@ -75,6 +54,46 @@ struct SettingsView: View {
                                 .font(.caption).foregroundStyle(Theme.sub)
                         }
                     }
+                }
+
+                Section {
+                    DisclosureGroup(
+                        isExpanded: Binding(
+                            get: { showAdvancedServer || server.trimmingCharacters(in: .whitespaces).isEmpty || serverError != nil || fpError != nil },
+                            set: { showAdvancedServer = $0 }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField(L.t("server_address"), text: $server, prompt: Text("relay.example.com:4433"))
+                                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                            if let e = serverError { Text(e).font(.caption).foregroundStyle(Theme.bad) }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField(L.t("server_fingerprint"), text: $fingerprint, prompt: Text(L.t("server_fingerprint")), axis: .vertical)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled().font(.callout.monospaced())
+                            if let e = fpError {
+                                Text(e).font(.caption).foregroundStyle(Theme.bad)
+                            } else if fingerprint.isEmpty {
+                                Text(app.settings.trustFp.map { L.t("fingerprint_learned", String($0.prefix(12))) } ?? L.t("fingerprint_none"))
+                                    .font(.caption).foregroundStyle(Theme.sub)
+                            }
+                        }
+                        Text(L.t("fingerprint_hint"))
+                            .font(.caption)
+                            .foregroundStyle(Theme.sub)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "高级连接设置（自建服务器）" : "Advanced Server Settings")
+                                .foregroundStyle(Theme.text)
+                            Text(server.trimmingCharacters(in: .whitespaces).isEmpty
+                                 ? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "未配置" : "Not configured")
+                                 : (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "已配置默认中转（普通用户无需修改）" : "Configured (leave as default)"))
+                                .font(.caption)
+                                .foregroundStyle(Theme.sub)
+                        }
+                    }
+                } header: {
+                    Text(L.t("settings_server"))
                 }
 
                 if dirty {

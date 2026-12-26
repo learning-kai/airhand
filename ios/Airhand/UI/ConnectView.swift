@@ -113,7 +113,11 @@ struct ConnectView: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L.t("connect_title")).font(.headline.weight(.semibold)).foregroundStyle(Theme.text)
-                        Text(L.t("connect_hint")).font(.caption).foregroundStyle(Theme.sub)
+                        Text(Locale.preferredLanguages.first?.hasPrefix("zh") == true
+                             ? "打开电脑上的 AirHand 即可看到 6 位控制码"
+                             : "Open AirHand on your PC to see its 6-digit code")
+                            .font(.caption)
+                            .foregroundStyle(Theme.sub)
                     }
                     Spacer()
                     if !digits.isEmpty && !connecting {
