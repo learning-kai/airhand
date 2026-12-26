@@ -225,7 +225,7 @@ impl Broker {
                     continue;
                 }
                 ClientMsg::ReportProbeVector { vector } => {
-                    self.record_probe_vector(conn_id, vector);
+                    self.record_probe_vector(conn_id, host.tx, vector);
                     continue;
                 }
                 ClientMsg::RequestRelayMigrate {
@@ -237,6 +237,7 @@ impl Broker {
                 } => {
                     self.handle_migrate_request(
                         conn_id,
+                        host.tx,
                         session_id,
                         current_epoch,
                         current_relay_id,
@@ -676,7 +677,7 @@ impl Broker {
                 }
                 match msg {
                     ClientMsg::ReportProbeVector { vector } => {
-                        self.record_probe_vector(conn_id, vector);
+                        self.record_probe_vector(conn_id, &tx, vector);
                         continue;
                     }
                     ClientMsg::RequestRelayMigrate {
@@ -688,6 +689,7 @@ impl Broker {
                     } => {
                         self.handle_migrate_request(
                             conn_id,
+                            &tx,
                             session_id,
                             current_epoch,
                             current_relay_id,

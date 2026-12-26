@@ -25,6 +25,7 @@
 mod backbone;
 mod broker;
 mod codes;
+mod telemetry;
 mod ticket;
 mod tls;
 
@@ -470,6 +471,7 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(broker.clone().janitor());
+    telemetry::spawn_from_env(broker.clone(), listen, cert.fingerprint.clone());
     if let Some(mesh) = backbone_mesh {
         tokio::spawn(mesh.maintain_loop());
     }
@@ -1184,29 +1186,38 @@ mod size_tests {
         .await
         .unwrap();
 
-        // Host 先收到 RelayDirectory + Registered
+        // Host 先收到 Registered（零破坏兼容旧客户端），再宣告 Fabric 能力拉取 RelayDirectory
         let mut hbuf = Vec::new();
-        let mut host_code = 0u32;
-        let mut saw_dir = false;
-        for _ in 0..2 {
-            let msg: ServerMsg = airhand_link::wire::read_msg(
-                &mut host_sig.recv,
-                airhand_proto::MAX_SIGNAL_MSG,
-                &mut hbuf,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            match msg {
-                ServerMsg::RelayDirectory { relays, .. } => {
-                    assert_eq!(relays.len(), 2);
-                    saw_dir = true;
-                }
-                ServerMsg::Registered { code, .. } => host_code = code,
-                other => panic!("unexpected host msg: {other:?}"),
-            }
-        }
-        assert!(saw_dir && host_code != 0);
+        let first_h: ServerMsg = airhand_link::wire::read_msg(
+            &mut host_sig.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut hbuf,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ServerMsg::Registered { code: host_code, .. } = first_h else {
+            panic!("expected Registered first, got {first_h:?}");
+        };
+        assert!(host_code != 0);
+
+        airhand_link::wire::write_msg(
+            &mut host_sig.send,
+            &ClientMsg::ReportProbeVector {
+                vector: ProbeVector::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let dir_h: ServerMsg = airhand_link::wire::read_msg(
+            &mut host_sig.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut hbuf,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(dir_h, ServerMsg::RelayDirectory { ref relays, .. } if relays.len() == 2));
 
         // Host 上报探测向量：到上海 10ms，到东京绕公网 180ms
         airhand_link::wire::write_msg(
@@ -1247,7 +1258,15 @@ mod size_tests {
                 .await
                 .unwrap();
         let mut cbuf = Vec::new();
-        // Controller 收到 RelayDirectory
+        // Controller 宣告 Fabric 能力并拉取 RelayDirectory
+        airhand_link::wire::write_msg(
+            &mut ctrl_sig.send,
+            &ClientMsg::ReportProbeVector {
+                vector: ProbeVector::default(),
+            },
+        )
+        .await
+        .unwrap();
         let first_c: ServerMsg = airhand_link::wire::read_msg(
             &mut ctrl_sig.recv,
             airhand_proto::MAX_SIGNAL_MSG,
@@ -1441,6 +1460,418 @@ mod size_tests {
 
         srv_task.abort();
         endpoint.close(VarInt::from_u32(0), b"done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 完整实时闭环端到端验证：
+    /// 协调器（Hybrid, ID=1, 高负载）+ 无状态边缘节点（Relay, ID=20, 仅持 Ed25519 公钥）+
+    /// 真实 Host/Controller `FabricClient` + `Router` + `Paths` + `Merge` + `write_lane`/`write_bulk_lane`：
+    /// 1. `update_relay_directory` 动态下发多节点池 → 两端自动 16B→24B UDP 探活并上报 `ProbeVector`；
+    /// 2. 建连后协调器自动求解最优边缘节点 #20 并下发 `RelaySwitch`；
+    /// 3. 两端无感完成 300ms Make-Before-Break 切换（`active_relay_id == 20`）；
+    /// 4. 切换提交后，加密控制帧与大块帧继续经由边缘节点 #20 零丢包、零断连到达对端！
+    #[tokio::test]
+    async fn live_fabric_clients_auto_probe_and_mbb_migrate_to_edge_relay() {
+        use airhand_proto::relay_fabric::RelayDescriptor;
+        use airhand_proto::signal::{ClientMsg, ServerMsg};
+        use airhand_proto::{Role, SessionLane};
+        use bytes::Bytes;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "airhand-live-mbb-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let coord_cert = tls::load_or_generate(
+            &dir.join("coord-cert.pem"),
+            &dir.join("coord-key.pem"),
+            &["localhost".into(), "airhand".into()],
+        )
+        .unwrap();
+        let edge_cert = tls::load_or_generate(
+            &dir.join("edge-cert.pem"),
+            &dir.join("edge-key.pem"),
+            &["localhost".into(), "airhand".into()],
+        )
+        .unwrap();
+        let coord_fp = airhand_link::net::parse_fingerprint(&coord_cert.fingerprint)
+            .unwrap()
+            .unwrap();
+        let edge_fp = airhand_link::net::parse_fingerprint(&edge_cert.fingerprint)
+            .unwrap()
+            .unwrap();
+
+        let authority = Arc::new(ticket::TicketAuthority::generate().unwrap());
+        let verifier = Arc::new(authority.verifier());
+
+        // 1. 协调器（Hybrid, ID=1，负载高 88%，引导最优求解器选中空闲边缘 #20）
+        let coord_metrics = broker::fabric::ProbeMetrics::new(1, false);
+        coord_metrics.load_bps_pct_x100.store(8800, Ordering::Relaxed);
+        let coord_broker = broker::Broker::new_for_test_with_fabric(
+            broker::Config {
+                max_sessions_per_host: 8,
+                db: None,
+                max_conns_per_ip: 64,
+                new_codes_per_ip: 30,
+                connects_per_minute: 30,
+                file_limit: None,
+            },
+            broker::FabricConfig {
+                mode: broker::fabric::ServerMode::Hybrid,
+                relay_id: 1,
+                probe_metrics: coord_metrics,
+                ticket_authority: Some(authority.clone()),
+                ticket_verifier: Some(verifier.clone()),
+                backbone: None,
+            },
+        )
+        .unwrap();
+
+        // 2. 纯无状态边缘节点（Relay, ID=20，零 DB / 零 Auth，仅持 Ed25519 公钥）
+        let edge_broker = broker::Broker::new_with_fabric(
+            broker::Config {
+                max_sessions_per_host: 8,
+                db: None,
+                max_conns_per_ip: 64,
+                new_codes_per_ip: 30,
+                connects_per_minute: 30,
+                file_limit: None,
+            },
+            broker::FabricConfig {
+                mode: broker::fabric::ServerMode::Relay,
+                relay_id: 20,
+                probe_metrics: broker::fabric::ProbeMetrics::new(20, false),
+                ticket_authority: None,
+                ticket_verifier: Some(verifier.clone()),
+                backbone: None,
+            },
+        )
+        .unwrap();
+
+        let runtime = quinn::default_runtime().unwrap();
+        let coord_sock = airhand_link::udp::bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let coord_ep = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config(coord_cert.chain, coord_cert.key).unwrap()),
+            ServerUdpSocket::new_with_metrics(
+                runtime.wrap_udp_socket(coord_sock).unwrap(),
+                coord_broker.probe_metrics().clone(),
+            ),
+            runtime.clone(),
+        )
+        .unwrap();
+        let coord_addr = coord_ep.local_addr().unwrap();
+
+        let edge_sock = airhand_link::udp::bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let edge_ep = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_config(edge_cert.chain, edge_cert.key).unwrap()),
+            ServerUdpSocket::new_with_metrics(
+                runtime.wrap_udp_socket(edge_sock).unwrap(),
+                edge_broker.probe_metrics().clone(),
+            ),
+            runtime,
+        )
+        .unwrap();
+        let edge_addr = edge_ep.local_addr().unwrap();
+
+        let coord_task = {
+            let ep = coord_ep.clone();
+            let b = coord_broker.clone();
+            tokio::spawn(async move {
+                while let Some(inc) = ep.accept().await {
+                    tokio::spawn(b.clone().handle_incoming(inc));
+                }
+            })
+        };
+        let edge_task = {
+            let ep = edge_ep.clone();
+            let b = edge_broker.clone();
+            tokio::spawn(async move {
+                while let Some(inc) = ep.accept().await {
+                    tokio::spawn(b.clone().handle_incoming(inc));
+                }
+            })
+        };
+
+        // 注入两节点目录（模拟管理后台保存了新边缘服务器 #20）
+        coord_broker.update_relay_directory(
+            vec![
+                RelayDescriptor {
+                    id: 1,
+                    name: "Main-Hybrid".into(),
+                    region: "us-west".into(),
+                    addrs: vec![coord_addr.to_string()],
+                    cert_fp: coord_fp,
+                    bandwidth_cap_mbps: 1000,
+                    load_pct_x100: 8800,
+                    draining: false,
+                    supports_tcp443: true,
+                    supports_backbone: false,
+                },
+                RelayDescriptor {
+                    id: 20,
+                    name: "Tokyo-Edge".into(),
+                    region: "jp-tok".into(),
+                    addrs: vec![edge_addr.to_string()],
+                    cert_fp: edge_fp,
+                    bandwidth_cap_mbps: 1000,
+                    load_pct_x100: 500,
+                    draining: false,
+                    supports_tcp443: true,
+                    supports_backbone: false,
+                },
+            ],
+            vec![],
+        );
+
+        let cfg = airhand_link::LinkConfig::new(
+            coord_addr.to_string(),
+            &coord_cert.fingerprint,
+            "live-node",
+            "linux",
+        )
+        .unwrap();
+
+        // 3. 启动真实 Host 信令 + FabricClient
+        let mut host_sig = airhand_link::net::connect_signal(
+            &cfg,
+            Role::Host,
+            Some(&ClientMsg::Register {
+                reclaim: None,
+                keep: false,
+                rekey: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(host_sig.relay_fabric);
+        let mut hbuf = Vec::new();
+        let ServerMsg::Registered { code: host_code, .. } = airhand_link::wire::read_msg(
+            &mut host_sig.recv,
+            airhand_proto::MAX_SIGNAL_MSG,
+            &mut hbuf,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        else {
+            panic!("expected Registered");
+        };
+        let (host_router, _host_router_task) = airhand_link::lanes::Router::start(&host_sig.conn);
+        let (host_tx, mut host_rx) = tokio::sync::mpsc::channel::<ClientMsg>(32);
+        let (host_fabric, _host_fabric_task) = airhand_link::relay_pool::FabricClient::start(
+            host_router.clone(),
+            host_tx,
+            "host".into(),
+            "linux".into(),
+            None,
+            host_sig.relay_fabric,
+        );
+        let (inc_tx, mut inc_rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let mut host_send = host_sig.send;
+        let mut host_recv = host_sig.recv;
+        let host_fabric_r = host_fabric.clone();
+        let host_sig_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                tokio::select! {
+                    Some(out) = host_rx.recv() => {
+                        if airhand_link::wire::write_msg(&mut host_send, &out).await.is_err() {
+                            break;
+                        }
+                    }
+                    msg = airhand_link::wire::read_msg::<_, ServerMsg>(&mut host_recv, airhand_proto::MAX_SIGNAL_MSG, &mut buf) => {
+                        match msg {
+                            Ok(Some(ServerMsg::RelayDirectory { generation, relays, .. })) => {
+                                host_fabric_r.on_directory(generation, relays);
+                            }
+                            Ok(Some(ServerMsg::RelaySwitch { session_id, relay_epoch, ticket, target, route })) => {
+                                host_fabric_r.on_relay_switch(session_id, relay_epoch, ticket, target, route);
+                            }
+                            Ok(Some(ServerMsg::Incoming { session_id, .. })) => {
+                                let _ = inc_tx.send(session_id).await;
+                            }
+                            Ok(Some(_)) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // 4. 启动真实 Controller 信令 + FabricClient
+        let ctrl_sig = airhand_link::net::connect_signal(&cfg, Role::Controller, None)
+            .await
+            .unwrap();
+        assert!(ctrl_sig.relay_fabric);
+        let (ctrl_router, _ctrl_router_task) = airhand_link::lanes::Router::start(&ctrl_sig.conn);
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<ClientMsg>(32);
+        let (ctrl_fabric, _ctrl_fabric_task) = airhand_link::relay_pool::FabricClient::start(
+            ctrl_router.clone(),
+            ctrl_tx.clone(),
+            "ctrl".into(),
+            "linux".into(),
+            None,
+            ctrl_sig.relay_fabric,
+        );
+        let (grant_tx, mut grant_rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let mut ctrl_send = ctrl_sig.send;
+        let mut ctrl_recv = ctrl_sig.recv;
+        let ctrl_fabric_r = ctrl_fabric.clone();
+        let ctrl_sig_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                tokio::select! {
+                    Some(out) = ctrl_rx.recv() => {
+                        if airhand_link::wire::write_msg(&mut ctrl_send, &out).await.is_err() {
+                            break;
+                        }
+                    }
+                    msg = airhand_link::wire::read_msg::<_, ServerMsg>(&mut ctrl_recv, airhand_proto::MAX_SIGNAL_MSG, &mut buf) => {
+                        match msg {
+                            Ok(Some(ServerMsg::RelayDirectory { generation, relays, .. })) => {
+                                ctrl_fabric_r.on_directory(generation, relays);
+                            }
+                            Ok(Some(ServerMsg::RelaySwitch { session_id, relay_epoch, ticket, target, route })) => {
+                                ctrl_fabric_r.on_relay_switch(session_id, relay_epoch, ticket, target, route);
+                            }
+                            Ok(Some(ServerMsg::ConnectResult { grant: Some(g), .. })) => {
+                                let _ = grant_tx.send(g.session_id).await;
+                            }
+                            Ok(Some(_)) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // 等两端自动完成首轮 16B→24B UDP 探活并上报 ProbeVector
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // 5. Controller 发起连接，两端建立真实 Control+Bulk 流与 Paths/Merge
+        ctrl_tx
+            .send(ClientMsg::Connect {
+                req_id: 1,
+                code: host_code,
+                resume: None,
+                init: vec![1, 2, 3, 4],
+                assist_lookup: None,
+                relay_token: Some("test-account-token".to_string().into()),
+            })
+            .await
+            .unwrap();
+        let session_id = tokio::time::timeout(Duration::from_secs(3), grant_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), inc_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            session_id
+        );
+
+        let (host_inbox, _host_reg) = host_router.register(session_id);
+        let (ctrl_inbox, _ctrl_reg) = ctrl_router.register(session_id);
+
+        let host_ctl_send = airhand_link::lanes::open_lane(&host_sig.conn, session_id, SessionLane::Control)
+            .await
+            .unwrap();
+        let host_bulk_send = airhand_link::lanes::open_lane(&host_sig.conn, session_id, SessionLane::Bulk)
+            .await
+            .unwrap();
+        let ctrl_ctl_send = airhand_link::lanes::open_lane(&ctrl_sig.conn, session_id, SessionLane::Control)
+            .await
+            .unwrap();
+        let ctrl_bulk_send = airhand_link::lanes::open_lane(&ctrl_sig.conn, session_id, SessionLane::Bulk)
+            .await
+            .unwrap();
+
+        let host_paths = airhand_link::paths::Paths::new(host_sig.conn.clone());
+        let ctrl_paths = airhand_link::paths::Paths::new(ctrl_sig.conn.clone());
+        let _host_guard = host_fabric.register_session(session_id, host_paths.clone());
+        let _ctrl_guard = ctrl_fabric.register_session(session_id, ctrl_paths.clone());
+
+        // 建立双向加密通道（Host -> Controller）验证热迁后控制与大块通道无缝续传
+        let (ctl_sealer, ctl_opener) = airhand_link::secure::test_lane(true);
+        let (bulk_sealer, bulk_opener) = airhand_link::secure::test_lane(true);
+        let (h_ctl_tx, h_ctl_rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+        let (h_bulk_tx, h_bulk_rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+        let h_ctl_writer = tokio::spawn(airhand_link::transport::write_lane(
+            host_ctl_send,
+            h_ctl_rx,
+            ctl_sealer,
+            Some(host_paths.clone()),
+        ));
+        let h_bulk_writer = tokio::spawn(airhand_link::transport::write_bulk_lane(
+            host_bulk_send,
+            h_bulk_rx,
+            bulk_sealer,
+            host_paths.clone(),
+        ));
+        let mut ctrl_ctl_merge =
+            airhand_link::merge::Merge::new(SessionLane::Control, ctl_opener, ctrl_inbox.control);
+        let mut ctrl_bulk_merge =
+            airhand_link::merge::Merge::new(SessionLane::Bulk, bulk_opener, ctrl_inbox.bulk);
+        // 保活 Controller 端流，避免 coordinator 提前回收会话
+        let _keep = (ctrl_ctl_send, ctrl_bulk_send, host_inbox);
+
+        // 等待两端自动完成 Make-Before-Break 热迁移至无状态边缘节点 #20
+        let migrated_ok = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if host_paths.active_relay_id() == 20 && ctrl_paths.active_relay_id() == 20 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await;
+        assert!(
+            migrated_ok.is_ok(),
+            "both sides should auto-migrate to edge #20 (host={}, ctrl={})",
+            host_paths.active_relay_id(),
+            ctrl_paths.active_relay_id()
+        );
+        assert!(host_paths.relay_epoch() >= 1);
+        assert!(ctrl_paths.relay_epoch() >= 1);
+        assert_eq!(edge_broker.edge_session_count(), 1);
+
+        // 6. 热迁移提交后继续发送控制帧与大块帧，必须经由边缘节点 #20 完整送达对端
+        let ctl_frame = airhand_proto::framing::encode(&airhand_proto::session::HostMsg::Clipboard {
+            text: "after-mbb-ctl".into(),
+        });
+        let bulk_frame = airhand_proto::framing::encode(&airhand_proto::session::HostMsg::Clipboard {
+            text: "after-mbb-bulk".into(),
+        });
+        h_ctl_tx.send(Bytes::from(ctl_frame)).await.unwrap();
+        h_bulk_tx.send(Bytes::from(bulk_frame)).await.unwrap();
+
+        let got_ctl = tokio::time::timeout(Duration::from_secs(2), ctrl_ctl_merge.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let got_bulk = tokio::time::timeout(Duration::from_secs(2), ctrl_bulk_merge.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!got_ctl.data.is_empty());
+        assert!(!got_bulk.data.is_empty());
+
+        drop((h_ctl_tx, h_bulk_tx));
+        let _ = tokio::time::timeout(Duration::from_secs(2), h_ctl_writer).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), h_bulk_writer).await;
+        host_sig_task.abort();
+        ctrl_sig_task.abort();
+        coord_task.abort();
+        edge_task.abort();
+        coord_ep.close(VarInt::from_u32(0), b"done");
+        edge_ep.close(VarInt::from_u32(0), b"done");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

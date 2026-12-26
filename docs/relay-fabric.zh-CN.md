@@ -127,20 +127,26 @@ AIRHAND_TELEMETRY_TOKEN=<与 auth-server TELEMETRY_TOKEN 一致> \
 
 > 边缘节点**不需要 SQLite 数据库，不需要配置 `AIRHAND_AUTH_URL`，不需要接触账号凭据**，仅需协调器的 64 位 Ed25519 公钥即可本地 40µs 验签接流！
 
-例如东京边缘节点（ID `20`），并与上海边缘节点（ID `10`）开启 **M4 两跳骨干专线**：
+例如东京边缘节点（ID `20`）；若配置了 `AIRHAND_TELEMETRY_URL`（同时支持 `http://` 与 `https://`）和 `AIRHAND_PUBLIC_ADDR`，启动后 2 秒内会**自动注册进 `auth-server` 节点池并实时同步排空状态**，连后台手动录入都可以省掉：
 
 ```bash
 AIRHAND_SERVER_MODE=relay \
 AIRHAND_RELAY_ID=20 \
 AIRHAND_LISTEN=0.0.0.0:4433 \
+AIRHAND_PUBLIC_ADDR=198.51.100.20:4433 \
+AIRHAND_SERVER_NAME=Tokyo-Edge \
+AIRHAND_REGION=jp-tok \
+AIRHAND_BANDWIDTH_CAP_MBPS=1000 \
 AIRHAND_TICKET_PUBKEY_HEX=<协调器打印的64位Ed25519公钥> \
+AIRHAND_TELEMETRY_URL=https://auth.example.com/v1/telemetry/report \
+AIRHAND_TELEMETRY_TOKEN=<与 auth-server TELEMETRY_TOKEN 一致> \
 AIRHAND_BACKBONE_PEERS="10@203.0.113.10:4433#<上海节点64位证书指纹>" \
-./airhand-server --mode=relay
+./airhand-server
 ```
 
-#### 4. 在 `auth-server` 管理后台登记多节点池
+#### 4. （可选）在 `auth-server` 管理后台手动登记或编辑多节点池
 
-打开 `auth-server` 管理后台 → **Global Relay Fabric 多节点集群调度与优雅排空** 面板（或直接调用 `POST /v1/admin/relays/upsert`）：
+若边缘节点未配置 `AIRHAND_TELEMETRY_URL`，也可在 `auth-server` 管理后台 → **网络与中继 → Global Relay Fabric 多节点集群调度与优雅排空** 面板手动添加，或调用 `POST /v1/admin/relays/upsert`：
 
 ```bash
 curl -X POST https://auth.example.com/v1/admin/relays/upsert \
@@ -159,7 +165,7 @@ curl -X POST https://auth.example.com/v1/admin/relays/upsert \
   }'
 ```
 
-客户端登录后通过 `/v1/me` / `/v1/relays` 与信令通道 `ServerMsg::RelayDirectory` 自动获知全网节点池，并发探测并自动收敛至全局最优路径。
+保存后 2 秒内，协调器自动同步最新目录并通过 `ServerMsg::RelayDirectory` 推送给所有在线 `v1.2.1+` 客户端；两端并发完成 16B/24B UDP 探活并自动收敛至全局最优路径。
 
 ---
 

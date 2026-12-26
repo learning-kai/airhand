@@ -509,8 +509,8 @@ impl KeyMaterial {
 }
 
 /// 测试用：一条通道一个方向的一对加密端（发送端、接收端），不用握手。`ordered`：控制、大块通道那样必须一个接一个
-#[cfg(test)]
-pub(crate) fn test_lane(ordered: bool) -> (Sealer, Opener) {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn test_lane(ordered: bool) -> (Sealer, Opener) {
     let raw = [7u8; 32];
     let order = if ordered {
         Order::Next(0)

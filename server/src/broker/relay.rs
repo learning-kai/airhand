@@ -552,8 +552,11 @@ impl Broker {
                 bail!("session lane {lane:?} rejected: {why}");
             }
             None => {
-                // 回退查无状态边缘中转会话表（支持单跳边缘转发与 M4 两跳骨干转发）
-                if let Some(edge_target) = self.edge_target_for(session_id, conn_id) {
+                // 回退查无状态边缘中转会话表（支持单跳边缘转发与 M4 两跳骨干转发；短等对端票据到达消除竞态）
+                if let Some(edge_target) = self
+                    .wait_edge_target_for(session_id, conn_id, HANDSHAKE_TIMEOUT)
+                    .await
+                {
                     return match edge_target {
                         super::fabric::EdgeForwardTarget::Local { peer, ended } => {
                             let open = async {

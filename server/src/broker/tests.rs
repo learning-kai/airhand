@@ -75,6 +75,7 @@ fn incoming(
         direct_cert_binding: None,
         nic: host.nic.clone(),
         file_limit: host.file_limit,
+        fabric: None,
     };
     (inc, kick_tx)
 }
@@ -801,6 +802,7 @@ async fn the_client_reports_the_servers_signal_version() {
         write_msg(
             &mut send,
             &ServerHello {
+                relay_fabric: None,
                 account_devices: None,
                 direct_auth: None,
                 direct_lookup: None,

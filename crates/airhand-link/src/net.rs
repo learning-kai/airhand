@@ -231,6 +231,7 @@ pub struct Signal {
     pub account_devices: bool,
     pub direct_lookup: bool,
     pub direct_auth: bool,
+    pub relay_fabric: bool,
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
@@ -790,16 +791,19 @@ pub async fn account_room(cfg: &LinkConfig) -> Option<airhand_proto::signal::Acc
             .await
             .ok()?;
         let mut buf = Vec::new();
-        match crate::wire::read_msg::<_, ServerMsg>(
-            &mut signal.recv,
-            airhand_proto::MAX_SIGNAL_MSG,
-            &mut buf,
-        )
-        .await
-        .ok()??
-        {
-            ServerMsg::AccountRoom { room } => room,
-            _ => None,
+        loop {
+            match crate::wire::read_msg::<_, ServerMsg>(
+                &mut signal.recv,
+                airhand_proto::MAX_SIGNAL_MSG,
+                &mut buf,
+            )
+            .await
+            .ok()??
+            {
+                ServerMsg::AccountRoom { room } => return room,
+                ServerMsg::RelayDirectory { .. } => continue,
+                _ => return None,
+            }
         }
     })
     .await
@@ -1032,6 +1036,7 @@ async fn handshake(
         direct_lookup: resp.direct_lookup.unwrap_or(false),
         direct_auth: resp.direct_auth.unwrap_or(false),
         account_devices: resp.account_devices.unwrap_or(false),
+        relay_fabric: resp.relay_fabric.unwrap_or(false),
         endpoint,
         punch,
         nic,

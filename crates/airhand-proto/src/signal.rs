@@ -104,6 +104,9 @@ impl ClientHello {
 /// 服务器对 [`ClientHello`] 的回答，始终报告自己的版本。
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub struct ServerHello {
+    /// Coordinator supports Global Relay Fabric (`RelayDirectory`, `ReportProbeVector`, `RelaySwitch`).
+    #[n(5)]
+    pub relay_fabric: Option<bool>,
     /// Account-bound device identities can resolve a rotated control code.
     #[n(4)]
     pub account_devices: Option<bool>,
@@ -127,6 +130,7 @@ impl ServerHello {
             direct_lookup: None,
             direct_auth: None,
             account_devices: None,
+            relay_fabric: None,
         }
     }
 }

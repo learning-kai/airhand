@@ -363,6 +363,409 @@ impl CoordinatorPool {
     }
 }
 
+/// 热迁移重叠双发时长（Make-Before-Break 窗口）
+const MBB_OVERLAP: Duration = Duration::from_millis(300);
+/// 多节点探测常规周期
+const PERIODIC_PROBE_INTERVAL: Duration = Duration::from_secs(25);
+
+#[derive(Clone)]
+struct PendingSwitch {
+    session_id: u64,
+    relay_epoch: u32,
+    ticket: RelayTicket,
+    target: RelayDescriptor,
+    route: airhand_proto::relay_fabric::RelayRoute,
+}
+
+#[derive(Default)]
+struct FabricClientState {
+    generation: u64,
+    relays: Vec<RelayDescriptor>,
+    sessions: HashMap<u64, crate::paths::Paths>,
+    pending_switches: HashMap<u64, PendingSwitch>,
+    active_edges: HashMap<u64, EdgeSession>,
+    migration_ctrl: HashMap<u64, crate::paths::RelayMigrationController>,
+}
+
+/// 会话在 [`FabricClient`] 中的生命周期守卫，丢弃时自动注销会话并释放对应边缘中转会话句柄。
+pub struct FabricSessionGuard {
+    fabric: Arc<FabricClient>,
+    session_id: u64,
+}
+
+impl Drop for FabricSessionGuard {
+    fn drop(&mut self) {
+        let mut st = self.fabric.state.lock().unwrap();
+        st.sessions.remove(&self.session_id);
+        st.pending_switches.remove(&self.session_id);
+        st.active_edges.remove(&self.session_id);
+        st.migration_ctrl.remove(&self.session_id);
+    }
+}
+
+/// Host 与 Controller 共用的 Global Relay Fabric 实时运行调度器：
+/// * 建连即发送空 `ReportProbeVector` 宣告支持 Fabric 并拉取全网 `RelayDirectory`；
+/// * 收到目录后并发执行 16B UDP 物理层探活并周期上报 `ProbeVector`（含自动迟滞触发 `RequestRelayMigrate`）；
+/// * 收到 `ServerMsg::RelaySwitch` 时自动通过 [`RelayPool`] 持 Ed25519 票据建连目标边缘中转、
+///   挂载到会话 [`crate::lanes::Router`]，并执行 300ms Make-Before-Break 双发重叠 + 原子提交切换。
+pub struct FabricClient {
+    router: Arc<crate::lanes::Router>,
+    pool: RelayPool,
+    signal_tx: tokio::sync::mpsc::Sender<ClientMsg>,
+    name: String,
+    os: String,
+    prober: crate::relay_probe::RelayProber,
+    dir_wake: Arc<tokio::sync::Notify>,
+    state: Mutex<FabricClientState>,
+}
+
+impl FabricClient {
+    /// 启动实时 Fabric 调度器（返回句柄与后台探测任务，连接断开丢弃任务时自动停止）。
+    pub fn start(
+        router: Arc<crate::lanes::Router>,
+        signal_tx: tokio::sync::mpsc::Sender<ClientMsg>,
+        name: String,
+        os: String,
+        routes: Option<PhysicalRoutes>,
+        enabled: bool,
+    ) -> (Arc<Self>, crate::tasks::OwnedTask<()>) {
+        let client = Arc::new(Self {
+            router,
+            pool: RelayPool::new().with_physical_routes(routes),
+            signal_tx,
+            name,
+            os,
+            prober: crate::relay_probe::RelayProber::new(
+                crate::relay_probe::ProbeConfig::default(),
+            )
+            .with_physical_routes(routes),
+            dir_wake: Arc::new(tokio::sync::Notify::new()),
+            state: Mutex::default(),
+        });
+        // 仅当服务端在 ServerHello 中宣告支持 relay_fabric 时，才发送空向量拉取目录（零破坏兼容旧服务端与测试桩）
+        if enabled {
+            let _ = client.signal_tx.try_send(ClientMsg::ReportProbeVector {
+                vector: airhand_proto::relay_fabric::ProbeVector::default(),
+            });
+        }
+        let runner = client.clone();
+        let task = crate::tasks::OwnedTask(tokio::spawn(async move {
+            runner.probe_loop().await;
+        }));
+        (client, task)
+    }
+
+    /// 收到协调器下发的 `ServerMsg::RelayDirectory` 时更新候选池并立即触发一轮并发探活
+    pub fn on_directory(&self, generation: u64, relays: Vec<RelayDescriptor>) {
+        let should_wake = {
+            let mut st = self.state.lock().unwrap();
+            if generation < st.generation && !st.relays.is_empty() {
+                return;
+            }
+            st.generation = generation;
+            st.relays = relays;
+            !st.relays.is_empty()
+        };
+        if should_wake {
+            self.dir_wake.notify_one();
+        }
+    }
+
+    /// 登记一个已建立的会话 [`crate::paths::Paths`]；若 `RelaySwitch` 先于 Noise 握手到达则立即执行热迁。
+    pub fn register_session(
+        self: &Arc<Self>,
+        session_id: u64,
+        paths: crate::paths::Paths,
+    ) -> FabricSessionGuard {
+        let pending = {
+            let mut st = self.state.lock().unwrap();
+            st.sessions.insert(session_id, paths.clone());
+            st.pending_switches.remove(&session_id)
+        };
+        if let Some(sw) = pending {
+            self.spawn_migration(sw, paths);
+        }
+        FabricSessionGuard {
+            fabric: self.clone(),
+            session_id,
+        }
+    }
+
+    /// 收到协调器下发的 `ServerMsg::RelaySwitch`：若会话已登记则立刻发起 Make-Before-Break 热迁，否则暂存待握手完成后触发。
+    pub fn on_relay_switch(
+        self: &Arc<Self>,
+        session_id: u64,
+        relay_epoch: u32,
+        ticket: RelayTicket,
+        target: RelayDescriptor,
+        route: airhand_proto::relay_fabric::RelayRoute,
+    ) {
+        let sw = PendingSwitch {
+            session_id,
+            relay_epoch,
+            ticket,
+            target,
+            route,
+        };
+        let ready_paths = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(paths) = st.sessions.get(&session_id).cloned() {
+                if relay_epoch <= paths.relay_epoch() {
+                    return;
+                }
+                Some(paths)
+            } else {
+                let keep = st
+                    .pending_switches
+                    .get(&session_id)
+                    .is_none_or(|prev| relay_epoch > prev.relay_epoch);
+                if keep {
+                    st.pending_switches.insert(session_id, sw.clone());
+                }
+                None
+            }
+        };
+        if let Some(paths) = ready_paths {
+            self.spawn_migration(sw, paths);
+        }
+    }
+
+    fn spawn_migration(self: &Arc<Self>, sw: PendingSwitch, paths: crate::paths::Paths) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.execute_migration(sw, paths).await;
+        });
+    }
+
+    async fn execute_migration(self: Arc<Self>, sw: PendingSwitch, paths: crate::paths::Paths) {
+        if paths.is_direct_only() || sw.relay_epoch <= paths.relay_epoch() {
+            return;
+        }
+        let edge = match self
+            .pool
+            .present_ticket(&sw.target, sw.ticket, &self.name, &self.os)
+            .await
+        {
+            Ok(edge) => edge,
+            Err(err) => {
+                warn!(
+                    session_id = sw.session_id,
+                    relay_id = sw.target.id,
+                    relay_epoch = sw.relay_epoch,
+                    ?err,
+                    "edge relay ticket presentation failed; keeping active relay untouched"
+                );
+                return;
+            }
+        };
+
+        // 先挂载接收路由器，再向新边缘打开控制与大块通道，确保对端经新边缘发来的任何流/数据报零丢失
+        self.router.attach(&edge.conn);
+
+        let control = match crate::lanes::open_lane(
+            &edge.conn,
+            sw.session_id,
+            airhand_proto::SessionLane::Control,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    session_id = sw.session_id,
+                    relay_id = sw.target.id,
+                    "failed to open migrated control lane: {err:#}"
+                );
+                return;
+            }
+        };
+        let bulk = match crate::lanes::open_lane(
+            &edge.conn,
+            sw.session_id,
+            airhand_proto::SessionLane::Bulk,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    session_id = sw.session_id,
+                    relay_id = sw.target.id,
+                    "failed to open migrated bulk lane: {err:#}"
+                );
+                return;
+            }
+        };
+
+        let Some((ctl_task, bulk_task)) = paths.begin_relay_migration_with_bulk(
+            edge.conn.clone(),
+            sw.target.id,
+            sw.relay_epoch,
+            control,
+            bulk,
+            MBB_OVERLAP,
+        ) else {
+            return;
+        };
+        tokio::spawn(ctl_task);
+        tokio::spawn(bulk_task);
+
+        // Make-Before-Break 重叠期：新旧中转双发去重，平滑收敛后原子提交
+        tokio::time::sleep(MBB_OVERLAP).await;
+
+        if paths.commit_relay_migration(sw.relay_epoch).is_some() {
+            let mut st = self.state.lock().unwrap();
+            if st.sessions.contains_key(&sw.session_id) {
+                st.active_edges.insert(sw.session_id, edge);
+            }
+            info!(
+                session_id = sw.session_id,
+                relay_id = sw.target.id,
+                region = %sw.target.region,
+                relay_epoch = sw.relay_epoch,
+                route = ?sw.route,
+                "committed Make-Before-Break edge relay migration"
+            );
+        }
+    }
+
+    async fn probe_loop(self: Arc<Self>) {
+        let mut breaker = crate::relay_probe::CircuitBreaker::new();
+        let mut tick = tokio::time::interval(PERIODIC_PROBE_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // 首次等到目录到达后再探测，避免空转
+        self.dir_wake.notified().await;
+        loop {
+            let relays = self.state.lock().unwrap().relays.clone();
+            if !relays.is_empty() {
+                let (vector, _results) = self.prober.probe_many(&relays, &mut breaker).await;
+                if !vector.samples.is_empty() {
+                    debug!(
+                        samples = vector.samples.len(),
+                        "reporting relay probe vector to coordinator"
+                    );
+                    if self
+                        .signal_tx
+                        .send(ClientMsg::ReportProbeVector {
+                            vector: vector.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    self.evaluate_active_migrations(&relays, &vector).await;
+                }
+            }
+            tokio::select! {
+                _ = self.dir_wake.notified() => {}
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
+    async fn evaluate_active_migrations(
+        &self,
+        relays: &[RelayDescriptor],
+        vector: &airhand_proto::relay_fabric::ProbeVector,
+    ) {
+        use airhand_proto::relay_fabric::{
+            ProbeSample, RelayRoute, ScoredRoute, load_penalty_ms, proto_penalty_ms,
+        };
+
+        if relays.len() < 2 || vector.samples.is_empty() {
+            return;
+        }
+        let score_leg = |sample: &ProbeSample, load_x100: u16| -> (f64, f64) {
+            let rtt = f64::from(sample.rtt_ms_x10) / 10.0;
+            let jit = f64::from(sample.jitter_ms_x10) / 10.0;
+            let loss = f64::from(sample.loss_pct_x100) / 100.0;
+            let load = load_penalty_ms(load_x100, false).unwrap_or(500.0);
+            let score = rtt + 2.0 * jit + 400.0 * (loss / 100.0) + load + proto_penalty_ms(sample.proto);
+            (score, rtt)
+        };
+
+        let now = Instant::now();
+        let mut requests = Vec::new();
+
+        {
+            let mut st = self.state.lock().unwrap();
+            let sessions: Vec<(u64, u16, u32)> = st
+                .sessions
+                .iter()
+                .filter(|(_, p)| !p.is_direct_only())
+                .map(|(&sid, p)| (sid, p.active_relay_id(), p.relay_epoch()))
+                .collect();
+
+            // 找出本端视角的最优单跳节点
+            let best_local = relays
+                .iter()
+                .filter(|r| !r.draining)
+                .filter_map(|r| {
+                    let s = vector.samples.iter().find(|s| s.relay_id == r.id)?;
+                    if s.draining {
+                        return None;
+                    }
+                    let (score, rtt) = score_leg(s, r.load_pct_x100.max(s.load_pct_x100));
+                    Some((r.id, score, rtt))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+
+            let Some((best_id, best_score, best_rtt)) = best_local else {
+                return;
+            };
+
+            for (sid, cur_id, cur_epoch) in sessions {
+                if cur_id == 0 {
+                    continue;
+                }
+                let cur_desc = relays.iter().find(|r| r.id == cur_id);
+                let cur_sample = vector.samples.iter().find(|s| s.relay_id == cur_id);
+                let cur_draining = cur_desc.is_some_and(|r| r.draining)
+                    || cur_sample.is_some_and(|s| s.draining);
+                let cur_dead = cur_sample.is_none();
+                let cur_loss = cur_sample.map_or(100.0, |s| s.loss_pct_x100 as f64 / 100.0);
+                let (cur_score, cur_rtt) = cur_sample.map_or((10_000.0, 10_000.0), |s| {
+                    let load = cur_desc
+                        .map_or(s.load_pct_x100, |r| r.load_pct_x100.max(s.load_pct_x100));
+                    score_leg(s, load)
+                });
+                let ctrl = st.migration_ctrl.entry(sid).or_default();
+                if let Some(reason) = ctrl.evaluate(
+                    ScoredRoute {
+                        route: RelayRoute::SingleHop { relay_id: cur_id },
+                        score_ms: cur_score,
+                        estimated_rtt_ms: cur_rtt,
+                        headroom_mbps: 100.0,
+                    },
+                    ScoredRoute {
+                        route: RelayRoute::SingleHop { relay_id: best_id },
+                        score_ms: best_score,
+                        estimated_rtt_ms: best_rtt,
+                        headroom_mbps: 100.0,
+                    },
+                    cur_draining,
+                    cur_loss,
+                    cur_dead,
+                    now,
+                ) {
+                    requests.push(ClientMsg::RequestRelayMigrate {
+                        session_id: sid,
+                        current_epoch: cur_epoch,
+                        current_relay_id: cur_id,
+                        reason,
+                        vector: vector.clone(),
+                    });
+                }
+            }
+        }
+
+        for req in requests {
+            let _ = self.signal_tx.send(req).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -196,6 +196,8 @@ struct RelaySlot {
     active: Connection,
     active_relay_id: u16,
     epoch: u32,
+    active_control: Option<mpsc::Sender<Bytes>>,
+    active_bulk: Option<mpsc::Sender<Bytes>>,
     migrating: Option<MigratingRelay>,
 }
 
@@ -204,6 +206,7 @@ struct MigratingRelay {
     relay_id: u16,
     epoch: u32,
     control: Option<mpsc::Sender<Bytes>>,
+    bulk: Option<mpsc::Sender<Bytes>>,
     overlap_until: Instant,
 }
 
@@ -252,6 +255,8 @@ impl Paths {
                 active: relay,
                 active_relay_id: 0,
                 epoch: 0,
+                active_control: None,
+                active_bulk: None,
                 migrating: None,
             }),
             direct_only: false,
@@ -270,6 +275,8 @@ impl Paths {
                 active: conn,
                 active_relay_id: 0,
                 epoch: 0,
+                active_control: None,
+                active_bulk: None,
                 migrating: None,
             }),
             direct_only: true,
@@ -370,6 +377,7 @@ impl Paths {
                 relay_id: new_relay_id,
                 epoch: new_epoch,
                 control: Some(tx),
+                bulk: None,
                 overlap_until: Instant::now() + overlap,
             });
         }
@@ -383,8 +391,65 @@ impl Paths {
         })
     }
 
+    /// 启动同时携带控制通道与大块（剪贴板）通道的 Make-Before-Break 双槽热迁移，
+    /// 提交后新中转的 `control` 与 `bulk` 写任务会继续承接该会话的全部后续流量。
+    pub fn begin_relay_migration_with_bulk(
+        &self,
+        new_relay: Connection,
+        new_relay_id: u16,
+        new_epoch: u32,
+        mut control: SendStream,
+        mut bulk: SendStream,
+        overlap: Duration,
+    ) -> Option<(
+        impl Future<Output = ()> + Send + 'static,
+        impl Future<Output = ()> + Send + 'static,
+    )> {
+        if self.0.direct_only {
+            return None;
+        }
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<Bytes>(MIRROR_QUEUE);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<Bytes>(MIRROR_QUEUE);
+        {
+            let mut slot = self.0.relay.lock().unwrap();
+            if new_epoch <= slot.epoch {
+                return None;
+            }
+            if let Some(existing) = &slot.migrating
+                && new_epoch <= existing.epoch
+            {
+                return None;
+            }
+            slot.migrating = Some(MigratingRelay {
+                conn: new_relay,
+                relay_id: new_relay_id,
+                epoch: new_epoch,
+                control: Some(ctl_tx),
+                bulk: Some(bulk_tx),
+                overlap_until: Instant::now() + overlap,
+            });
+        }
+        let ctl_task = async move {
+            while let Some(b) = ctl_rx.recv().await {
+                if control.write_chunk(b).await.is_err() {
+                    return;
+                }
+            }
+            let _ = control.finish();
+        };
+        let bulk_task = async move {
+            while let Some(b) = bulk_rx.recv().await {
+                if bulk.write_chunk(b).await.is_err() {
+                    return;
+                }
+            }
+            let _ = bulk.finish();
+        };
+        Some((ctl_task, bulk_task))
+    }
+
     /// 收到新中转首帧视频 Ack（或重叠期安全收敛）后原子提交热迁移：
-    /// 将 `migrating` 提升为新的 `active` 并返回旧中转连接供调用方优雅排空关闭。
+    /// 将 `migrating` 提升为新的 `active`（含控制/大块流句柄），返回旧中转连接供调用方优雅排空关闭。
     pub fn commit_relay_migration(&self, epoch: u32) -> Option<Connection> {
         let mut slot = self.0.relay.lock().unwrap();
         let matches = slot.migrating.as_ref().is_some_and(|m| m.epoch == epoch);
@@ -395,7 +460,33 @@ impl Paths {
         let old_active = std::mem::replace(&mut slot.active, migrating.conn);
         slot.active_relay_id = migrating.relay_id;
         slot.epoch = migrating.epoch;
+        if let Some(ctl) = migrating.control {
+            slot.active_control = Some(ctl);
+        }
+        if let Some(bulk) = migrating.bulk {
+            slot.active_bulk = Some(bulk);
+        }
         Some(old_active)
+    }
+
+    /// 热迁移提交后的当前活跃边缘控制通道写句柄（未迁移过时为 `None`，沿用初始 `SendStream`）
+    pub(crate) fn active_control_tx(&self) -> Option<mpsc::Sender<Bytes>> {
+        self.0.relay.lock().unwrap().active_control.clone()
+    }
+
+    /// 热迁移提交后的当前活跃边缘大块通道写句柄（未迁移过时为 `None`，沿用初始 `SendStream`）
+    pub(crate) fn active_bulk_tx(&self) -> Option<mpsc::Sender<Bytes>> {
+        self.0.relay.lock().unwrap().active_bulk.clone()
+    }
+
+    /// 会话正常结束时关闭已迁移的控制通道写端，触发对端边缘流干净 FIN
+    pub(crate) fn finish_active_control(&self) {
+        self.0.relay.lock().unwrap().active_control = None;
+    }
+
+    /// 会话正常结束时关闭已迁移的大块通道写端
+    pub(crate) fn finish_active_bulk(&self) {
+        self.0.relay.lock().unwrap().active_bulk = None;
     }
 
     /// 备中转握手失败或验证超时时静默回滚：清除 `migrating` 槽位，完全不打断原有 `active` 连接。
@@ -604,6 +695,20 @@ impl Paths {
             {
                 m.control = None;
             }
+        }
+    }
+
+    /// 大块（剪贴板）通道在 Make-Before-Break 热迁移重叠期同步镜像到新中转
+    pub(crate) fn mirror_bulk(&self, sealed: &Bytes) {
+        if self.0.direct_only {
+            return;
+        }
+        let mut slot = self.0.relay.lock().unwrap();
+        if let Some(m) = &mut slot.migrating
+            && let Some(b) = &m.bulk
+            && let Err(mpsc::error::TrySendError::Closed(_)) = b.try_send(sealed.clone())
+        {
+            m.bulk = None;
         }
     }
 
@@ -949,13 +1054,26 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"mbb-ctrl");
 
-        // 原子提交：active 切换至 relay_b，返回旧连接 relay_a
+        // 原子提交：active 切换至 relay_b，返回旧连接 relay_a；控制流句柄提升为活跃控制流继续承载后续帧
         let old = paths.commit_relay_migration(1).unwrap();
         assert_eq!(old.stable_id(), relay_a.stable_id());
         assert_eq!(paths.relay().stable_id(), relay_b.stable_id());
         assert_eq!(paths.active_relay_id(), 2);
         assert_eq!(paths.relay_epoch(), 1);
         assert!(!paths.is_migrating());
+        paths
+            .active_control_tx()
+            .expect("promoted active control sender")
+            .send(Bytes::from_static(b"post-mbb"))
+            .await
+            .unwrap();
+        let mut buf2 = [0u8; 8];
+        tokio::time::timeout(Duration::from_secs(1), peer_b_ctl.read_exact(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2, b"post-mbb");
+        paths.finish_active_control();
         let _ = mirror_task.await;
 
         // 再次发起向 C（epoch=2）的迁移但主动静默回滚：active 必须稳如磐石仍为 B

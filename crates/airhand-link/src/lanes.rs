@@ -228,6 +228,7 @@ pub struct Router {
 struct RouterState {
     sessions: HashMap<u64, Feed>,
     early: VecDeque<(Instant, SessionHeader, RecvStream)>,
+    attached: std::collections::HashSet<usize>,
 }
 
 /// 会话在 [`Router`] 上的登记，丢掉时注销（之后来的流、数据报都不要了）
@@ -255,12 +256,32 @@ impl Router {
 
     /// 开始分发连接 `conn` 上对方的流和数据报并指定路径标签 `via`（零中转直连用 `Via::Direct`）
     pub fn start_via(conn: &Connection, via: Via) -> (Arc<Self>, OwnedTask<()>) {
+        let mut st = RouterState::default();
+        st.attached.insert(conn.stable_id());
         let router = Arc::new(Self {
-            state: Mutex::default(),
+            state: Mutex::new(st),
             via,
         });
         let task = OwnedTask(tokio::spawn(router.clone().run(conn.clone())));
         (router, task)
+    }
+
+    /// 将额外的中转连接（如 Make-Before-Break 热迁移目标边缘节点连接）挂载到同一 [`Router`]，
+    /// 幂等去重（按 `conn.stable_id()`）；连接关闭后自动清理，零泄漏。
+    pub fn attach(self: &Arc<Self>, conn: &Connection) {
+        let id = conn.stable_id();
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.attached.insert(id) {
+                return;
+            }
+        }
+        let router = self.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            router.clone().run(conn).await;
+            router.state.lock().unwrap().attached.remove(&id);
+        });
     }
 
     /// 登记一个会话：之后（以及之前先到了的）这个会话的流、数据报都交给返回的 [`Inbox`]

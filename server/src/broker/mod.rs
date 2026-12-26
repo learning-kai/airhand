@@ -852,6 +852,7 @@ impl Broker {
         hello.direct_lookup = Some(true);
         hello.direct_auth = Some(true);
         hello.account_devices = Some(true);
+        hello.relay_fabric = self.mode.is_coordinator().then_some(true);
         write_msg(&mut send, &hello).await?;
         if version != SIGNAL_VERSION {
             info!(%peer, version, "rejected client: signal version mismatch");
@@ -882,13 +883,6 @@ impl Broker {
         });
         let acceptor = tokio::spawn(self.clone().accept_lanes(conn.clone(), conn_id, role));
         let datagrams = tokio::spawn(self.clone().relay_datagrams(conn.clone(), conn_id));
-
-        // 协调器模式且配置了多节点中转池时，主动下发目录供客户端并发探测
-        if self.mode.is_coordinator()
-            && let Some(dir_msg) = self.relay_directory_snapshot()
-        {
-            let _ = tx.send(dir_msg);
-        }
 
         // 被控端注册到的控制码：断开时按它直接找到自己的登记，不用遍历所有被控端
         let mut host_code = None;

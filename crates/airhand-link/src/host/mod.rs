@@ -126,6 +126,8 @@ pub struct Incoming {
     pub file_limit: Option<u64>,
     /// 本机当前用于信令/传输的网卡名称（用于 Stats HUD 展示）
     pub nic: Option<String>,
+    /// Global Relay Fabric 运行调度器（用于 Make-Before-Break 热迁移；直连/测试可为 `None`）
+    pub fabric: Option<Arc<crate::relay_pool::FabricClient>>,
 }
 
 /// 被控端服务：一直连着服务器，直到 future 被丢掉（丢掉时依次释放会话、QUIC 连接）。
@@ -247,7 +249,15 @@ where
         .inspect_err(|e| warn!("direct paths are unavailable: {e:#}"))
         .ok();
 
-    let (rv_tx, mut rv_rx) = mpsc::channel::<ClientMsg>(32);
+    let (rv_tx, mut rv_rx) = mpsc::channel::<ClientMsg>(64);
+    let (fabric, _fabric_task) = crate::relay_pool::FabricClient::start(
+        router.clone(),
+        rv_tx.clone(),
+        link.name.clone(),
+        link.os.clone(),
+        None,
+        sig.relay_fabric,
+    );
     let mut lookups = std::collections::HashMap::<u64, mpsc::Sender<Vec<u8>>>::new();
     let mut lookup_tasks = JoinSet::new();
     let mut sessions: JoinSet<u64> = JoinSet::new();
@@ -270,6 +280,18 @@ where
                 }
             }
             msg = rx.recv() => match msg {
+                Some(ServerMsg::RelayDirectory { generation, relays, .. }) => {
+                    fabric.on_directory(generation, relays);
+                }
+                Some(ServerMsg::RelaySwitch {
+                    session_id,
+                    relay_epoch,
+                    ticket,
+                    target,
+                    route,
+                }) => {
+                    fabric.on_relay_switch(session_id, relay_epoch, ticket, target, route);
+                }
                 Some(ServerMsg::DirectRendezvousStart { rendezvous_id, code: requested, init, .. }) if requested == code => {
                     if let Some((gate,probe)) = events.rendezvous().filter(|_| lookups.len() < 4) {
                         let (tx,rx) = mpsc::channel(6);
@@ -311,6 +333,7 @@ where
                         direct_cert_binding: None,
                         file_limit: sig.file_limit,
                         nic: sig.nic.clone(),
+                        fabric: Some(fabric.clone()),
                     });
                     sessions.spawn(async move {
                         run.await;

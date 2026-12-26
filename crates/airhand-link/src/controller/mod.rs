@@ -425,6 +425,8 @@ struct Live {
     tun_proxy: Option<crate::nic::TunProxyInfo>,
     /// 预先生成的直连自签名证书（连上服务器即备妥，避免发起会话时临时生成延迟）
     direct_cert: Option<Arc<direct::tls::Cert>>,
+    /// Global Relay Fabric 实时探活与 Make-Before-Break 热迁移调度器
+    fabric: Arc<crate::relay_pool::FabricClient>,
 }
 
 struct SessionHandle {
@@ -1115,6 +1117,9 @@ impl ControllerService {
         };
         let input_dgram = link.input_dgram.clone();
         let power_available = Arc::new(AtomicBool::new(false));
+        let fabric_guard = live
+            .fabric
+            .register_session(grant.session_id, link.paths.clone());
         let io = session::SessionIo {
             assisted: grant.assisted == Some(true),
             power_available: power_available.clone(),
@@ -1147,6 +1152,7 @@ impl ControllerService {
         let handle = self.inner.rt.spawn(async move {
             // 会话结束或者被中止时随之注销
             let _registration = registration;
+            let _fabric = fabric_guard;
             session::run(sid, io, tx2, rx).await;
             inner.sessions.lock().unwrap().remove(&sid);
         });
@@ -1867,6 +1873,14 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
     let lookups: Arc<Mutex<HashMap<u32, mpsc::Sender<ServerMsg>>>> = Arc::default();
     // 被控端的通道、数据报按会话 ID 交给会话（见模块说明的"通道和数据报"）
     let (router, _router): (_, OwnedTask<()>) = Router::start(&sig.conn);
+    let (fabric, _fabric_task) = crate::relay_pool::FabricClient::start(
+        router.clone(),
+        tx.clone(),
+        inner.cfg.name.clone(),
+        inner.cfg.os.clone(),
+        None,
+        sig.relay_fabric,
+    );
     *inner.live.lock().unwrap() = Some(Live {
         conn: sig.conn.clone(),
         endpoint: sig.endpoint.clone(),
@@ -1882,6 +1896,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         nic: sig.nic.clone(),
         tun_proxy: sig.tun_proxy.clone(),
         direct_cert,
+        fabric: fabric.clone(),
     });
     report(ServerState::Connected);
     info!("controller connected to the server");
@@ -1932,6 +1947,20 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         let mut buf = Vec::new();
         while let Some(m) = read_msg::<_, ServerMsg>(&mut recv, MAX_SIGNAL_MSG, &mut buf).await? {
             match m {
+                ServerMsg::RelayDirectory {
+                    generation, relays, ..
+                } => {
+                    fabric.on_directory(generation, relays);
+                }
+                ServerMsg::RelaySwitch {
+                    session_id,
+                    relay_epoch,
+                    ticket,
+                    target,
+                    route,
+                } => {
+                    fabric.on_relay_switch(session_id, relay_epoch, ticket, target, route);
+                }
                 msg @ (ServerMsg::AccountDevice { req_id, .. }
                 | ServerMsg::DirectRendezvousStarted { req_id, .. }
                 | ServerMsg::DirectRendezvousData { req_id, .. }

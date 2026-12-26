@@ -657,12 +657,13 @@ struct Event {
     gap: Duration,
 }
 
-/// 中转上的那条流
+/// 中转上的流状态（支持 Make-Before-Break 热迁移期间新旧两条中转流重叠）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Relay {
     /// 对方还没开过来
     Waiting,
-    Open,
+    /// 当前活跃的中转流条数（热迁移重叠期可短暂为 2，旧流排空结束后回到 1）
+    Open(usize),
     Ended,
 }
 
@@ -790,14 +791,22 @@ impl Merge {
             self.read(s.recv, Source::Direct);
             return Ok(());
         }
-        anyhow::ensure!(
-            self.relay == Relay::Waiting,
-            "the relay opened {:?} twice",
-            self.lane
-        );
-        self.relay = Relay::Open;
-        self.read(s.recv, Source::Relay);
-        Ok(())
+        match self.relay {
+            Relay::Waiting => {
+                self.relay = Relay::Open(1);
+                self.read(s.recv, Source::Relay);
+                Ok(())
+            }
+            Relay::Open(n) => {
+                // Make-Before-Break 热迁移期间允许新旧边缘中转各开一条控制/大块流并行去重
+                self.relay = Relay::Open(n.saturating_add(1));
+                self.read(s.recv, Source::Relay);
+                Ok(())
+            }
+            Relay::Ended => {
+                anyhow::bail!("the relay opened {:?} after the lane ended", self.lane)
+            }
+        }
     }
 
     fn read(&mut self, mut recv: RecvStream, source: Source) {
@@ -867,10 +876,18 @@ impl Merge {
                 Cores::Complete(c) => c.push(source.direct(), data, arrived)?,
                 Cores::Video(v) => v.receive(source.direct(), data, arrived, gap)?,
             },
-            end if source == Source::Relay => {
-                end?;
-                self.relay = Relay::Ended;
-            }
+            end if source == Source::Relay => match self.relay {
+                Relay::Open(n) if n > 1 => {
+                    if let Err(e) = end {
+                        debug!(lane = ?self.lane, "retired relay stream ended during migration: {e:#}");
+                    }
+                    self.relay = Relay::Open(n - 1);
+                }
+                _ => {
+                    end?;
+                    self.relay = Relay::Ended;
+                }
+            },
             // 被放弃的帧流和断开的直连不会结束会话。
             Err(e) => debug!(lane = ?self.lane, ?source, "a session stream ended: {e:#}"),
             Ok(None) => {}
@@ -930,7 +947,7 @@ impl Merge {
                 Relay::Ended => true,
                 // 会话结束了，对方再也开不过来了
                 Relay::Waiting => !self.streams_open,
-                Relay::Open => false,
+                Relay::Open(_) => false,
             };
             let (ended, deadline) = match &self.core {
                 // 中转上的是完整的一份：它结束了，手里剩下的也补不齐了

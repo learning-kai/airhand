@@ -78,6 +78,8 @@ pub struct HostStreams {
     single_crypto: Arc<AtomicBool>,
     /// 在中转连接上的登记：会话结束时注销
     _registration: crate::lanes::Registration,
+    /// Global Relay Fabric 会话热迁移守卫：会话结束时自动注销
+    _fabric: Option<crate::relay_pool::FabricSessionGuard>,
 }
 
 impl HostStreams {
@@ -514,6 +516,10 @@ impl HostStreams {
         } else {
             Paths::new(conn.clone())
         };
+        let fabric_guard = inc
+            .fabric
+            .as_ref()
+            .map(|f| f.register_session(session_id, paths.clone()));
         let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
         let pong = datagrams.clone();
         let input_ack = datagrams.clone();
@@ -687,6 +693,7 @@ impl HostStreams {
                 started,
                 single_crypto,
                 _registration: registration,
+                _fabric: fabric_guard,
             },
             admitted,
         ))
@@ -713,6 +720,7 @@ impl HostStreams {
             started: _,
             single_crypto: _,
             _registration,
+            _fabric,
         } = self;
         // 剪贴板里的文件手里也有一个 Outbox：停下给到一半的、取到一半的，放开它
         if let Some(f) = files {

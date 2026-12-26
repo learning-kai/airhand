@@ -34,7 +34,7 @@ use crate::paths::{
 };
 use crate::secure::Sealer;
 use crate::tasks::try_join_all;
-use crate::transport::{WRITE_TIMEOUT, seal, write_lane};
+use crate::transport::{WRITE_TIMEOUT, seal, write_bulk_lane, write_lane};
 
 /// `VIDEO_FEC` 直连发送共享状态（所有路共用同一把 `video_fec` 加密器，各路有独立平滑丢包率）
 pub(super) struct FecSender {
@@ -93,7 +93,7 @@ pub(super) async fn write_all(w: Writers) -> Result<()> {
         .collect();
     tokio::try_join!(
         write_lane(control, ctl_rx, ctl_sealer, Some(paths.clone())),
-        write_lane(bulk, bulk_rx, bulk_sealer, None),
+        write_bulk_lane(bulk, bulk_rx, bulk_sealer, paths.clone()),
         try_join_all(video),
         write_audio(paths, session_id, audio_rx, audio_sealer)
     )?;

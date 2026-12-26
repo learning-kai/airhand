@@ -58,21 +58,69 @@ pub(crate) async fn write_sealed(send: &mut SendStream, sealed: Bytes) -> Result
 }
 
 /// 把 `rx` 里排好队的帧（明文，已经带长度前缀）加密后依次写进本端的一条通道，`rx` 发完后正常结束这条流。
-/// `mirror`：控制通道在直连通着时每一帧也从直连发一份（中转上照样是完整的一份，见 [`Paths::mirror`]）
+/// `mirror`：控制通道在直连通着或 Make-Before-Break 迁移窗口内同步镜像，并在迁移提交后无缝切至新边缘中转流。
 pub async fn write_lane(
     mut send: SendStream,
     mut rx: impl Frames,
     mut sealer: Sealer,
     mirror: Option<Paths>,
 ) -> Result<()> {
+    let mut initial_finished = false;
     while let Some(bytes) = rx.next().await {
         let sealed = seal(bytes, &mut sealer)?;
         if let Some(p) = &mirror {
             p.mirror(&sealed);
+            if let Some(active_tx) = p.active_control_tx() {
+                if !initial_finished {
+                    let _ = send.finish();
+                    initial_finished = true;
+                }
+                tokio::time::timeout(WRITE_TIMEOUT, active_tx.send(sealed))
+                    .await
+                    .context("migrated control writer stalled")?
+                    .map_err(|_| anyhow::anyhow!("migrated control stream closed"))?;
+                continue;
+            }
         }
         write_sealed(&mut send, sealed).await?;
     }
-    send.finish()?;
+    if let Some(p) = &mirror {
+        p.finish_active_control();
+    }
+    if !initial_finished {
+        send.finish()?;
+    }
+    Ok(())
+}
+
+/// 大块通道（剪贴板等）写任务：支持在 Make-Before-Break 热迁移重叠期镜像并无缝切至新边缘中转流。
+pub async fn write_bulk_lane(
+    mut send: SendStream,
+    mut rx: impl Frames,
+    mut sealer: Sealer,
+    paths: Paths,
+) -> Result<()> {
+    let mut initial_finished = false;
+    while let Some(bytes) = rx.next().await {
+        let sealed = seal(bytes, &mut sealer)?;
+        paths.mirror_bulk(&sealed);
+        if let Some(active_tx) = paths.active_bulk_tx() {
+            if !initial_finished {
+                let _ = send.finish();
+                initial_finished = true;
+            }
+            tokio::time::timeout(WRITE_TIMEOUT, active_tx.send(sealed))
+                .await
+                .context("migrated bulk writer stalled")?
+                .map_err(|_| anyhow::anyhow!("migrated bulk stream closed"))?;
+            continue;
+        }
+        write_sealed(&mut send, sealed).await?;
+    }
+    paths.finish_active_bulk();
+    if !initial_finished {
+        send.finish()?;
+    }
     Ok(())
 }
 

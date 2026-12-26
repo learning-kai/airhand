@@ -154,27 +154,82 @@ pub(super) enum EdgeForwardTarget {
     },
 }
 
-#[derive(Default)]
 pub(super) struct FabricState {
     pub(super) directory_gen: u64,
     pub(super) relays: Vec<RelayDescriptor>,
     pub(super) cluster_backbone: Vec<BackboneEdge>,
     pub(super) probe_vectors: HashMap<u64, ProbeVector>,
+    pub(super) fabric_peers: HashMap<u64, SignalTx>,
     pub(super) session_routes: HashMap<u64, SessionRouteMeta>,
     pub(super) edge_sessions: HashMap<(u64, u32), EdgeSessionSlot>,
+    pub(super) peer_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for FabricState {
+    fn default() -> Self {
+        Self {
+            directory_gen: 0,
+            relays: Vec::new(),
+            cluster_backbone: Vec::new(),
+            probe_vectors: HashMap::new(),
+            fabric_peers: HashMap::new(),
+            session_routes: HashMap::new(),
+            edge_sessions: HashMap::new(),
+            peer_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 impl Broker {
-    /// 更新全网边缘中转池与骨干边列表（可由 `auth-server` 遥测同步或测试直接注入）
+    pub fn server_mode(&self) -> ServerMode {
+        self.mode
+    }
+
+    pub fn backbone_edges(&self) -> Vec<BackboneEdge> {
+        self.backbone
+            .as_ref()
+            .map(|b| b.edges())
+            .unwrap_or_default()
+    }
+
+    /// 更新全网边缘中转池与骨干边列表（可由 `auth-server` 遥测同步或测试直接注入）。
+    /// 当节点池发生实际变化时，自动向全部已连线的 Fabric 客户端推送新版 `ServerMsg::RelayDirectory`，
+    /// 并对处于新排空节点上的存量会话触发无感热迁。
     pub fn update_relay_directory(
         &self,
         relays: Vec<RelayDescriptor>,
         cluster_backbone: Vec<BackboneEdge>,
     ) {
-        let mut f = self.fabric.lock().unwrap();
-        f.directory_gen = f.directory_gen.saturating_add(1);
-        f.relays = relays;
-        f.cluster_backbone = cluster_backbone;
+        let (peers, newly_draining) = {
+            let mut f = self.fabric.lock().unwrap();
+            if f.relays == relays && f.cluster_backbone == cluster_backbone {
+                return;
+            }
+            let prev_draining: std::collections::HashSet<u16> = f
+                .relays
+                .iter()
+                .filter(|r| r.draining)
+                .map(|r| r.id)
+                .collect();
+            let newly_draining: Vec<u16> = relays
+                .iter()
+                .filter(|r| r.draining && !prev_draining.contains(&r.id))
+                .map(|r| r.id)
+                .collect();
+            f.directory_gen = f.directory_gen.saturating_add(1);
+            f.relays = relays;
+            f.cluster_backbone = cluster_backbone;
+            let peers: Vec<SignalTx> = f.fabric_peers.values().cloned().collect();
+            (peers, newly_draining)
+        };
+        if let Some(dir_msg) = self.relay_directory_snapshot() {
+            for tx in peers {
+                let _ = tx.send(dir_msg.clone());
+            }
+        }
+        for drained_id in newly_draining {
+            self.trigger_drain_migrations_for(drained_id);
+        }
     }
 
     /// 导出当前目录快照（含本地骨干网格实测边），用于连接建连后下发 `ServerMsg::RelayDirectory`
@@ -216,38 +271,81 @@ impl Broker {
 
     /// 将当前路由落在被排空节点上的所有活跃会话重新求解并推送 `RelaySwitch`
     pub fn trigger_drain_migrations(&self) {
+        self.trigger_drain_migrations_for(self.relay_id);
+    }
+
+    /// 将当前路由落在指定排空节点 `drained_relay_id` 上的所有活跃会话重新求解并推送 `RelaySwitch`
+    pub fn trigger_drain_migrations_for(&self, drained_relay_id: u16) {
         let affected: Vec<(u64, u32)> = {
             let f = self.fabric.lock().unwrap();
             f.session_routes
                 .iter()
                 .filter_map(|(&sid, meta)| {
-                    let uses_self = match meta.route {
-                        RelayRoute::SingleHop { relay_id } => relay_id == self.relay_id,
+                    let uses = match meta.route {
+                        RelayRoute::SingleHop { relay_id } => relay_id == drained_relay_id,
                         RelayRoute::BackboneTwoHop {
                             host_relay_id,
                             ctrl_relay_id,
-                        } => host_relay_id == self.relay_id || ctrl_relay_id == self.relay_id,
+                        } => host_relay_id == drained_relay_id || ctrl_relay_id == drained_relay_id,
                     };
-                    uses_self.then_some((sid, meta.epoch))
+                    uses.then_some((sid, meta.epoch))
                 })
                 .collect()
         };
         for (sid, epoch) in affected {
-            let _ = self.solve_and_switch_session(sid, epoch, MigrateReason::Draining, Some(self.relay_id));
+            let _ = self.solve_and_switch_session(
+                sid,
+                epoch,
+                MigrateReason::Draining,
+                Some(drained_relay_id),
+            );
         }
     }
 
-    /// 缓存客户端上报的探测向量（供后续建连与热迁移联合求解）
-    pub(super) fn record_probe_vector(&self, conn_id: u64, vector: ProbeVector) {
-        self.fabric
-            .lock()
-            .unwrap()
-            .probe_vectors
-            .insert(conn_id, vector);
+    /// 登记客户端具备 Global Relay Fabric 能力并缓存其探测向量：
+    /// * 空向量表示建连后的首次能力宣告，立即回复当前 `ServerMsg::RelayDirectory`；
+    /// * 非空向量更新探测数据，若该客户端上有尚未切入最优边缘的活跃会话则立即重算一次路由。
+    pub(super) fn record_probe_vector(&self, conn_id: u64, tx: &SignalTx, vector: ProbeVector) {
+        let is_opt_in = vector.samples.is_empty();
+        let sessions_to_check: Vec<(u64, u32)> = {
+            let mut f = self.fabric.lock().unwrap();
+            f.fabric_peers.insert(conn_id, tx.clone());
+            if !is_opt_in {
+                f.probe_vectors.insert(conn_id, vector);
+                if f.relays.len() > 1 || self.mode == ServerMode::Signal {
+                    f.session_routes
+                        .iter()
+                        .filter(|(_, m)| {
+                            (m.host_conn_id == conn_id || m.ctrl_conn_id == conn_id)
+                                && f.fabric_peers.contains_key(&m.host_conn_id)
+                                && f.fabric_peers.contains_key(&m.ctrl_conn_id)
+                        })
+                        .map(|(&sid, m)| (sid, m.epoch))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if is_opt_in {
+            if self.mode.is_coordinator()
+                && let Some(dir_msg) = self.relay_directory_snapshot()
+            {
+                let _ = tx.send(dir_msg);
+            }
+            return;
+        }
+        for (sid, epoch) in sessions_to_check {
+            if epoch == 0 {
+                let _ = self.solve_and_switch_session(sid, 0, MigrateReason::BetterRoute, None);
+            }
+        }
     }
 
-    /// 登记一条新建立的会话路由元信息；若当前是多节点集群且求解出的最优边缘节点不是本节点，
-    /// 立即向两端推送 `ServerMsg::RelaySwitch` 引导无缝切入最优边缘中转。
+    /// 登记一条新建立的会话路由元信息；若当前是多节点集群且会话双方均支持 Relay Fabric，
+    /// 立即联合求解并向两端推送 `ServerMsg::RelaySwitch` 引导无缝切入最优边缘中转。
     pub(super) fn register_session_route(
         &self,
         session_id: u64,
@@ -272,7 +370,9 @@ impl Broker {
                     epoch: 0,
                 },
             );
-            f.relays.len() > 1 || self.mode == ServerMode::Signal
+            let both_capable = f.fabric_peers.contains_key(&host_conn_id)
+                && f.fabric_peers.contains_key(&ctrl_conn_id);
+            self.mode == ServerMode::Signal || (f.relays.len() > 1 && both_capable)
         };
         if should_solve {
             let _ = self.solve_and_switch_session(session_id, 0, MigrateReason::BetterRoute, None);
@@ -283,6 +383,7 @@ impl Broker {
     pub(super) fn handle_migrate_request(
         &self,
         conn_id: u64,
+        tx: &SignalTx,
         session_id: u64,
         current_epoch: u32,
         current_relay_id: u16,
@@ -290,7 +391,9 @@ impl Broker {
         vector: ProbeVector,
     ) {
         if !vector.samples.is_empty() {
-            self.record_probe_vector(conn_id, vector);
+            let mut f = self.fabric.lock().unwrap();
+            f.fabric_peers.insert(conn_id, tx.clone());
+            f.probe_vectors.insert(conn_id, vector);
         }
         let exclude = matches!(reason, MigrateReason::Draining | MigrateReason::PathLost)
             .then_some(current_relay_id)
@@ -354,9 +457,9 @@ impl Broker {
         let rand_unit: f64 = rand::rng().random();
         let picked = solver.pick_route(&relays, &backbone, &host_vec, &ctrl_vec, rand_unit)?;
 
-        // 如果已经在最优节点且非强制排空，不必做无效切换
+        // 如果已经在最优节点（包括 Hybrid 初始本身就落在本节点）且非强制排空，不必做无效切换
         if picked.route == meta.route
-            && meta.epoch > 0
+            && (meta.epoch > 0 || self.mode == ServerMode::Hybrid)
             && !matches!(reason, MigrateReason::Draining | MigrateReason::PathLost)
         {
             return None;
@@ -435,7 +538,7 @@ impl Broker {
         let p = ticket.payload;
         let is_two_hop = p.peer_relay_id != 0 && p.peer_relay_id != p.relay_id;
 
-        let peer_ready = {
+        let (peer_ready, notify) = {
             let mut f = self.fabric.lock().unwrap();
             let slot = f
                 .edge_sessions
@@ -456,14 +559,16 @@ impl Broker {
             }
             slot.peer_relay_id = p.peer_relay_id;
             slot.max_kbps = p.max_kbps;
-            if is_two_hop {
+            let ready = if is_two_hop {
                 self.backbone
                     .as_ref()
                     .is_some_and(|b| b.live_conn(p.peer_relay_id).is_some())
             } else {
                 slot.host.is_some() && slot.ctrl.is_some()
-            }
+            };
+            (ready, f.peer_notify.clone())
         };
+        notify.notify_waiters();
 
         self.refresh_probe_session_count();
         let _ = tx.send(ServerMsg::TicketAccepted {
@@ -518,37 +623,91 @@ impl Broker {
         Some(EdgeForwardTarget::Local { peer, ended })
     }
 
+    /// 等待无状态边缘会话的对端到达（消除一端先到 20ms 开流时对端票据尚未抵达的竞态）：
+    /// 若本连接根本没有该 `session_id` 的合法票据，立即返回 `None` 零等待拒绝。
+    pub(super) async fn wait_edge_target_for(
+        &self,
+        session_id: u64,
+        conn_id: u64,
+        max_wait: Duration,
+    ) -> Option<EdgeForwardTarget> {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if let Some(target) = self.edge_target_for(session_id, conn_id) {
+                return Some(target);
+            }
+            let notify = {
+                let f = self.fabric.lock().unwrap();
+                let has_own_ticket = f.edge_sessions.values().any(|s| {
+                    s.session_id == session_id
+                        && (s.host.as_ref().is_some_and(|(id, _)| *id == conn_id)
+                            || s.ctrl.as_ref().is_some_and(|(id, _)| *id == conn_id))
+                });
+                if !has_own_ticket {
+                    return None;
+                }
+                f.peer_notify.clone()
+            };
+            let notified = notify.notified();
+            // 双重检查，防 notify 丢失
+            if let Some(target) = self.edge_target_for(session_id, conn_id) {
+                return Some(target);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+
     /// 接收对端边缘节点经骨干隧道转来的单向流并交付给本节点的客户端
     pub fn deliver_backbone_stream(
         self: &Arc<Self>,
         hdr: BackboneStreamHeader,
         mut recv: RecvStream,
     ) {
-        let target = {
-            let f = self.fabric.lock().unwrap();
-            f.edge_sessions.get(&(hdr.session_id, hdr.relay_epoch)).and_then(|slot| {
-                let conn = slot
-                    .host
-                    .as_ref()
-                    .or(slot.ctrl.as_ref())
-                    .map(|(_, c)| c.clone())?;
-                Some((conn, slot.ended.subscribe()))
-            })
-        };
-        let Some((peer_conn, mut ended)) = target else {
-            debug!(
-                session_id = hdr.session_id,
-                epoch = hdr.relay_epoch,
-                "dropping backbone stream: no matching local edge session"
-            );
-            let _ = recv.stop(VarInt::from_u32(1));
-            return;
-        };
         let Some(lane) = SessionLane::from_u8(hdr.lane) else {
             let _ = recv.stop(VarInt::from_u32(1));
             return;
         };
+        let me = self.clone();
         tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + super::HANDSHAKE_TIMEOUT;
+            let target = loop {
+                let (found, notify) = {
+                    let f = me.fabric.lock().unwrap();
+                    let hit = f.edge_sessions.get(&(hdr.session_id, hdr.relay_epoch)).and_then(
+                        |slot| {
+                            let conn = slot
+                                .host
+                                .as_ref()
+                                .or(slot.ctrl.as_ref())
+                                .map(|(_, c)| c.clone())?;
+                            Some((conn, slot.ended.subscribe()))
+                        },
+                    );
+                    (hit, f.peer_notify.clone())
+                };
+                if let Some(t) = found {
+                    break Some(t);
+                }
+                let notified = notify.notified();
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                let _ = tokio::time::timeout(deadline - now, notified).await;
+            };
+            let Some((peer_conn, mut ended)) = target else {
+                debug!(
+                    session_id = hdr.session_id,
+                    epoch = hdr.relay_epoch,
+                    "dropping backbone stream: no matching local edge session"
+                );
+                let _ = recv.stop(VarInt::from_u32(1));
+                return;
+            };
             let Ok(mut send) = peer_conn.open_uni().await else {
                 let _ = recv.stop(VarInt::from_u32(0));
                 return;
@@ -622,6 +781,7 @@ impl Broker {
         {
             let mut f = self.fabric.lock().unwrap();
             f.probe_vectors.remove(&conn_id);
+            f.fabric_peers.remove(&conn_id);
             f.session_routes
                 .retain(|_, m| m.host_conn_id != conn_id && m.ctrl_conn_id != conn_id);
             f.edge_sessions.retain(|_, slot| {
