@@ -452,7 +452,7 @@ impl HostStreams {
         let (mut inbox, registration) = inc.router.register(session_id);
         // 握手的回答写进本端的控制通道；控制端要等收到回答才开它的，用到时再等
         let mut send = open_lane(conn, session_id, SessionLane::Control).await?;
-        let (r, control_in) = secure::respond(
+        let (r, control_in) = match secure::respond(
             &inc.init,
             &mut send,
             first_stream(&mut inbox.control, STEP_TIMEOUT),
@@ -462,7 +462,18 @@ impl HostStreams {
                 approval_id: Some(rand::random()),
             },
         )
-        .await?;
+        .await
+        {
+            Ok(ok) => ok,
+            Err(e) => {
+                // 握手拒绝时可能已写入拒绝帧（如 PairingRequired / Denied）；
+                // 先 finish() 正常收尾并短暂等待对端确认，防止直接 drop SendStream
+                // 触发 RESET_STREAM(0) 丢弃拒绝消息、导致控制端干等 10 秒超时。
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
+                return Err(e);
+            }
+        };
         let admitted = Admitted {
             key: r.secured.peer,
             name: r.intro.name.chars().take(64).collect(),

@@ -45,7 +45,7 @@ export default {
   "server.fingerprintPlaceholder": "64 位 SHA-256 指纹，留空则首次连接自动信任",
   "server.save": "保存并重连",
   "server.saving": "正在保存…",
-  "server.editHint": "保存后会写入 config.toml，并立即让被控端与控制台重新连接到新服务器（无需重启）",
+  "server.editHint": "保存后立即生效，被控端与控制台会自动重连到新服务器（无需重启）",
   "server.profiles": "已保存的服务器",
   "server.add": "新增 / 导入",
   "server.delete": "删除",
@@ -197,7 +197,7 @@ export default {
   "connect.moreQuality": "更多画质…",
   "connect.clear": "清空",
   "connect.pairing": "配对码",
-  "connect.pairingHint": "在对方的托盘菜单或“共享本机”页查看 6 位配对码。不同账号每次连接都需输入。",
+  "connect.pairingHint": "在对方的托盘菜单或“共享本机”页查看 6 位配对码；同一账号的已配对设备后续可免输。",
   "connect.customQuality": "自定义画质",
   "connect.modeRelay": "连接码（中转 / P2P）",
   "connect.modeDirect": "局域网 / Tailscale 直连",
@@ -229,7 +229,7 @@ export default {
   "connect.directGo": "发起直连",
   "connect.scanLan": "扫描",
   "connect.scanningLan": "扫描中…",
-  "connect.noLanHosts": "未发现同一局域网或 Tailscale 内的在线被控端",
+  "connect.noLanHosts": "附近未发现可直连的在线设备。请确认对方已打开 AirHand、与本机连在同一 Wi-Fi，且未被防火墙拦截",
   "hostCard.directAddrs": "直连地址",
 
   // 我的设备（新建连接页）
@@ -438,7 +438,7 @@ export default {
   "session.reconnect": "重新连接",
   "session.pairAndReconnect": "配对并重新连接",
   "session.safety": "安全码 {code}",
-  "session.safetyHint": "端到端加密。对方显示的安全码相同（电脑在托盘菜单里，手机在“共享本机”页），就说明中间没有人",
+  "session.safetyHint": "全程端到端加密。若对方屏幕显示的安全码与此一致（电脑在托盘菜单，手机在“共享本机”页），即可确认连接安全、未被窃听",
   "session.close": "关闭",
   "session.reconnecting": "正在重新连接…",
   "session.connecting": "正在连接…",
@@ -506,7 +506,7 @@ export default {
   "privacy.on": "已打开：对方电脑的显示器全部黑屏、键盘鼠标不起作用。断开连接 30 秒后自动恢复（期间重连会接着保持）",
   "privacy.failed": "没能打开（{detail}），对方的屏幕已经恢复。可以再试一次",
   "privacy.unavailable": "对方电脑用不了：需要为所有用户安装AirHand，并在安装时装上虚拟显示器驱动",
-  "privacy.notAllowed": "对方电脑的设置不允许防窥模式（config.toml 里的 privacy_mode）",
+  "privacy.notAllowed": "对方电脑尚未开启防窥权限，请在对方电脑的 AirHand「设置 → 安全」中打开「允许防窥模式」",
   "privacy.note": "对方电脑前的人可以断开它的网络或者重启它来结束防窥模式",
   // 对方是 Mac：显示器调黑、盖上黑窗口，不换虚拟显示器（见 client/src-tauri/src/host/virtual_display/curtain.rs）
   "privacy.offMac": "打开后，对方 Mac 的显示器全部黑屏、键盘鼠标和触控板不起作用，只有你看得到、操作得了。断开连接后自动恢复",
@@ -522,7 +522,7 @@ export default {
   "extend.unavailableWindows": "对方电脑用不了：需要为所有用户安装AirHand，并在安装时装上虚拟显示器驱动",
   "extend.unavailableMac": "对方 Mac 不支持创建虚拟显示器",
   "extend.unavailableLinux": "对方 Linux 电脑用不了：没有可用的空闲 X11 RandR 输出或 CRTC",
-  "extend.notAllowed": "对方电脑的设置不允许扩展虚拟副屏（config.toml 里的 extend_display）",
+  "extend.notAllowed": "对方电脑尚未开启副屏扩展权限，请在对方电脑的 AirHand「设置 → 显示」中打开「允许扩展虚拟副屏」",
   "extend.resolution": "屏幕比例与分辨率",
   "extend.follow": "跟随屏幕",
   "extend.manual": "手动设置",
@@ -608,7 +608,7 @@ export default {
 
   // 问题（类型，见 Rust 的 problem.rs）：与中转服务器的连接
   "problem.serverUnreachable": "无法连接服务器：{detail}",
-  "problem.certMismatch": "服务器证书与固定的指纹（或第一次连接时记住的证书）不一致，连接可能被人拦截。服务器确实换了证书的话，更新指纹或删掉记住的证书（config.toml 里的 server_fp / [server_trust]；网页控制台是 AIRHAND_SERVER_FP / server-trust.txt）",
+  "problem.certMismatch": "服务器安全证书发生变化，为防连接被劫持已自动拦截。若确认是服务器主动更换了证书，请在设置中更新证书指纹后重试。",
   "problem.incompatible": (p) =>
     Number(p.server) > Number(p.client) ? "与服务器版本不兼容：服务器较新，请更新AirHand" : "与服务器版本不兼容：服务器较旧，请更新服务器",
   "problem.serverLost": "与服务器的连接已断开：{detail}",
@@ -1153,7 +1153,7 @@ export default {
   "terminal.inputPlaceholder": "输入命令并回车发送（也可直接点击上方屏幕键盘交互）…",
 
   // 快捷连接、剪贴板感知、多栏设备检查器与命令面板
-  "quick.placeholder": "输入控制码、局域网/Tailscale IP 或粘贴邀请文本，回车直连…",
+  "quick.placeholder": "输入 6 位控制码，或粘贴对方发来的邀请文本，回车即可连接…",
   "quick.connect": "直连",
   "quick.clipboardTitle": "剪贴板发现连接目标",
   "quick.clipboardWithPair": "含配对码 · 一键填入连接",
@@ -1202,7 +1202,7 @@ export default {
   "wb.searchPlaceholder": "搜索设备或控制码…",
   "wb.pairingAutoHint": "输入 6 位配对码自动重试",
   "wb.emptyTitle": "暂无已保存设备",
-  "wb.emptySubtitle": "输入 6 位控制码、局域网/Tailscale 地址发起首次连接，或扫描当前局域网中的 AirHand 主机。",
+  "wb.emptySubtitle": "输入对方屏幕上的 6 位控制码发起首次连接，连接成功后会自动保存到这里。",
   "wb.emptyScanLan": "扫描局域网主机",
   "wb.emptyFocusInput": "输入控制码连接",
   "wb.emptyCopySelf": "复制本机邀请",

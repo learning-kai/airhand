@@ -157,6 +157,7 @@ import app.airhand.android.core.DevicePreviewManager
 import app.airhand.android.core.DiscoveredHost
 import app.airhand.android.core.OsKind
 import app.airhand.android.ui.session.PowerEligibility
+import app.airhand.android.ui.DeviceArtworkPlate
 import app.airhand.android.core.PathKind
 import app.airhand.android.core.Preset
 import app.airhand.android.core.Quality
@@ -178,7 +179,6 @@ import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
 import app.airhand.android.ui.Logo
 import app.airhand.android.ui.Messages
-import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.osAccent
 import app.airhand.android.ui.osIcon
 import app.airhand.android.ui.pathLabelRes
@@ -306,7 +306,7 @@ fun ConnectTab(
     val minCardDp = (204 * config.fontScale.coerceIn(1f, 1.35f)).toInt()
     val gridCols = ((contentDp + 10) / (minCardDp + 10)).coerceIn(2, 6)
     val recentCols = ((contentDp + 10) / 178).coerceIn(3, 6)
-    val recentWidth = if (isTablet) ((contentDp + 10) / recentCols - 10).dp else 156.dp
+    val recentWidth = if (isTablet) ((contentDp + 10) / recentCols - 10).dp else 172.dp
 
     val previewTargets = remember(devicesOnly, devices) { if (devicesOnly) devices else devices.take(6) }
     val devicesKey = remember(previewTargets) { previewTargets.joinToString("|") { "${it.code}:${it.hostKey.orEmpty()}" } }
@@ -733,15 +733,19 @@ fun ConnectTab(
                             }
                         }
                     }
-                    Spacer(Modifier.height(14.dp))
-                    // 弹簧滑动三分段栏：连接码 | 局域网/TS | SSH
-                    YunshuSegmentedBar(
-                        items = modeSegments,
-                        selectedIndex = connectMode,
-                        onSelect = { idx -> if (busyCode == null) connectMode = idx },
-                        enabled = busyCode == null,
-                        showIcons = !compact,
-                    )
+                    if (settings.advancedMode || app.settings.value.server.isBlank()) {
+                        Spacer(Modifier.height(14.dp))
+                        // 专业模式开启时显示三分段栏：控制码 | 地址直连 | SSH
+                        YunshuSegmentedBar(
+                            items = modeSegments,
+                            selectedIndex = connectMode,
+                            onSelect = { idx -> if (busyCode == null) connectMode = idx },
+                            enabled = busyCode == null,
+                            showIcons = !compact,
+                        )
+                    } else if (connectMode != 0) {
+                        LaunchedEffect(Unit) { connectMode = 0 }
+                    }
                     Spacer(Modifier.height(14.dp))
                     AnimatedContent(
                         targetState = connectMode,
@@ -881,7 +885,14 @@ fun ConnectTab(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
-                                            OsAvatar(h.os, 32.dp)
+                                            DeviceArtworkPlate(
+                                                os = h.os,
+                                                name = h.name,
+                                                live = true,
+                                                modifier = Modifier.width(50.dp).height(34.dp),
+                                                cornerRadius = 7.dp,
+                                                contentPadding = 3.dp,
+                                            )
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text(h.hostName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 Text(
@@ -1168,22 +1179,14 @@ fun ConnectTab(
                                 },
                             ) {
                                 Column(
-                                    Modifier.padding(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                    Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Box(
                                         Modifier
                                             .fillMaxWidth()
-                                            .height(74.dp)
-                                            .clip(RoundedCornerShape(13.dp))
-                                            .background(
-                                                Brush.linearGradient(
-                                                    listOf(
-                                                        accent.copy(alpha = if (isDark) 0.18f else 0.12f),
-                                                        MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                    ),
-                                                ),
-                                            ),
+                                            .height(88.dp)
+                                            .clip(RoundedCornerShape(13.dp)),
                                     ) {
                                         if (thumbBmp != null) {
                                             Image(
@@ -1193,20 +1196,14 @@ fun ConnectTab(
                                                 modifier = Modifier.fillMaxSize(),
                                             )
                                         } else {
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
-                                                modifier = Modifier.align(Alignment.Center).size(34.dp),
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        osIcon(device.hostOs),
-                                                        contentDescription = null,
-                                                        tint = accent,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                }
-                                            }
+                                            DeviceArtworkPlate(
+                                                os = device.hostOs,
+                                                name = device.title(),
+                                                live = isOnline,
+                                                modifier = Modifier.fillMaxSize(),
+                                                cornerRadius = 13.dp,
+                                                contentPadding = 6.dp,
+                                            )
                                         }
                                         if (isOnline) {
                                             Surface(
@@ -1230,10 +1227,14 @@ fun ConnectTab(
                                             }
                                         }
                                     }
-                                    Column(Modifier.padding(horizontal = 3.dp, vertical = 1.dp)) {
+                                    Column(
+                                        Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
                                         Text(
                                             device.title().ifBlank { Code.format(device.code) },
                                             style = MaterialTheme.typography.titleSmall,
+                                            fontSize = 14.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -1243,7 +1244,7 @@ fun ConnectTab(
                                         Text(
                                             detail,
                                             style = MaterialTheme.typography.bodySmall,
-                                            fontSize = 11.sp,
+                                            fontSize = 11.5.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -2269,7 +2270,14 @@ private fun ActiveSessionCard(name: String, os: String, monitorMode: Boolean, se
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
     ) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            OsAvatar(os, 40.dp)
+            DeviceArtworkPlate(
+                os = os,
+                name = name,
+                live = true,
+                modifier = Modifier.width(60.dp).height(40.dp),
+                cornerRadius = 8.dp,
+                contentPadding = 3.dp,
+            )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2407,22 +2415,14 @@ private fun DevicePreviewCard(
             Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onClick)
-                .padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(if (wideHero) 16f / 9f else 16f / 10f)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(
-                                accent.copy(alpha = if (isDark) 0.19f else 0.12f),
-                                MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ),
-                        ),
-                    ),
+                    .clip(RoundedCornerShape(13.dp)),
             ) {
                 if (bmp != null) {
                     Image(
@@ -2433,38 +2433,14 @@ private fun DevicePreviewCard(
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
-                    Column(
-                        Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer.copy(
-                                alpha = if (status == DevicePreviewManager.Status.OFFLINE) 0.55f else 0.85f,
-                            ),
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    if (status == DevicePreviewManager.Status.LOCKED) Icons.Outlined.Lock else osIcon(d.hostOs),
-                                    contentDescription = null,
-                                    tint = if (status == DevicePreviewManager.Status.OFFLINE) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f) else accent,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                            }
-                        }
-                        if (d.hostOs.isNotBlank()) {
-                            Text(
-                                d.hostOs,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    DeviceArtworkPlate(
+                        os = d.hostOs,
+                        name = d.title(),
+                        live = liveSession != null || status == DevicePreviewManager.Status.ONLINE,
+                        modifier = Modifier.fillMaxSize(),
+                        cornerRadius = 13.dp,
+                        contentPadding = 8.dp,
+                    )
                 }
                 if (pillText != null) {
                     Surface(
@@ -2525,15 +2501,18 @@ private fun DevicePreviewCard(
                 }
             }
             Row(
-                Modifier.fillMaxWidth().padding(start = 3.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column(Modifier.weight(1f)) {
+                Column(
+                    Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
                         d.title().ifBlank { Code.format(d.code) },
                         style = MaterialTheme.typography.titleSmall,
-                        fontSize = 13.5.sp,
+                        fontSize = 14.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -2706,7 +2685,14 @@ private fun DeviceRow(
             .padding(start = 16.dp, top = 11.dp, bottom = 11.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OsAvatar(d.hostOs, size = 38.dp)
+        DeviceArtworkPlate(
+            os = d.hostOs,
+            name = d.title(),
+            live = statusColor == Brand.good,
+            modifier = Modifier.width(56.dp).height(38.dp),
+            cornerRadius = 8.dp,
+            contentPadding = 3.dp,
+        )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(

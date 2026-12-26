@@ -278,6 +278,49 @@ fun PhoneSession(
                 onRotate, onPinScreen, onSuspend, onExit,
             )
         }
+        if (live && !covered && !inPip && !settings.gestureGuideSeen) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xEE111827),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+                    .widthIn(max = 360.dp),
+            ) {
+                Column(
+                    Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "快速上手指南",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                    )
+                    Text(
+                        "1. 单指点击/拖动控制鼠标，双指上下滑动滚轮，双指捏合缩放画面",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFE5E7EB),
+                    )
+                    Text(
+                        "2. 点击侧边悬浮按钮可随时呼出键盘、传文件、切换触控模式或退出副屏",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFE5E7EB),
+                    )
+                    Text(
+                        "3. 默认已静音对方电脑扬声器，防止在宿舍或办公室外放声音",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFE5E7EB),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = { app.updateSettings { it.copy(gestureGuideSeen = true) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("知道了，开始使用")
+                    }
+                }
+            }
+        }
         if (!inPip && (!shouldMountControls || covered)) {
             BackHandler(onBack = onExit)
         }

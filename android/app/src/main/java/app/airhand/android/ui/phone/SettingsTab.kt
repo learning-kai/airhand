@@ -486,6 +486,14 @@ fun SettingsTab(
                     )
                     if (proVideoExpanded) {
                         SettingsGroupCard {
+                            Toggle(
+                                Icons.Outlined.Tune,
+                                "专业模式",
+                                "在首页显示地址直连、SSH 终端等极客连接入口（普通远程控制无需开启）",
+                                s.advancedMode,
+                            ) { v ->
+                                app.updateSettings { it.copy(advancedMode = v) }
+                            }
                             Toggle(Icons.Outlined.HdrOn, stringResource(R.string.quality_hdr), stringResource(R.string.quality_hdr_desc), s.hdr) { v ->
                                 app.updateSettings { it.copy(hdr = v) }
                             }

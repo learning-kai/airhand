@@ -497,5 +497,52 @@ class RelayFabricTests(unittest.TestCase):
             self.assertIn(marker, html)
 
 
+    def test_v1_me_returns_rotating_pairing_lease(self) -> None:
+        """GET /v1/me must include a valid pairing_lease matching account_pairing.rs constraints."""
+        # Create a user and session directly in the test DB
+        with self.mod._DB_LOCK:
+            db = self.mod.init_db()
+            now_m = self.mod.now_ms()
+            user_id = "usr_lease_test_1"
+            db.execute(
+                "INSERT OR REPLACE INTO users (id, email, password_hash, created_at, disabled) VALUES (?, ?, ?, ?, 0)",
+                (user_id, "lease@example.com", "", now_m),
+            )
+            db.commit()
+            user_row = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            sess = self.mod.create_session(db, user_row, "TestPad", "android", "127.0.0.1")
+            token = sess["access_token"]
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/v1/me", headers={"Authorization": f"Bearer {token}", "X-Yunshu-Pairing": "1"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+
+        self.assertEqual(resp.status, 200, body)
+        lease = body.get("pairing_lease")
+        self.assertIsInstance(lease, dict, f"missing pairing_lease in /v1/me: {body}")
+        self.assertEqual(lease["account_id"], user_id)
+        for field in ("current", "previous"):
+            val = lease[field]
+            self.assertIsInstance(val, str)
+            self.assertEqual(len(val), 64)
+            bytes.fromhex(val)  # valid hex
+        self.assertNotEqual(lease["current"], lease["previous"])
+        now_ms = int(time.time() * 1000)
+        ttl_ms = lease["expires_at"] - now_ms
+        self.assertGreater(ttl_ms, 0)
+        self.assertLessEqual(ttl_ms, 150_000)
+
+        # Verify slot rotation: next slot's previous == current slot's current
+        with self.mod._DB_LOCK:
+            db = self.mod.init_db()
+            t0 = 1_700_000_000_000
+            l0 = self.mod.build_account_pairing_lease(db, user_id, now_ms=t0)
+            l1 = self.mod.build_account_pairing_lease(db, user_id, now_ms=t0 + self.mod.PAIRING_LEASE_SLOT_MS)
+            self.assertEqual(l1["previous"], l0["current"])
+            self.assertNotEqual(l1["current"], l0["current"])
+
+
 if __name__ == "__main__":
     unittest.main()

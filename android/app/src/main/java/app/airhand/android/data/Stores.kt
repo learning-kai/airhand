@@ -220,7 +220,11 @@ data class Settings(
     /** 可选 ScanDrop 服务地址（支持二维码分享与扫码导入；私有版可默认预置） */
     val scandropUrl: String = BuildConfig.DEFAULT_SCANDROP_URL,
     /** 开启声音时静音被控端本机扬声器，仅在控制端播放 */
-    val muteHostAudio: Boolean = false,
+    val muteHostAudio: Boolean = true,
+    /** 专业模式：默认关闭以保持首页简洁，开启后显示局域网直连、SSH 终端等极客入口 */
+    val advancedMode: Boolean = false,
+    /** 是否已看过首次远程会话手势引导提示 */
+    val gestureGuideSeen: Boolean = false,
     /** 点击远端输入框时自动显示键盘，外接键盘控制远端时避让。 */
     val autoShowKeyboard: Boolean = true,
     /** 单独保存类型，关闭再开启自动弹出时仍记住选择。旧配置沿用系统输入法。 */
@@ -320,6 +324,8 @@ data class Settings(
         .put("enableClipboardSync", enableClipboardSync)
         .put("scandropUrl", scandropUrl)
         .put("muteHostAudio", muteHostAudio)
+        .put("advancedMode", advancedMode)
+        .put("gestureGuideSeen", gestureGuideSeen)
         .put("autoShowKeyboard", autoShowKeyboard)
         .put("autoUseVirtualKeyboard", autoUseVirtualKeyboard)
         .put("floatingHandleAutoHide", floatingHandleAutoHide)
@@ -427,6 +433,8 @@ data class Settings(
                 enableClipboardSync = o.optBoolean("enableClipboardSync", d.enableClipboardSync),
                 scandropUrl = if (BuildConfig.LOCK_SERVERS) d.scandropUrl else o.optString("scandropUrl", d.scandropUrl).ifBlank { d.scandropUrl },
                 muteHostAudio = o.optBoolean("muteHostAudio", d.muteHostAudio),
+                advancedMode = o.optBoolean("advancedMode", d.advancedMode),
+                gestureGuideSeen = o.optBoolean("gestureGuideSeen", d.gestureGuideSeen),
                 autoShowKeyboard = o.optBoolean("autoShowKeyboard", d.autoShowKeyboard),
                 autoUseVirtualKeyboard = o.optBoolean("autoUseVirtualKeyboard", d.autoUseVirtualKeyboard),
                 floatingHandleAutoHide = o.optBoolean("floatingHandleAutoHide", d.floatingHandleAutoHide),

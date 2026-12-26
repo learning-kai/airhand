@@ -139,6 +139,8 @@ interface State {
   uiScale: UiScale;
   /** 播放远程声音时是否默认静音被控端本机扬声器（所有会话通用） */
   muteHostAudio: boolean;
+  /** 专业模式（默认关闭，开启后显示局域网直连、SSH 终端等高级入口） */
+  advancedMode: boolean;
   /** 连接远程设备时是否自动双向同步剪贴板（所有会话通用，默认开启，可在设置与会话工具栏切换） */
   autoClipboardSync: boolean;
   /** 手机端会话画面顶部是否常驻显示实时延迟/帧率/连接路径浮层 */
@@ -156,6 +158,7 @@ const ENHANCE_KEY = "airhand.enhance";
 const LOCAL_CURSOR_KEY = "airhand.localCursor";
 const SCROLL_STYLE_KEY = "airhand.scrollStyle";
 const MUTE_HOST_AUDIO_KEY = "airhand.muteHostAudio";
+const ADVANCED_MODE_KEY = "airhand.advancedMode";
 const AUTO_CLIPBOARD_SYNC_KEY = "airhand.autoClipboardSync";
 const SHOW_STATS_KEY = "airhand.showStats";
 const DEVICE_PREVIEW_KEY = "airhand.devicePreview";
@@ -281,7 +284,15 @@ export function loadScrollStyle(): ScrollStyle {
 /** 静音被控端本机扬声器的默认开关（读不到就是关闭） */
 export function loadMuteHostAudio(): boolean {
   try {
-    return readLocal(MUTE_HOST_AUDIO_KEY) === "1";
+    return readLocal(MUTE_HOST_AUDIO_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function loadAdvancedMode(): boolean {
+  try {
+    return readLocal(ADVANCED_MODE_KEY) === "1";
   } catch {
     return false;
   }
@@ -338,6 +349,7 @@ function loadPreferences() {
     scrollStyle: loadScrollStyle(),
     themeMode: preferenceScope ? THEME_MODES.find((mode) => mode === saved) ?? "auto" : loadThemeMode(),
     muteHostAudio: loadMuteHostAudio(),
+    advancedMode: loadAdvancedMode(),
     autoClipboardSync: loadAutoClipboardSync(),
     showStats: loadShowStats(),
     devicePreview: loadDevicePreview(),
@@ -756,6 +768,10 @@ export function useSession(s: RemoteSession | undefined): number {
       const off = s.subscribe(fn);
       return () => void off();
     },
+  setAdvancedMode(v: boolean) {
+    try { writeLocal(ADVANCED_MODE_KEY, v ? "1" : "0"); } catch {}
+    patch({ advancedMode: v });
+  },
     [s],
   );
   const get = useCallback(() => (s ? s.getVersion() : 0), [s]);

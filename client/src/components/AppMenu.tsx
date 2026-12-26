@@ -455,6 +455,7 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
   const autoClipboardSync = useStore((s) => s.autoClipboardSync);
   const devicePreview = useStore((s) => s.devicePreview);
   const muteHostAudio = useStore((s) => s.muteHostAudio);
+  const advancedMode = useStore((s) => s.advancedMode);
   const localCursor = useStore((s) => s.localCursor);
   const autoKeyboard = useStore((s) => s.autoKeyboard);
   const showStats = useStore((s) => s.showStats);
@@ -697,6 +698,19 @@ export function GeneralSettingsTab({ onClose }: { onClose: () => void }) {
                 className="switch"
                 checked={muteHostAudio}
                 onChange={(e) => store.setMuteHostAudio(e.target.checked)}
+              />
+            </div>
+            <div className="st-row">
+              <label className="st-row-main" htmlFor="st-advanced-mode">
+                <span className="st-row-title">专业模式</span>
+                <span className="st-row-hint">在首页显示局域网/IP 直连与 SSH 终端等极客入口（普通远程控制无需开启）</span>
+              </label>
+              <input
+                id="st-advanced-mode"
+                type="checkbox"
+                className="switch"
+                checked={advancedMode}
+                onChange={(e) => store.setAdvancedMode(e.target.checked)}
               />
             </div>
             <div className="st-row">

@@ -210,16 +210,21 @@ struct ConnectView: View {
                     }
                 }
             } else {
-                ForEach(devices) { d in
-                    DeviceRow(app: app, device: d)
-                        .contextMenu {
-                            Button { newName = d.title; renaming = d } label: { Label(L.t("rename"), systemImage: "pencil") }
-                            Button {
-                                UIPasteboard.general.string = Code.format(d.code)
-                                app.show(L.t("copied"))
-                            } label: { Label(L.t("copy_code"), systemImage: "doc.on.doc") }
-                            Button(role: .destructive) { deleting = d } label: { Label(L.t("delete"), systemImage: "trash") }
-                        }
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 158, maximum: 280), spacing: 12)],
+                    spacing: 12
+                ) {
+                    ForEach(devices) { d in
+                        DeviceRow(app: app, device: d)
+                            .contextMenu {
+                                Button { newName = d.title; renaming = d } label: { Label(L.t("rename"), systemImage: "pencil") }
+                                Button {
+                                    UIPasteboard.general.string = Code.format(d.code)
+                                    app.show(L.t("copied"))
+                                } label: { Label(L.t("copy_code"), systemImage: "doc.on.doc") }
+                                Button(role: .destructive) { deleting = d } label: { Label(L.t("delete"), systemImage: "trash") }
+                            }
+                    }
                 }
             }
         }
@@ -298,36 +303,79 @@ struct DeviceRow: View {
 
     private var connecting: Bool { app.connectingCode == device.code }
 
+    private var isLive: Bool {
+        session?.phase == .live
+    }
+
     var body: some View {
         Button {
             if waiting { return }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             app.connect(code: device.code)
         } label: {
-            HStack(spacing: 13) {
-                DeviceIcon(os: device.os, size: 42)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(device.title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                    if waiting {
-                        Text(L.t("device_waiting")).font(.caption).foregroundStyle(Theme.warn)
-                    } else {
-                        Text([Code.format(device.code), device.hostOs, relativeTime(device.lastConnected)]
-                            .filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption).monospacedDigit().foregroundStyle(Theme.sub).lineLimit(1)
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .topLeading) {
+                    DeviceArtworkPlate(
+                        os: device.hostOs,
+                        name: device.title,
+                        live: isLive || !waiting,
+                        cornerRadius: 12,
+                        contentPadding: 8
+                    )
+                    .aspectRatio(16 / 10, contentMode: .fit)
+
+                    if isLive || waiting {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(isLive ? Theme.good : Theme.warn)
+                                .frame(width: 6, height: 6)
+                            Text(isLive ? L.t("session_live_card") : L.t("device_waiting"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(hex: 0x0F172A, alpha: 0.72), in: Capsule())
+                        .padding(7)
                     }
                 }
-                Spacer(minLength: 8)
-                if connecting {
-                    ProgressView().tint(Theme.cobalt)
-                } else if waiting {
-                    Button(L.t("cancel")) { app.closeSession() }.buttonStyle(SecondaryButtonStyle(tint: Theme.sub))
-                } else {
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Theme.faint)
+
+                HStack(alignment: .center, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(device.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                        Text([Code.format(device.code), device.hostOs.isEmpty ? relativeTime(device.lastConnected) : device.hostOs]
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(Theme.sub)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if connecting {
+                        ProgressView().controlSize(.small).tint(Theme.cobalt)
+                    } else if waiting {
+                        Button(L.t("cancel")) { app.closeSession() }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.sub)
+                    }
                 }
+                .padding(.horizontal, 3)
+                .padding(.bottom, 2)
             }
-            .padding(13)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(waiting ? Theme.warn.opacity(0.5) : Theme.stroke, lineWidth: 1))
+            .padding(10)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(
+                        isLive ? Theme.good.opacity(0.48) : (waiting ? Theme.warn.opacity(0.5) : Theme.stroke),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: .black.opacity(0.03), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
     }

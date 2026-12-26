@@ -256,7 +256,14 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 onNewPairing = { HostService.newPairingCode() },
                 onForgetPaired = { confirmForget = true },
                 onNewCode = { confirmNewCode = true },
-                onStop = { if (st.viewers.isEmpty()) HostService.stop(ctx) else confirmStop = true },
+                onStop = {
+                    if (st.viewers.isEmpty()) {
+                        HostService.stop(ctx)
+                        scope.launch { snackbar.showSnackbar("已停止共享，对方现在无法查看或操作你的手机") }
+                    } else {
+                        confirmStop = true
+                    }
+                },
             )
 
             if (st.pendingApprovals.isNotEmpty()) {

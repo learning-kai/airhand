@@ -109,6 +109,7 @@ export function ConnectView({ scanRequest }: { scanRequest: number }) {
   const server = useStore((s) => s.server);
   const serverProblem = useStore((s) => s.serverProblem);
   const decoders = useStore((s) => s.decoders);
+  const advancedMode = useStore((s) => s.advancedMode);
   const devices = useRemoteDevices();
   const inputs = useRef<(HTMLInputElement | null)[]>([]);
   const [importOpen, setImportOpen] = useState(false);
@@ -363,7 +364,8 @@ export function ConnectView({ scanRequest }: { scanRequest: number }) {
 
         <div className="uu-panel-body">
           {(() => {
-            const showSsh = api.kind !== "web";
+            if (!advancedMode && connectMode === "relay") return null;
+            const showSsh = api.kind !== "web" && advancedMode;
             const segCount = showSsh ? 3 : 2;
             const segIdx = connectMode === "direct" ? 1 : connectMode === "ssh" && showSsh ? 2 : 0;
             return (

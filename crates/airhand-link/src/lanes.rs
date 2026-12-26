@@ -357,6 +357,12 @@ impl Router {
                 }
             }
         }
+        // 连接关闭时排空已在途的 header 读取任务，避免已到达的拒绝帧（如 PairingRequired）被直接丢弃
+        while let Some(r) = headers.join_next().await {
+            if let Ok(Some((h, recv))) = r {
+                self.stream(h, recv);
+            }
+        }
     }
 }
 
@@ -393,6 +399,16 @@ pub async fn accept_direct(
                 Ok(Some((_, recv))) => stop(recv),
                 _ => {}
             },
+        }
+    }
+    // 直连关闭时排空已在途的 header 读取任务，确保握手拒绝帧等短流仍能投递给会话
+    while let Some(r) = headers.join_next().await {
+        match r {
+            Ok(Some((h, recv))) if h.session_id == session_id => {
+                feed.stream(h.lane, recv, Via::Direct);
+            }
+            Ok(Some((_, recv))) => stop(recv),
+            _ => {}
         }
     }
 }
@@ -460,5 +476,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(s.via, Via::Direct);
+    }
+
+    /// 对端发完一条短控制流（如 PairingRequired 拒绝帧）后立即关闭连接，
+    /// Router::run 必须排空已在途的 header 读取任务并把这条流交给会话。
+    #[tokio::test]
+    async fn router_drains_inflight_header_when_connection_closes() {
+        let (client, server) = crate::tests::quic_pair().await;
+        let (router, _task) = Router::start_via(&server, Via::Direct);
+        let (mut inbox, _reg) = router.register(99);
+        let mut send = open_lane(&client, 99, SessionLane::Control).await.unwrap();
+        send.write_all(b"pairing-required").await.unwrap();
+        send.finish().unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
+        client.close(0u32.into(), b"rejected");
+
+        let mut lane = tokio::time::timeout(Duration::from_secs(2), inbox.control.recv())
+            .await
+            .expect("control lane must be delivered before timeout")
+            .expect("control lane must not be dropped");
+        let payload = lane.recv.read_to_end(1024).await.unwrap();
+        assert_eq!(payload, b"pairing-required");
     }
 }

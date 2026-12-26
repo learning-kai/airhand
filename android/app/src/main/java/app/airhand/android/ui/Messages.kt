@@ -59,9 +59,25 @@ object Messages {
         else -> null
     }
 
+    private fun friendlyDetail(raw: String?): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty()) return ""
+        val lo = s.lowercase()
+        return when {
+            "deadline has elapsed" in lo || "didn't open its lane" in lo || "timed out" in lo ->
+                "连接超时：请确认对方设备已开机、网络正常且 AirHand 正在运行"
+            "connection refused" in lo ->
+                "对方设备未开启远程接收或被防火墙拦截，请检查对方的 AirHand 与防火墙设置"
+            "network is unreachable" in lo || "no route to host" in lo ->
+                "无法访问目标网络，请检查手机与对方设备的网络连接"
+            else -> s
+        }
+    }
+
     fun problem(ctx: Context, p: Problem): String {
-        val res = problemRes(p) ?: return ctx.getString(R.string.problem_failed, p.detail ?: p.kind)
-        return ctx.getString(res, p.detail ?: "")
+        val detail = friendlyDetail(p.detail)
+        val res = problemRes(p) ?: return ctx.getString(R.string.problem_failed, detail.ifEmpty { p.kind })
+        return ctx.getString(res, detail)
     }
 
     fun server(ctx: Context, s: ServerState): String = when (s) {

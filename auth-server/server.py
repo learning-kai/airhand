@@ -719,6 +719,46 @@ def can_register_email(db: sqlite3.Connection, email: str) -> bool:
     return is_email_in_allowlist(db, email)
 
 
+PAIRING_LEASE_SLOT_MS = 120_000
+
+
+def get_pairing_lease_secret(db: sqlite3.Connection) -> bytes:
+    env_secret = os.environ.get("PAIRING_LEASE_SECRET", "").strip()
+    if env_secret:
+        return hashlib.sha256(env_secret.encode("utf-8")).digest()
+    raw = get_setting(db, "pairing_lease_secret", "").strip()
+    if len(raw) == 64:
+        try:
+            return bytes.fromhex(raw)
+        except ValueError:
+            pass
+    raw = secrets.token_hex(32)
+    set_setting(db, "pairing_lease_secret", raw)
+    return bytes.fromhex(raw)
+
+
+def build_account_pairing_lease(
+    db: sqlite3.Connection, user_id: str, now_ms: int | None = None
+) -> dict[str, Any]:
+    uid = str(user_id).strip()
+    if not uid:
+        raise ValueError("missing account identity")
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    slot = now // PAIRING_LEASE_SLOT_MS
+    root = get_pairing_lease_secret(db)
+
+    def _derive(index: int) -> str:
+        payload = json.dumps(["yunshu-pairing-v1", uid, index], separators=(",", ":")).encode("utf-8")
+        return hmac.new(root, payload, hashlib.sha256).hexdigest()
+
+    return {
+        "account_id": uid,
+        "current": _derive(slot),
+        "previous": _derive(slot - 1),
+        "expires_at": now + PAIRING_LEASE_SLOT_MS,
+    }
+
+
 def get_setting(db: sqlite3.Connection, key: str, default: str = "") -> str:
     row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     return row["value"] if row is not None else default
@@ -1042,6 +1082,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                         "server_config": client_server_config(db),
                         "relay_pool": pool["relays"],
                         "coordinators": pool["coordinators"],
+                        "pairing_lease": build_account_pairing_lease(db, user["id"]),
                     },
                 )
                 return

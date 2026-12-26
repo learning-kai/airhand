@@ -66,7 +66,7 @@
     <string name="device_ungrouped">未分类</string>
     <string name="device_edit_group">编辑分组</string>
     <string name="connect_title">连接设备</string>
-    <string name="connect_hint">输入对方 6 位控制码，优先直连</string>
+    <string name="connect_hint">输入对方屏幕上的 6 位控制码，或点右侧扫码一键连接</string>
     <string name="connect_paste">粘贴控制码</string>
     <string name="connect_no_code_in_clipboard">剪贴板里没有控制码</string>
     <string name="my_devices">我的设备</string>
@@ -82,7 +82,7 @@
     <!-- 共享本机 -->
     <string name="share_title">共享本机</string>
     <string name="share_intro_title">让别人远程协助这台手机</string>
-    <string name="share_intro_body">开始共享后，对方输入控制码和配对码即可观看屏幕。开启“远程操作”后，对方还能操作这台手机。请只把这两个码告诉信任的人。</string>
+    <string name="share_intro_body">开始共享后，对方输入控制码和配对码即可观看屏幕；开启“远程操作”后对方还可代为操作。系统弹出的录屏与无障碍权限仅在共享期间生效，退出共享后立即收回，绝不记录密码。</string>
     <string name="share_start">开始共享屏幕</string>
     <string name="share_cancelled">已取消，没有开始共享</string>
     <string name="share_your_code">本机控制码</string>
@@ -90,7 +90,7 @@
     <string name="share_code_message">用AirHand连接我的手机，控制码：%1$s</string>
     <string name="share_codes_message">用AirHand连接我的手机，控制码 %1$s，配对码 %2$s</string>
     <string name="share_pairing">配对码</string>
-    <string name="share_pairing_desc">首次配对和跨账号连接都需要配对码。已配对设备验证为同一账号后可免输。</string>
+    <string name="share_pairing_desc">首次连接或跨账号连接需核对 6 位配对码；同一账号的已配对设备后续可免输。</string>
     <string name="share_pairing_locked">有人多次输错配对码，配对已暂停。换一个配对码就恢复</string>
     <string name="share_pairing_new">换一个配对码</string>
     <plurals name="share_forget_paired">
@@ -104,7 +104,7 @@
     <string name="connected_paired_title">%1$s 刚刚配对并连上了本机</string>
     <string name="connected_can_control">对方能看到并操作这台手机。</string>
     <string name="connected_can_view">对方能看到这台手机的屏幕。</string>
-    <string name="connected_text">%1$s来自 %2$s。安全码 %3$s：中间没有人的话，对方显示的是同一个。</string>
+    <string name="connected_text">%1$s来自 %2$s。核对安全码 %3$s：与对方屏幕上一致即可确认连接全程加密、未被窃听。</string>
     <string name="settings_paired">配对过的设备</string>
     <string name="settings_paired_none">还没有（第一次连接本机的设备要输入配对码）</string>
     <plurals name="settings_paired_count">
@@ -118,7 +118,7 @@
     <string name="share_viewers">正在查看本机</string>
     <string name="share_no_viewers">还没有人连接</string>
     <string name="share_kick_all">全部断开</string>
-    <string name="share_kick_text">断开所有正在查看 / 操作本机的设备？配对过的设备之后仍可以重新连接；不想让它们再连，请忘掉已配对的设备或更换控制码。</string>
+    <string name="share_kick_text">立即断开所有远控连接？断开后对方立刻看不到你的屏幕。如需彻底禁止曾配对的设备再次连入，请点击“忘掉已配对的设备”或“更换控制码”。</string>
     <string name="share_new_code">更换控制码</string>
     <string name="share_new_code_button">更换控制码</string>
     <string name="share_new_code_title">更换控制码？</string>
@@ -140,7 +140,7 @@
     <string name="session_safety">安全码 %1$s</string>
     <string name="pairing_title">输入配对码</string>
     <string name="pairing_label">配对码</string>
-    <string name="pairing_hint">请输入对方显示的 6 位配对码。不同账号每次连接都需输入。</string>
+    <string name="pairing_hint">首次连接需输入对方屏幕上的 6 位配对码；同账号设备配对一次后，下次可免输直连。</string>
     <string name="perm_battery">后台运行</string>
     <string name="perm_battery_desc">避免锁屏或切到后台后被系统停止</string>
     <string name="a11y_guide_title">开启远程操作</string>
@@ -377,7 +377,7 @@
     <string name="connect_direct_go">发起直连</string>
     <string name="connect_scan_lan">扫描设备</string>
     <string name="connect_scanning_lan">正在扫描…</string>
-    <string name="connect_no_lan_hosts">局域网与 Tailscale 内未发现可直连的在线设备</string>
+    <string name="connect_no_lan_hosts">附近未发现可直连的在线设备。请确认对方已打开 AirHand、连在同一 Wi-Fi，且未被系统防火墙拦截</string>
     <string name="hud_codec">编码格式</string>
     <string name="hud_fps">帧率</string>
     <string name="hud_host_fps">被控端编码帧率</string>
@@ -475,7 +475,7 @@
     <string name="privacy_failed">防窥模式没能打开（%1$s），对方的屏幕已经恢复。可以再试一次</string>
     <string name="privacy_unavailable">对方电脑用不了：需要为所有用户安装AirHand，并在安装时装上虚拟显示器驱动</string>
     <string name="privacy_unavailable_mac">对方 Mac 用不了：要先在那台 Mac 的“系统设置 → 隐私与安全性 → 辅助功能”里允许AirHand（挡住它的键盘鼠标要用到）</string>
-    <string name="privacy_not_allowed">对方电脑的设置不允许防窥模式（config.toml 里的 privacy_mode）</string>
+    <string name="privacy_not_allowed">对方电脑尚未开启防窥权限，请在对方电脑的 AirHand「设置 → 安全」中打开「允许防窥模式」</string>
     <string name="privacy_note">对方电脑前的人可以断开它的网络或者重启它来结束防窥模式</string>
 
     <!-- 扩展虚拟显示器（无线副屏） -->

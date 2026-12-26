@@ -80,7 +80,7 @@ import app.airhand.android.data.SavedDevice
 import app.airhand.android.ui.AuthScreen
 import app.airhand.android.ui.Logo
 import app.airhand.android.ui.Messages
-import app.airhand.android.ui.OsAvatar
+import app.airhand.android.ui.DeviceArtworkPlate
 import app.airhand.android.ui.ServerPill
 import app.airhand.android.ui.phone.validServer
 import app.airhand.android.ui.session.SessionActivity
@@ -426,7 +426,14 @@ private fun TvDeviceCard(
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OsAvatar(d.hostOs, 52.dp)
+        DeviceArtworkPlate(
+            os = d.hostOs,
+            name = d.title(),
+            live = !waiting,
+            modifier = Modifier.width(88.dp).height(56.dp),
+            cornerRadius = 10.dp,
+            contentPadding = 5.dp,
+        )
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(d.title().ifBlank { Code.format(d.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
