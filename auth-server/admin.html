@@ -47,6 +47,14 @@
       --sig-danger: #EF4444;
       --sig-danger-soft: rgba(239, 68, 68, 0.12);
       --sig-danger-border: rgba(239, 68, 68, 0.35);
+
+      --sig-bb: #A855F7;
+      --sig-bb-soft: rgba(168, 85, 247, 0.13);
+      --sig-bb-border: rgba(168, 85, 247, 0.38);
+
+      --sig-warn: #F59E0B;
+      --sig-warn-soft: rgba(245, 158, 11, 0.12);
+      --sig-warn-border: rgba(245, 158, 11, 0.36);
     }
 
     [data-theme="light"] {
@@ -80,6 +88,14 @@
       --sig-danger: #DC2626;
       --sig-danger-soft: rgba(220, 38, 38, 0.09);
       --sig-danger-border: rgba(220, 38, 38, 0.32);
+
+      --sig-bb: #7C3AED;
+      --sig-bb-soft: rgba(124, 58, 237, 0.09);
+      --sig-bb-border: rgba(124, 58, 237, 0.32);
+
+      --sig-warn: #D97706;
+      --sig-warn-soft: rgba(217, 119, 6, 0.10);
+      --sig-warn-border: rgba(217, 119, 6, 0.34);
     }
 
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -166,6 +182,13 @@
     }
     .btn-danger:hover:not(:disabled) { background: var(--sig-danger); color: #fff; border-color: var(--sig-danger); }
 
+    .btn-warn {
+      background: var(--sig-warn-soft);
+      color: var(--sig-warn);
+      border-color: var(--sig-warn-border);
+    }
+    .btn-warn:hover:not(:disabled) { background: var(--sig-warn); color: #09090B; border-color: var(--sig-warn); }
+
     .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
     .btn-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); border-color: transparent; }
 
@@ -203,8 +226,50 @@
     .badge-p2p { background: var(--sig-p2p-soft); color: var(--sig-p2p); border-color: var(--sig-p2p-border); }
     .badge-lan { background: var(--sig-lan-soft); color: var(--sig-lan); border-color: var(--sig-lan-border); }
     .badge-relay { background: var(--sig-relay-soft); color: var(--sig-relay); border-color: var(--sig-relay-border); }
+    .badge-bb { background: var(--sig-bb-soft); color: var(--sig-bb); border-color: var(--sig-bb-border); }
+    .badge-warn { background: var(--sig-warn-soft); color: var(--sig-warn); border-color: var(--sig-warn-border); }
     .badge-danger { background: var(--sig-danger-soft); color: var(--sig-danger); border-color: var(--sig-danger-border); }
     .badge-neutral { background: var(--surface-2); color: var(--text-2); border-color: var(--border); }
+
+    .code-pre {
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: var(--text);
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    .route-flow {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+    }
+    .route-hop {
+      padding: 2px 6px;
+      border-radius: 3px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .route-hop.relay { border-color: var(--sig-relay-border); color: var(--sig-relay); background: var(--sig-relay-soft); }
+    .route-hop.bb { border-color: var(--sig-bb-border); color: var(--sig-bb); background: var(--sig-bb-soft); }
+    .route-hop.direct { border-color: var(--sig-p2p-border); color: var(--sig-p2p); background: var(--sig-p2p-soft); }
+    .noc-action-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+    .modal.modal-wide { max-width: 660px; max-height: 90vh; overflow-y: auto; }
 
     .seg-group {
       display: inline-flex;
@@ -1041,7 +1106,7 @@
           </svg>
           <span>AIRHAND</span>
         </div>
-        <span class="ver-pill" id="verPill">v0.8.10</span>
+        <span class="ver-pill" id="verPill">v1.2.2</span>
       </div>
 
       <nav class="nav">
@@ -1050,7 +1115,8 @@
           <span class="nav-left"><span class="nav-idx">01</span><span>网络拓扑与流量</span></span>
         </button>
         <button class="nav-item" data-tab="billing">
-          <span class="nav-left"><span class="nav-idx">02</span><span>UDP 中继计费</span></span>
+          <span class="nav-left"><span class="nav-idx">02</span><span>集群节点与中继</span></span>
+          <span class="nav-badge" id="navRelaysCnt">0</span>
         </button>
 
         <div class="nav-group">账号与云同步</div>
@@ -1122,6 +1188,8 @@
               <span class="pulse-dot" id="live-dot"></span>
               <span class="mono" id="live-label">2.0s 实时遥测</span>
             </button>
+            <button class="btn btn-sm" onclick="nocBroadcastDirectory()" title="向全网客户端重推最新服务器目录">重推目录</button>
+            <button class="btn btn-primary btn-sm" onclick="openAddServerModal()" title="新增中转/边缘服务器并生成一键部署命令">+ 添加服务器</button>
           </div>
 
           <!-- Global Controls -->
@@ -1215,7 +1283,7 @@
 
           <div class="kpi-cell">
             <div class="kpi-head">
-              <span class="micro-label">本次启动累计中继转发</span>
+              <span class="micro-label">集群状态 &amp; 累计转发</span>
               <span class="mono" style="font-size:10px; color:var(--sig-p2p);" id="kpi-relay-uptime">UPTIME —</span>
             </div>
             <div class="kpi-val-row">
@@ -1252,46 +1320,26 @@
               </div>
 
               <div class="row" style="gap:8px;">
-                <div class="topo-search-wrap" title="按 / 快速搜索节点、IP 或控制码">
+                <div class="topo-search-wrap" title="按 / 快速搜索服务器、主机、IP 或控制码">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
-                  <input id="topo-search" class="topo-search-input" type="text" placeholder="搜索节点 / IP / 控制码" oninput="setTopoSearch(this.value)" onkeydown="if(event.key==='Enter'){focusFirstSearchMatch();}else if(event.key==='Escape'){this.value='';setTopoSearch('');this.blur();}" />
+                  <input id="topo-search" class="topo-search-input" type="text" placeholder="搜索服务器 / 节点 / IP / 控制码" oninput="setTopoSearch(this.value)" onkeydown="if(event.key==='Enter'){focusFirstSearchMatch();}else if(event.key==='Escape'){this.value='';setTopoSearch('');this.blur();}" />
                   <span class="kbd-hint">/</span>
                 </div>
                 <div class="legend-bar">
-                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-p2p);"></span>P2P 绕行直连</span>
+                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-p2p);"></span>P2P 直连</span>
                   <span class="legend-item"><span class="legend-line" style="background:var(--sig-lan);"></span>LAN 局域网</span>
-                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-relay);"></span>QUIC 中继转发</span>
+                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-relay);"></span>单跳中继</span>
+                  <span class="legend-item"><span class="legend-line" style="background:var(--sig-bb);"></span>两跳骨干</span>
                 </div>
               </div>
             </div>
 
             <svg id="topology-svg" viewBox="0 0 920 560" preserveAspectRatio="xMidYMid meet">
               <g id="topo-viewport">
+                <g id="layer-backbone"></g>
                 <g id="layer-links"></g>
                 <g id="layer-packets"></g>
-
-                <!-- Center Hardware Node: AIRHAND QUIC RELAY (Draggable) -->
-                <g id="center-relay-node" class="topo-node-g" transform="translate(460, 280)">
-                  <circle r="52" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1" />
-                  <circle r="46" fill="none" stroke="var(--surface-2)" stroke-width="3" />
-                  <circle id="relay-load-ring" r="46" fill="none" stroke="var(--muted)" stroke-width="3"
-                    stroke-dasharray="289.02" stroke-dashoffset="289.02" transform="rotate(-90)"
-                    style="transition: stroke-dashoffset 0.4s ease, stroke 0.3s ease;" />
-
-                  <rect x="-24" y="-24" width="48" height="48" rx="4" fill="var(--bg)" stroke="var(--border-strong)" stroke-width="1" />
-                  <line x1="-14" y1="-10" x2="14" y2="-10" stroke="var(--text-2)" stroke-width="1.5" />
-                  <line x1="-14" y1="0" x2="14" y2="0" stroke="var(--text-2)" stroke-width="1.5" />
-                  <line x1="-14" y1="10" x2="14" y2="10" stroke="var(--text-2)" stroke-width="1.5" />
-                  <circle id="relay-core-led" cx="12" cy="-10" r="2.5" fill="var(--muted)" />
-
-                  <text y="67" text-anchor="middle" fill="var(--text)" font-family="var(--font-mono)" font-size="10.5" font-weight="700" letter-spacing="0.06em">AIRHAND QUIC RELAY</text>
-                  <text id="svg-relay-addr-text" y="81" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-mono)" font-size="10">未接入遥测 · 等待 airhand-server 上报</text>
-                  <g transform="translate(0, 94)">
-                    <rect x="-74" y="-8" width="148" height="17" rx="3" fill="var(--surface)" stroke="var(--border)" stroke-width="1" />
-                    <text id="svg-relay-status-text" y="3.5" text-anchor="middle" fill="var(--muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="600">OFFLINE · 等待上报</text>
-                  </g>
-                </g>
-
+                <g id="layer-relays"></g>
                 <g id="layer-nodes"></g>
               </g>
               <g id="layer-empty"></g>
@@ -1309,7 +1357,7 @@
               <button type="button" class="topo-ctrl-btn" id="topo-snap-btn" title="拖拽吸附 24px 网格 (也可按住 Shift 临时吸附)" onclick="toggleTopoSnap()">网格</button>
             </div>
 
-            <div class="topo-watermark-bl">拖拽节点/服务器自由排布 · 滚轮缩放 · 拖空白处平移 · 快捷键 / F R Space</div>
+            <div class="topo-watermark-bl">点击任意服务器/链路可远程热迁、限速、排空或断开 · 拖拽排布 · 快捷键 / F R Space</div>
             <div class="topo-watermark-br" id="topo-tick-stamp">LAST REPORT: --:--:--</div>
           </div>
 
@@ -1319,15 +1367,15 @@
       </section>
 
       <!-- ===================================================================
-           TAB 02: UDP 中继计费与流量统计
+           TAB 02: 集群节点调度、中继计费与远程指令
            =================================================================== -->
       <section id="tab-billing" class="tab-pane hidden">
         <div class="content-pad">
           <div class="kpi-strip boxed cols-3">
             <div class="kpi-cell">
               <div class="kpi-head">
-                <span class="micro-label">近 24h 中继总转发量</span>
-                <span class="badge badge-relay">REAL RELAY</span>
+                <span class="micro-label">近 24h 全集群中继转发量</span>
+                <span class="badge badge-relay">CLUSTER REAL</span>
               </div>
               <div class="kpi-val-row">
                 <div class="kpi-big" style="color:var(--sig-relay);" id="bill-24h-total">0 B</div>
@@ -1341,7 +1389,7 @@
 
             <div class="kpi-cell">
               <div class="kpi-head">
-                <span class="micro-label">本次启动累计中继转发</span>
+                <span class="micro-label">本次启动全集群累计转发</span>
                 <span class="mono small muted" id="bill-relay-addr">未接入</span>
               </div>
               <div class="kpi-val-row">
@@ -1356,7 +1404,7 @@
 
             <div class="kpi-cell">
               <div class="kpi-head">
-                <span class="micro-label">当前中继节点与会话</span>
+                <span class="micro-label">全集群在线节点与实时吞吐</span>
                 <span class="badge badge-neutral" id="bill-conn-badge">OFFLINE</span>
               </div>
               <div class="kpi-val-row">
@@ -1366,6 +1414,59 @@
               <div class="kpi-sub">
                 <span id="bill-sess-totals">累计会话 0 / 结束 0</span>
                 <span class="mono" id="bill-fixed-codes">固定码 0</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Global Relay Fabric Multi-Node Pool & Remote Operations (MOVED TO TOP) -->
+          <div class="panel" style="margin-bottom:16px;">
+            <div class="panel-head" style="flex-wrap:wrap; gap:10px;">
+              <div>
+                <h2 class="panel-title">Global Relay Fabric 多服务器集群调度中心</h2>
+                <div class="panel-sub">实时展示所有协调器与边缘中转 VPS；新服务器启动上报后自动点亮并回填证书指纹，支持一键部署脚本、动态限速、排空热迁与拓扑定位</div>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <span class="mono small text-2" id="fabric-summary-badge">节点 0/0 在线 · 骨干边 0</span>
+                <button class="btn btn-sm" onclick="nocBroadcastDirectory()">全网重推目录</button>
+                <button class="btn btn-warn btn-sm" onclick="nocDrainAllEdges(true)">一键排空边缘</button>
+                <button class="btn btn-sm" onclick="nocDrainAllEdges(false)">恢复全部边缘</button>
+                <button class="btn btn-primary btn-sm" onclick="openAddServerModal()">+ 添加新服务器</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="margin-bottom:12px;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID / 服务器节点</th>
+                    <th>区域 / 角色</th>
+                    <th>拨号地址</th>
+                    <th>实时吞吐 / 负载 / 累计</th>
+                    <th>状态 &amp; 策略</th>
+                    <th style="text-align:right;">集群控制权限</th>
+                  </tr>
+                </thead>
+                <tbody id="fabric-relays-body"></tbody>
+              </table>
+            </div>
+            <div style="border-top:1px solid var(--border); padding-top:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span class="micro-label">NOC 远程指令执行回执（经 2.0s 心跳实时下发至各节点）</span>
+                <span class="mono small muted" id="noc-cmd-summary">最近 0 条</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>指令 ID</th>
+                      <th>动作</th>
+                      <th>参数 / 目标</th>
+                      <th>操作人</th>
+                      <th>下发时间</th>
+                      <th style="text-align:right;">节点回执状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="noc-commands-body"></tbody>
+                </table>
               </div>
             </div>
           </div>
@@ -1391,7 +1492,7 @@
               <div class="panel-head">
                 <div>
                   <h2 class="panel-title">近 24h 分通道中继流量拆解</h2>
-                  <div class="panel-sub">对应 airhand-server broker/relay 实时字节计数器</div>
+                  <div class="panel-sub">对应全集群 airhand-server broker/relay 实时字节计数器</div>
                 </div>
               </div>
               <div class="seg-bar" style="height:7px; margin-bottom:16px;" id="channel-stacked-bar"></div>
@@ -1419,49 +1520,6 @@
                   <tbody id="quota-table-body"></tbody>
                 </table>
               </div>
-            </div>
-          </div>
-
-          <!-- Global Relay Fabric Multi-Node Pool & Graceful Drain -->
-          <div class="panel" style="margin-top:16px;">
-            <div class="panel-head">
-              <div>
-                <h2 class="panel-title">Global Relay Fabric 多节点集群调度与优雅排空</h2>
-                <div class="panel-sub">统一管理全球边缘中转（Edge Relay）与协调器节点；点击“维护排空”将在 2 秒内通知节点停止接新流并触发存量会话 Make-Before-Break 热迁移</div>
-              </div>
-              <div class="row small text-2" id="fabric-summary-badge">节点数 0 · 骨干边 0</div>
-            </div>
-            <div class="table-wrap" style="margin-bottom:14px;">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID / 节点</th>
-                    <th>区域 / 角色</th>
-                    <th>拨号地址</th>
-                    <th>实时吞吐 / 负载</th>
-                    <th>状态</th>
-                    <th style="text-align:right;">调度操作</th>
-                  </tr>
-                </thead>
-                <tbody id="fabric-relays-body"></tbody>
-              </table>
-            </div>
-            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; padding-top:10px; border-top:1px solid var(--border);">
-              <input class="input" id="rf-id" type="number" min="1" max="65535" placeholder="节点 ID (留空自动)" />
-              <input class="input" id="rf-name" placeholder="节点名称 (如 Tokyo-Edge)" />
-              <input class="input" id="rf-region" placeholder="区域 (如 jp-tok / cn-sh)" />
-              <input class="input" id="rf-addrs" placeholder="地址 host:port (逗号分隔)" />
-              <input class="input" id="rf-fp" placeholder="64位证书 SHA-256 指纹" />
-              <input class="input" id="rf-cap" type="number" min="10" value="1000" placeholder="带宽上限 Mbps" />
-              <select class="input" id="rf-mode">
-                <option value="relay">relay (无状态边缘)</option>
-                <option value="hybrid">hybrid (控制+中转)</option>
-                <option value="signal">signal (纯协调器)</option>
-              </select>
-              <label class="row small" style="gap:6px; align-items:center; padding:0 6px;">
-                <input type="checkbox" id="rf-backbone" /> 支持两跳骨干
-              </label>
-              <button class="btn btn-primary btn-sm" onclick="saveRelayNode()">保存节点</button>
             </div>
           </div>
         </div>
@@ -1965,7 +2023,7 @@
 
     const TAB_TITLES = {
       topology: "网络拓扑与流量",
-      billing: "UDP 中继流量计费",
+      billing: "集群节点与中继计费",
       overview: "运营概览",
       users: "用户管理",
       sessions: "在线会话监控",
@@ -2021,10 +2079,13 @@
       return Math.floor(diff / 86400) + " 天前";
     }
     function fmtBytes(b) {
-      if (!b) return "0 B";
-      if (b < 1024) return b + " B";
-      if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
-      return (b / 1048576).toFixed(2) + " MB";
+      const n = Number(b) || 0;
+      if (!n) return "0 B";
+      if (n < 1024) return n + " B";
+      if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+      if (n < 1073741824) return (n / 1048576).toFixed(2) + " MB";
+      if (n < 1099511627776) return (n / 1073741824).toFixed(2) + " GB";
+      return (n / 1099511627776).toFixed(2) + " TB";
     }
     function fmtUptime(sec) {
       const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
@@ -2046,6 +2107,7 @@
     }
 
     function openConfirmModal(title, message, confirmLabel, onConfirm) {
+      $("modalContent").classList.remove("modal-wide");
       $("modalContent").innerHTML = `
         <div class="panel-head" style="margin-bottom:10px;">
           <h2 class="panel-title">${esc(title)}</h2>
@@ -2074,9 +2136,11 @@
     }
 
     // =========================================================================
-    // 2. REAL LIVE TELEMETRY STATE (FROM /v1/admin/telemetry)
+    // 2. REAL LIVE TELEMETRY STATE (MULTI-SERVER FABRIC + TOPOLOGY)
     // =========================================================================
     let telemetryData = null;
+    let relaysData = [];
+    let backboneData = [];
     let endpointsData = [];
     let linksData = [];
     let relayEvents = [];
@@ -2084,7 +2148,7 @@
     const nocState = {
       linkFilter: "all",
       selectedType: "server",
-      selectedId: "relay",
+      selectedId: 1,
       isLive: true,
       search: "",
       hoverType: null,
@@ -2112,13 +2176,20 @@
       try { localStorage.setItem(TOPO_POS_KEY, JSON.stringify(topoPositions)); } catch (_) {}
     }
 
+    function getRelayNode(id) {
+      const num = Number(id);
+      if (Number.isFinite(num) && num > 0) {
+        const hit = relaysData.find(r => Number(r.id) === num);
+        if (hit) return hit;
+      }
+      return relaysData[0] || null;
+    }
+
     function applyTopoViewport() {
       const vp = $("topo-viewport");
       if (vp) vp.setAttribute("transform", `translate(${topoViewport.tx.toFixed(1)}, ${topoViewport.ty.toFixed(1)}) scale(${topoViewport.zoom.toFixed(3)})`);
       const lbl = $("topo-zoom-label");
       if (lbl) lbl.textContent = `${Math.round(topoViewport.zoom * 100)}%`;
-      const srv = $("center-relay-node");
-      if (srv) srv.setAttribute("transform", `translate(${RELAY_CENTER.x.toFixed(1)}, ${RELAY_CENTER.y.toFixed(1)})`);
     }
 
     function clientToSvg(clientX, clientY) {
@@ -2144,7 +2215,7 @@
     function copyText(text, label) {
       if (!text) return;
       navigator.clipboard?.writeText(String(text)).then(() => {
-        toast(`已复制${label ? " " + label : ""}`, String(text), "ok");
+        toast(`已复制${label ? " " + label : ""}`, String(text).slice(0, 90), "ok");
       }).catch(() => {});
     }
 
@@ -2155,6 +2226,14 @@
 
     function focusFirstSearchMatch() {
       if (!nocState.search) return;
+      const r = relaysData.find(srv =>
+        `#${srv.id} ${srv.name} ${srv.region} ${(srv.addrs || []).join(" ")} ${srv.mode}`.toLowerCase().includes(nocState.search)
+      );
+      if (r) {
+        selectServer(r.id);
+        focusWorldPoint(r.x, r.y);
+        return;
+      }
       const m = endpointsData.find(ep =>
         `${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`.toLowerCase().includes(nocState.search)
       );
@@ -2190,7 +2269,12 @@
     }
 
     function fitTopologyView() {
-      const pts = [{ x: RELAY_CENTER.x, y: RELAY_CENTER.y, pad: 105 }];
+      const pts = [];
+      if (relaysData.length) {
+        relaysData.forEach(r => pts.push({ x: r.x, y: r.y, pad: 96 }));
+      } else {
+        pts.push({ x: RELAY_CENTER.x, y: RELAY_CENTER.y, pad: 105 });
+      }
       endpointsData.forEach(ep => pts.push({ x: ep.x, y: ep.y, pad: 70 }));
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       pts.forEach(p => {
@@ -2201,7 +2285,7 @@
       });
       const bw = Math.max(240, maxX - minX);
       const bh = Math.max(200, maxY - minY);
-      const zoom = Math.max(0.5, Math.min(1.35, Math.min(860 / bw, 490 / bh)));
+      const zoom = Math.max(0.45, Math.min(1.35, Math.min(860 / bw, 490 / bh)));
       const cx = (minX + maxX) / 2;
       const cy = (minY + maxY) / 2;
       topoViewport.zoom = zoom;
@@ -2236,8 +2320,8 @@
       const rect = pane.getBoundingClientRect();
       let left = clientX - rect.left + 14;
       let top = clientY - rect.top + 14;
-      if (left + 260 > rect.width) left = Math.max(10, clientX - rect.left - 250);
-      if (top + 120 > rect.height) top = Math.max(10, clientY - rect.top - 110);
+      if (left + 275 > rect.width) left = Math.max(10, clientX - rect.left - 265);
+      if (top + 135 > rect.height) top = Math.max(10, clientY - rect.top - 125);
       tip.innerHTML = html;
       tip.style.left = `${left}px`;
       tip.style.top = `${top}px`;
@@ -2275,12 +2359,79 @@
       return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible;"><polyline fill="none" stroke="${color}" stroke-width="1.25" stroke-linejoin="round" points="${pts}"/></svg>`;
     }
 
+    function relayModeLabel(mode) {
+      if (mode === "relay") return "EDGE";
+      if (mode === "signal") return "COORD";
+      return "HYBRID";
+    }
+
     function buildTopologyFromTelemetry(t) {
+      // 0. Build multi-server cluster list (always visible even before endpoints connect!)
+      const rawRelays = (t && Array.isArray(t.relays) && t.relays.length)
+        ? t.relays
+        : [{
+            id: 1,
+            name: (t && t.relay && t.relay.server_name) || "AIRHAND QUIC RELAY",
+            region: "default",
+            addrs: (t && t.relay && t.relay.addr) ? [t.relay.addr] : [],
+            cert_fp: "",
+            bandwidth_cap_mbps: 1000,
+            mode: "hybrid",
+            supports_tcp443: true,
+            supports_backbone: false,
+            draining: false,
+            online: !!(t && t.connected),
+            current_mbps: (t && t.relay && t.relay.current_relay_mbps) || 0,
+            load_pct_x100: 0,
+            active_sessions: (t && t.relay && t.relay.sessions_active) || 0,
+            hosts_online: (t && t.relay && t.relay.hosts_online) || 0,
+            uptime_sec: (t && t.relay && t.relay.uptime_sec) || 0,
+            total_video_bytes: (t && t.relay && t.relay.total_video_bytes) || 0,
+            total_file_bytes: (t && t.relay && t.relay.total_file_bytes) || 0,
+            total_audio_bytes: (t && t.relay && t.relay.total_audio_bytes) || 0,
+            total_ctrl_bytes: (t && t.relay && t.relay.total_ctrl_bytes) || 0,
+            file_limit_bytes: null,
+            blocked_ips_count: 0,
+            _synthetic: true
+          }];
+
+      const srvCount = rawRelays.length;
+      relaysData = rawRelays.map((r, idx) => {
+        const posKey = `relay-${r.id}`;
+        const saved = topoPositions[posKey] || (srvCount === 1 ? topoPositions.__relay__ : null);
+        let x, y;
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+          x = saved.x;
+          y = saved.y;
+        } else if (srvCount === 1) {
+          x = 460; y = 280;
+        } else if (srvCount === 2) {
+          x = idx === 0 ? 345 : 575;
+          y = 280;
+        } else {
+          const ang = -Math.PI / 2 + (2 * Math.PI * idx) / srvCount;
+          x = Math.round(460 + Math.cos(ang) * 145);
+          y = Math.round(280 + Math.sin(ang) * 95);
+        }
+        return {
+          ...r,
+          id: Number(r.id) || (idx + 1),
+          addrs: Array.isArray(r.addrs) ? r.addrs : [],
+          x,
+          y
+        };
+      });
+      backboneData = (t && Array.isArray(t.backbone)) ? t.backbone : [];
+
       if (!t || !t.connected) {
         endpointsData = [];
         linksData = [];
+        if (nocState.selectedType === "server" && !relaysData.some(r => r.id === Number(nocState.selectedId))) {
+          nocState.selectedId = relaysData[0]?.id || 1;
+        }
         return;
       }
+
       const nodeMap = new Map();
       // 1. Add all real online hosts
       (t.hosts || []).forEach(h => {
@@ -2296,6 +2447,7 @@
           rtt_ms: h.rtt_ms || 0,
           uptime_sec: h.uptime_sec || 0,
           active_sessions: h.active_sessions || 0,
+          coordinator_id: h.coordinator_id || 1,
           ready: !!h.ready
         });
       });
@@ -2316,6 +2468,7 @@
             rtt_ms: sess.host_rtt_ms || 0,
             uptime_sec: sess.duration_sec || 0,
             active_sessions: 1,
+            coordinator_id: sess.host_relay_id || 1,
             ready: true
           });
         }
@@ -2341,6 +2494,8 @@
         if (sess.audio_bytes > 0) channels.push(`Audio (${fmtBytes(sess.audio_bytes)})`);
         if (sess.ctrl_bytes > 0 || !channels.length) channels.push(`Control (${fmtBytes(sess.ctrl_bytes)})`);
 
+        const hRid = Number(sess.host_relay_id || relaysData[0]?.id || 1);
+        const cRid = Number(sess.ctrl_relay_id || hRid);
         links.push({
           id: `#${sess.session_id}`,
           session_id: sess.session_id,
@@ -2354,6 +2509,10 @@
           direct_bytes: sess.direct_bytes || 0,
           direct_mbps: sess.direct_mbps || 0,
           relay_mbps: sess.relay_mbps || 0,
+          host_relay_id: hRid,
+          ctrl_relay_id: cRid,
+          relay_epoch: Number(sess.relay_epoch || 0),
+          route_kind: sess.route_kind || (hRid !== cRid ? "two_hop" : "single"),
           started: !!sess.started,
           duration_sec: sess.duration_sec || 0,
           host_rtt_ms: sess.host_rtt_ms || 0,
@@ -2373,7 +2532,7 @@
         });
       });
 
-      // 3. Smart anti-crossing layout (keep direct P2P/LAN peers adjacent on the same arc) + restore manual drags
+      // 3. Smart anti-crossing layout (outer ring expands gracefully for multi-server cluster)
       const rawNodes = Array.from(nodeMap.values());
       const ordered = [];
       const placed = new Set();
@@ -2395,7 +2554,8 @@
       });
       const nodes = ordered;
       const n = nodes.length;
-      const rx = 335, ry = 195;
+      const rx = srvCount > 1 ? 375 : 335;
+      const ry = srvCount > 1 ? 225 : 195;
       nodes.forEach((ep, idx) => {
         const saved = topoPositions[ep.id];
         if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
@@ -2405,24 +2565,26 @@
         }
         let angle;
         if (n === 2) {
-          angle = idx === 0 ? -Math.PI * 0.78 : -Math.PI * 0.22;
+          angle = idx === 0 ? -Math.PI * 0.80 : -Math.PI * 0.20;
         } else {
           angle = -Math.PI * 0.75 + (2 * Math.PI * idx) / Math.max(1, n);
         }
-        ep.x = Math.round(RELAY_CENTER.x + Math.cos(angle) * rx);
-        ep.y = Math.round(RELAY_CENTER.y + Math.sin(angle) * ry);
+        ep.x = Math.round(460 + Math.cos(angle) * rx);
+        ep.y = Math.round(280 + Math.sin(angle) * ry);
       });
 
       endpointsData = nodes;
       linksData = links;
 
-      // Preserve selection if still present, otherwise fall back cleanly to center relay
+      // Preserve selection cleanly across 2.0s refreshes
       if (nocState.selectedType === "link" && !linksData.some(l => l.id === nocState.selectedId)) {
         nocState.selectedType = linksData.length ? "link" : "server";
-        nocState.selectedId = linksData.length ? linksData[0].id : "relay";
+        nocState.selectedId = linksData.length ? linksData[0].id : (relaysData[0]?.id || 1);
       } else if (nocState.selectedType === "node" && !endpointsData.some(e => e.id === nocState.selectedId)) {
         nocState.selectedType = "server";
-        nocState.selectedId = "relay";
+        nocState.selectedId = relaysData[0]?.id || 1;
+      } else if (nocState.selectedType === "server" && !relaysData.some(r => r.id === Number(nocState.selectedId))) {
+        nocState.selectedId = relaysData[0]?.id || 1;
       }
     }
 
@@ -2459,58 +2621,283 @@
       }
     }
 
-    function renderRelayFabricPanel(t) {
-      const tbody = $("fabric-relays-body");
-      const badge = $("fabric-summary-badge");
-      if (!tbody) return;
-      const relays = (t && Array.isArray(t.relays)) ? t.relays : [];
-      const backbone = (t && Array.isArray(t.backbone)) ? t.backbone : [];
-      if (badge) {
-        const onlineCnt = relays.filter(r => r.online).length;
-        badge.textContent = `节点 ${onlineCnt}/${relays.length} 在线 · 骨干边 ${backbone.length}`;
-      }
-      if (!relays.length) {
-        tbody.innerHTML = `<tr><td colspan="6" class="text-2 small" style="text-align:center; padding:18px;">尚未登记多节点中转池，可在下方表单添加边缘节点（Edge Relay）或协调器</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = relays.map(r => {
-        const loadPct = ((Number(r.load_pct_x100 || 0)) / 100).toFixed(1);
-        const curMbps = Number(r.current_mbps || 0).toFixed(1);
-        const capMbps = Number(r.bandwidth_cap_mbps || 1000);
-        const addrs = Array.isArray(r.addrs) ? r.addrs.join(", ") : "";
-        const stateBadge = r.draining
-          ? `<span class="badge badge-warn">排空中 (Draining)</span>`
-          : (r.online ? `<span class="badge badge-lan">在线</span>` : `<span class="badge">离线/待机</span>`);
-        const bbTag = r.supports_backbone ? `<span class="badge badge-p2p" style="margin-left:4px;">Backbone</span>` : "";
-        const drainBtn = r.draining
-          ? `<button class="btn btn-sm" onclick="toggleRelayDrain(${r.id}, false)">恢复接流</button>`
-          : `<button class="btn btn-sm" onclick="toggleRelayDrain(${r.id}, true)">维护排空</button>`;
-        return `<tr>
-          <td><div class="mono" style="font-weight:600;">#${r.id} ${esc(r.name || "")}</div><div class="mono small text-2">${esc((r.cert_fp || "").slice(0, 16))}${r.cert_fp ? "…" : "未固定指纹"}</div></td>
-          <td><div>${esc(r.region || "default")}</div><div class="small text-2 mono">${esc(r.mode || "hybrid")}${bbTag}</div></td>
-          <td class="mono small">${esc(addrs || "-")}</td>
-          <td class="mono small">${curMbps} / ${capMbps} Mbps (${loadPct}%) · ${r.active_sessions || 0} 会话</td>
-          <td>${stateBadge}</td>
-          <td style="text-align:right; white-space:nowrap;">${drainBtn} <button class="btn btn-sm" onclick="deleteRelayNode(${r.id})">删除</button></td>
-        </tr>`;
-      }).join("");
+    function fmtFileLimit(val) {
+      if (val === null || val === undefined || val === "") return "不限";
+      const n = Number(val);
+      if (n === 0) return "禁止文件";
+      return fmtBytes(n);
     }
 
-    async function saveRelayNode() {
-      const idRaw = ($("rf-id")?.value || "").trim();
+    function renderRelayFabricPanel(t) {
+      const tbody = $("fabric-relays-body");
+      const cmdBody = $("noc-commands-body");
+      const badge = $("fabric-summary-badge");
+      const navBadge = $("navRelaysCnt");
+      const relays = (t && Array.isArray(t.relays)) ? t.relays : [];
+      const backbone = (t && Array.isArray(t.backbone)) ? t.backbone : [];
+      const commands = (t && Array.isArray(t.commands)) ? t.commands : [];
+      const onlineCnt = relays.filter(r => r.online).length;
+      if (navBadge) navBadge.textContent = `${onlineCnt}/${relays.length}`;
+      if (badge) badge.textContent = `节点 ${onlineCnt}/${relays.length} 在线 · 骨干边 ${backbone.length}`;
+
+      if (tbody) {
+        if (!relays.length) {
+          tbody.innerHTML = `<tr><td colspan="6" class="text-2 small" style="text-align:center; padding:22px;">尚未登记服务器节点，点击右上角「+ 添加新服务器」即可登记并生成一键 VPS 启动命令</td></tr>`;
+        } else {
+          tbody.innerHTML = relays.map(r => {
+            const loadPct = ((Number(r.load_pct_x100 || 0)) / 100).toFixed(1);
+            const curMbps = Number(r.current_mbps || 0).toFixed(1);
+            const capMbps = Number(r.bandwidth_cap_mbps || 1000);
+            const totBytes = (r.total_video_bytes || 0) + (r.total_file_bytes || 0) + (r.total_audio_bytes || 0) + (r.total_ctrl_bytes || 0);
+            const addrs = Array.isArray(r.addrs) ? r.addrs.join(", ") : "";
+            const stateBadge = r.draining
+              ? `<span class="badge badge-warn">排空中</span>`
+              : (r.online ? `<span class="badge badge-p2p">在线</span>` : `<span class="badge badge-neutral">离线/待启动</span>`);
+            const modeBadge = r.mode === "relay"
+              ? `<span class="badge badge-lan">EDGE</span>`
+              : (r.mode === "signal" ? `<span class="badge badge-neutral">COORD</span>` : `<span class="badge badge-relay">HYBRID</span>`);
+            const bbTag = r.supports_backbone ? `<span class="badge badge-bb" style="margin-left:4px;">BB</span>` : "";
+            const drainBtn = r.draining
+              ? `<button class="btn btn-sm" onclick="toggleRelayDrain(${r.id}, false)">恢复</button>`
+              : `<button class="btn btn-warn btn-sm" onclick="toggleRelayDrain(${r.id}, true)">排空</button>`;
+            return `<tr>
+              <td>
+                <div class="mono" style="font-weight:600;">#${r.id} ${esc(r.name || "")}</div>
+                <div class="mono small muted">${r.cert_fp ? esc(r.cert_fp.slice(0, 16)) + "…" : "待上报自动回填指纹"}</div>
+              </td>
+              <td>
+                <div style="font-weight:500;">${esc(r.region || "default")}</div>
+                <div style="margin-top:3px;">${modeBadge}${bbTag}</div>
+              </td>
+              <td class="mono small">${esc(addrs || "—")}</td>
+              <td class="mono small">
+                <div><strong>${curMbps}</strong> / ${capMbps} Mbps (${loadPct}%)</div>
+                <div class="muted">${r.active_sessions || 0} 会话 · 累计 ${fmtBytes(totBytes)}</div>
+              </td>
+              <td>
+                <div>${stateBadge}</div>
+                <div class="mono small muted" style="margin-top:3px;">文件上限: ${fmtFileLimit(r.file_limit_bytes)} · 封禁 ${r.blocked_ips_count || 0}</div>
+              </td>
+              <td style="text-align:right; white-space:nowrap;">
+                <button class="btn btn-sm" onclick="focusServerInTopology(${r.id})" title="在拓扑图定位该服务器">拓扑</button>
+                <button class="btn btn-sm" onclick="openDeployCmdModal(${r.id})" title="生成该节点的一键启动脚本">部署脚本</button>
+                <button class="btn btn-sm" onclick="openAddServerModal(${r.id})">编辑</button>
+                ${drainBtn}
+                <button class="btn btn-danger btn-sm" onclick="deleteRelayNode(${r.id})">删除</button>
+              </td>
+            </tr>`;
+          }).join("");
+        }
+      }
+
+      const cmdSum = $("noc-cmd-summary");
+      if (cmdSum) cmdSum.textContent = `最近 ${commands.length} 条`;
+      if (cmdBody) {
+        if (!commands.length) {
+          cmdBody.innerHTML = `<tr><td colspan="6" class="muted small" style="text-align:center; padding:14px;">暂无远程调度指令；在拓扑页或上方表格执行强迁、断流、踢主机、限速或重推目录后将实时显示节点执行回执</td></tr>`;
+        } else {
+          const actionNames = {
+            force_migrate: "强制切服热迁",
+            kill_session: "强制断开会话",
+            kick_host: "踢下线被控端",
+            broadcast_directory: "全网重推目录",
+            set_file_limit: "动态文件上限",
+            set_draining: "排空状态切换"
+          };
+          cmdBody.innerHTML = commands.slice(0, 12).map(c => {
+            const ackEntries = Object.entries(c.acked_by || {});
+            const ackHtml = ackEntries.length
+              ? ackEntries.map(([rid, info]) => {
+                  const resStr = typeof info === "string" ? info : (info && info.detail ? String(info.detail) : "ok");
+                  const isErr = typeof info === "object" && info ? (info.ok === false) : /^(not_found|invalid|unsupported|error|failed)/i.test(resStr);
+                  return `<span class="badge ${isErr ? "badge-danger" : "badge-p2p"}" title="${esc(resStr)}">#${esc(rid)} ${esc(resStr.slice(0, 20))}</span>`;
+                }).join(" ")
+              : `<span class="badge badge-warn">待节点拉取</span>`;
+            const targetTxt = c.target_relay_id ? `节点 #${c.target_relay_id}` : (c.target_role === "coordinator" ? "主协调器" : "全集群");
+            const pStr = Object.entries(c.params || {}).map(([k, v]) => `${k}=${v === null ? "无限制" : v}`).join(" · ");
+            return `<tr>
+              <td class="mono small">#${c.id}</td>
+              <td><strong>${esc(actionNames[c.action] || c.action)}</strong></td>
+              <td class="mono small text-2">${esc(targetTxt)}${pStr ? ` · ${esc(pStr)}` : ""}</td>
+              <td class="mono small muted">${esc(c.actor || "admin")}</td>
+              <td class="mono small muted">${fmtTimeSec(c.created_at)}</td>
+              <td style="text-align:right;">${ackHtml}</td>
+            </tr>`;
+          }).join("");
+        }
+      }
+    }
+
+    function focusServerInTopology(id) {
+      switchTab("topology");
+      const r = getRelayNode(id);
+      if (r) {
+        selectServer(r.id);
+        focusWorldPoint(r.x, r.y);
+      }
+    }
+
+    // =========================================================================
+    // 2B. NOC SERVER WIZARD, 1-CLICK DEPLOY SCRIPT & REMOTE ADMIN PERMISSIONS
+    // =========================================================================
+    function buildDeployCommand(cfg) {
+      const origin = window.location.origin;
+      const telemUrl = `${origin}/v1/telemetry/report`;
+      const pubkey = (telemetryData && telemetryData.coordinator_pubkey_hex) || "<从主服务器日志复制 AIRHAND_TICKET_PUBKEY_HEX>";
+      const tokenPlaceholder = (telemetryData && telemetryData.telemetry_token_set) ? "<填入你的 TELEMETRY_TOKEN>" : "";
+      const rid = cfg.id || "<自动分配后的节点ID>";
+      const mode = cfg.mode || "relay";
+      const addrs = (Array.isArray(cfg.addrs) ? cfg.addrs[0] : String(cfg.addrs || "").split(",")[0] || "你的公网IP:4433").trim();
+      const name = (cfg.name || `Edge-${rid}`).trim();
+      const region = (cfg.region || "default").trim();
+      const cap = Number(cfg.bandwidth_cap_mbps || 1000);
+      const peers = (cfg.backbone_peers || "").trim();
+
+      const envs = [
+        `AIRHAND_LISTEN=0.0.0.0:4433`,
+        `AIRHAND_SERVER_MODE=${mode}`,
+        `AIRHAND_RELAY_ID=${rid}`,
+        `AIRHAND_PUBLIC_ADDR=${addrs}`,
+        `AIRHAND_SERVER_NAME="${name}"`,
+        `AIRHAND_REGION=${region}`,
+        `AIRHAND_BANDWIDTH_CAP_MBPS=${cap}`,
+        `AIRHAND_TELEMETRY_URL=${telemUrl}`,
+      ];
+      if (tokenPlaceholder) envs.push(`AIRHAND_TELEMETRY_TOKEN="${tokenPlaceholder}"`);
+      if (mode === "relay") {
+        envs.push(`AIRHAND_TICKET_PUBKEY_HEX=${pubkey}`);
+      } else {
+        envs.push(`# 主协调器建议固定 64 位十六进制密钥，重启不失效:`);
+        envs.push(`# AIRHAND_TICKET_SEED_HEX=<openssl rand -hex 32>`);
+      }
+      if (cfg.supports_backbone) envs.push(`AIRHAND_BACKBONE_ENABLE=1`);
+      if (peers) envs.push(`AIRHAND_BACKBONE_PEERS="${peers}"`);
+
+      return `# 1. 在 VPS 防火墙放行 UDP 4433 (如需抗封锁也可额外反代 TCP 443)
+# 2. 启动 airhand-server（首次上报后后台自动点亮拓扑节点并回填 TLS 证书指纹）：
+${envs.join(" \\\n  ")} \\
+  ./airhand-server`;
+    }
+
+    function openAddServerModal(editId) {
+      const existing = editId ? relaysData.find(r => Number(r.id) === Number(editId) && !r._synthetic) : null;
+      const nextId = existing ? existing.id : (relaysData.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0) + 1);
+      const otherRelays = relaysData.filter(r => !r._synthetic && (!existing || Number(r.id) !== Number(existing.id)) && r.addrs && r.addrs.length);
+      const peerChecks = otherRelays.map(r => {
+        const peerStr = r.cert_fp ? `${r.id}=${r.addrs[0]}@${r.cert_fp}` : `${r.id}=${r.addrs[0]}`;
+        return `<label class="quick-chip" style="cursor:pointer;"><input type="checkbox" class="srv-bb-peer" value="${esc(peerStr)}" onchange="updateDeployCmdPreview()" style="width:auto; margin:0;"/> #${r.id} ${esc(r.name)} (${esc(r.region || "default")})</label>`;
+      }).join("");
+
+      const mc = $("modalContent");
+      mc.classList.add("modal-wide");
+      mc.innerHTML = `
+        <div class="panel-head" style="margin-bottom:12px;">
+          <div>
+            <h2 class="panel-title">${existing ? `编辑服务器节点 #${existing.id}` : "添加新服务器到 Global Relay Fabric"}</h2>
+            <div class="small muted">保存后 2 秒内下发全网客户端测速；新服务器首次上报遥测后自动点亮并回填 TLS 证书指纹</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal()">关闭</button>
+        </div>
+        <form id="serverModalForm">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+            <div class="field" style="margin-bottom:10px;">
+              <label>节点 ID (1–65535)</label>
+              <input id="sm-id" type="number" min="1" max="65535" class="mono-input" value="${existing ? existing.id : nextId}" oninput="updateDeployCmdPreview()" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>节点名称</label>
+              <input id="sm-name" type="text" placeholder="如 Tokyo-Edge / HK-CN2" value="${esc(existing ? existing.name : "")}" required oninput="updateDeployCmdPreview()" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>所在区域 Region</label>
+              <input id="sm-region" type="text" class="mono-input" placeholder="如 jp-tok / hk-hk / cn-sh" value="${esc(existing ? existing.region : "ap-east")}" oninput="updateDeployCmdPreview()" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>角色模式 Mode</label>
+              <select id="sm-mode" onchange="updateDeployCmdPreview()">
+                <option value="relay" ${(!existing || existing.mode === "relay") ? "selected" : ""}>relay — 无状态边缘中转 (推荐新增 VPS)</option>
+                <option value="hybrid" ${(existing && existing.mode === "hybrid") ? "selected" : ""}>hybrid — 协调器 + 中转一体化</option>
+                <option value="signal" ${(existing && existing.mode === "signal") ? "selected" : ""}>signal — 纯信令协调器</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:10px;">
+            <label>公网拨号地址 (host:port，支持多地址逗号分隔)</label>
+            <input id="sm-addrs" type="text" class="mono-input" placeholder="例如 203.0.113.20:4433 或 tokyo.example.com:4433" value="${esc(existing ? (existing.addrs || []).join(", ") : "")}" required oninput="updateDeployCmdPreview()" />
+          </div>
+          <div style="display:grid; grid-template-columns:1fr 2fr; gap:10px;">
+            <div class="field" style="margin-bottom:10px;">
+              <label>带宽上限 (Mbps)</label>
+              <input id="sm-cap" type="number" min="10" max="100000" class="mono-input" value="${existing ? (existing.bandwidth_cap_mbps || 1000) : 1000}" oninput="updateDeployCmdPreview()" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>64 位 TLS 指纹 (可留空，新节点首次上报自动回填)</label>
+              <input id="sm-fp" type="text" class="mono-input" placeholder="留空自动回填，或手动粘贴 64 位 SHA-256 十六进制指纹" value="${esc(existing ? (existing.cert_fp || "") : "")}" />
+            </div>
+          </div>
+          <div style="display:flex; gap:16px; align-items:center; margin-bottom:12px;">
+            <label class="row small" style="gap:6px; cursor:pointer;">
+              <input type="checkbox" id="sm-backbone" ${existing && existing.supports_backbone ? "checked" : ""} onchange="updateDeployCmdPreview()" style="width:auto;" />
+              <span>启用 M4 两跳骨干转发 (Argo Backbone Mesh)</span>
+            </label>
+          </div>
+          ${peerChecks ? `
+            <div class="field" style="margin-bottom:12px;">
+              <label>勾选互联的骨干对端节点 (自动填入 AIRHAND_BACKBONE_PEERS)</label>
+              <div style="display:flex; flex-wrap:wrap; gap:6px;">${peerChecks}</div>
+            </div>
+          ` : ""}
+          <div class="field" style="margin-bottom:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+              <label style="margin:0;">一键 VPS 启动命令（已自动填充主节点验签公钥与遥测地址）</label>
+              <button type="button" class="btn btn-sm" onclick="copyText($('sm-cmd-pre').textContent, 'VPS 启动命令')">复制启动命令</button>
+            </div>
+            <pre class="code-pre" id="sm-cmd-pre"></pre>
+          </div>
+          <div class="row" style="justify-content:flex-end; gap:8px;">
+            <button type="button" class="btn btn-sm" onclick="closeModal()">取消</button>
+            <button type="submit" class="btn btn-primary btn-sm">${existing ? "保存修改并同步集群" : "保存并加入全球调度池"}</button>
+          </div>
+        </form>
+      `;
+      $("modalBackdrop").classList.remove("hidden");
+      updateDeployCmdPreview();
+      $("serverModalForm").onsubmit = async (e) => {
+        e.preventDefault();
+        await submitServerModal();
+      };
+    }
+
+    function updateDeployCmdPreview() {
+      const pre = $("sm-cmd-pre");
+      if (!pre) return;
+      const peers = Array.from(document.querySelectorAll(".srv-bb-peer:checked")).map(el => el.value).join(",");
+      pre.textContent = buildDeployCommand({
+        id: Number($("sm-id")?.value || 0),
+        name: $("sm-name")?.value || "",
+        region: $("sm-region")?.value || "default",
+        mode: $("sm-mode")?.value || "relay",
+        addrs: $("sm-addrs")?.value || "",
+        bandwidth_cap_mbps: Number($("sm-cap")?.value || 1000),
+        supports_backbone: !!$("sm-backbone")?.checked,
+        backbone_peers: peers
+      });
+    }
+
+    async function submitServerModal() {
       const payload = {
-        id: idRaw ? Number(idRaw) : 0,
-        name: ($("rf-name")?.value || "").trim(),
-        region: ($("rf-region")?.value || "").trim() || "default",
-        addrs: ($("rf-addrs")?.value || "").trim(),
-        cert_fp: ($("rf-fp")?.value || "").trim(),
-        bandwidth_cap_mbps: Number($("rf-cap")?.value || 1000),
-        mode: $("rf-mode")?.value || "relay",
-        supports_backbone: !!$("rf-backbone")?.checked,
+        id: Number($("sm-id")?.value || 0),
+        name: ($("sm-name")?.value || "").trim(),
+        region: ($("sm-region")?.value || "").trim() || "default",
+        addrs: ($("sm-addrs")?.value || "").trim(),
+        cert_fp: ($("sm-fp")?.value || "").trim(),
+        bandwidth_cap_mbps: Number($("sm-cap")?.value || 1000),
+        mode: $("sm-mode")?.value || "relay",
+        supports_backbone: !!$("sm-backbone")?.checked,
         supports_tcp443: true,
       };
       if (!payload.addrs) {
-        toast("请填写拨号地址", "例如 203.0.113.10:4433", "err");
+        toast("请填写公网拨号地址", "例如 203.0.113.20:4433", "err");
         return;
       }
       try {
@@ -2519,41 +2906,209 @@
           telemetryData.relays = res.relays || [];
           telemetryData.backbone = res.backbone || [];
         }
-        renderRelayFabricPanel(res);
-        toast("中转节点已保存", `节点 #${res.id} 已加入全球调度池`, "ok");
-        if ($("rf-id")) $("rf-id").value = "";
-        if ($("rf-name")) $("rf-name").value = "";
-        if ($("rf-addrs")) $("rf-addrs").value = "";
-        if ($("rf-fp")) $("rf-fp").value = "";
+        buildTopologyFromTelemetry(telemetryData || res);
+        renderRelayFabricPanel(telemetryData || res);
+        renderTopology();
+        selectServer(res.id);
+        closeModal();
+        toast("服务器节点已加入调度池", `节点 #${res.id} (${payload.name})，新 VPS 启动后 2 秒内自动点亮`, "ok");
       } catch (e) {
         toast("保存节点失败", String(e?.message || e), "err");
       }
+    }
+
+    function openDeployCmdModal(id) {
+      const r = relaysData.find(x => Number(x.id) === Number(id));
+      if (!r) return;
+      const peers = relaysData
+        .filter(x => !x._synthetic && Number(x.id) !== Number(r.id) && x.addrs && x.addrs.length && x.supports_backbone)
+        .map(x => x.cert_fp ? `${x.id}=${x.addrs[0]}@${x.cert_fp}` : `${x.id}=${x.addrs[0]}`)
+        .join(",");
+      const cmd = buildDeployCommand({ ...r, backbone_peers: r.supports_backbone ? peers : "" });
+      const mc = $("modalContent");
+      mc.classList.add("modal-wide");
+      mc.innerHTML = `
+        <div class="panel-head" style="margin-bottom:10px;">
+          <div>
+            <h2 class="panel-title">一键部署命令 · #${r.id} ${esc(r.name)}</h2>
+            <div class="small muted">已自动注入主协调器验签公钥与当前监控后台遥测上报地址</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal()">关闭</button>
+        </div>
+        <pre class="code-pre" id="deployCmdOut">${esc(cmd)}</pre>
+        <div class="row" style="justify-content:space-between; margin-top:12px;">
+          <span class="small muted">提示：节点首次连接上报后，后台会自动填充其 TLS 指纹并点亮拓扑节点</span>
+          <div class="row" style="gap:6px;">
+            <button class="btn btn-sm" onclick="closeModal()">关闭</button>
+            <button class="btn btn-primary btn-sm" onclick="copyText($('deployCmdOut').textContent, '部署启动命令')">一键复制命令</button>
+          </div>
+        </div>
+      `;
+      $("modalBackdrop").classList.remove("hidden");
     }
 
     async function toggleRelayDrain(id, draining) {
       try {
         const res = await api("POST", "/v1/admin/relays/drain", { id, draining });
         if (telemetryData) telemetryData.relays = res.relays || [];
-        renderRelayFabricPanel(res);
-        toast(draining ? "已触发优雅排空" : "节点已恢复接流", `节点 #${id}`, "ok");
+        buildTopologyFromTelemetry(telemetryData || res);
+        renderRelayFabricPanel(telemetryData || res);
+        renderTopology();
+        renderInspector();
+        toast(draining ? "已触发优雅排空" : "节点已恢复接流", `节点 #${id} 将在 2 秒内同步生效并平滑热迁会话`, draining ? "warn" : "ok");
       } catch (e) {
         toast("操作失败", String(e?.message || e), "err");
       }
     }
 
+    async function nocDrainAllEdges(draining) {
+      openConfirmModal(
+        draining ? "一键排空所有边缘节点" : "恢复所有边缘节点接流",
+        draining
+          ? "将所有 mode=relay 的边缘中转节点标记为维护排空，存量会话将在 300ms 内无感热迁回主协调器或可用节点。"
+          : "取消所有边缘中转节点的排空状态，恢复全球智能路由与自动接流。",
+        draining ? "确认一键排空" : "确认全部恢复",
+        async () => {
+          try {
+            const res = await api("POST", "/v1/admin/relays/drain_all", { draining });
+            if (telemetryData) telemetryData.relays = res.relays || [];
+            buildTopologyFromTelemetry(telemetryData || res);
+            renderRelayFabricPanel(telemetryData || res);
+            renderTopology();
+            renderInspector();
+            toast(draining ? "全部边缘节点已排空" : "全部边缘节点已恢复接流", "", draining ? "warn" : "ok");
+          } catch (e) {
+            toast("操作失败", String(e?.message || e), "err");
+          }
+        }
+      );
+    }
+
     async function deleteRelayNode(id) {
+      const r = relaysData.find(x => Number(x.id) === Number(id));
+      openConfirmModal(
+        `删除服务器节点 #${id}`,
+        `确定从 Global Relay Fabric 调度池移除「${r ? r.name : "#" + id}」吗？移除后客户端将不再向该节点探测或迁移。`,
+        "确认删除",
+        async () => {
+          try {
+            const res = await api("POST", "/v1/admin/relays/delete", { id });
+            if (telemetryData) telemetryData.relays = res.relays || [];
+            buildTopologyFromTelemetry(telemetryData || res);
+            renderRelayFabricPanel(telemetryData || res);
+            renderTopology();
+            renderInspector();
+            toast("节点已移除", `节点 #${id}`, "warn");
+          } catch (e) {
+            toast("删除失败", String(e?.message || e), "err");
+          }
+        }
+      );
+    }
+
+    async function nocBroadcastDirectory() {
       try {
-        const res = await api("POST", "/v1/admin/relays/delete", { id });
-        if (telemetryData) telemetryData.relays = res.relays || [];
-        renderRelayFabricPanel(res);
-        toast("节点已移除", `节点 #${id}`, "ok");
+        const res = await api("POST", "/v1/admin/noc/broadcast_dir", {});
+        toast("已下发全网目录重推指令", `指令 #${res.command?.id || ""}，协调器将在 2 秒内向所有在线客户端广播最新服务器列表`, "ok");
+        setTimeout(loadTelemetry, 800);
       } catch (e) {
-        toast("删除失败", String(e?.message || e), "err");
+        toast("下发失败", String(e?.message || e), "err");
       }
     }
 
+    async function nocSetFileLimit(relayId, rawVal) {
+      const max_file_bytes = rawVal === "" ? null : Number(rawVal);
+      try {
+        const res = await api("POST", "/v1/admin/noc/file_limit", { relay_id: Number(relayId), max_file_bytes });
+        toast("文件中转上限已下发", `节点 #${relayId} → ${fmtFileLimit(max_file_bytes)}（指令 #${res.command?.id || ""}）`, "ok");
+        setTimeout(loadTelemetry, 800);
+      } catch (e) {
+        toast("设置上限失败", String(e?.message || e), "err");
+      }
+    }
+
+    async function nocForceMigrate(sessionId) {
+      const target_relay_id = Number($("noc-mig-host")?.value || 0);
+      const target_ctrl_relay_id = Number($("noc-mig-ctrl")?.value || 0);
+      if (!target_relay_id) {
+        toast("请选择目标服务器", "", "err");
+        return;
+      }
+      try {
+        const res = await api("POST", "/v1/admin/noc/session/migrate", {
+          session_id: Number(sessionId),
+          target_relay_id,
+          target_ctrl_relay_id: target_ctrl_relay_id || undefined
+        });
+        const rTxt = target_ctrl_relay_id && target_ctrl_relay_id !== target_relay_id
+          ? `两跳骨干 #${target_ctrl_relay_id} ⇄ #${target_relay_id}`
+          : `节点 #${target_relay_id}`;
+        toast("300ms 无感热迁指令已下发", `会话 #${sessionId} → ${rTxt}（指令 #${res.command?.id || ""}）`, "ok");
+        setTimeout(loadTelemetry, 800);
+      } catch (e) {
+        toast("热迁下发失败", String(e?.message || e), "err");
+      }
+    }
+
+    function nocKillSession(sessionId) {
+      openConfirmModal(
+        `强制断开会话 #${sessionId}`,
+        `确定立即切断会话 #${sessionId} 吗？该指令将在 2 秒内下发至协调器与边缘节点并释放连接。`,
+        "立即断开",
+        async () => {
+          try {
+            const res = await api("POST", "/v1/admin/noc/session/kill", { session_id: Number(sessionId) });
+            toast("强断会话指令已下发", `会话 #${sessionId}（指令 #${res.command?.id || ""}）`, "warn");
+            setTimeout(loadTelemetry, 800);
+          } catch (e) {
+            toast("断流失败", String(e?.message || e), "err");
+          }
+        }
+      );
+    }
+
+    function nocKickHost(code, ip, banIp) {
+      openConfirmModal(
+        banIp ? `踢下线主机 #${code} 并全网封禁 IP` : `强制踢下线被控端 #${code}`,
+        banIp
+          ? `将立即断开主机 #${code} 的全部会话，并把 ${ip} 加入全局黑名单（2 秒内同步至集群所有服务器实时拦截 QUIC 握手）。`
+          : `将强制注销并断开在线主机 #${code} 的中继长连接与活跃会话。`,
+        banIp ? "踢下线并封禁" : "强制踢下线",
+        async () => {
+          try {
+            const res = await api("POST", "/v1/admin/noc/host/kick", { code: Number(code), ip: ip || "", ban_ip: !!banIp });
+            toast(banIp ? "已踢下线并全网封禁" : "已下发踢主机指令", `主机 #${code}（指令 #${res.command?.id || ""}）`, "warn");
+            setTimeout(loadTelemetry, 800);
+          } catch (e) {
+            toast("操作失败", String(e?.message || e), "err");
+          }
+        }
+      );
+    }
+
+    function nocBanIp(ip, label) {
+      if (!ip || ip === "—") {
+        toast("无法封禁空 IP", "", "err");
+        return;
+      }
+      openConfirmModal(
+        `全网封禁 IP: ${ip}`,
+        `将 ${ip}（${label || "远控终端"}）写入全局 IP 黑名单。2 秒内所有协调器与边缘中转服务器都将直接拒绝该 IP 的新连接。`,
+        "立即全网封禁",
+        async () => {
+          try {
+            await api("POST", "/v1/admin/ip_blacklist/add", { ip, reason: `NOC banned ${label || ip}` });
+            toast("已写入全局 IP 黑名单", `${ip} 将在 2 秒内同步至全部中转节点`, "warn");
+            setTimeout(loadTelemetry, 800);
+          } catch (e) {
+            toast("封禁失败", String(e?.message || e), "err");
+          }
+        }
+      );
+    }
+
     // =========================================================================
-    // 3. NOC TOPOLOGY RENDERING & REAL-TIME INSPECTOR
+    // 3. NOC TOPOLOGY RENDERING (MULTI-SERVER + BACKBONE + 1-HOP/2-HOP FLOW)
     // =========================================================================
     function updateNocKPIs() {
       const t = telemetryData;
@@ -2561,6 +3116,8 @@
       const relay = (t && t.relay) || {};
       const ch24 = (t && t.channels_24h) || {};
       const h24 = (t && t.hourly_24h) || [];
+      const onlineNodes = relaysData.filter(r => r.online && !r._synthetic).length;
+      const totalNodes = relaysData.filter(r => !r._synthetic).length;
 
       const total = linksData.length;
       const p2pLinks = linksData.filter(l => l.type === "p2p");
@@ -2569,7 +3126,11 @@
       const directCnt = p2pLinks.length + lanLinks.length;
       const directPct = total ? (directCnt / total) * 100 : 0;
 
-      $("sidebarRelayBadge").textContent = connected && relay.addr ? `RELAY ${relay.addr}` : "RELAY 未接入";
+      if (totalNodes > 1) {
+        $("sidebarRelayBadge").textContent = `FABRIC ${onlineNodes}/${totalNodes} ONLINE`;
+      } else {
+        $("sidebarRelayBadge").textContent = connected && relay.addr ? `RELAY ${relay.addr}` : "RELAY 未接入";
+      }
 
       $("kpi-direct-links").textContent = `${directCnt}/${total} 直连`;
       $("kpi-direct-pct").innerHTML = `${directPct.toFixed(1)}<span class="kpi-unit">%</span>`;
@@ -2585,68 +3146,69 @@
       $("kpi-hosts-online").textContent = connected ? (relay.hosts_online || 0) : 0;
       $("kpi-fixed-codes").textContent = connected ? (relay.fixed_codes || 0) : 0;
       $("kpi-starting-cnt").textContent = `握手中 ${connected ? (relay.sessions_starting || 0) : 0}`;
-      $("kpi-relay-state-tag").textContent = connected ? "LIVE" : "OFFLINE";
+      $("kpi-relay-state-tag").textContent = connected ? (totalNodes > 1 ? `${onlineNodes}/${totalNodes} LIVE` : "LIVE") : "OFFLINE";
 
       const peak24 = h24.reduce((m, x) => Math.max(m, Number(x.peak_mbps || 0)), 0);
       $("kpi-24h-relay-total").textContent = fmtBytes(ch24.total_bytes || 0);
       $("kpi-24h-direct-total").textContent = `直连 ${fmtBytes(ch24.direct_bytes || 0)}`;
-      $("kpi-relay-addr-sub").textContent = relay.addr ? `节点 ${relay.addr}` : "未接入中继节点";
+      $("kpi-relay-addr-sub").textContent = totalNodes > 1
+        ? `集群 ${onlineNodes}/${totalNodes} 节点 · ${backboneData.length} 骨干边`
+        : (relay.addr ? `节点 ${relay.addr}` : "未接入中继节点");
       $("kpi-24h-peak-mbps").textContent = `中继峰值 ${peak24.toFixed(1)} Mbps`;
 
       $("kpi-boot-relay-total").textContent = fmtBytes(relay.total_relay_bytes || 0);
       $("kpi-relay-uptime").textContent = connected ? `UPTIME ${fmtDurSec(relay.uptime_sec || 0)}` : "UPTIME —";
       const connBadge = $("kpi-relay-conn-badge");
-      connBadge.textContent = connected ? "ONLINE" : "OFFLINE";
+      connBadge.textContent = connected ? (totalNodes > 1 ? `${onlineNodes} ONLINE` : "ONLINE") : "OFFLINE";
       connBadge.className = `badge ${connected ? "badge-p2p" : "badge-neutral"}`;
       $("kpi-sessions-started").textContent = relay.sessions_started_total || 0;
       $("kpi-sessions-ended").textContent = relay.sessions_ended_total || 0;
-
-      const ring = $("relay-load-ring"), led = $("relay-core-led"), stTxt = $("svg-relay-status-text"), addrTxt = $("svg-relay-addr-text");
-      if (ring && stTxt && addrTxt) {
-        const circ = 289.02;
-        const util = Math.min(100, (relayMbps / RELAY_CENTER.maxMbps) * 100);
-        ring.setAttribute("stroke-dashoffset", (circ - (util / 100) * circ).toFixed(1));
-        if (!connected) {
-          ring.setAttribute("stroke", "var(--muted)");
-          led.setAttribute("fill", "var(--muted)");
-          led.classList.remove("relay-core-pulse");
-          addrTxt.textContent = "未接入遥测 · 请配置 AIRHAND_TELEMETRY_URL";
-          stTxt.setAttribute("fill", "var(--muted)");
-          stTxt.textContent = "OFFLINE · 等待上报";
-        } else if (relayLinks.length === 0) {
-          ring.setAttribute("stroke", "var(--sig-p2p)");
-          led.setAttribute("fill", "var(--sig-p2p)");
-          led.classList.remove("relay-core-pulse");
-          addrTxt.textContent = `${relay.addr || "QUIC Relay"} · QUIC/UDP`;
-          stTxt.setAttribute("fill", "var(--sig-p2p)");
-          stTxt.textContent = `ONLINE · ${relay.hosts_online || 0} 主机 · 0.0 Mbps`;
-        } else {
-          ring.setAttribute("stroke", "var(--sig-relay)");
-          led.setAttribute("fill", "var(--sig-relay)");
-          led.classList.add("relay-core-pulse");
-          addrTxt.textContent = `${relay.addr || "QUIC Relay"} · QUIC/UDP`;
-          stTxt.setAttribute("fill", "var(--sig-relay)");
-          stTxt.textContent = `${relayLinks.length} RELAY · ${relayMbps.toFixed(1)} Mbps`;
-        }
-      }
     }
 
     function computeLinkGeom(link, linkIdx = 0, pairOffset = 0) {
       const a = getEp(link.source), b = getEp(link.target);
       if (!a || !b) return null;
-      const sx = RELAY_CENTER.x, sy = RELAY_CENTER.y;
+
       if (link.type === "relay") {
-        const lx = (a.x + sx) / 2;
-        const ly = (a.y + sy) / 2 - 10 + pairOffset * 18;
-        return { mode: "relay", d: `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} L ${sx.toFixed(1)} ${sy.toFixed(1)} L ${b.x.toFixed(1)} ${b.y.toFixed(1)}`, labelX: lx, labelY: ly, a, b, sx, sy };
+        const hSrv = getRelayNode(link.host_relay_id);
+        const cSrv = getRelayNode(link.ctrl_relay_id);
+        const isTwoHop = hSrv && cSrv && Number(hSrv.id) !== Number(cSrv.id);
+        if (isTwoHop) {
+          const pts = [{ x: a.x, y: a.y }, { x: cSrv.x, y: cSrv.y }, { x: hSrv.x, y: hSrv.y }, { x: b.x, y: b.y }];
+          const d = `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} L ${cSrv.x.toFixed(1)} ${cSrv.y.toFixed(1)} L ${hSrv.x.toFixed(1)} ${hSrv.y.toFixed(1)} L ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+          const bbD = `M ${cSrv.x.toFixed(1)} ${cSrv.y.toFixed(1)} L ${hSrv.x.toFixed(1)} ${hSrv.y.toFixed(1)}`;
+          return {
+            mode: "two_hop",
+            d,
+            bbD,
+            pts,
+            labelX: (cSrv.x + hSrv.x) / 2,
+            labelY: (cSrv.y + hSrv.y) / 2 - 14 + pairOffset * 18,
+            a, b, cSrv, hSrv
+          };
+        }
+        const srv = hSrv || { x: RELAY_CENTER.x, y: RELAY_CENTER.y, id: 1, name: "Relay" };
+        const pts = [{ x: a.x, y: a.y }, { x: srv.x, y: srv.y }, { x: b.x, y: b.y }];
+        return {
+          mode: "relay",
+          d: `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} L ${srv.x.toFixed(1)} ${srv.y.toFixed(1)} L ${b.x.toFixed(1)} ${b.y.toFixed(1)}`,
+          pts,
+          labelX: (a.x + srv.x) / 2,
+          labelY: (a.y + srv.y) / 2 - 10 + pairOffset * 18,
+          a, b, hSrv: srv
+        };
       }
-      // Direct bypass routing (P2P / LAN / Signaling): obstacle-aware Bezier that NEVER crosses the center server
+
+      // Direct bypass routing (P2P / LAN / Signaling): obstacle-aware Bezier clearing ALL servers
       const vx = b.x - a.x, vy = b.y - a.y;
       const segLen = Math.hypot(vx, vy) || 1;
       const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
+      const servers = relaysData.length ? relaysData : [{ x: RELAY_CENTER.x, y: RELAY_CENTER.y }];
+      const avgSx = servers.reduce((s, r) => s + r.x, 0) / servers.length;
+      const avgSy = servers.reduce((s, r) => s + r.y, 0) / servers.length;
 
       let nx = -vy / segLen, ny = vx / segLen;
-      const smx = midX - sx, smy = midY - sy;
+      const smx = midX - avgSx, smy = midY - avgSy;
       const dot = smx * nx + smy * ny;
       if (Math.abs(dot) < 1e-3) {
         const sign = (linkIdx % 2 === 0) ? 1 : -1;
@@ -2655,13 +3217,13 @@
         nx = -nx; ny = -ny;
       }
 
-      // Server exclusion ellipse: clears 52px circle + 94px bottom status tag cleanly
-      const CLEAR_X = 122, CLEAR_Y = 132;
-      const isInsideServer = (px, py) => {
-        const ex = (px - sx) / CLEAR_X;
-        const ey = (py - (sy + 18)) / CLEAR_Y;
+      const CLEAR_X = servers.length > 1 ? 84 : 118;
+      const CLEAR_Y = servers.length > 1 ? 94 : 128;
+      const collidesAnyServer = (px, py) => servers.some(s => {
+        const ex = (px - s.x) / CLEAR_X;
+        const ey = (py - (s.y + 14)) / CLEAR_Y;
         return (ex * ex + ey * ey) < 1.0;
-      };
+      });
 
       let ctrlDist = (link.type === "lan" ? 24 : 38) + pairOffset * 42;
       for (let iter = 0; iter < 18; iter++) {
@@ -2672,7 +3234,7 @@
           const inv = 1 - t;
           const px = inv * inv * a.x + 2 * inv * t * cx + t * t * b.x;
           const py = inv * inv * a.y + 2 * inv * t * cy + t * t * b.y;
-          if (isInsideServer(px, py)) { collides = true; break; }
+          if (collidesAnyServer(px, py)) { collides = true; break; }
         }
         if (!collides) break;
         ctrlDist += 42;
@@ -2700,41 +3262,55 @@
     }
 
     function renderTopology() {
-      const layerLinks = $("layer-links"), layerNodes = $("layer-nodes"), layerEmpty = $("layer-empty");
-      if (!layerLinks || !layerNodes) return;
+      const layerBB = $("layer-backbone");
+      const layerLinks = $("layer-links");
+      const layerRelays = $("layer-relays");
+      const layerNodes = $("layer-nodes");
+      const layerEmpty = $("layer-empty");
+      if (!layerLinks || !layerNodes || !layerRelays) return;
+      if (layerBB) layerBB.innerHTML = "";
       layerLinks.innerHTML = "";
+      layerRelays.innerHTML = "";
       layerNodes.innerHTML = "";
       if (layerEmpty) layerEmpty.innerHTML = "";
 
-      const connected = !!(telemetryData && telemetryData.connected);
-      if (!connected) {
-        if (layerEmpty) {
-          layerEmpty.innerHTML = `
-            <g transform="translate(460, 445)">
-              <rect x="-250" y="-32" width="500" height="64" rx="4" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1"/>
-              <text y="-7" text-anchor="middle" fill="var(--text)" font-family="var(--font-sans)" font-size="12" font-weight="600">尚未收到 airhand-server 实时遥测上报</text>
-              <text y="14" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-mono)" font-size="10">在 airhand-server 设置 AIRHAND_TELEMETRY_URL=http://127.0.0.1:8787/v1/telemetry/report</text>
-            </g>`;
-        }
-        return;
-      }
-
-      if (!endpointsData.length && !linksData.length) {
-        if (layerEmpty) {
-          layerEmpty.innerHTML = `
-            <g transform="translate(460, 445)">
-              <rect x="-210" y="-24" width="420" height="48" rx="4" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
-              <text y="4" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-sans)" font-size="12">QUIC 中继节点在线 · 当前暂无已注册主机或活跃会话</text>
-            </g>`;
-        }
-        return;
-      }
-
       applyTopoViewport();
-      const pairCount = new Map();
       const q = nocState.search;
-      const matchesSearch = (ep) => !q || `${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`.toLowerCase().includes(q);
+      const matchesEp = (ep) => !q || `${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`.toLowerCase().includes(q);
+      const matchesSrv = (r) => !q || `#${r.id} ${r.name} ${r.region} ${(r.addrs || []).join(" ")} ${r.mode}`.toLowerCase().includes(q);
 
+      // 1. Render M4 Backbone Mesh edges between peered relay servers
+      if (layerBB && backboneData.length) {
+        const seenPairs = new Set();
+        backboneData.forEach(edge => {
+          const s1 = getRelayNode(edge.from_relay);
+          const s2 = getRelayNode(edge.to_relay);
+          if (!s1 || !s2 || Number(s1.id) === Number(s2.id)) return;
+          const pk = [Number(s1.id), Number(s2.id)].sort((a, b) => a - b).join("-");
+          if (seenPairs.has(pk)) return;
+          seenPairs.add(pk);
+          const has2Hop = linksData.some(l =>
+            l.type === "relay" && (
+              (l.ctrl_relay_id === s1.id && l.host_relay_id === s2.id) ||
+              (l.ctrl_relay_id === s2.id && l.host_relay_id === s1.id)
+            )
+          );
+          const mx = (s1.x + s2.x) / 2, my = (s1.y + s2.y) / 2;
+          const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+          g.innerHTML = `
+            <line x1="${s1.x.toFixed(1)}" y1="${s1.y.toFixed(1)}" x2="${s2.x.toFixed(1)}" y2="${s2.y.toFixed(1)}"
+              stroke="var(--sig-bb)" stroke-width="${has2Hop ? "2.6" : "1.4"}" stroke-dasharray="${has2Hop ? "none" : "6 4"}" opacity="${has2Hop ? "0.9" : "0.48"}"/>
+            <g transform="translate(${mx.toFixed(1)}, ${(my + 12).toFixed(1)})">
+              <rect x="-26" y="-8" width="52" height="15" rx="3" fill="var(--surface)" stroke="var(--sig-bb-border)" stroke-width="1"/>
+              <text y="2.5" text-anchor="middle" fill="var(--sig-bb)" font-family="var(--font-mono)" font-size="9" font-weight="600">BB ${Number(edge.rtt_ms || 0)}ms</text>
+            </g>
+          `;
+          layerBB.appendChild(g);
+        });
+      }
+
+      // 2. Render active session links (1-hop, 2-hop Argo backbone, or P2P/LAN bypass)
+      const pairCount = new Map();
       linksData.forEach((link, linkIdx) => {
         const pairKey = [link.source, link.target].sort().join("::");
         const seen = pairCount.get(pairKey) || 0;
@@ -2746,30 +3322,41 @@
         link._geom = geom;
         const isHidden = nocState.linkFilter !== "all" && nocState.linkFilter !== link.type;
         link._hidden = isHidden;
+
+        const selSrvId = nocState.selectedType === "server" ? Number(nocState.selectedId) : null;
+        const hovSrvId = nocState.hoverType === "server" ? Number(nocState.hoverId) : null;
+        const usesSrv = (sid) => link.type === "relay" && (link.host_relay_id === sid || link.ctrl_relay_id === sid);
+
         const isSel =
           (nocState.selectedType === "link" && nocState.selectedId === link.id) ||
           (nocState.selectedType === "node" && (link.source === nocState.selectedId || link.target === nocState.selectedId)) ||
-          (nocState.selectedType === "server" && link.type === "relay");
+          (selSrvId && usesSrv(selSrvId));
         const isHover =
           (nocState.hoverType === "link" && nocState.hoverId === link.id) ||
           (nocState.hoverType === "node" && (link.source === nocState.hoverId || link.target === nocState.hoverId)) ||
-          (nocState.hoverType === "server" && link.type === "relay");
+          (hovSrvId && usesSrv(hovSrvId));
 
-        const col = link.type === "relay" ? "var(--sig-relay)" : (link.type === "lan" ? "var(--sig-lan)" : (link.type === "p2p" ? "var(--sig-p2p)" : "var(--muted)"));
+        const isTwoHop = geom.mode === "two_hop";
+        const col = isTwoHop
+          ? "var(--sig-bb)"
+          : (link.type === "relay" ? "var(--sig-relay)" : (link.type === "lan" ? "var(--sig-lan)" : (link.type === "p2p" ? "var(--sig-p2p)" : "var(--muted)")));
         link._color = col;
 
         const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
         g.setAttribute("style", "cursor:pointer;");
-        const baseOp = isHidden ? 0.08 : (nocState.hoverType ? (isHover ? 1 : 0.22) : (isSel ? 1 : 0.62));
+        const baseOp = isHidden ? 0.08 : (nocState.hoverType ? (isHover ? 1 : 0.22) : (isSel ? 1 : 0.68));
         g.setAttribute("opacity", String(baseOp));
         g.onclick = (e) => { e.stopPropagation(); selectLink(link.id); };
         g.onpointerenter = (e) => {
           if (topoInteract.dragging) return;
           nocState.hoverType = "link"; nocState.hoverId = link.id;
           const a = getEp(link.source), b = getEp(link.target);
+          const routeDesc = isTwoHop
+            ? `两跳骨干 #${link.ctrl_relay_id} ⇄ #${link.host_relay_id}`
+            : (link.type === "relay" ? `单跳经由 #${link.host_relay_id} ${esc(geom.hSrv?.name || "")}` : link.type.toUpperCase());
           showTopoTooltip(e.clientX, e.clientY, `
-            <div class="topo-tooltip-title"><span>${esc(link.id)} · ${link.type.toUpperCase()}</span><span style="color:${col};">${link.bitrate.toFixed(2)} Mbps</span></div>
-            <div class="topo-tooltip-meta">${esc(a?.name || "Controller")} ⇄ ${esc(b?.name || "Host")}<br/>RTT ${link.rtt}ms · 丢包 ${link.loss.toFixed(2)}% · 点击查看详情</div>
+            <div class="topo-tooltip-title"><span>${esc(link.id)} · ${routeDesc}</span><span style="color:${col};">${link.bitrate.toFixed(2)} Mbps</span></div>
+            <div class="topo-tooltip-meta">${esc(a?.name || "Controller")} ⇄ ${esc(b?.name || "Host")}<br/>RTT ${link.rtt}ms · 丢包 ${link.loss.toFixed(2)}% · 点击可强制切服/断流</div>
           `);
         };
         g.onpointermove = (e) => {
@@ -2789,19 +3376,36 @@
         g.appendChild(hit);
 
         const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", geom.d); path.setAttribute("fill", "none"); path.setAttribute("stroke", col); path.setAttribute("stroke-width", (isSel || isHover) ? "2.4" : "1.6");
+        path.setAttribute("d", geom.d); path.setAttribute("fill", "none");
+        path.setAttribute("stroke", isTwoHop ? "var(--sig-relay)" : col);
+        path.setAttribute("stroke-width", (isSel || isHover) ? "2.4" : "1.6");
         if (link.type === "relay" || link.type === "signaling") path.setAttribute("stroke-dasharray", "5 4");
         g.appendChild(path);
 
+        if (isTwoHop && geom.bbD) {
+          const bbPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          bbPath.setAttribute("d", geom.bbD);
+          bbPath.setAttribute("fill", "none");
+          bbPath.setAttribute("stroke", "var(--sig-bb)");
+          bbPath.setAttribute("stroke-width", (isSel || isHover) ? "3.4" : "2.6");
+          g.appendChild(bbPath);
+        }
+
         if (!isHidden) {
-          const txt = link.type === "p2p"
-            ? `${link.id} · ${link.direct_path === "tailscale" ? "TS" : "P2P"} ${link.bitrate.toFixed(1)}M`
-            : link.type === "lan"
-              ? `${link.id} · LAN ${link.bitrate.toFixed(1)}M`
-              : link.type === "relay"
-                ? `${link.id} · 中继 ${link.bitrate.toFixed(1)}M`
-                : `${link.id} · 信令待机`;
-          const w = txt.length * 6.5 + 14;
+          let txt;
+          if (link.type === "p2p") {
+            txt = `${link.id} · ${link.direct_path === "tailscale" ? "TS" : "P2P"} ${link.bitrate.toFixed(1)}M`;
+          } else if (link.type === "lan") {
+            txt = `${link.id} · LAN ${link.bitrate.toFixed(1)}M`;
+          } else if (isTwoHop) {
+            txt = `${link.id} · 2-HOP #${link.ctrl_relay_id}⇄#${link.host_relay_id} ${link.bitrate.toFixed(1)}M`;
+          } else if (link.type === "relay") {
+            const sLabel = relaysData.length > 1 ? `#${link.host_relay_id}` : "中继";
+            txt = `${link.id} · ${sLabel} ${link.bitrate.toFixed(1)}M`;
+          } else {
+            txt = `${link.id} · 信令待机`;
+          }
+          const w = txt.length * 6.4 + 14;
           const tag = document.createElementNS("http://www.w3.org/2000/svg", "g");
           tag.setAttribute("transform", `translate(${geom.labelX.toFixed(1)}, ${geom.labelY.toFixed(1)})`);
           tag.innerHTML = `<rect x="${-w / 2}" y="-9" width="${w}" height="17" rx="3" fill="${(isSel || isHover) ? "var(--surface-2)" : "var(--surface)"}" stroke="${(isSel || isHover) ? col : "var(--border)"}" stroke-width="1"/><text y="2.5" text-anchor="middle" fill="${(isSel || isHover) ? col : "var(--text-2)"}" font-family="var(--font-mono)" font-size="9.5" font-weight="${(isSel || isHover) ? "700" : "500"}">${esc(txt)}</text>`;
@@ -2810,9 +3414,117 @@
         layerLinks.appendChild(g);
       });
 
+      // 3. Render ALL cluster servers dynamically on layer-relays
+      const multi = relaysData.length > 1;
+      const outerR = multi ? 40 : 50;
+      const ringR = multi ? 34 : 44;
+      const circ = 2 * Math.PI * ringR;
+
+      relaysData.forEach(srv => {
+        const isSel = nocState.selectedType === "server" && Number(nocState.selectedId) === Number(srv.id);
+        const isMatch = matchesSrv(srv);
+        const srvLinks = linksData.filter(l => l.type === "relay" && (l.host_relay_id === srv.id || l.ctrl_relay_id === srv.id));
+        const curMbps = Number(srv.current_mbps || 0);
+        const capMbps = Math.max(10, Number(srv.bandwidth_cap_mbps || 1000));
+        const loadPct = srv.load_pct_x100 ? (srv.load_pct_x100 / 100) : Math.min(100, (curMbps / capMbps) * 100);
+        const dashOffset = circ - (Math.min(100, Math.max(0, loadPct)) / 100) * circ;
+
+        const ringColor = !srv.online
+          ? "var(--muted)"
+          : (srv.draining ? "var(--sig-warn)" : ((srvLinks.length > 0 || curMbps >= 0.05) ? "var(--sig-relay)" : "var(--sig-p2p)"));
+        const statusTxt = !srv.online
+          ? "OFFLINE · 待启动"
+          : (srv.draining ? `DRAINING · ${curMbps.toFixed(1)}M` : `${curMbps.toFixed(1)} Mbps · ${srv.active_sessions || srvLinks.length} 会话`);
+        const addrLine = srv.addrs && srv.addrs.length ? srv.addrs[0] : (srv.region || "未配置地址");
+        const modeTxt = relayModeLabel(srv.mode) + (srv.supports_backbone ? "·BB" : "");
+        const br = outerR + 6;
+
+        const sg = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        sg.setAttribute("class", "topo-node-g");
+        sg.setAttribute("data-relay-id", String(srv.id));
+        sg.setAttribute("transform", `translate(${srv.x.toFixed(1)}, ${srv.y.toFixed(1)})`);
+        sg.setAttribute("opacity", isMatch ? "1" : "0.24");
+
+        sg.onpointerdown = (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          hideTopoTooltip();
+          const w = clientToWorld(e.clientX, e.clientY);
+          topoInteract.dragging = {
+            kind: "server",
+            id: srv.id,
+            el: sg,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            offsetX: srv.x - w.x,
+            offsetY: srv.y - w.y,
+            moved: false
+          };
+          sg.classList.add("is-dragging");
+          try { $("topology-svg").setPointerCapture(e.pointerId); } catch (_) {}
+        };
+        sg.ondblclick = (e) => {
+          e.stopPropagation();
+          selectServer(srv.id);
+          focusWorldPoint(srv.x, srv.y);
+        };
+        sg.onpointerenter = (e) => {
+          if (topoInteract.dragging) return;
+          nocState.hoverType = "server"; nocState.hoverId = srv.id;
+          showTopoTooltip(e.clientX, e.clientY, `
+            <div class="topo-tooltip-title"><span>#${srv.id} ${esc(srv.name)}</span><span style="color:${ringColor};">${esc(modeTxt)}</span></div>
+            <div class="topo-tooltip-meta">区域 ${esc(srv.region || "default")} · ${esc(addrLine)}<br/>实时 ${curMbps.toFixed(1)} / ${capMbps} Mbps (${loadPct.toFixed(1)}%) · 点击管理权限</div>
+          `);
+        };
+        sg.onpointermove = (e) => {
+          if (topoInteract.dragging) return;
+          const tip = $("topo-tooltip");
+          if (tip && tip.classList.contains("visible")) showTopoTooltip(e.clientX, e.clientY, tip.innerHTML);
+        };
+        sg.onpointerleave = () => {
+          if (nocState.hoverType === "server" && Number(nocState.hoverId) === Number(srv.id)) {
+            nocState.hoverType = null; nocState.hoverId = null;
+          }
+          hideTopoTooltip();
+        };
+
+        const brackets = isSel
+          ? `<path d="M ${-br} ${-br + 12} L ${-br} ${-br} L ${-br + 12} ${-br} M ${br - 12} ${-br} L ${br} ${-br} L ${br} ${-br + 12} M ${br} ${br - 12} L ${br} ${br} L ${br - 12} ${br} M ${-br + 12} ${br} L ${-br} ${br} L ${-br} ${br - 12}" fill="none" stroke="var(--text)" stroke-width="1.6"/>`
+          : "";
+        const rackS = multi ? 18 : 22;
+        const lineX = multi ? 10 : 13;
+        const lineY = multi ? 7 : 9;
+        const pillW = Math.max(122, statusTxt.length * 6.2 + 16);
+
+        sg.innerHTML = `
+          ${brackets}
+          <circle r="${outerR}" fill="var(--surface)" stroke="${isSel ? "var(--text)" : "var(--border-strong)"}" stroke-width="${isSel ? "1.5" : "1"}"/>
+          <circle r="${ringR}" fill="none" stroke="var(--surface-2)" stroke-width="3"/>
+          <circle r="${ringR}" fill="none" stroke="${ringColor}" stroke-width="3"
+            stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90)"/>
+          <rect x="${-rackS}" y="${-rackS}" width="${rackS * 2}" height="${rackS * 2}" rx="4" fill="var(--bg)" stroke="var(--border-strong)" stroke-width="1"/>
+          <line x1="${-lineX}" y1="${-lineY}" x2="${lineX}" y2="${-lineY}" stroke="var(--text-2)" stroke-width="1.5"/>
+          <line x1="${-lineX}" y1="0" x2="${lineX}" y2="0" stroke="var(--text-2)" stroke-width="1.5"/>
+          <line x1="${-lineX}" y1="${lineY}" x2="${lineX}" y2="${lineY}" stroke="var(--text-2)" stroke-width="1.5"/>
+          <circle cx="${lineX - 2}" cy="${-lineY}" r="2.4" fill="${ringColor}" class="${srv.online && curMbps >= 0.05 ? "relay-core-pulse" : ""}"/>
+          <g transform="translate(0, ${-outerR - 8})">
+            <rect x="-26" y="-8" width="52" height="14" rx="3" fill="var(--surface-2)" stroke="${srv.draining ? "var(--sig-warn-border)" : (srv.supports_backbone ? "var(--sig-bb-border)" : "var(--border-strong)")}" stroke-width="1"/>
+            <text y="2" text-anchor="middle" fill="${srv.draining ? "var(--sig-warn)" : (srv.supports_backbone ? "var(--sig-bb)" : "var(--text-2)")}" font-family="var(--font-mono)" font-size="8.5" font-weight="700">${esc(modeTxt)}</text>
+          </g>
+          <text y="${outerR + 14}" text-anchor="middle" fill="var(--text)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">#${srv.id} ${esc(srv.name || "Relay")}</text>
+          <text y="${outerR + 27}" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-mono)" font-size="9.5">${esc(srv.region || "default")} · ${esc(addrLine)}</text>
+          <g transform="translate(0, ${outerR + 40})">
+            <rect x="${(-pillW / 2).toFixed(1)}" y="-8" width="${pillW.toFixed(1)}" height="16" rx="3" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
+            <text y="3" text-anchor="middle" fill="${ringColor}" font-family="var(--font-mono)" font-size="9" font-weight="600">${esc(statusTxt)}</text>
+          </g>
+        `;
+        layerRelays.appendChild(sg);
+      });
+
+      // 4. Render endpoints (hosts & controllers)
       endpointsData.forEach(ep => {
         const isSel = nocState.selectedType === "node" && nocState.selectedId === ep.id;
-        const isMatch = matchesSearch(ep);
+        const isMatch = matchesEp(ep);
         const hasRelay = linksData.some(l => (l.source === ep.id || l.target === ep.id) && l.type === "relay");
         const accent = hasRelay ? "var(--sig-relay)" : (ep.kind === "host" ? "var(--sig-lan)" : "var(--sig-p2p)");
         const ng = document.createElementNS("http://www.w3.org/2000/svg", "g");
@@ -2848,7 +3560,7 @@
           if (topoInteract.dragging) return;
           showTopoTooltip(e.clientX, e.clientY, `
             <div class="topo-tooltip-title"><span>${esc(ep.name)}</span><span style="color:${accent};">${ep.kind === "host" ? "被控端" : "主控端"}</span></div>
-            <div class="topo-tooltip-meta">IP ${esc(ep.ip)}${ep.code ? ` · #${ep.code}` : ""}<br/>系统 ${esc(ep.os)} · 中继 RTT ${ep.rtt_ms}ms · 拖拽可自由移动</div>
+            <div class="topo-tooltip-meta">IP ${esc(ep.ip)}${ep.code ? ` · #${ep.code}` : ""}<br/>系统 ${esc(ep.os)} · 中继 RTT ${ep.rtt_ms}ms · 点击可踢下线/封禁</div>
           `);
         };
         ng.onpointermove = (e) => {
@@ -2869,6 +3581,35 @@
         `;
         layerNodes.appendChild(ng);
       });
+
+      // 5. Subtle status banner when offline or no endpoints connected yet
+      const connected = !!(telemetryData && telemetryData.connected);
+      if (layerEmpty) {
+        if (!connected) {
+          layerEmpty.innerHTML = `
+            <g transform="translate(460, 488)">
+              <rect x="-265" y="-26" width="530" height="52" rx="4" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1"/>
+              <text y="-4" text-anchor="middle" fill="var(--text)" font-family="var(--font-sans)" font-size="11.5" font-weight="600">尚未收到 airhand-server 实时遥测上报（已登记服务器可直接点击查看一键部署脚本）</text>
+              <text y="14" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-mono)" font-size="9.5">设置 AIRHAND_TELEMETRY_URL=${esc(window.location.origin)}/v1/telemetry/report</text>
+            </g>`;
+        } else if (!endpointsData.length && !linksData.length) {
+          layerEmpty.innerHTML = `
+            <g transform="translate(460, 492)">
+              <rect x="-220" y="-20" width="440" height="40" rx="4" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
+              <text y="4" text-anchor="middle" fill="var(--text-2)" font-family="var(--font-sans)" font-size="11.5">集群节点健康在线 · 当前暂无已注册主机或活跃远控会话</text>
+            </g>`;
+        }
+      }
+    }
+
+    function samplePolyline(pts, t) {
+      if (!pts || pts.length < 2) return { x: 0, y: 0 };
+      const segs = pts.length - 1;
+      const scaled = Math.min(segs - 1e-6, Math.max(0, t * segs));
+      const idx = Math.floor(scaled);
+      const lt = scaled - idx;
+      const p0 = pts[idx], p1 = pts[idx + 1];
+      return { x: p0.x + (p1.x - p0.x) * lt, y: p0.y + (p1.y - p0.y) * lt };
     }
 
     let flowPhase = 0;
@@ -2880,18 +3621,20 @@
         linksData.forEach((link, idx) => {
           if (link._hidden || !link._geom) return;
           const g = link._geom;
-          [0, 0.5].forEach(off => {
+          const offsets = g.mode === "two_hop" ? [0, 0.33, 0.66] : [0, 0.5];
+          offsets.forEach(off => {
             const t = (flowPhase + off + idx * 0.17) % 1;
             let x, y;
-            if (g.mode === "relay") {
-              if (t < 0.5) { const lt = t * 2; x = g.a.x + (RELAY_CENTER.x - g.a.x) * lt; y = g.a.y + (RELAY_CENTER.y - g.a.y) * lt; }
-              else { const lt = (t - 0.5) * 2; x = RELAY_CENTER.x + (g.b.x - RELAY_CENTER.x) * lt; y = RELAY_CENTER.y + (g.b.y - RELAY_CENTER.y) * lt; }
+            if (g.pts) {
+              const p = samplePolyline(g.pts, t);
+              x = p.x; y = p.y;
             } else {
               const inv = 1 - t;
               x = inv * inv * g.a.x + 2 * inv * t * g.ctrlX + t * t * g.b.x;
               y = inv * inv * g.a.y + 2 * inv * t * g.ctrlY + t * t * g.b.y;
             }
-            html += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.5" fill="${link._color}"/>`;
+            const dotCol = (g.mode === "two_hop" && t > 0.33 && t < 0.67) ? "var(--sig-bb)" : link._color;
+            html += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.6" fill="${dotCol}"/>`;
           });
         });
         layer.innerHTML = html;
@@ -2909,12 +3652,25 @@
       const connected = !!(t && t.connected);
       const relay = (t && t.relay) || {};
 
+      const quickServers = relaysData.length > 1 ? `
+        <div class="inspector-sec" style="background:var(--bg);">
+          <div class="micro-label" style="margin-bottom:7px;">集群服务器切换 (${relaysData.length})</div>
+          <div style="display:flex; flex-wrap:wrap; gap:5px;">
+            ${relaysData.map(r => {
+              const c = !r.online ? "var(--muted)" : (r.draining ? "var(--sig-warn)" : "var(--sig-p2p)");
+              const act = nocState.selectedType === "server" && Number(nocState.selectedId) === Number(r.id);
+              return `<button class="quick-chip ${act ? "active" : ""}" onclick="selectServer(${r.id})"><span style="width:5px;height:5px;border-radius:50%;background:${c};"></span>#${r.id} ${esc(r.name)}</button>`;
+            }).join("")}
+          </div>
+        </div>
+      ` : "";
+
       const quickLinks = linksData.length ? `
         <div class="inspector-sec" style="margin-top:auto; background:var(--bg);">
           <div class="micro-label" style="margin-bottom:7px;">活跃会话快速切换 (${linksData.length})</div>
           <div style="display:flex; flex-wrap:wrap; gap:5px;">
             ${linksData.map(l => {
-              const c = l.type === "relay" ? "var(--sig-relay)" : "var(--sig-p2p)";
+              const c = l.route_kind === "two_hop" && l.type === "relay" ? "var(--sig-bb)" : (l.type === "relay" ? "var(--sig-relay)" : "var(--sig-p2p)");
               const act = nocState.selectedType === "link" && nocState.selectedId === l.id;
               return `<button class="quick-chip ${act ? "active" : ""}" onclick="selectLink('${esc(l.id)}')"><span style="width:5px;height:5px;border-radius:50%;background:${c};"></span>${esc(l.id)}</button>`;
             }).join("")}
@@ -2922,42 +3678,100 @@
         </div>
       ` : "";
 
-      if (nocState.selectedType === "server" || !linksData.length && nocState.selectedType === "link") {
-        const rel = linksData.filter(l => l.type === "relay");
-        const mbps = connected ? Number(relay.current_relay_mbps || 0) : 0;
+      // A. SERVER NODE INSPECTOR (Full NOC Remote Permissions)
+      if (nocState.selectedType === "server" || (!linksData.length && nocState.selectedType === "link")) {
+        const srv = getRelayNode(nocState.selectedId) || relaysData[0];
+        if (!srv) return;
+        const srvLinks = linksData.filter(l => l.type === "relay" && (l.host_relay_id === srv.id || l.ctrl_relay_id === srv.id));
+        const mbps = Number(srv.current_mbps || 0);
+        const cap = Number(srv.bandwidth_cap_mbps || 1000);
+        const loadPct = srv.load_pct_x100 ? (srv.load_pct_x100 / 100).toFixed(1) : Math.min(100, (mbps / Math.max(10, cap)) * 100).toFixed(1);
+        const statusBadge = !srv.online
+          ? `<span class="badge badge-neutral">OFFLINE</span>`
+          : (srv.draining ? `<span class="badge badge-warn">DRAINING</span>` : (srvLinks.length ? `<span class="badge badge-relay">ACTIVE RELAY</span>` : `<span class="badge badge-p2p">ONLINE IDLE</span>`));
+        const curFl = (srv.file_limit_bytes === null || srv.file_limit_bytes === undefined) ? "" : String(srv.file_limit_bytes);
+        const srvEdges = backboneData.filter(e => Number(e.from_relay) === Number(srv.id) || Number(e.to_relay) === Number(srv.id));
+
         pane.innerHTML = `
           <div class="inspector-sec">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-              <span class="micro-label">AIRHAND QUIC RELAY</span>
-              <span class="badge ${connected ? (rel.length ? "badge-relay" : "badge-p2p") : "badge-neutral"}">${connected ? (rel.length ? "ACTIVE RELAY" : "ONLINE IDLE") : "OFFLINE"}</span>
+              <span class="micro-label">NODE #${srv.id} · ${esc(relayModeLabel(srv.mode))}${srv.supports_backbone ? " · BACKBONE" : ""}</span>
+              ${statusBadge}
             </div>
-            <div style="font-size:14px; font-weight:700;">${esc(relay.server_name || "Airhand QUIC 中继节点")}</div>
-            <div class="mono small text-2" style="margin-top:2px;">${esc(relay.addr || "尚未接入遥测上报")}</div>
+            <div style="font-size:14.5px; font-weight:700;">${esc(srv.name || "Airhand QUIC 节点")}</div>
+            <div class="mono small text-2" style="margin-top:2px;">${esc(srv.region || "default")} · ${esc((srv.addrs || []).join(", ") || "未配置地址")}</div>
+            ${srv.cert_fp ? `<div class="mono small muted copyable" style="margin-top:3px;" title="点击复制完整 TLS 指纹" onclick="copyText('${esc(srv.cert_fp)}', 'TLS 指纹')">FP: ${esc(srv.cert_fp.slice(0, 24))}…</div>` : ""}
           </div>
+
           <div class="telemetry-grid">
-            <div class="telemetry-cell"><span class="micro-label">在线被控端</span><div class="telemetry-val">${connected ? (relay.hosts_online || 0) : 0}</div></div>
-            <div class="telemetry-cell"><span class="micro-label">实时中继吞吐</span><div class="telemetry-val" style="color:${mbps > 0 ? "var(--sig-relay)" : "var(--sig-p2p)"};">${mbps.toFixed(1)}<span class="kpi-unit">Mbps</span></div></div>
+            <div class="telemetry-cell">
+              <span class="micro-label">实时吞吐 / 负载</span>
+              <div class="telemetry-val" style="color:${mbps > 0 ? "var(--sig-relay)" : "var(--sig-p2p)"};">${mbps.toFixed(1)}<span class="kpi-unit">Mbps</span></div>
+              <div class="mono small muted">${loadPct}% of ${cap}M</div>
+            </div>
+            <div class="telemetry-cell">
+              <span class="micro-label">${srv.mode === "relay" ? "边缘承载会话" : "在线主机 / 会话"}</span>
+              <div class="telemetry-val">${srv.mode === "relay" ? (srv.active_sessions || srvLinks.length) : `${srv.hosts_online || 0} / ${srv.active_sessions || 0}`}</div>
+              <div class="mono small muted">UPTIME ${srv.online ? fmtDurSec(srv.uptime_sec || 0) : "—"}</div>
+            </div>
           </div>
+
           <div class="inspector-sec">
-            <div class="micro-label" style="margin-bottom:8px;">${connected ? "当前活跃中继链路" : "如何接入真实中继遥测"}</div>
-            ${!connected ? `
-              <div class="nat-box">
-                在运行 <code>airhand-server</code> 的宿主机或 Docker Compose 中配置以下环境变量，即可实时推送真实拓扑、会话码率、RTT、丢包率与分通道流量：
-                <div class="mono small copyable" title="点击复制环境变量" onclick="copyText('AIRHAND_TELEMETRY_URL=http://127.0.0.1:8787/v1/telemetry/report', '遥测配置')" style="margin-top:8px; color:var(--text); word-break:break-all;">AIRHAND_TELEMETRY_URL=http://127.0.0.1:8787/v1/telemetry/report</div>
-                ${t && t.telemetry_token_set ? `<div class="mono small" style="margin-top:4px; color:var(--sig-relay);">AIRHAND_TELEMETRY_TOKEN=&lt;与 TELEMETRY_TOKEN 一致&gt;</div>` : ""}
-              </div>
-            ` : rel.length ? rel.map(l => {
-              const a = getEp(l.source), b = getEp(l.target);
-              return `<div onclick="selectLink('${esc(l.id)}')" style="padding:9px; border:1px solid var(--sig-relay-border); background:var(--sig-relay-soft); border-radius:4px; margin-bottom:8px; cursor:pointer;">
-                <div style="display:flex; justify-content:space-between; font-weight:600; font-size:12px;"><span>${esc(l.id)} · ${esc(a?.name || "")} ⇄ ${esc(b?.name || "")}</span><span class="mono" style="color:var(--sig-relay);">${l.bitrate.toFixed(1)}M</span></div>
-              </div>`;
-            }).join("") : `<div class="nat-box" style="color:var(--sig-p2p);">中继节点健康在线，当前无正在消耗中继带宽的活跃会话。</div>`}
+            <div class="micro-label" style="margin-bottom:8px;">服务器高权限控制</div>
+            <div class="noc-action-grid" style="margin-bottom:10px;">
+              ${!srv._synthetic ? (srv.draining
+                ? `<button class="btn btn-sm" onclick="toggleRelayDrain(${srv.id}, false)">恢复接流</button>`
+                : `<button class="btn btn-warn btn-sm" onclick="toggleRelayDrain(${srv.id}, true)">维护排空</button>`) : ""}
+              <button class="btn btn-sm" onclick="openDeployCmdModal(${srv.id})">一键部署命令</button>
+              ${!srv._synthetic ? `<button class="btn btn-sm" onclick="openAddServerModal(${srv.id})">编辑节点</button>` : ""}
+              <button class="btn btn-sm" onclick="nocBroadcastDirectory()">全网重推目录</button>
+              ${!srv._synthetic ? `<button class="btn btn-danger btn-sm" onclick="deleteRelayNode(${srv.id})">删除</button>` : ""}
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <select id="insp-file-limit" style="flex:1; height:28px; padding:2px 8px; font-size:11.5px;">
+                <option value="" ${curFl === "" ? "selected" : ""}>文件中转上限：不限</option>
+                <option value="52428800" ${curFl === "52428800" ? "selected" : ""}>文件中转上限：50 MiB</option>
+                <option value="209715200" ${curFl === "209715200" ? "selected" : ""}>文件中转上限：200 MiB</option>
+                <option value="1073741824" ${curFl === "1073741824" ? "selected" : ""}>文件中转上限：1 GiB</option>
+                <option value="0" ${curFl === "0" ? "selected" : ""}>禁止中转文件 (0 B)</option>
+              </select>
+              <button class="btn btn-sm" onclick="nocSetFileLimit(${srv.id}, $('insp-file-limit').value)">下发限额</button>
+            </div>
           </div>
+
+          <div class="inspector-sec">
+            <div class="micro-label" style="margin-bottom:6px;">该节点累计分通道流量 &amp; 安全</div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="text-2">视频 / 文件</span><span class="mono">${fmtBytes(srv.total_video_bytes)} / ${fmtBytes(srv.total_file_bytes)}</span></div>
+              <div class="kv-row"><span class="text-2">音频 / 控制</span><span class="mono">${fmtBytes(srv.total_audio_bytes)} / ${fmtBytes(srv.total_ctrl_bytes)}</span></div>
+              <div class="kv-row"><span class="text-2">已同步拦截黑名单 IP</span><span class="mono">${srv.blocked_ips_count || 0} 条</span></div>
+              ${srvEdges.length ? `<div class="kv-row"><span class="text-2">M4 骨干互联</span><span class="mono" style="color:var(--sig-bb);">${srvEdges.map(e => `#${Number(e.from_relay) === Number(srv.id) ? e.to_relay : e.from_relay}(${e.rtt_ms}ms)`).join(" · ")}</span></div>` : ""}
+            </div>
+          </div>
+
+          <div class="inspector-sec">
+            <div class="micro-label" style="margin-bottom:8px;">经由该节点的活跃中继会话 (${srvLinks.length})</div>
+            ${!srv.online ? `
+              <div class="nat-box">该节点当前未上报实时遥测。点击上方「一键部署命令」即可在 VPS 上快速启动并自动接入监控。</div>
+            ` : srvLinks.length ? srvLinks.map(l => {
+              const a = getEp(l.source), b = getEp(l.target);
+              const is2H = l.host_relay_id !== l.ctrl_relay_id;
+              return `<div onclick="selectLink('${esc(l.id)}')" style="padding:8px 9px; border:1px solid ${is2H ? "var(--sig-bb-border)" : "var(--sig-relay-border)"}; background:${is2H ? "var(--sig-bb-soft)" : "var(--sig-relay-soft)"}; border-radius:4px; margin-bottom:7px; cursor:pointer;">
+                <div style="display:flex; justify-content:space-between; font-weight:600; font-size:12px;">
+                  <span>${esc(l.id)} · ${esc(a?.name || "")} ⇄ ${esc(b?.name || "")}</span>
+                  <span class="mono" style="color:${is2H ? "var(--sig-bb)" : "var(--sig-relay)"};">${l.bitrate.toFixed(1)}M</span>
+                </div>
+                <div class="mono small muted" style="margin-top:2px;">${is2H ? `2-HOP #${l.ctrl_relay_id} ⇄ #${l.host_relay_id}` : `单跳 #${l.host_relay_id}`} · RTT ${l.rtt}ms</div>
+              </div>`;
+            }).join("") : `<div class="nat-box" style="color:var(--sig-p2p);">节点健康在线，当前无正在消耗该节点带宽的活跃会话。</div>`}
+          </div>
+          ${quickServers}
           ${quickLinks}
         `;
         return;
       }
 
+      // B. ENDPOINT (HOST / CONTROLLER) INSPECTOR
       if (nocState.selectedType === "node") {
         const ep = getEp(nocState.selectedId);
         if (!ep) { nocState.selectedType = "server"; renderInspector(); return; }
@@ -2976,38 +3790,88 @@
             <div class="telemetry-cell"><span class="micro-label">在线时长</span><div class="telemetry-val" style="font-size:16px;">${fmtDurSec(ep.uptime_sec)}</div></div>
           </div>
           <div class="inspector-sec">
+            <div class="micro-label" style="margin-bottom:8px;">终端安全管控权限</div>
+            <div class="noc-action-grid">
+              ${ep.kind === "host" && ep.code ? `
+                <button class="btn btn-warn btn-sm" onclick="nocKickHost(${ep.code}, '${esc(ep.ip)}', false)">强制踢下线</button>
+                <button class="btn btn-danger btn-sm" onclick="nocKickHost(${ep.code}, '${esc(ep.ip)}', true)">踢下线并封禁 IP</button>
+              ` : `
+                <button class="btn btn-danger btn-sm" onclick="nocBanIp('${esc(ep.ip)}', '${esc(ep.name)}')">全网封禁该主控 IP</button>
+              `}
+            </div>
+          </div>
+          <div class="inspector-sec">
             <div class="micro-label" style="margin-bottom:8px;">关联活跃会话 (${rel.length})</div>
             ${rel.length ? rel.map(l => {
               const peer = getEp(l.source === ep.id ? l.target : l.source);
-              const bCls = l.type === "relay" ? "badge-relay" : "badge-p2p";
+              const bCls = l.type === "relay" ? (l.host_relay_id !== l.ctrl_relay_id ? "badge-bb" : "badge-relay") : "badge-p2p";
               return `<div onclick="selectLink('${esc(l.id)}')" style="padding:9px; border:1px solid var(--border); background:var(--bg); border-radius:4px; margin-bottom:8px; cursor:pointer;">
-                <div style="display:flex; justify-content:space-between; align-items:center;"><span style="font-weight:600;">${esc(l.id)} ⇄ ${esc(peer?.name || "")}</span><span class="badge ${bCls}">${l.type === "relay" ? "RELAY" : "SIGNAL"}</span></div>
+                <div style="display:flex; justify-content:space-between; align-items:center;"><span style="font-weight:600;">${esc(l.id)} ⇄ ${esc(peer?.name || "")}</span><span class="badge ${bCls}">${l.type === "relay" ? (l.host_relay_id !== l.ctrl_relay_id ? "2-HOP" : `#${l.host_relay_id}`) : l.type.toUpperCase()}</span></div>
                 <div class="mono small muted" style="margin-top:4px; display:flex; justify-content:space-between;"><span>RTT ${l.rtt}ms</span><span>${l.bitrate.toFixed(1)} Mbps</span></div>
               </div>`;
             }).join("") : `<div class="nat-box">该主机当前处于待命在线状态，暂无活跃远控会话。</div>`}
           </div>
+          ${quickServers}
           ${quickLinks}
         `;
         return;
       }
 
+      // C. SESSION LINK INSPECTOR (Exact Traffic Path + Force Migrate / Kill / Ban)
       const link = linksData.find(l => l.id === nocState.selectedId) || linksData[0];
       if (!link) return;
       const a = getEp(link.source), b = getEp(link.target);
       const isRelay = link.type === "relay";
       const isDirect = link.type === "p2p" || link.type === "lan";
+      const hSrv = getRelayNode(link.host_relay_id);
+      const cSrv = getRelayNode(link.ctrl_relay_id);
+      const isTwoHop = isRelay && hSrv && cSrv && Number(hSrv.id) !== Number(cSrv.id);
+
       const meta = link.type === "lan"
         ? { cls: "badge-lan", label: "LAN 局域网直连", col: "var(--sig-lan)" }
         : link.type === "p2p"
           ? { cls: "badge-p2p", label: link.direct_path === "tailscale" ? "Tailscale 直连" : "P2P UDP 直连", col: "var(--sig-p2p)" }
-          : isRelay
-            ? { cls: "badge-relay", label: "QUIC UDP 中继转发", col: "var(--sig-relay)" }
-            : { cls: "badge-neutral", label: "信令在线 / 待机", col: "var(--muted)" };
+          : isTwoHop
+            ? { cls: "badge-bb", label: "M4 两跳骨干转发", col: "var(--sig-bb)" }
+            : isRelay
+              ? { cls: "badge-relay", label: "QUIC 单跳中继", col: "var(--sig-relay)" }
+              : { cls: "badge-neutral", label: "信令在线 / 待机", col: "var(--muted)" };
+
+      const flowHtml = isDirect
+        ? `<div class="route-flow">
+            <span class="route-hop">CTRL ${esc(a?.ip || "—")}</span>
+            <span style="color:var(--sig-p2p);">══ ${link.type.toUpperCase()} ${link.direct_rtt_ms}ms ══►</span>
+            <span class="route-hop direct">HOST ${esc(b?.ip || "—")}</span>
+          </div>`
+        : isTwoHop
+          ? `<div class="route-flow">
+              <span class="route-hop">CTRL (${link.ctrl_rtt_ms}ms)</span>
+              <span>→</span>
+              <span class="route-hop relay">#${cSrv.id} ${esc(cSrv.name)}</span>
+              <span style="color:var(--sig-bb);">══BB══</span>
+              <span class="route-hop bb">#${hSrv.id} ${esc(hSrv.name)}</span>
+              <span>→</span>
+              <span class="route-hop">HOST (${link.host_rtt_ms}ms)</span>
+            </div>`
+          : `<div class="route-flow">
+              <span class="route-hop">CTRL (${link.ctrl_rtt_ms}ms)</span>
+              <span>→</span>
+              <span class="route-hop relay">#${hSrv ? hSrv.id : link.host_relay_id} ${esc(hSrv ? hSrv.name : "Relay")}</span>
+              <span>→</span>
+              <span class="route-hop">HOST (${link.host_rtt_ms}ms)</span>
+            </div>`;
+
+      const targetOpts = relaysData.filter(r => !r.draining).map(r =>
+        `<option value="${r.id}" ${Number(r.id) === Number(link.host_relay_id) ? "selected" : ""}>#${r.id} ${esc(r.name)} (${esc(r.region || "default")})${r.online ? "" : " [离线]"}</option>`
+      ).join("");
+      const ctrlHopOpts = `<option value="0">同单跳（不走两跳骨干）</option>` + relaysData.filter(r => !r.draining).map(r =>
+        `<option value="${r.id}" ${isTwoHop && Number(r.id) === Number(link.ctrl_relay_id) ? "selected" : ""}>主控入口 #${r.id} ${esc(r.name)}</option>`
+      ).join("");
 
       pane.innerHTML = `
         <div class="inspector-sec">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;">
-            <span class="mono" style="font-size:11px; font-weight:700; color:var(--text-2);">SESSION // ${esc(link.id)}</span>
+            <span class="mono" style="font-size:11px; font-weight:700; color:var(--text-2);">SESSION // ${esc(link.id)}${link.relay_epoch ? ` · E${link.relay_epoch}` : ""}</span>
             <span class="badge ${meta.cls}">${meta.label}</span>
           </div>
           <div style="font-size:13.5px; font-weight:600;">${esc(a?.name || "Controller")} <span class="mono muted">⇄</span> ${esc(b?.name || "Host")}</div>
@@ -3015,21 +3879,36 @@
         </div>
 
         <div class="inspector-sec">
-          <div class="micro-label" style="margin-bottom:7px;">中继实测路径</div>
-          <div class="nat-box">
-            <div class="mono" style="display:flex; justify-content:space-between; font-size:10.5px; margin-bottom:5px;">
-              <span>CTRL ${esc(a?.ip || "—")} (${link.ctrl_rtt_ms}ms)</span>
-              <span>HOST ${esc(b?.ip || "—")} (${link.host_rtt_ms}ms)</span>
+          <div class="micro-label" style="margin-bottom:7px;">实时流量走向路径</div>
+          ${flowHtml}
+          <div class="small text-2" style="margin-top:6px;">
+            ${isDirect
+              ? `媒体流已完全旁路中转服务器，经端到端 ${link.type.toUpperCase()} 直连传输。`
+              : isTwoHop
+                ? `流量经 #${cSrv.id} (${esc(cSrv.region)}) 进入 M4 骨干隧道直抵 #${hSrv.id} (${esc(hSrv.region)})，绕过公网拥塞。`
+                : isRelay
+                  ? `流量经由节点 #${hSrv ? hSrv.id : link.host_relay_id} (${esc(hSrv ? (hSrv.addrs[0] || hSrv.region) : (relay.addr || "QUIC"))}) 转发（帧流 ${link.frame_streams} · 文件流 ${link.file_streams}）。`
+                  : `控制信令在线，当前尚未产生媒体转发或正在等待直连探测完成。`}
+          </div>
+        </div>
+
+        <div class="inspector-sec">
+          <div class="micro-label" style="margin-bottom:8px;">会话高权限调度与干预</div>
+          ${relaysData.length > 0 ? `
+            <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:9px;">
+              <div style="display:flex; gap:6px;">
+                <select id="noc-mig-host" style="flex:1; height:28px; padding:2px 7px; font-size:11.5px;" title="选择目标中转服务器（被控端落地）">${targetOpts}</select>
+                <button class="btn btn-primary btn-sm" onclick="nocForceMigrate(${link.session_id})">300ms 热迁</button>
+              </div>
+              ${relaysData.length > 1 ? `
+                <select id="noc-mig-ctrl" style="height:26px; padding:2px 7px; font-size:11px;" title="可选：选择不同的主控端入口以强制走两跳 Argo 骨干">${ctrlHopOpts}</select>
+              ` : ""}
             </div>
-            <div style="border-top:1px dashed var(--border); padding-top:5px; color:var(--text);">
-              ${link.type === "lan"
-                ? `端到端 LAN 局域网直连已建立（实测直连 RTT ${link.direct_rtt_ms}ms），媒体流完全旁路中心中继。`
-                : link.type === "p2p"
-                  ? `端到端 ${link.direct_path === "tailscale" ? "Tailscale" : "P2P UDP"} 直连已打通（实测直连 RTT ${link.direct_rtt_ms}ms），媒体流完全旁路中心中继。`
-                  : isRelay
-                    ? `当前正在经由 ${esc(relay.addr || "QUIC 中继")} 转发媒体/文件流量（帧流 ${link.frame_streams} · 文件流 ${link.file_streams}）。`
-                    : `会话控制通道已建立，当前无媒体流量或客户端尚未上报直连状态（需升级至含直连遥测的客户端）。`}
-            </div>
+          ` : ""}
+          <div class="noc-action-grid">
+            <button class="btn btn-danger btn-sm" onclick="nocKillSession(${link.session_id})">强制断开会话</button>
+            <button class="btn btn-sm" onclick="nocBanIp('${esc(a?.ip || "")}', '主控端 ${esc(a?.name || "")}')">拉黑主控 IP</button>
+            <button class="btn btn-sm" onclick="nocBanIp('${esc(b?.ip || "")}', '被控端 ${esc(b?.name || "")}')">拉黑被控 IP</button>
           </div>
         </div>
 
@@ -3061,13 +3940,15 @@
             <div class="kv-row"><span class="text-2">音频 / 控制信令</span><span class="mono">${fmtBytes(link.audio_bytes)} / ${fmtBytes(link.ctrl_bytes)}</span></div>
           </div>
         </div>
+        ${quickServers}
         ${quickLinks}
       `;
     }
 
     function selectLink(id) { nocState.selectedType = "link"; nocState.selectedId = id; renderTopology(); renderInspector(); }
     function selectNode(id) { nocState.selectedType = "node"; nocState.selectedId = id; renderTopology(); renderInspector(); }
-    function selectCenterServer() { nocState.selectedType = "server"; nocState.selectedId = "relay"; renderTopology(); renderInspector(); }
+    function selectServer(id) { nocState.selectedType = "server"; nocState.selectedId = Number(id) || (relaysData[0]?.id || 1); renderTopology(); renderInspector(); }
+    function selectCenterServer() { selectServer(relaysData[0]?.id || 1); }
     function setLinkFilter(f) {
       nocState.linkFilter = f;
       document.querySelectorAll("#topo-filter-group .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.filter === f));
@@ -3293,6 +4174,8 @@
       $("nocTopbarControls").classList.toggle("hidden", tab !== "topology");
       document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
       Object.keys(TAB_TITLES).forEach(t => $(`tab-${t}`).classList.toggle("hidden", t !== tab));
+      if (tab === "topology") { renderTopology(); renderInspector(); }
+      if (tab === "billing") { renderBillingTab(); renderRelayFabricPanel(telemetryData); }
       if (tab === "sessions") loadSessions();
       if (tab === "audit") loadAudit();
     }
@@ -3690,7 +4573,7 @@
       };
     }
     $("openCreateUserBtn").onclick = openCreateUserModal;
-    function closeModal() { $("modalBackdrop").classList.add("hidden"); }
+    function closeModal() { $("modalBackdrop").classList.add("hidden"); $("modalContent").classList.remove("modal-wide"); }
     $("modalBackdrop").onclick = e => { if (e.target === $("modalBackdrop")) closeModal(); };
 
     // Sessions Tab
@@ -4041,43 +4924,7 @@
       if (topoInteract.inited) return;
       topoInteract.inited = true;
       const svg = $("topology-svg");
-      const centerNode = $("center-relay-node");
       if (!svg) return;
-
-      if (centerNode) {
-        centerNode.onpointerdown = (e) => {
-          if (e.button !== 0) return;
-          e.stopPropagation();
-          hideTopoTooltip();
-          const w = clientToWorld(e.clientX, e.clientY);
-          topoInteract.dragging = {
-            kind: "server",
-            id: "relay",
-            el: centerNode,
-            startClientX: e.clientX,
-            startClientY: e.clientY,
-            offsetX: RELAY_CENTER.x - w.x,
-            offsetY: RELAY_CENTER.y - w.y,
-            moved: false
-          };
-          centerNode.classList.add("is-dragging");
-          try { svg.setPointerCapture(e.pointerId); } catch (_) {}
-        };
-        centerNode.ondblclick = (e) => {
-          e.stopPropagation();
-          selectCenterServer();
-          focusWorldPoint(RELAY_CENTER.x, RELAY_CENTER.y);
-        };
-        centerNode.onpointerenter = (e) => {
-          if (topoInteract.dragging) return;
-          const addr = telemetryData?.relay?.addr || "未接入";
-          showTopoTooltip(e.clientX, e.clientY, `
-            <div class="topo-tooltip-title"><span>AIRHAND QUIC RELAY</span><span style="color:var(--sig-relay);">中心服务器</span></div>
-            <div class="topo-tooltip-meta">地址 ${esc(addr)}<br/>仅中继流量穿过此节点 · P2P/LAN 自动绕行 · 可拖拽移动</div>
-          `);
-        };
-        centerNode.onpointerleave = () => hideTopoTooltip();
-      }
 
       svg.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
@@ -4120,9 +4967,17 @@
         }
 
         if (d.kind === "server") {
-          RELAY_CENTER.x = nx;
-          RELAY_CENTER.y = ny;
-          topoPositions.__relay__ = { x: Math.round(nx), y: Math.round(ny) };
+          const srv = getRelayNode(d.id);
+          if (srv) {
+            srv.x = nx;
+            srv.y = ny;
+            topoPositions[`relay-${srv.id}`] = { x: Math.round(nx), y: Math.round(ny) };
+            if (relaysData.length === 1) {
+              RELAY_CENTER.x = nx;
+              RELAY_CENTER.y = ny;
+              topoPositions.__relay__ = { x: Math.round(nx), y: Math.round(ny) };
+            }
+          }
         } else if (d.kind === "node") {
           const ep = getEp(d.id);
           if (ep) {
@@ -4147,7 +5002,7 @@
           renderTopology();
         } else {
           if (d.kind === "node") selectNode(d.id);
-          else if (d.kind === "server") selectCenterServer();
+          else if (d.kind === "server") selectServer(d.id);
         }
       };
 
@@ -4219,8 +5074,8 @@
       const out = [];
       const match = (s) => !q || String(s || "").toLowerCase().includes(q);
       const navs = [
-        { id: "topology", title: "01 · 网络拓扑与流量", sub: "实时拓扑 / P2P & 中继链路" },
-        { id: "billing", title: "02 · 中继流量与统计", sub: "24h 转发图表 / 节点吞吐" },
+        { id: "topology", title: "01 · 网络拓扑与流量", sub: "多服务器实时拓扑 / P2P & 两跳骨干流向" },
+        { id: "billing", title: "02 · 集群节点与中继", sub: "Global Relay Fabric / 部署脚本 / 24h 图表" },
         { id: "overview", title: "03 · 运营概览", sub: "账号增长 / 云同步趋势" },
         { id: "users", title: "04 · 用户管理", sub: "创建 / 禁用 / 批量管理 / 导出" },
         { id: "sessions", title: "05 · 在线会话", sub: "全局登录设备 / 强制下线" },
@@ -4234,8 +5089,11 @@
         }
       });
       const actions = [
+        { title: "+ 添加新服务器到集群", sub: "登记边缘 VPS 并生成一键启动命令", run: () => openAddServerModal() },
+        { title: "全网重推服务器目录", sub: "向所有在线客户端广播最新中继列表", run: () => nocBroadcastDirectory() },
+        { title: "一键排空所有边缘节点", sub: "300ms 无感热迁存量会话至可用节点", run: () => nocDrainAllEdges(true) },
         { title: "+ 新建用户账号", sub: "打开创建用户弹窗", run: () => openCreateUserModal() },
-        { title: "适应拓扑画布 (F)", sub: "自动缩放居中所有节点", run: () => { switchTab("topology"); fitTopologyView(); } },
+        { title: "适应拓扑画布 (F)", sub: "自动缩放居中所有服务器与节点", run: () => { switchTab("topology"); fitTopologyView(); } },
         { title: "智能整理拓扑布局 (R)", sub: "防交叉重排并重置手动拖拽", run: () => { switchTab("topology"); resetTopologyLayout(); } },
         { title: nocState.isLive ? "暂停 2.0s 实时遥测 (Space)" : "恢复 2.0s 实时遥测 (Space)", sub: "切换实时轮询", run: () => toggleTelemetry() },
         { title: "切换深色 / 浅色主题", sub: "Carbon Dark / Ceramic Light", run: () => $("themeBtn")?.click() },
@@ -4243,13 +5101,23 @@
         { title: "导出用户列表 CSV", sub: "下载全部注册用户表格", run: () => exportUsersCsv() },
         { title: "客户端连接参数热下发", sub: "修改中继服务器 / TLS 指纹 / ScanDrop 地址", run: () => openSettingsSubtab("client") },
         { title: overviewData?.settings?.maintenance_mode ? "关闭系统维护模式（恢复登录）" : "开启系统维护模式（熔断新登录）", sub: "高权限紧急开关，不影响管理员", run: () => $("toggleMaintBtn")?.click() },
-        { title: "管理全局 IP 黑名单", sub: "封禁或解封恶意来源 IP", run: () => { switchTab("allowlist"); setTimeout(() => $("ipBlackInput")?.focus(), 40); } },
+        { title: "管理全局 IP 黑名单", sub: "封禁或解封恶意来源 IP（2s 同步全集群）", run: () => { switchTab("allowlist"); setTimeout(() => $("ipBlackInput")?.focus(), 40); } },
         { title: "下载全库安全备份 (JSON)", sub: "导出脱敏后的全量配置与账号数据", run: () => downloadFullBackup() },
         { title: "清理过期数据与压缩数据库", sub: "清理过期会话/验证码/旧日志并 VACUUM", run: () => runDbPrune() },
         { title: "查看快捷键速查 (?)", sub: "显示所有键盘快捷键", run: () => openShortcutsModal() },
       ];
       actions.forEach(a => {
         if (match(`${a.title} ${a.sub}`)) out.push({ group: "快捷操作", ...a });
+      });
+      relaysData.slice(0, 20).forEach(r => {
+        if (match(`#${r.id} ${r.name} ${r.region} ${(r.addrs || []).join(" ")} ${r.mode}`)) {
+          out.push({
+            group: "集群服务器",
+            title: `#${r.id} ${r.name} (${relayModeLabel(r.mode)})`,
+            sub: `${r.region || "default"} · ${Number(r.current_mbps || 0).toFixed(1)} Mbps · ${r.draining ? "排空中" : (r.online ? "在线" : "离线")}`,
+            run: () => focusServerInTopology(r.id)
+          });
+        }
       });
       endpointsData.slice(0, 20).forEach(ep => {
         if (match(`${ep.name} ${ep.ip} ${ep.code || ""} ${ep.os}`)) {
@@ -4271,7 +5139,7 @@
           });
         }
       });
-      return out.slice(0, 24);
+      return out.slice(0, 28);
     }
 
     function renderCmdK() {
@@ -4332,6 +5200,7 @@
 
     window.addEventListener("DOMContentLoaded", () => {
       initTopologyInteractions();
+      buildTopologyFromTelemetry(null);
       try {
         const savedTab = sessionStorage.getItem("airhand_admin_tab");
         if (savedTab && TAB_TITLES[savedTab]) switchTab(savedTab);
@@ -4340,6 +5209,7 @@
       renderTopology();
       renderInspector();
       renderBillingTab();
+      renderRelayFabricPanel(null);
       requestAnimationFrame(animatePackets);
       initApp();
     });

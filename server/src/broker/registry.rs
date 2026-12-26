@@ -34,18 +34,19 @@ pub(super) const RESERVE_TTL: Duration = Duration::from_secs(10 * 60);
 pub(super) const MAX_WAITING: usize = 32;
 
 pub(super) struct HostEntry {
-    conn_id: u64,
+    pub(super) conn_id: u64,
     account_device: Option<(String, [u8; 32], Instant)>,
     /// 登记完了、告诉过它控制码（[`Broker::announce`]）：之前的连接请求和控制码不存在时答得一样
     pub(super) ready: bool,
     pub(super) secrets: Secrets,
     /// 被控端发过 [`ClientMsg::Release`]：断开后不再保留这个控制码
     pub(super) released: bool,
-    name: String,
-    os: String,
+    pub(super) name: String,
+    pub(super) os: String,
     tx: SignalTx,
-    conn: quinn::Connection,
-    sessions: Arc<AtomicUsize>,
+    pub(super) conn: quinn::Connection,
+    pub(super) sessions: Arc<AtomicUsize>,
+    pub(super) connected_at: Instant,
 }
 
 pub(super) struct Reserved {
@@ -68,6 +69,7 @@ struct Ctrl<'a> {
     ip: IpAddr,
     peer: SocketAddr,
     name: &'a str,
+    os: &'a str,
     tx: &'a SignalTx,
 }
 
@@ -221,7 +223,21 @@ impl Broker {
                     self.rendezvous_frame(conn_id, rendezvous_id, true, None);
                     continue;
                 }
-                ClientMsg::SessionTelemetry { .. } => {
+                ClientMsg::SessionTelemetry {
+                    session_id,
+                    path_kind,
+                    direct_rtt_ms,
+                    direct_loss_pct_x100,
+                    direct_bytes,
+                } => {
+                    self.record_direct_telemetry(
+                        conn_id,
+                        session_id,
+                        path_kind,
+                        direct_rtt_ms,
+                        direct_loss_pct_x100,
+                        direct_bytes,
+                    );
                     continue;
                 }
                 ClientMsg::ReportProbeVector { vector } => {
@@ -430,6 +446,7 @@ impl Broker {
                 tx: host.tx.clone(),
                 conn: host.conn.clone(),
                 sessions: Arc::new(AtomicUsize::new(0)),
+                connected_at: Instant::now(),
             },
         );
         Ok((code, barrier))
@@ -555,6 +572,7 @@ impl Broker {
         conn_id: u64,
         peer: SocketAddr,
         name: String,
+        os: String,
         tx: SignalTx,
         mut recv: RecvStream,
         buf: &mut Vec<u8>,
@@ -564,6 +582,7 @@ impl Broker {
             ip: limiter_key(peer.ip()),
             peer,
             name: &name,
+            os: &os,
             tx: &tx,
         };
         // 这条连接在等哪些被控端上线（最早的在前面）
@@ -665,7 +684,21 @@ impl Broker {
                         self.rendezvous_frame(conn_id, *req_id as u64, false, None);
                         continue;
                     }
-                    ClientMsg::SessionTelemetry { .. } => {
+                    ClientMsg::SessionTelemetry {
+                        session_id,
+                        path_kind,
+                        direct_rtt_ms,
+                        direct_loss_pct_x100,
+                        direct_bytes,
+                    } => {
+                        self.record_direct_telemetry(
+                            conn_id,
+                            *session_id,
+                            *path_kind,
+                            *direct_rtt_ms,
+                            *direct_loss_pct_x100,
+                            *direct_bytes,
+                        );
                         continue;
                     }
                     _ => {}
@@ -982,7 +1015,14 @@ impl Broker {
             (host.conn_id, host.conn.clone()),
             (ctrl.conn_id, ctrl.tx.conn.clone()),
             slot,
-            label.clone(),
+            super::relay::SessionMeta {
+                host_code: code,
+                host_name: host.name.clone(),
+                host_os: host.os.clone(),
+                ctrl_name: ctrl.name.to_string(),
+                ctrl_os: ctrl.os.to_string(),
+                label: label.clone(),
+            },
             assisted_host.is_some(),
         ));
         let incoming = ServerMsg::Incoming {

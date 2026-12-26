@@ -227,7 +227,36 @@ _TELEMETRY_STATE: dict = {
     "relay_online": False,
 }
 _TELEMETRY_NODES: dict[int, dict[str, Any]] = {}
+_TELEMETRY_EDGE_SESSIONS: dict[int, dict[int, dict[str, Any]]] = {}
+_NODE_COMMANDS: list[dict[str, Any]] = []
+_NODE_CMD_SEQ = 0
 AIRHAND_TICKET_PUBKEY_HEX = (os.environ.get("AIRHAND_TICKET_PUBKEY_HEX") or "").strip()
+
+
+def enqueue_node_command(
+    target_relay_id: int,
+    target_role: str,
+    action: str,
+    params: dict[str, Any],
+    actor: str,
+) -> dict[str, Any]:
+    global _NODE_CMD_SEQ
+    _NODE_CMD_SEQ += 1
+    cmd = {
+        "id": _NODE_CMD_SEQ,
+        "target_relay_id": int(target_relay_id),
+        "target_role": target_role,  # "any" | "coordinator" | "exact"
+        "action": action,
+        "params": params,
+        "actor": actor,
+        "created_at": now_ms(),
+        "acked_by": {},
+        "acked_at": 0,
+    }
+    _NODE_COMMANDS.append(cmd)
+    if len(_NODE_COMMANDS) > 100:
+        del _NODE_COMMANDS[:-100]
+    return cmd
 
 
 # ==============================================================================
@@ -593,6 +622,13 @@ def list_relay_pool(db: sqlite3.Connection) -> dict[str, Any]:
             "active_sessions": int(live.get("active_sessions", 0) or 0) if online else 0,
             "hosts_online": int(live.get("hosts_online", 0) or 0) if online else 0,
             "uptime_sec": int(live.get("uptime_sec", 0) or 0) if online else 0,
+            "total_video_bytes": int(live.get("total_video_bytes", 0) or 0) if online else 0,
+            "total_file_bytes": int(live.get("total_file_bytes", 0) or 0) if online else 0,
+            "total_audio_bytes": int(live.get("total_audio_bytes", 0) or 0) if online else 0,
+            "total_ctrl_bytes": int(live.get("total_ctrl_bytes", 0) or 0) if online else 0,
+            "file_limit_bytes": live.get("file_limit_bytes") if online else None,
+            "blocked_ips_count": int(live.get("blocked_ips_count", 0) or 0) if online else 0,
+            "edge_sessions_count": len(live.get("edge_sessions") or []) if online else 0,
             "last_report_ms": last_ms,
             "updated_at": int(r["updated_at"] or 0),
         }
@@ -1190,8 +1226,26 @@ class AuthHandler(BaseHTTPRequestHandler):
             if path == "/v1/admin/relays/drain":
                 self.handle_admin_relays_drain(db, body)
                 return
+            if path == "/v1/admin/relays/drain_all":
+                self.handle_admin_relays_drain_all(db, body)
+                return
             if path == "/v1/admin/relays/delete":
                 self.handle_admin_relays_delete(db, body)
+                return
+            if path == "/v1/admin/noc/session/migrate":
+                self.handle_admin_noc_session_migrate(db, body)
+                return
+            if path == "/v1/admin/noc/session/kill":
+                self.handle_admin_noc_session_kill(db, body)
+                return
+            if path == "/v1/admin/noc/host/kick":
+                self.handle_admin_noc_host_kick(db, body)
+                return
+            if path == "/v1/admin/noc/broadcast_dir":
+                self.handle_admin_noc_broadcast_dir(db)
+                return
+            if path == "/v1/admin/noc/file_limit":
+                self.handle_admin_noc_file_limit(db, body)
                 return
             if path == "/v1/telemetry/report":
                 self.handle_telemetry_report(db, body)
@@ -2560,14 +2614,6 @@ class AuthHandler(BaseHTTPRequestHandler):
 
         t_now = now_ms()
         st = _TELEMETRY_STATE
-        was_online = bool(st["relay_online"]) and (
-            st["last_report_ms"] > 0 and (t_now - st["last_report_ms"]) <= TELEMETRY_STALE_MS
-        )
-
-        relay_addr = str(body.get("relay_addr") or "").strip()
-        server_name = body.get("server_name")
-        if server_name is not None:
-            server_name = str(server_name).strip() or None
 
         def _nonneg_int(val: object) -> int:
             try:
@@ -2575,129 +2621,277 @@ class AuthHandler(BaseHTTPRequestHandler):
             except Exception:
                 return 0
 
+        relay_id = max(1, _nonneg_int(body.get("relay_id", 1)))
+        node_mode = str(body.get("mode") or "hybrid").strip().lower()
+        if node_mode not in ("hybrid", "signal", "relay"):
+            node_mode = "hybrid"
+        is_coord = node_mode in ("hybrid", "signal")
+
+        prev_node = _TELEMETRY_NODES.get(relay_id) or {}
+        prev_node_ms = int(prev_node.get("last_report_ms", 0) or 0)
+        was_node_online = prev_node_ms > 0 and (t_now - prev_node_ms) <= TELEMETRY_STALE_MS
+
+        relay_addr = str(body.get("relay_addr") or "").strip()
+        server_name = body.get("server_name")
+        if server_name is not None:
+            server_name = str(server_name).strip() or None
+        node_region = str(body.get("region") or "").strip()[:64]
+        node_cert_fp = str(body.get("cert_fp") or "").strip().lower().replace(":", "")[:128]
+        node_pubkey = str(body.get("ticket_pubkey_hex") or "").strip().lower()[:128]
+        node_cap_mbps = max(1, _nonneg_int(body.get("bandwidth_cap_mbps", 1000)) or 1000)
+        node_load_x100 = min(10_000, _nonneg_int(body.get("load_pct_x100", 0)))
+        node_cpu_x100 = min(10_000, _nonneg_int(body.get("cpu_pct_x100", 0)))
+        raw_backbone = body.get("backbone_edges") if isinstance(body.get("backbone_edges"), list) else []
+
         tot_v = _nonneg_int(body.get("total_video_bytes", 0))
         tot_f = _nonneg_int(body.get("total_file_bytes", 0))
         tot_a = _nonneg_int(body.get("total_audio_bytes", 0))
         tot_c = _nonneg_int(body.get("total_ctrl_bytes", 0))
         tot_d = _nonneg_int(body.get("total_direct_bytes", 0))
 
-        prev = st["prev_totals"]
-        prev_ms = int(st["prev_report_ms"] or 0)
-        dt_sec = max(0.2, (t_now - prev_ms) / 1000.0) if prev_ms > 0 else 2.0
-
-        if prev is not None and (t_now - prev_ms) <= 60_000:
-            dv = tot_v - prev["v"] if tot_v >= prev["v"] else tot_v
-            df = tot_f - prev["f"] if tot_f >= prev["f"] else tot_f
-            da = tot_a - prev["a"] if tot_a >= prev["a"] else tot_a
-            dc = tot_c - prev["c"] if tot_c >= prev["c"] else tot_c
-            dd = tot_d - prev.get("d", 0) if tot_d >= prev.get("d", 0) else tot_d
+        prev_tot = prev_node.get("prev_totals")
+        dt_sec = max(0.2, (t_now - prev_node_ms) / 1000.0) if prev_node_ms > 0 else 2.0
+        if isinstance(prev_tot, dict) and (t_now - prev_node_ms) <= 60_000:
+            dv = tot_v - prev_tot["v"] if tot_v >= prev_tot["v"] else tot_v
+            df = tot_f - prev_tot["f"] if tot_f >= prev_tot["f"] else tot_f
+            da = tot_a - prev_tot["a"] if tot_a >= prev_tot["a"] else tot_a
+            dc = tot_c - prev_tot["c"] if tot_c >= prev_tot["c"] else tot_c
+            dd = tot_d - prev_tot.get("d", 0) if tot_d >= prev_tot.get("d", 0) else tot_d
         else:
             dv = df = da = dc = dd = 0
 
         delta_total = dv + df + da + dc
-        relay_bps = int((delta_total * 8.0) / dt_sec) if delta_total > 0 else 0
-        relay_mbps = round(relay_bps / 1_000_000.0, 2)
-        direct_mbps_total = round((dd * 8.0) / (dt_sec * 1_000_000.0), 2) if dd > 0 else 0.0
+        node_bps = int((delta_total * 8.0) / dt_sec) if delta_total > 0 else 0
+        node_mbps = round(node_bps / 1_000_000.0, 2)
+        node_direct_mbps = round((dd * 8.0) / (dt_sec * 1_000_000.0), 2) if dd > 0 else 0.0
 
         raw_hosts = body.get("hosts") if isinstance(body.get("hosts"), list) else []
         raw_sessions = body.get("sessions") if isinstance(body.get("sessions"), list) else []
+        raw_edge_sessions = body.get("edge_sessions") if isinstance(body.get("edge_sessions"), list) else []
 
-        # Per-session delta bitrate (relay + direct) & sparkline
-        prev_sess_map: dict = st["prev_sessions"]
-        new_sess_map: dict = {}
-        new_mbps_map: dict = {}
-        new_dmbps_map: dict = {}
-        sparks: dict = st["session_sparks"]
-        active_meta: dict = st["active_meta"]
-        seen_ids: set[int] = set()
-
-        for sess in raw_sessions:
-            if not isinstance(sess, dict):
+        # Track per-edge-session throughput so migrated sessions show real edge Mbps & channel bytes
+        edge_bucket = _TELEMETRY_EDGE_SESSIONS.setdefault(relay_id, {})
+        seen_edge_sids: set[int] = set()
+        for es in raw_edge_sessions:
+            if not isinstance(es, dict):
                 continue
-            sid = _nonneg_int(sess.get("session_id", 0))
-            if sid == 0:
+            esid = _nonneg_int(es.get("session_id", 0))
+            if esid == 0:
                 continue
-            seen_ids.add(sid)
-            sv = _nonneg_int(sess.get("video_bytes", 0))
-            sf = _nonneg_int(sess.get("file_bytes", 0))
-            sa = _nonneg_int(sess.get("audio_bytes", 0))
-            sc = _nonneg_int(sess.get("ctrl_bytes", 0))
-            sd = _nonneg_int(sess.get("direct_bytes", 0))
-            dpath = str(sess.get("direct_path") or "none").strip().lower()
-            drtt = _nonneg_int(sess.get("direct_rtt_ms", 0))
-            stotal = sv + sf + sa + sc
-            if sid in prev_sess_map:
-                p_ts, p_tot, p_dir = prev_sess_map[sid]
-                sdt = max(0.2, (t_now - p_ts) / 1000.0)
-                sdelta = stotal - p_tot if stotal >= p_tot else 0
-                ddelta = sd - p_dir if sd >= p_dir else 0
-                smbps = round((sdelta * 8.0) / (sdt * 1_000_000.0), 2)
-                dmbps = round((ddelta * 8.0) / (sdt * 1_000_000.0), 2)
-                old_path = active_meta.get(sid, {}).get("direct_path", "none")
-                if dpath != old_path:
-                    pair = f"{sess.get('ctrl_name', 'Controller')} -> {sess.get('host_name', 'Host')} #{sess.get('host_code', '')}"
-                    if dpath == "lan":
-                        self._record_telemetry_event(db, t_now, "info", "session.lan_direct", f"会话 #{sid} 切换 LAN 局域网直连", f"{pair}，实测直连 RTT {drtt}ms")
-                    elif dpath in ("p2p", "tailscale"):
-                        lbl = "Tailscale" if dpath == "tailscale" else "P2P UDP"
-                        self._record_telemetry_event(db, t_now, "info", "session.p2p_ok", f"会话 #{sid} 打通 {lbl} 直连", f"{pair}，实测直连 RTT {drtt}ms，旁路中心中继")
-                    elif old_path in ("p2p", "lan", "tailscale") and dpath == "none":
-                        self._record_telemetry_event(db, t_now, "warn", "session.relay_fallback", f"会话 #{sid} 直连中断回退中继", f"{pair}（原路径 {old_path.upper()}）")
+            seen_edge_sids.add(esid)
+            ev = _nonneg_int(es.get("video_bytes", 0))
+            ef = _nonneg_int(es.get("file_bytes", 0))
+            ea = _nonneg_int(es.get("audio_bytes", 0))
+            ec = _nonneg_int(es.get("ctrl_bytes", 0))
+            etot = ev + ef + ea + ec
+            prev_es = edge_bucket.get(esid)
+            if prev_es is not None and (t_now - int(prev_es.get("ts", 0))) <= 60_000:
+                edt = max(0.2, (t_now - int(prev_es["ts"])) / 1000.0)
+                edelta = etot - int(prev_es.get("total_bytes", 0)) if etot >= int(prev_es.get("total_bytes", 0)) else 0
+                embps = round((edelta * 8.0) / (edt * 1_000_000.0), 2)
             else:
-                smbps = 0.0
-                dmbps = 0.0
-                self._record_telemetry_event(
-                    db,
-                    t_now,
-                    "info",
-                    "session.started",
-                    f"建立会话 #{sid}",
-                    f"{sess.get('ctrl_name', 'Controller')} ({sess.get('ctrl_ip', '')}) -> "
-                    f"{sess.get('host_name', 'Host')} #{sess.get('host_code', '')} ({sess.get('host_ip', '')})",
-                )
-            new_sess_map[sid] = (t_now, stotal, sd)
-            new_mbps_map[sid] = smbps
-            new_dmbps_map[sid] = dmbps
-            hist = list(sparks.get(sid, []))
-            hist.append(dmbps if dpath in ("p2p", "lan", "tailscale") else smbps)
-            sparks[sid] = hist[-16:]
-            active_meta[sid] = {
-                "host_name": str(sess.get("host_name") or ""),
-                "host_code": _nonneg_int(sess.get("host_code", 0)),
-                "ctrl_name": str(sess.get("ctrl_name") or ""),
-                "duration_sec": _nonneg_int(sess.get("duration_sec", 0)),
-                "total_bytes": stotal,
-                "direct_bytes": sd,
-                "direct_path": dpath,
+                embps = 0.0
+            edge_bucket[esid] = {
+                "ts": t_now,
+                "relay_id": relay_id,
+                "relay_epoch": _nonneg_int(es.get("relay_epoch", 0)),
+                "peer_relay_id": _nonneg_int(es.get("peer_relay_id", 0)),
+                "host_rtt_ms": _nonneg_int(es.get("host_rtt_ms", 0)),
+                "ctrl_rtt_ms": _nonneg_int(es.get("ctrl_rtt_ms", 0)),
+                "video_bytes": ev,
+                "file_bytes": ef,
+                "audio_bytes": ea,
+                "ctrl_bytes": ec,
+                "total_bytes": etot,
+                "mbps": embps,
             }
+        for old_esid in list(edge_bucket.keys()):
+            if old_esid not in seen_edge_sids:
+                edge_bucket.pop(old_esid, None)
 
-        # Detect ended sessions
-        for old_sid in list(active_meta.keys()):
-            if old_sid not in seen_ids:
-                meta = active_meta.pop(old_sid)
-                sparks.pop(old_sid, None)
-                mb_val = meta["total_bytes"] / (1024 * 1024)
-                self._record_telemetry_event(
-                    db,
-                    t_now,
-                    "info",
-                    "session.ended",
-                    f"会话 #{old_sid} 已结束",
-                    f"{meta['ctrl_name']} -> {meta['host_name']} #{meta['host_code']}，"
-                    f"持续 {meta['duration_sec']}s，中继转发 {mb_val:.2f} MB",
-                )
+        # Process command execution acknowledgements sent by this node
+        raw_acks = body.get("command_acks") if isinstance(body.get("command_acks"), list) else []
+        for ack in raw_acks:
+            if not isinstance(ack, dict):
+                continue
+            cid = _nonneg_int(ack.get("id", 0))
+            res_text = str(ack.get("result") or "ok")[:160]
+            for cmd in _NODE_COMMANDS:
+                if cmd["id"] == cid:
+                    cmd["acked_by"][relay_id] = res_text
+                    cmd["acked_at"] = t_now
+                    break
 
-        if not was_online:
+        # Process coordinator-level sessions & events only when this node is a coordinator
+        if is_coord:
+            prev_sess_map: dict = st["prev_sessions"]
+            new_sess_map: dict = dict(prev_sess_map)
+            new_mbps_map: dict = dict(st["session_mbps"])
+            new_dmbps_map: dict = dict(st["session_direct_mbps"])
+            sparks: dict = st["session_sparks"]
+            active_meta: dict = st["active_meta"]
+            seen_ids: set[int] = set()
+
+            for sess in raw_sessions:
+                if not isinstance(sess, dict):
+                    continue
+                sid = _nonneg_int(sess.get("session_id", 0))
+                if sid == 0:
+                    continue
+                seen_ids.add(sid)
+                sv = _nonneg_int(sess.get("video_bytes", 0))
+                sf = _nonneg_int(sess.get("file_bytes", 0))
+                sa = _nonneg_int(sess.get("audio_bytes", 0))
+                sc = _nonneg_int(sess.get("ctrl_bytes", 0))
+                sd = _nonneg_int(sess.get("direct_bytes", 0))
+                dpath = str(sess.get("direct_path") or "none").strip().lower()
+                drtt = _nonneg_int(sess.get("direct_rtt_ms", 0))
+                h_rid = _nonneg_int(sess.get("host_relay_id", relay_id)) or relay_id
+                c_rid = _nonneg_int(sess.get("ctrl_relay_id", h_rid)) or h_rid
+                stotal = sv + sf + sa + sc
+                # Include edge relay throughput when migrated off coordinator
+                edge_mbps_extra = 0.0
+                for rid_cand in {h_rid, c_rid}:
+                    if rid_cand != relay_id:
+                        eb = _TELEMETRY_EDGE_SESSIONS.get(rid_cand, {}).get(sid)
+                        if eb and (t_now - int(eb.get("ts", 0))) <= TELEMETRY_STALE_MS:
+                            edge_mbps_extra = max(edge_mbps_extra, float(eb.get("mbps", 0.0) or 0.0))
+
+                if sid in prev_sess_map:
+                    p_ts, p_tot, p_dir = prev_sess_map[sid]
+                    sdt = max(0.2, (t_now - p_ts) / 1000.0)
+                    sdelta = stotal - p_tot if stotal >= p_tot else 0
+                    ddelta = sd - p_dir if sd >= p_dir else 0
+                    smbps = round((sdelta * 8.0) / (sdt * 1_000_000.0), 2)
+                    dmbps = round((ddelta * 8.0) / (sdt * 1_000_000.0), 2)
+                    old_meta = active_meta.get(sid, {})
+                    old_path = old_meta.get("direct_path", "none")
+                    old_route = (old_meta.get("host_relay_id", relay_id), old_meta.get("ctrl_relay_id", relay_id))
+                    pair = f"{sess.get('ctrl_name', 'Controller')} -> {sess.get('host_name', 'Host')} #{sess.get('host_code', '')}"
+                    if dpath != old_path:
+                        if dpath == "lan":
+                            self._record_telemetry_event(db, t_now, "info", "session.lan_direct", f"会话 #{sid} 切换 LAN 局域网直连", f"{pair}，实测直连 RTT {drtt}ms")
+                        elif dpath in ("p2p", "tailscale"):
+                            lbl = "Tailscale" if dpath == "tailscale" else "P2P UDP"
+                            self._record_telemetry_event(db, t_now, "info", "session.p2p_ok", f"会话 #{sid} 打通 {lbl} 直连", f"{pair}，实测直连 RTT {drtt}ms，旁路中心中继")
+                        elif old_path in ("p2p", "lan", "tailscale") and dpath == "none":
+                            self._record_telemetry_event(db, t_now, "warn", "session.relay_fallback", f"会话 #{sid} 直连中断回退中继", f"{pair}（原路径 {old_path.upper()}）")
+                    if (h_rid, c_rid) != old_route:
+                        route_lbl = f"节点 #{h_rid}" if h_rid == c_rid else f"两跳骨干 #{h_rid} ⇄ #{c_rid}"
+                        self._record_telemetry_event(db, t_now, "info", "session.relay_migrated", f"会话 #{sid} 热迁至 {route_lbl}", f"{pair}（Make-Before-Break epoch={_nonneg_int(sess.get('relay_epoch', 0))}）")
+                else:
+                    smbps = 0.0
+                    dmbps = 0.0
+                    self._record_telemetry_event(
+                        db,
+                        t_now,
+                        "info",
+                        "session.started",
+                        f"建立会话 #{sid}",
+                        f"{sess.get('ctrl_name', 'Controller')} ({sess.get('ctrl_ip', '')}) -> "
+                        f"{sess.get('host_name', 'Host')} #{sess.get('host_code', '')} ({sess.get('host_ip', '')})",
+                    )
+                eff_relay_mbps = round(max(smbps, edge_mbps_extra), 2)
+                new_sess_map[sid] = (t_now, stotal, sd)
+                new_mbps_map[sid] = eff_relay_mbps
+                new_dmbps_map[sid] = dmbps
+                hist = list(sparks.get(sid, []))
+                hist.append(dmbps if dpath in ("p2p", "lan", "tailscale") else eff_relay_mbps)
+                sparks[sid] = hist[-16:]
+                active_meta[sid] = {
+                    "owner_relay_id": relay_id,
+                    "host_name": str(sess.get("host_name") or ""),
+                    "host_code": _nonneg_int(sess.get("host_code", 0)),
+                    "ctrl_name": str(sess.get("ctrl_name") or ""),
+                    "duration_sec": _nonneg_int(sess.get("duration_sec", 0)),
+                    "total_bytes": stotal,
+                    "direct_bytes": sd,
+                    "direct_path": dpath,
+                    "host_relay_id": h_rid,
+                    "ctrl_relay_id": c_rid,
+                }
+
+            for old_sid in list(active_meta.keys()):
+                if active_meta[old_sid].get("owner_relay_id") == relay_id and old_sid not in seen_ids:
+                    meta = active_meta.pop(old_sid)
+                    sparks.pop(old_sid, None)
+                    new_sess_map.pop(old_sid, None)
+                    new_mbps_map.pop(old_sid, None)
+                    new_dmbps_map.pop(old_sid, None)
+                    mb_val = meta["total_bytes"] / (1024 * 1024)
+                    self._record_telemetry_event(
+                        db,
+                        t_now,
+                        "info",
+                        "session.ended",
+                        f"会话 #{old_sid} 已结束",
+                        f"{meta['ctrl_name']} -> {meta['host_name']} #{meta['host_code']}，"
+                        f"持续 {meta['duration_sec']}s，中继转发 {mb_val:.2f} MB",
+                    )
+
+            st["prev_sessions"] = new_sess_map
+            st["session_mbps"] = new_mbps_map
+            st["session_direct_mbps"] = new_dmbps_map
+
+        if not was_node_online:
+            role_lbl = {"hybrid": "主控+中继", "signal": "协调器", "relay": "无状态边缘节点"}.get(node_mode, node_mode)
             self._record_telemetry_event(
                 db,
                 t_now,
                 "info",
                 "relay.online",
-                f"QUIC 中继节点已接入 ({relay_addr or 'unknown'})",
-                f"在线被控端 {len(raw_hosts)} 台，当前会话 {len(raw_sessions)} 条",
+                f"节点 #{relay_id} ({server_name or relay_addr or 'Relay'}) 已接入 [{role_lbl}]",
+                f"地址 {relay_addr or 'unknown'} · 区域 {node_region or 'default'} · 在线主机 {len(raw_hosts)} 台",
             )
 
-        # Hourly SQLite aggregation
+        # Save per-node live bucket (each server keeps its own independent telemetry!)
+        _TELEMETRY_NODES[relay_id] = {
+            "relay_id": relay_id,
+            "last_report_ms": t_now,
+            "prev_totals": {"v": tot_v, "f": tot_f, "a": tot_a, "c": tot_c, "d": tot_d},
+            "total_video_bytes": tot_v,
+            "total_file_bytes": tot_f,
+            "total_audio_bytes": tot_a,
+            "total_ctrl_bytes": tot_c,
+            "total_direct_bytes": tot_d,
+            "total_relay_bytes": tot_v + tot_f + tot_a + tot_c,
+            "relay_mbps": node_mbps,
+            "direct_mbps": node_direct_mbps,
+            "load_pct_x100": node_load_x100,
+            "cpu_pct_x100": node_cpu_x100,
+            "active_sessions": _nonneg_int(body.get("sessions_active", max(len(raw_sessions), len(raw_edge_sessions)))),
+            "sessions_starting": _nonneg_int(body.get("sessions_starting", 0)),
+            "hosts_online": _nonneg_int(body.get("hosts_online", len(raw_hosts))),
+            "fixed_codes": _nonneg_int(body.get("fixed_codes", 0)),
+            "retired_codes": _nonneg_int(body.get("retired_codes", 0)),
+            "sessions_started_total": _nonneg_int(body.get("sessions_started_total", 0)),
+            "sessions_ended_total": _nonneg_int(body.get("sessions_ended_total", 0)),
+            "file_limit_bytes": body.get("file_limit_bytes"),
+            "blocked_ips_count": _nonneg_int(body.get("blocked_ips_count", 0)),
+            "uptime_sec": _nonneg_int(body.get("uptime_sec", 0)),
+            "draining": bool(body.get("draining", False)),
+            "backbone_edges": raw_backbone,
+            "relay_addr": relay_addr,
+            "server_name": server_name,
+            "ticket_pubkey_hex": node_pubkey,
+            "mode": node_mode,
+            "hosts": raw_hosts,
+            "sessions": raw_sessions,
+            "edge_sessions": raw_edge_sessions,
+        }
+
+        # Aggregate cluster-wide Mbps & active session count for 24h SQLite buckets
+        cluster_bps = 0
+        cluster_direct_mbps = 0.0
+        cluster_sessions = 0
+        for nid, ndata in _TELEMETRY_NODES.items():
+            if (t_now - int(ndata.get("last_report_ms", 0))) <= TELEMETRY_STALE_MS:
+                cluster_bps += int(float(ndata.get("relay_mbps", 0.0)) * 1_000_000)
+                cluster_direct_mbps += float(ndata.get("direct_mbps", 0.0))
+                if ndata.get("mode") in ("hybrid", "signal"):
+                    cluster_sessions += len(ndata.get("sessions") or [])
+        cluster_relay_mbps = round(cluster_bps / 1_000_000.0, 2)
+
         hour_bucket = (t_now // 1000 // 3600) * 3600
         db.execute(
             """
@@ -2715,86 +2909,42 @@ class AuthHandler(BaseHTTPRequestHandler):
                 max_sessions = MAX(max_sessions, excluded.max_sessions),
                 samples = samples + 1
             """,
-            (hour_bucket, dv, df, da, dc, dd, relay_bps, len(raw_sessions)),
+            (hour_bucket, dv, df, da, dc, dd, cluster_bps, cluster_sessions),
         )
-        # Keep 30 days of hourly buckets and latest 500 events
         db.execute("DELETE FROM telemetry_hourly WHERE hour_bucket < ?", (hour_bucket - 30 * 86400,))
         db.execute(
             "DELETE FROM telemetry_events WHERE id NOT IN "
             "(SELECT id FROM telemetry_events ORDER BY id DESC LIMIT 500)"
         )
-        db.commit()
 
         st["last_report_ms"] = t_now
-        st["prev_report_ms"] = t_now
-        st["prev_totals"] = {"v": tot_v, "f": tot_f, "a": tot_a, "c": tot_c, "d": tot_d}
-        st["current_relay_mbps"] = relay_mbps
-        st["current_direct_mbps"] = direct_mbps_total
-        st["prev_sessions"] = new_sess_map
-        st["session_mbps"] = new_mbps_map
-        st["session_direct_mbps"] = new_dmbps_map
+        st["current_relay_mbps"] = cluster_relay_mbps
+        st["current_direct_mbps"] = round(cluster_direct_mbps, 2)
         st["relay_online"] = True
-        st["snapshot"] = {
-            "relay_addr": relay_addr,
-            "server_name": server_name,
-            "uptime_sec": _nonneg_int(body.get("uptime_sec", 0)),
-            "hosts_online": _nonneg_int(body.get("hosts_online", len(raw_hosts))),
-            "sessions_active": _nonneg_int(body.get("sessions_active", len(raw_sessions))),
-            "sessions_starting": _nonneg_int(body.get("sessions_starting", 0)),
-            "fixed_codes": _nonneg_int(body.get("fixed_codes", 0)),
-            "retired_codes": _nonneg_int(body.get("retired_codes", 0)),
-            "total_video_bytes": tot_v,
-            "total_file_bytes": tot_f,
-            "total_audio_bytes": tot_a,
-            "total_ctrl_bytes": tot_c,
-            "total_direct_bytes": tot_d,
-            "total_relay_bytes": tot_v + tot_f + tot_a + tot_c,
-            "sessions_started_total": _nonneg_int(body.get("sessions_started_total", 0)),
-            "sessions_ended_total": _nonneg_int(body.get("sessions_ended_total", 0)),
-            "hosts": raw_hosts,
-            "sessions": raw_sessions,
-        }
+        if is_coord or st["snapshot"] is None:
+            st["snapshot"] = {
+                "relay_addr": relay_addr,
+                "server_name": server_name,
+                "uptime_sec": _nonneg_int(body.get("uptime_sec", 0)),
+                "hosts_online": len(raw_hosts),
+                "sessions_active": len(raw_sessions),
+                "sessions_starting": _nonneg_int(body.get("sessions_starting", 0)),
+                "fixed_codes": _nonneg_int(body.get("fixed_codes", 0)),
+                "retired_codes": _nonneg_int(body.get("retired_codes", 0)),
+                "total_video_bytes": tot_v,
+                "total_file_bytes": tot_f,
+                "total_audio_bytes": tot_a,
+                "total_ctrl_bytes": tot_c,
+                "total_direct_bytes": tot_d,
+                "total_relay_bytes": tot_v + tot_f + tot_a + tot_c,
+                "sessions_started_total": _nonneg_int(body.get("sessions_started_total", 0)),
+                "sessions_ended_total": _nonneg_int(body.get("sessions_ended_total", 0)),
+                "hosts": raw_hosts,
+                "sessions": raw_sessions,
+            }
 
-        # Multi-node Relay Fabric per-node telemetry bucket & draining sync
-        relay_id = max(1, _nonneg_int(body.get("relay_id", 1)))
-        node_mode = str(body.get("mode") or "hybrid").strip().lower()
-        if node_mode not in ("hybrid", "signal", "relay"):
-            node_mode = "hybrid"
-        node_region = str(body.get("region") or "").strip()[:64]
-        node_cert_fp = str(body.get("cert_fp") or "").strip().lower()[:128]
-        node_cap_mbps = max(1, _nonneg_int(body.get("bandwidth_cap_mbps", 1000)) or 1000)
-        node_load_x100 = min(10_000, _nonneg_int(body.get("load_pct_x100", 0)))
-        node_cpu_x100 = min(10_000, _nonneg_int(body.get("cpu_pct_x100", 0)))
-        raw_backbone = body.get("backbone_edges") if isinstance(body.get("backbone_edges"), list) else []
-
-        prev_node = _TELEMETRY_NODES.get(relay_id) or {}
-        prev_node_tot = int(prev_node.get("total_relay_bytes", 0) or 0)
-        prev_node_ms = int(prev_node.get("last_report_ms", 0) or 0)
-        cur_node_tot = tot_v + tot_f + tot_a + tot_c
-        if prev_node_ms > 0 and (t_now - prev_node_ms) <= 60_000 and cur_node_tot >= prev_node_tot:
-            ndt = max(0.2, (t_now - prev_node_ms) / 1000.0)
-            node_mbps = round(((cur_node_tot - prev_node_tot) * 8.0) / (ndt * 1_000_000.0), 2)
-        else:
-            node_mbps = relay_mbps
-
-        _TELEMETRY_NODES[relay_id] = {
-            "relay_id": relay_id,
-            "last_report_ms": t_now,
-            "total_relay_bytes": cur_node_tot,
-            "relay_mbps": node_mbps,
-            "load_pct_x100": node_load_x100,
-            "cpu_pct_x100": node_cpu_x100,
-            "active_sessions": _nonneg_int(body.get("sessions_active", len(raw_sessions))),
-            "hosts_online": _nonneg_int(body.get("hosts_online", len(raw_hosts))),
-            "uptime_sec": _nonneg_int(body.get("uptime_sec", 0)),
-            "draining": bool(body.get("draining", False)),
-            "backbone_edges": raw_backbone,
-            "relay_addr": relay_addr,
-            "mode": node_mode,
-        }
-
-        # Auto-register unreported nodes so newly joined Edge Relays appear immediately in Admin UI
-        existing_node = db.execute("SELECT id, draining FROM relay_nodes WHERE id = ?", (relay_id,)).fetchone()
+        # Auto-register newly joined nodes (and auto-fill missing cert_fp) so Edge Relays appear instantly in Admin UI
+        existing_node = db.execute("SELECT id, draining, cert_fp FROM relay_nodes WHERE id = ?", (relay_id,)).fetchone()
         if existing_node is None and relay_addr:
             db.execute(
                 "INSERT INTO relay_nodes (id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, "
@@ -2814,12 +2964,37 @@ class AuthHandler(BaseHTTPRequestHandler):
                     t_now,
                 ),
             )
-            db.commit()
             node_draining = bool(body.get("draining", False))
         elif existing_node is not None:
+            if not (existing_node["cert_fp"] or "").strip() and node_cert_fp:
+                db.execute("UPDATE relay_nodes SET cert_fp = ?, updated_at = ? WHERE id = ?", (node_cert_fp, t_now, relay_id))
             node_draining = bool(existing_node["draining"])
         else:
             node_draining = bool(body.get("draining", False))
+        db.commit()
+
+        # Collect active IP blacklist + pending remote NOC commands for this node
+        blocked_ips = [str(r["ip"]) for r in db.execute("SELECT ip FROM ip_blacklist").fetchall()]
+        cutoff_cmd = t_now - 300_000
+        pending_cmds = []
+        for cmd in _NODE_COMMANDS:
+            if cmd["created_at"] < cutoff_cmd:
+                continue
+            if relay_id in cmd["acked_by"]:
+                continue
+            t_role = cmd["target_role"]
+            t_rid = cmd["target_relay_id"]
+            matches = (
+                (t_role == "exact" and t_rid == relay_id)
+                or (t_role == "coordinator" and is_coord and (t_rid == 0 or t_rid == relay_id))
+                or (t_role == "any" and (t_rid == 0 or t_rid == relay_id))
+            )
+            if matches:
+                pending_cmds.append({
+                    "id": cmd["id"],
+                    "action": cmd["action"],
+                    "params": cmd["params"],
+                })
 
         pool = list_relay_pool(db)
         self.send_json(
@@ -2830,6 +3005,8 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "draining": node_draining,
                 "relays": pool["relays"],
                 "backbone": pool["backbone"],
+                "blocked_ips": blocked_ips,
+                "commands": pending_cmds,
             },
         )
 
@@ -2850,9 +3027,10 @@ class AuthHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, **pool})
 
     def handle_admin_relays_upsert(self, db: sqlite3.Connection, body: dict) -> None:
-        actor = self._auth_admin(db)
-        if actor is None:
+        adm = self._auth_admin(db)
+        if adm is None:
             return
+        actor = str(adm.get("email") or "admin")
         try:
             rid = int(body.get("id", 0) or 0)
         except Exception:
@@ -2927,9 +3105,10 @@ class AuthHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, "id": rid, **pool})
 
     def handle_admin_relays_drain(self, db: sqlite3.Connection, body: dict) -> None:
-        actor = self._auth_admin(db)
-        if actor is None:
+        adm = self._auth_admin(db)
+        if adm is None:
             return
+        actor = str(adm.get("email") or "admin")
         try:
             rid = int(body.get("id", 0) or 0)
         except Exception:
@@ -2962,10 +3141,40 @@ class AuthHandler(BaseHTTPRequestHandler):
         pool = list_relay_pool(db)
         self.send_json(200, {"ok": True, "id": rid, "draining": bool(draining), **pool})
 
-    def handle_admin_relays_delete(self, db: sqlite3.Connection, body: dict) -> None:
-        actor = self._auth_admin(db)
-        if actor is None:
+    def handle_admin_relays_drain_all(self, db: sqlite3.Connection, body: dict) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
             return
+        actor = str(adm.get("email") or "admin")
+        draining = 1 if bool(body.get("draining", True)) else 0
+        t_now = now_ms()
+        db.execute("UPDATE relay_nodes SET draining = ?, updated_at = ? WHERE mode = 'relay'", (draining, t_now))
+        self._record_telemetry_event(
+            db,
+            t_now,
+            "warn" if draining else "info",
+            "relay.drain_all" if draining else "relay.resume_all",
+            "全集群边缘节点已一键排空" if draining else "全集群边缘节点已恢复接流",
+            f"操作人 {actor}",
+        )
+        db.commit()
+        record_audit(
+            db,
+            actor,
+            "relay.drain_all" if draining else "relay.resume_all",
+            "relays:all",
+            self.client_ip(),
+            f"draining={bool(draining)}",
+            level="warn" if draining else "info",
+        )
+        pool = list_relay_pool(db)
+        self.send_json(200, {"ok": True, "draining": bool(draining), **pool})
+
+    def handle_admin_relays_delete(self, db: sqlite3.Connection, body: dict) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        actor = str(adm.get("email") or "admin")
         try:
             rid = int(body.get("id", 0) or 0)
         except Exception:
@@ -2973,6 +3182,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         cur = db.execute("DELETE FROM relay_nodes WHERE id = ?", (rid,))
         db.commit()
         _TELEMETRY_NODES.pop(rid, None)
+        _TELEMETRY_EDGE_SESSIONS.pop(rid, None)
         if cur.rowcount == 0:
             self.send_json(404, {"ok": False, "error": "relay_not_found"})
             return
@@ -2980,93 +3190,263 @@ class AuthHandler(BaseHTTPRequestHandler):
         pool = list_relay_pool(db)
         self.send_json(200, {"ok": True, "id": rid, **pool})
 
+    def handle_admin_noc_session_migrate(self, db: sqlite3.Connection, body: dict) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        actor = str(adm.get("email") or "admin")
+        try:
+            sid = int(body.get("session_id", 0) or 0)
+            target_rid = int(body.get("target_relay_id", 0) or 0)
+            target_ctrl_rid = int(body.get("target_ctrl_relay_id", 0) or 0)
+        except Exception:
+            sid = target_rid = target_ctrl_rid = 0
+        if sid <= 0 or target_rid <= 0:
+            self.send_json(400, {"ok": False, "error": "invalid_session_or_relay"})
+            return
+        params: dict[str, Any] = {"session_id": sid, "target_relay_id": target_rid}
+        if target_ctrl_rid > 0 and target_ctrl_rid != target_rid:
+            params["target_ctrl_relay_id"] = target_ctrl_rid
+        cmd = enqueue_node_command(0, "coordinator", "force_migrate", params, actor)
+        t_now = now_ms()
+        route_txt = f"节点 #{target_rid}" if target_ctrl_rid in (0, target_rid) else f"两跳骨干 #{target_rid} ⇄ #{target_ctrl_rid}"
+        self._record_telemetry_event(db, t_now, "info", "noc.force_migrate", f"管理员强制调度会话 #{sid} → {route_txt}", f"操作人 {actor} · 指令 #{cmd['id']}")
+        db.commit()
+        record_audit(db, actor, "noc.session.migrate", f"session:{sid}", self.client_ip(), f"target={route_txt} cmd=#{cmd['id']}")
+        self.send_json(200, {"ok": True, "command": cmd})
+
+    def handle_admin_noc_session_kill(self, db: sqlite3.Connection, body: dict) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        actor = str(adm.get("email") or "admin")
+        try:
+            sid = int(body.get("session_id", 0) or 0)
+        except Exception:
+            sid = 0
+        if sid <= 0:
+            self.send_json(400, {"ok": False, "error": "invalid_session_id"})
+            return
+        cmd = enqueue_node_command(0, "any", "kill_session", {"session_id": sid}, actor)
+        t_now = now_ms()
+        self._record_telemetry_event(db, t_now, "warn", "noc.kill_session", f"管理员强制断开会话 #{sid}", f"操作人 {actor} · 指令 #{cmd['id']}")
+        db.commit()
+        record_audit(db, actor, "noc.session.kill", f"session:{sid}", self.client_ip(), f"cmd=#{cmd['id']}", level="warn")
+        self.send_json(200, {"ok": True, "command": cmd})
+
+    def handle_admin_noc_host_kick(self, db: sqlite3.Connection, body: dict) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        actor = str(adm.get("email") or "admin")
+        try:
+            code = int(body.get("code", 0) or 0)
+        except Exception:
+            code = 0
+        if code <= 0:
+            self.send_json(400, {"ok": False, "error": "invalid_host_code"})
+            return
+        ban_ip = bool(body.get("ban_ip", False))
+        ip_str = str(body.get("ip") or "").strip()
+        if ban_ip and ip_str and len(ip_str) <= 64:
+            db.execute(
+                "INSERT INTO ip_blacklist (ip, reason, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason",
+                (ip_str, f"NOC kicked host #{code} by {actor}", now_ms()),
+            )
+        cmd = enqueue_node_command(0, "coordinator", "kick_host", {"code": code}, actor)
+        t_now = now_ms()
+        extra = f" 并拉黑 IP {ip_str}" if (ban_ip and ip_str) else ""
+        self._record_telemetry_event(db, t_now, "warn", "noc.kick_host", f"管理员强制踢下线被控端 #{code}{extra}", f"操作人 {actor} · 指令 #{cmd['id']}")
+        db.commit()
+        record_audit(db, actor, "noc.host.kick", f"host:{code}", self.client_ip(), f"ban_ip={ban_ip} ip={ip_str} cmd=#{cmd['id']}", level="warn")
+        self.send_json(200, {"ok": True, "command": cmd})
+
+    def handle_admin_noc_broadcast_dir(self, db: sqlite3.Connection) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        actor = str(adm.get("email") or "admin")
+        cmd = enqueue_node_command(0, "coordinator", "broadcast_directory", {}, actor)
+        record_audit(db, actor, "noc.broadcast_dir", "relays:all", self.client_ip(), f"cmd=#{cmd['id']}")
+        self.send_json(200, {"ok": True, "command": cmd})
+
+    def handle_admin_noc_file_limit(self, db: sqlite3.Connection, body: dict) -> None:
+        adm = self._auth_admin(db)
+        if adm is None:
+            return
+        actor = str(adm.get("email") or "admin")
+        try:
+            rid = int(body.get("relay_id", 0) or 0)
+        except Exception:
+            rid = 0
+        raw_limit = body.get("max_file_bytes")
+        if raw_limit is None or raw_limit == "":
+            max_bytes = None
+        else:
+            try:
+                max_bytes = max(0, int(raw_limit))
+            except Exception:
+                self.send_json(400, {"ok": False, "error": "invalid_max_file_bytes"})
+                return
+        role = "exact" if rid > 0 else "any"
+        cmd = enqueue_node_command(rid, role, "set_file_limit", {"max_file_bytes": max_bytes}, actor)
+        t_now = now_ms()
+        lbl = "不限" if max_bytes is None else ("禁止中转文件" if max_bytes == 0 else f"{max_bytes} B")
+        self._record_telemetry_event(db, t_now, "info", "noc.file_limit", f"动态调整节点 {'#' + str(rid) if rid else '全集群'} 文件中转上限 → {lbl}", f"操作人 {actor}")
+        db.commit()
+        record_audit(db, actor, "noc.file_limit", f"relay:{rid or 'all'}", self.client_ip(), f"max_file_bytes={max_bytes} cmd=#{cmd['id']}")
+        self.send_json(200, {"ok": True, "command": cmd})
+
     def handle_admin_telemetry(self, db: sqlite3.Connection) -> None:
         if self._auth_admin(db) is None:
             return
         t_now = now_ms()
         st = _TELEMETRY_STATE
         last_ms = int(st["last_report_ms"] or 0)
-        ever_connected = last_ms > 0 and st["snapshot"] is not None
+        ever_connected = last_ms > 0 and (st["snapshot"] is not None or bool(_TELEMETRY_NODES))
         stale_sec = max(0, (t_now - last_ms) // 1000) if last_ms > 0 else None
         connected = bool(ever_connected and (t_now - last_ms) <= TELEMETRY_STALE_MS)
 
-        snap = st["snapshot"] or {}
-        hosts_out = []
-        sessions_out = []
-        if connected:
-            for h in snap.get("hosts") or []:
-                if not isinstance(h, dict):
-                    continue
-                hosts_out.append({
-                    "code": int(h.get("code", 0) or 0),
-                    "name": str(h.get("name") or f"Host-{h.get('code', '')}"),
-                    "os": str(h.get("os") or "unknown"),
-                    "ip": str(h.get("ip") or ""),
-                    "rtt_ms": int(h.get("rtt_ms", 0) or 0),
-                    "uptime_sec": int(h.get("uptime_sec", 0) or 0),
-                    "active_sessions": int(h.get("active_sessions", 0) or 0),
-                    "ready": bool(h.get("ready", True)),
-                })
-            for sess in snap.get("sessions") or []:
-                if not isinstance(sess, dict):
-                    continue
-                sid = int(sess.get("session_id", 0) or 0)
-                sv = int(sess.get("video_bytes", 0) or 0)
-                sf = int(sess.get("file_bytes", 0) or 0)
-                sa = int(sess.get("audio_bytes", 0) or 0)
-                sc = int(sess.get("ctrl_bytes", 0) or 0)
-                stotal = sv + sf + sa + sc
-                hrtt = int(sess.get("host_rtt_ms", 0) or 0)
-                crtt = int(sess.get("ctrl_rtt_ms", 0) or 0)
-                fstreams = int(sess.get("frame_streams", 0) or 0)
-                filstreams = int(sess.get("file_streams", 0) or 0)
-                mbps = float(st["session_mbps"].get(sid, 0.0))
-                dmbps = float(st["session_direct_mbps"].get(sid, 0.0))
-                dpath = str(sess.get("direct_path") or "none").strip().lower()
-                drtt = int(sess.get("direct_rtt_ms", 0) or 0)
-                dloss = round(float(sess.get("direct_loss_pct", 0.0) or 0.0), 2)
-                dbytes = int(sess.get("direct_bytes", 0) or 0)
-                is_relaying_media = (sv + sf + sa) > 0 or fstreams > 0 or filstreams > 0 or mbps >= 0.05
-                if dpath == "lan":
-                    mode = "lan"
-                elif dpath in ("p2p", "tailscale"):
-                    mode = "p2p"
-                elif is_relaying_media:
-                    mode = "relay"
-                else:
-                    mode = "signaling"
-                sessions_out.append({
-                    "session_id": sid,
-                    "host_code": int(sess.get("host_code", 0) or 0),
-                    "host_name": str(sess.get("host_name") or ""),
-                    "host_os": str(sess.get("host_os") or "unknown"),
-                    "host_ip": str(sess.get("host_ip") or ""),
-                    "ctrl_name": str(sess.get("ctrl_name") or ""),
-                    "ctrl_os": str(sess.get("ctrl_os") or "unknown"),
-                    "ctrl_ip": str(sess.get("ctrl_ip") or ""),
-                    "started": bool(sess.get("started", False)),
-                    "mode": mode,
-                    "direct_path": dpath,
-                    "direct_rtt_ms": drtt,
-                    "direct_loss_pct": dloss,
-                    "direct_bytes": dbytes,
-                    "direct_mbps": dmbps,
-                    "duration_sec": int(sess.get("duration_sec", 0) or 0),
-                    "host_rtt_ms": hrtt,
-                    "ctrl_rtt_ms": crtt,
-                    "rtt_ms": drtt if mode in ("p2p", "lan") and drtt > 0 else (hrtt + crtt),
-                    "loss_pct": dloss if mode in ("p2p", "lan") else round(float(sess.get("loss_pct", 0.0) or 0.0), 2),
-                    "mbps": dmbps if mode in ("p2p", "lan") else mbps,
-                    "relay_mbps": mbps,
-                    "video_bytes": sv,
-                    "file_bytes": sf,
-                    "audio_bytes": sa,
-                    "ctrl_bytes": sc,
-                    "total_bytes": stotal,
-                    "frame_streams": fstreams,
-                    "file_streams": filstreams,
-                    "spark": list(st["session_sparks"].get(sid, [dmbps if mode in ("p2p", "lan") else mbps])),
-                })
+        # Merge online coordinator hosts & sessions across the entire cluster + enrich with Edge Relay live traffic!
+        hosts_by_code: dict[int, dict[str, Any]] = {}
+        sessions_out: list[dict[str, Any]] = []
+        seen_sids: set[int] = set()
+        coordinator_pubkey_hex = AIRHAND_TICKET_PUBKEY_HEX
+
+        agg_video = agg_file = agg_audio = agg_ctrl = agg_direct = 0
+        agg_relay_mbps = 0.0
+        agg_direct_mbps = 0.0
+        agg_starting = agg_fixed = agg_retired = agg_started_tot = agg_ended_tot = 0
+        primary_snap: dict[str, Any] = st["snapshot"] or {}
+
+        for nid, ndata in sorted(_TELEMETRY_NODES.items()):
+            n_online = (t_now - int(ndata.get("last_report_ms", 0) or 0)) <= TELEMETRY_STALE_MS
+            if ndata.get("ticket_pubkey_hex") and ndata.get("mode") in ("hybrid", "signal"):
+                coordinator_pubkey_hex = str(ndata["ticket_pubkey_hex"])
+            agg_video += int(ndata.get("total_video_bytes", 0) or 0)
+            agg_file += int(ndata.get("total_file_bytes", 0) or 0)
+            agg_audio += int(ndata.get("total_audio_bytes", 0) or 0)
+            agg_ctrl += int(ndata.get("total_ctrl_bytes", 0) or 0)
+            agg_direct += int(ndata.get("total_direct_bytes", 0) or 0)
+            if not n_online:
+                continue
+            agg_relay_mbps += float(ndata.get("relay_mbps", 0.0) or 0.0)
+            agg_direct_mbps += float(ndata.get("direct_mbps", 0.0) or 0.0)
+            if ndata.get("mode") in ("hybrid", "signal"):
+                primary_snap = ndata
+                agg_starting += int(ndata.get("sessions_starting", 0) or 0)
+                agg_fixed = max(agg_fixed, int(ndata.get("fixed_codes", 0) or 0))
+                agg_retired = max(agg_retired, int(ndata.get("retired_codes", 0) or 0))
+                agg_started_tot += int(ndata.get("sessions_started_total", 0) or 0)
+                agg_ended_tot += int(ndata.get("sessions_ended_total", 0) or 0)
+                for h in ndata.get("hosts") or []:
+                    if not isinstance(h, dict):
+                        continue
+                    code = int(h.get("code", 0) or 0)
+                    if code == 0:
+                        continue
+                    hosts_by_code[code] = {
+                        "code": code,
+                        "name": str(h.get("name") or f"Host-{code}"),
+                        "os": str(h.get("os") or "unknown"),
+                        "ip": str(h.get("ip") or ""),
+                        "rtt_ms": int(h.get("rtt_ms", 0) or 0),
+                        "uptime_sec": int(h.get("uptime_sec", 0) or 0),
+                        "active_sessions": int(h.get("active_sessions", 0) or 0),
+                        "ready": bool(h.get("ready", True)),
+                        "coordinator_id": nid,
+                    }
+                for sess in ndata.get("sessions") or []:
+                    if not isinstance(sess, dict):
+                        continue
+                    sid = int(sess.get("session_id", 0) or 0)
+                    if sid == 0 or sid in seen_sids:
+                        continue
+                    seen_sids.add(sid)
+                    h_rid = int(sess.get("host_relay_id", nid) or nid)
+                    c_rid = int(sess.get("ctrl_relay_id", h_rid) or h_rid)
+                    route_kind = str(sess.get("route_kind") or ("two_hop" if h_rid != c_rid else "single"))
+                    relay_epoch = int(sess.get("relay_epoch", 0) or 0)
+
+                    sv = int(sess.get("video_bytes", 0) or 0)
+                    sf = int(sess.get("file_bytes", 0) or 0)
+                    sa = int(sess.get("audio_bytes", 0) or 0)
+                    sc = int(sess.get("ctrl_bytes", 0) or 0)
+                    hrtt = int(sess.get("host_rtt_ms", 0) or 0)
+                    crtt = int(sess.get("ctrl_rtt_ms", 0) or 0)
+                    mbps = float(st["session_mbps"].get(sid, 0.0))
+
+                    # Merge real traffic carried on migrated Edge Relay node(s)
+                    for erid in {h_rid, c_rid}:
+                        if erid != nid:
+                            eb = _TELEMETRY_EDGE_SESSIONS.get(erid, {}).get(sid)
+                            if eb and (t_now - int(eb.get("ts", 0))) <= TELEMETRY_STALE_MS:
+                                sv += int(eb.get("video_bytes", 0) or 0)
+                                sf += int(eb.get("file_bytes", 0) or 0)
+                                sa += int(eb.get("audio_bytes", 0) or 0)
+                                sc += int(eb.get("ctrl_bytes", 0) or 0)
+                                if int(eb.get("host_rtt_ms", 0) or 0) > 0:
+                                    hrtt = int(eb["host_rtt_ms"])
+                                if int(eb.get("ctrl_rtt_ms", 0) or 0) > 0:
+                                    crtt = int(eb["ctrl_rtt_ms"])
+                                mbps = max(mbps, float(eb.get("mbps", 0.0) or 0.0))
+
+                    stotal = sv + sf + sa + sc
+                    fstreams = int(sess.get("frame_streams", 0) or 0)
+                    filstreams = int(sess.get("file_streams", 0) or 0)
+                    dmbps = float(st["session_direct_mbps"].get(sid, 0.0))
+                    dpath = str(sess.get("direct_path") or "none").strip().lower()
+                    drtt = int(sess.get("direct_rtt_ms", 0) or 0)
+                    dloss = round(float(sess.get("direct_loss_pct", 0.0) or 0.0), 2)
+                    dbytes = int(sess.get("direct_bytes", 0) or 0)
+                    is_relaying_media = (sv + sf + sa) > 0 or fstreams > 0 or filstreams > 0 or mbps >= 0.05 or relay_epoch > 0
+                    if dpath == "lan":
+                        mode = "lan"
+                    elif dpath in ("p2p", "tailscale"):
+                        mode = "p2p"
+                    elif is_relaying_media:
+                        mode = "relay"
+                    else:
+                        mode = "signaling"
+                    sessions_out.append({
+                        "session_id": sid,
+                        "host_code": int(sess.get("host_code", 0) or 0),
+                        "host_name": str(sess.get("host_name") or ""),
+                        "host_os": str(sess.get("host_os") or "unknown"),
+                        "host_ip": str(sess.get("host_ip") or ""),
+                        "ctrl_name": str(sess.get("ctrl_name") or ""),
+                        "ctrl_os": str(sess.get("ctrl_os") or "unknown"),
+                        "ctrl_ip": str(sess.get("ctrl_ip") or ""),
+                        "started": bool(sess.get("started", False)),
+                        "mode": mode,
+                        "direct_path": dpath,
+                        "direct_rtt_ms": drtt,
+                        "direct_loss_pct": dloss,
+                        "direct_bytes": dbytes,
+                        "direct_mbps": dmbps,
+                        "duration_sec": int(sess.get("duration_sec", 0) or 0),
+                        "host_rtt_ms": hrtt,
+                        "ctrl_rtt_ms": crtt,
+                        "rtt_ms": drtt if mode in ("p2p", "lan") and drtt > 0 else (hrtt + crtt),
+                        "loss_pct": dloss if mode in ("p2p", "lan") else round(float(sess.get("loss_pct", 0.0) or 0.0), 2),
+                        "mbps": dmbps if mode in ("p2p", "lan") else round(mbps, 2),
+                        "relay_mbps": round(mbps, 2),
+                        "video_bytes": sv,
+                        "file_bytes": sf,
+                        "audio_bytes": sa,
+                        "ctrl_bytes": sc,
+                        "total_bytes": stotal,
+                        "frame_streams": fstreams,
+                        "file_streams": filstreams,
+                        "host_relay_id": h_rid,
+                        "ctrl_relay_id": c_rid,
+                        "relay_epoch": relay_epoch,
+                        "route_kind": route_kind,
+                        "spark": list(st["session_sparks"].get(sid, [dmbps if mode in ("p2p", "lan") else round(mbps, 2)])),
+                    })
+
+        hosts_out = list(hosts_by_code.values())
 
         # Build last 24h hourly buckets from SQLite
         cur_hour = (t_now // 1000 // 3600) * 3600
@@ -3126,25 +3506,40 @@ class AuthHandler(BaseHTTPRequestHandler):
         ]
 
         relay_summary = {
-            "addr": snap.get("relay_addr") or "",
-            "server_name": snap.get("server_name"),
-            "uptime_sec": int(snap.get("uptime_sec", 0) or 0) if connected else 0,
+            "addr": primary_snap.get("relay_addr") or "",
+            "server_name": primary_snap.get("server_name"),
+            "uptime_sec": int(primary_snap.get("uptime_sec", 0) or 0) if connected else 0,
             "hosts_online": len(hosts_out),
             "sessions_active": len(sessions_out),
-            "sessions_starting": int(snap.get("sessions_starting", 0) or 0) if connected else 0,
-            "fixed_codes": int(snap.get("fixed_codes", 0) or 0) if connected else 0,
-            "retired_codes": int(snap.get("retired_codes", 0) or 0) if connected else 0,
-            "sessions_started_total": int(snap.get("sessions_started_total", 0) or 0) if ever_connected else 0,
-            "sessions_ended_total": int(snap.get("sessions_ended_total", 0) or 0) if ever_connected else 0,
-            "current_relay_mbps": float(st["current_relay_mbps"]) if connected else 0.0,
-            "current_direct_mbps": float(st["current_direct_mbps"]) if connected else 0.0,
-            "total_video_bytes": int(snap.get("total_video_bytes", 0) or 0) if ever_connected else 0,
-            "total_file_bytes": int(snap.get("total_file_bytes", 0) or 0) if ever_connected else 0,
-            "total_audio_bytes": int(snap.get("total_audio_bytes", 0) or 0) if ever_connected else 0,
-            "total_ctrl_bytes": int(snap.get("total_ctrl_bytes", 0) or 0) if ever_connected else 0,
-            "total_direct_bytes": int(snap.get("total_direct_bytes", 0) or 0) if ever_connected else 0,
-            "total_relay_bytes": int(snap.get("total_relay_bytes", 0) or 0) if ever_connected else 0,
+            "sessions_starting": agg_starting if connected else 0,
+            "fixed_codes": agg_fixed if connected else 0,
+            "retired_codes": agg_retired if connected else 0,
+            "sessions_started_total": agg_started_tot if ever_connected else 0,
+            "sessions_ended_total": agg_ended_tot if ever_connected else 0,
+            "current_relay_mbps": round(agg_relay_mbps, 2) if connected else 0.0,
+            "current_direct_mbps": round(agg_direct_mbps, 2) if connected else 0.0,
+            "total_video_bytes": agg_video if ever_connected else 0,
+            "total_file_bytes": agg_file if ever_connected else 0,
+            "total_audio_bytes": agg_audio if ever_connected else 0,
+            "total_ctrl_bytes": agg_ctrl if ever_connected else 0,
+            "total_direct_bytes": agg_direct if ever_connected else 0,
+            "total_relay_bytes": (agg_video + agg_file + agg_audio + agg_ctrl) if ever_connected else 0,
         }
+
+        recent_cmds = [
+            {
+                "id": c["id"],
+                "target_relay_id": c["target_relay_id"],
+                "target_role": c["target_role"],
+                "action": c["action"],
+                "params": c["params"],
+                "actor": c["actor"],
+                "created_at": c["created_at"],
+                "acked_at": c["acked_at"],
+                "acked_by": c["acked_by"],
+            }
+            for c in reversed(_NODE_COMMANDS[-25:])
+        ]
 
         pool = list_relay_pool(db)
         self.send_json(
@@ -3156,12 +3551,14 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "last_report_ms": last_ms,
                 "stale_sec": stale_sec,
                 "telemetry_token_set": bool(TELEMETRY_TOKEN),
+                "coordinator_pubkey_hex": coordinator_pubkey_hex,
                 "relay": relay_summary,
                 "relays": pool["relays"],
                 "backbone": pool["backbone"],
                 "coordinators": pool["coordinators"],
                 "hosts": hosts_out,
                 "sessions": sessions_out,
+                "commands": recent_cmds,
                 "hourly_24h": hourly_24h,
                 "channels_24h": {
                     "video_bytes": ch_v,

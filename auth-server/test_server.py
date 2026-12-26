@@ -286,6 +286,216 @@ class RelayFabricTests(unittest.TestCase):
         self.assertEqual(st, 200, deleted)
         self.assertEqual(len(deleted["relays"]), 1)
 
+    def test_multinode_telemetry_fusion_and_noc_remote_commands(self) -> None:
+        admin_hdr = {"Authorization": "Bearer test-admin-secret-token"}
+        tel_hdr = {"X-Telemetry-Token": "test-telemetry-secret-token"}
+        fp_coord = "aa" * 32
+        fp_edge = "bb" * 32
+        coord_pk = "cc" * 32
+
+        # Register coordinator #10 and edge #20 (leave edge cert_fp blank to test auto-fill)
+        st, _ = self._req(
+            "POST",
+            "/v1/admin/relays/upsert",
+            {
+                "id": 10,
+                "name": "SH-Coord",
+                "region": "cn-sh",
+                "addrs": ["203.0.113.10:4433"],
+                "cert_fp": fp_coord,
+                "mode": "hybrid",
+                "supports_backbone": True,
+            },
+            headers=admin_hdr,
+        )
+        self.assertEqual(st, 200)
+        st, _ = self._req(
+            "POST",
+            "/v1/admin/relays/upsert",
+            {
+                "id": 20,
+                "name": "TOK-Edge",
+                "region": "jp-tok",
+                "addrs": ["198.51.100.20:4433"],
+                "cert_fp": "",
+                "mode": "relay",
+                "supports_backbone": True,
+            },
+            headers=admin_hdr,
+        )
+        self.assertEqual(st, 200)
+
+        # Coordinator #10 reports host #7777 and a two-hop session #501 routed #10 <-> #20
+        st, _ = self._req(
+            "POST",
+            "/v1/telemetry/report",
+            {
+                "relay_id": 10,
+                "mode": "hybrid",
+                "relay_addr": "203.0.113.10:4433",
+                "server_name": "SH-Coord",
+                "cert_fp": fp_coord,
+                "ticket_pubkey_hex": coord_pk,
+                "hosts_online": 1,
+                "sessions_active": 1,
+                "total_ctrl_bytes": 4096,
+                "hosts": [
+                    {"code": 7777, "name": "Studio-PC", "os": "windows", "ip": "198.51.100.77", "rtt_ms": 12, "uptime_sec": 600, "active_sessions": 1, "ready": True}
+                ],
+                "sessions": [
+                    {
+                        "session_id": 501,
+                        "host_code": 7777,
+                        "host_name": "Studio-PC",
+                        "host_os": "windows",
+                        "host_ip": "198.51.100.77",
+                        "ctrl_name": "MacBook",
+                        "ctrl_os": "macos",
+                        "ctrl_ip": "198.51.100.88",
+                        "started": True,
+                        "duration_sec": 120,
+                        "host_rtt_ms": 12,
+                        "ctrl_rtt_ms": 18,
+                        "ctrl_bytes": 4096,
+                        "host_relay_id": 20,
+                        "ctrl_relay_id": 10,
+                        "relay_epoch": 2,
+                        "route_kind": "two_hop",
+                    }
+                ],
+            },
+            headers=tel_hdr,
+        )
+        self.assertEqual(st, 200)
+
+        # Stateless Edge #20 reports empty hosts/sessions but carries 5 MB video on edge_sessions #501
+        st, _ = self._req(
+            "POST",
+            "/v1/telemetry/report",
+            {
+                "relay_id": 20,
+                "mode": "relay",
+                "relay_addr": "198.51.100.20:4433",
+                "server_name": "TOK-Edge",
+                "cert_fp": fp_edge,
+                "total_video_bytes": 5_000_000,
+                "hosts": [],
+                "sessions": [],
+                "edge_sessions": [
+                    {
+                        "session_id": 501,
+                        "relay_epoch": 2,
+                        "peer_relay_id": 10,
+                        "host_rtt_ms": 9,
+                        "ctrl_rtt_ms": 21,
+                        "video_bytes": 5_000_000,
+                        "file_bytes": 0,
+                        "audio_bytes": 12_000,
+                        "ctrl_bytes": 0,
+                    }
+                ],
+            },
+            headers=tel_hdr,
+        )
+        self.assertEqual(st, 200)
+
+        # Admin telemetry must preserve Coordinator hosts/sessions, merge Edge #20 bytes, auto-fill cert_fp & expose pubkey
+        st, adm = self._req("GET", "/v1/admin/telemetry", headers=admin_hdr)
+        self.assertEqual(st, 200, adm)
+        self.assertEqual(adm["coordinator_pubkey_hex"], coord_pk)
+        self.assertEqual(len(adm["hosts"]), 1)
+        self.assertEqual(adm["hosts"][0]["code"], 7777)
+        self.assertEqual(len(adm["sessions"]), 1)
+        s501 = adm["sessions"][0]
+        self.assertEqual(s501["mode"], "relay")
+        self.assertEqual(s501["route_kind"], "two_hop")
+        self.assertEqual(s501["host_relay_id"], 20)
+        self.assertEqual(s501["ctrl_relay_id"], 10)
+        self.assertEqual(s501["video_bytes"], 5_000_000)
+        self.assertEqual(s501["audio_bytes"], 12_000)
+        edge_node = next(r for r in adm["relays"] if r["id"] == 20)
+        self.assertEqual(edge_node["cert_fp"], fp_edge, "missing cert_fp must auto-fill on first edge report")
+
+        # Exercise all 6 new NOC admin permission endpoints
+        st, r_mig = self._req("POST", "/v1/admin/noc/session/migrate", {"session_id": 501, "target_relay_id": 20, "target_ctrl_relay_id": 10}, headers=admin_hdr)
+        self.assertEqual(st, 200, r_mig)
+        mig_id = r_mig["command"]["id"]
+
+        st, r_fl = self._req("POST", "/v1/admin/noc/file_limit", {"relay_id": 20, "max_file_bytes": 52428800}, headers=admin_hdr)
+        self.assertEqual(st, 200, r_fl)
+        fl_id = r_fl["command"]["id"]
+
+        st, r_bc = self._req("POST", "/v1/admin/noc/broadcast_dir", {}, headers=admin_hdr)
+        self.assertEqual(st, 200, r_bc)
+        bc_id = r_bc["command"]["id"]
+
+        st, r_kick = self._req("POST", "/v1/admin/noc/host/kick", {"code": 7777, "ip": "198.51.100.77", "ban_ip": True}, headers=admin_hdr)
+        self.assertEqual(st, 200, r_kick)
+        kick_id = r_kick["command"]["id"]
+
+        st, r_kill = self._req("POST", "/v1/admin/noc/session/kill", {"session_id": 501}, headers=admin_hdr)
+        self.assertEqual(st, 200, r_kill)
+        kill_id = r_kill["command"]["id"]
+
+        st, r_da = self._req("POST", "/v1/admin/relays/drain_all", {"draining": True}, headers=admin_hdr)
+        self.assertEqual(st, 200, r_da)
+
+        # Edge #20 receives draining=True, blocked_ips containing banned host IP, exact file_limit cmd, and any kill_session cmd (NOT coordinator-only cmds)
+        st, rep_e = self._req("POST", "/v1/telemetry/report", {"relay_id": 20, "mode": "relay", "relay_addr": "198.51.100.20:4433"}, headers=tel_hdr)
+        self.assertEqual(st, 200, rep_e)
+        self.assertTrue(rep_e["draining"])
+        self.assertIn("198.51.100.77", rep_e["blocked_ips"])
+        edge_cmd_ids = {c["id"] for c in rep_e["commands"]}
+        self.assertIn(fl_id, edge_cmd_ids)
+        self.assertIn(kill_id, edge_cmd_ids)
+        self.assertNotIn(mig_id, edge_cmd_ids)
+        self.assertNotIn(kick_id, edge_cmd_ids)
+
+        # Coordinator #10 receives coordinator-targeted cmds + any kill_session, NOT edge-exact fl_id
+        st, rep_c = self._req("POST", "/v1/telemetry/report", {"relay_id": 10, "mode": "hybrid", "relay_addr": "203.0.113.10:4433"}, headers=tel_hdr)
+        self.assertEqual(st, 200, rep_c)
+        coord_cmd_ids = {c["id"] for c in rep_c["commands"]}
+        self.assertIn(mig_id, coord_cmd_ids)
+        self.assertIn(bc_id, coord_cmd_ids)
+        self.assertIn(kick_id, coord_cmd_ids)
+        self.assertIn(kill_id, coord_cmd_ids)
+        self.assertNotIn(fl_id, coord_cmd_ids)
+
+        # Coordinator #10 acks commands -> next poll must NOT redeliver them, and /v1/admin/telemetry shows acked_by
+        st, rep_c2 = self._req(
+            "POST",
+            "/v1/telemetry/report",
+            {
+                "relay_id": 10,
+                "mode": "hybrid",
+                "relay_addr": "203.0.113.10:4433",
+                "command_acks": [
+                    {"id": mig_id, "result": "migrated->#20"},
+                    {"id": bc_id, "result": "broadcasted"},
+                    {"id": kick_id, "result": "kicked"},
+                    {"id": kill_id, "result": "killed"},
+                ],
+            },
+            headers=tel_hdr,
+        )
+        self.assertEqual(st, 200, rep_c2)
+        self.assertEqual(rep_c2["commands"], [])
+
+        st, adm2 = self._req("GET", "/v1/admin/telemetry", headers=admin_hdr)
+        self.assertEqual(st, 200, adm2)
+        mig_entry = next(c for c in adm2["commands"] if c["id"] == mig_id)
+        self.assertEqual(mig_entry["acked_by"].get("10") or mig_entry["acked_by"].get(10), "migrated->#20")
+
+        # Verify /admin console HTML serves cleanly with multi-server topology & NOC remote controls
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/admin")
+        resp = conn.getresponse()
+        html = resp.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        for marker in ("layer-backbone", "layer-relays", "openAddServerModal", "nocForceMigrate", "nocKillSession", "nocKickHost"):
+            self.assertIn(marker, html)
+
 
 if __name__ == "__main__":
     unittest.main()

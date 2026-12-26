@@ -522,8 +522,107 @@ pub struct Broker {
     /// 每个来源（[`limiter_key`]）现在有几条连接
     conns: Ranked<HashMap<std::net::IpAddr, usize>>,
     next_conn: AtomicU64,
-    /// 启动以来文件流一共转发了多少字节（见 [`relay`]）
+    started_at: Instant,
+    /// 启动以来各通道一共转发了多少字节（实时遥测）
+    video_bytes: Arc<AtomicU64>,
     file_bytes: Arc<AtomicU64>,
+    audio_bytes: Arc<AtomicU64>,
+    ctrl_bytes: Arc<AtomicU64>,
+    direct_bytes: Arc<AtomicU64>,
+    sessions_started: AtomicU64,
+    sessions_ended: AtomicU64,
+    /// 管理员远程同步的实时 IP 黑名单（2s 生效，立即拒连）
+    blocked_ips: Mutex<std::collections::HashSet<std::net::IpAddr>>,
+    /// 管理员动态下发的中继文件上限覆盖：`-1` 沿用启动配置，`-2` 不限，`>=0` 字节上限
+    file_limit_override: std::sync::atomic::AtomicI64,
+}
+
+/// 实时遥测快照（推送给 auth-server 管理控制台）
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub relay_id: u16,
+    pub mode: String,
+    pub relay_addr: String,
+    pub server_name: Option<String>,
+    pub ticket_pubkey_hex: Option<String>,
+    pub uptime_sec: u64,
+    pub hosts_online: usize,
+    pub sessions_active: usize,
+    pub sessions_starting: usize,
+    pub fixed_codes: usize,
+    pub retired_codes: usize,
+    pub total_video_bytes: u64,
+    pub total_file_bytes: u64,
+    pub total_audio_bytes: u64,
+    pub total_ctrl_bytes: u64,
+    pub total_direct_bytes: u64,
+    pub sessions_started_total: u64,
+    pub sessions_ended_total: u64,
+    pub file_limit_bytes: Option<u64>,
+    pub blocked_ips_count: usize,
+    pub hosts: Vec<TelemetryHost>,
+    pub sessions: Vec<TelemetrySession>,
+    pub edge_sessions: Vec<TelemetryEdgeSession>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryHost {
+    pub code: u32,
+    pub name: String,
+    pub os: String,
+    pub ip: String,
+    pub rtt_ms: u32,
+    pub uptime_sec: u64,
+    pub active_sessions: usize,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetrySession {
+    pub session_id: u64,
+    pub host_code: u32,
+    pub host_name: String,
+    pub host_os: String,
+    pub host_ip: String,
+    pub ctrl_name: String,
+    pub ctrl_os: String,
+    pub ctrl_ip: String,
+    pub started: bool,
+    pub duration_sec: u64,
+    pub host_rtt_ms: u32,
+    pub ctrl_rtt_ms: u32,
+    pub loss_pct: f64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
+    pub audio_bytes: u64,
+    pub ctrl_bytes: u64,
+    pub frame_streams: u16,
+    pub file_streams: u16,
+    pub direct_path: String,
+    pub direct_rtt_ms: u32,
+    pub direct_loss_pct: f64,
+    pub direct_bytes: u64,
+    /// Global Relay Fabric 当前路由（让监控后台精确展示流量走哪台/哪两台服务器）
+    pub host_relay_id: u16,
+    pub ctrl_relay_id: u16,
+    pub relay_epoch: u32,
+    pub route_kind: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryEdgeSession {
+    pub session_id: u64,
+    pub relay_epoch: u32,
+    pub peer_relay_id: u16,
+    pub host_ip: String,
+    pub ctrl_ip: String,
+    pub host_rtt_ms: u32,
+    pub ctrl_rtt_ms: u32,
+    pub duration_sec: u64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
+    pub audio_bytes: u64,
+    pub ctrl_bytes: u64,
 }
 
 /// 服务器现在的状况（[`Broker::stats`]）
@@ -618,7 +717,16 @@ impl Broker {
             new_codes: Limiter::new(Rank::NewCodes, limits::NEW_CODE_WINDOW),
             conns: Ranked::default_with(Rank::Conns),
             next_conn: AtomicU64::new(1),
+            started_at: Instant::now(),
+            video_bytes: Arc::default(),
             file_bytes: Arc::default(),
+            audio_bytes: Arc::default(),
+            ctrl_bytes: Arc::default(),
+            direct_bytes: Arc::default(),
+            sessions_started: AtomicU64::new(0),
+            sessions_ended: AtomicU64::new(0),
+            blocked_ips: Mutex::default(),
+            file_limit_override: std::sync::atomic::AtomicI64::new(-1),
         }))
     }
 
@@ -649,6 +757,203 @@ impl Broker {
 
     pub fn ticket_authority(&self) -> Option<&Arc<crate::ticket::TicketAuthority>> {
         self.ticket_authority.as_ref()
+    }
+
+    pub fn ticket_pubkey_hex(&self) -> Option<String> {
+        self.ticket_authority
+            .as_ref()
+            .map(|a| a.public_key_hex())
+            .or_else(|| self.ticket_verifier.as_ref().map(|v| v.public_key_hex()))
+    }
+
+    pub fn effective_file_limit(&self) -> Option<u64> {
+        match self.file_limit_override.load(Ordering::Relaxed) {
+            -1 => self.cfg.file_limit,
+            -2 => None,
+            v if v >= 0 => Some(v as u64),
+            _ => self.cfg.file_limit,
+        }
+    }
+
+    /// 管理员动态调整中继文件大小限制（`None` 表示不限，`Some(0)` 禁止中转文件）
+    pub fn admin_set_file_limit(&self, limit: Option<u64>) {
+        let raw = match limit {
+            None => -2,
+            Some(v) => v.min(i64::MAX as u64) as i64,
+        };
+        self.file_limit_override.store(raw, Ordering::Relaxed);
+        info!(relay_id = self.relay_id, ?limit, "admin updated runtime relay file limit");
+    }
+
+    /// 管理员同步最新 IP 黑名单，实时阻断恶意来源
+    pub fn admin_sync_ip_blacklist(&self, ips: Vec<std::net::IpAddr>) {
+        let canonical: std::collections::HashSet<std::net::IpAddr> =
+            ips.into_iter().map(|ip| ip.to_canonical()).collect();
+        *self.blocked_ips.lock().unwrap() = canonical;
+    }
+
+    /// 管理员强制终止指定活跃会话（同时覆盖本地中转与无状态边缘会话）
+    pub fn admin_kill_session(&self, session_id: u64) -> bool {
+        let had_local = self.sessions.lock().contains_key(&session_id);
+        if had_local {
+            self.end_session(session_id);
+        }
+        let had_edge = self.admin_kill_edge_session(session_id);
+        if had_local || had_edge {
+            info!(relay_id = self.relay_id, session_id, "admin terminated live session");
+        }
+        had_local || had_edge
+    }
+
+    /// 管理员强制踢下线指定控制码对应的在线被控端，并切断其全部活跃会话
+    pub fn admin_kick_host(&self, code: u32) -> bool {
+        let conn = {
+            let hosts = self.hosts.lock();
+            hosts.get(&code).map(|h| h.conn.clone())
+        };
+        let Some(conn) = conn else {
+            return false;
+        };
+        conn.close(VarInt::from_u32(close::SIGNAL), b"kicked by admin");
+        let sids: Vec<u64> = {
+            let sessions = self.sessions.lock();
+            sessions
+                .iter()
+                .filter(|(_, s)| s.host_code == code)
+                .map(|(&sid, _)| sid)
+                .collect()
+        };
+        for sid in sids {
+            self.end_session(sid);
+        }
+        info!(relay_id = self.relay_id, code, "admin kicked online host");
+        true
+    }
+
+    /// 采集本节点的完整实时 NOC 遥测快照（严格独立按序加锁，永不跨 await）
+    pub fn telemetry_snapshot(
+        &self,
+        relay_addr: &str,
+        server_name: Option<&str>,
+    ) -> TelemetrySnapshot {
+        let now = Instant::now();
+        let hosts: Vec<TelemetryHost> = {
+            let map = self.hosts.lock();
+            map.iter()
+                .map(|(&code, h)| TelemetryHost {
+                    code,
+                    name: h.name.clone(),
+                    os: h.os.clone(),
+                    ip: h.conn.remote_address().ip().to_canonical().to_string(),
+                    rtt_ms: h.conn.rtt().as_millis().min(u32::MAX as u128) as u32,
+                    uptime_sec: now.saturating_duration_since(h.connected_at).as_secs(),
+                    active_sessions: h.sessions.load(Ordering::Relaxed),
+                    ready: h.ready,
+                })
+                .collect()
+        };
+        let (mut sessions, sessions_starting) = {
+            let map = self.sessions.lock();
+            let mut starting = 0usize;
+            let mut list = Vec::with_capacity(map.len());
+            for (&session_id, s) in map.iter() {
+                let started = s.started();
+                if !started {
+                    starting += 1;
+                }
+                let h_stats = s.host.1.stats();
+                let c_stats = s.ctrl.1.stats();
+                let sent = h_stats.path.sent_packets + c_stats.path.sent_packets;
+                let lost = h_stats.path.lost_packets + c_stats.path.lost_packets;
+                let loss_pct = if sent > 0 {
+                    ((lost as f64) * 100.0 / (sent as f64)).min(100.0)
+                } else {
+                    0.0
+                };
+                list.push(TelemetrySession {
+                    session_id,
+                    host_code: s.host_code,
+                    host_name: s.host_name.clone(),
+                    host_os: s.host_os.clone(),
+                    host_ip: s.host.1.remote_address().ip().to_canonical().to_string(),
+                    ctrl_name: s.ctrl_name.clone(),
+                    ctrl_os: s.ctrl_os.clone(),
+                    ctrl_ip: s.ctrl.1.remote_address().ip().to_canonical().to_string(),
+                    started,
+                    duration_sec: now.saturating_duration_since(s.created).as_secs(),
+                    host_rtt_ms: s.host.1.rtt().as_millis().min(u32::MAX as u128) as u32,
+                    ctrl_rtt_ms: s.ctrl.1.rtt().as_millis().min(u32::MAX as u128) as u32,
+                    loss_pct,
+                    video_bytes: s.video_bytes.load(Ordering::Relaxed),
+                    file_bytes: s.file_bytes.load(Ordering::Relaxed),
+                    audio_bytes: s.audio_bytes.load(Ordering::Relaxed),
+                    ctrl_bytes: s.ctrl_bytes.load(Ordering::Relaxed),
+                    frame_streams: s.frames[0].saturating_add(s.frames[1]),
+                    file_streams: s.files[0].saturating_add(s.files[1]),
+                    direct_path: s.direct_path_str().to_string(),
+                    direct_rtt_ms: s.direct_rtt_ms.load(Ordering::Relaxed),
+                    direct_loss_pct: f64::from(s.direct_loss_pct_x100.load(Ordering::Relaxed)) / 100.0,
+                    direct_bytes: s.direct_bytes.load(Ordering::Relaxed),
+                    host_relay_id: self.relay_id,
+                    ctrl_relay_id: self.relay_id,
+                    relay_epoch: 0,
+                    route_kind: "single",
+                });
+            }
+            (list, starting)
+        };
+        // 单独读取 fabric 路由表填充每条会话当前实际经过的边缘节点与代际（绝不嵌套锁）
+        for s in &mut sessions {
+            if let Some((route, epoch)) = self.session_route_for(s.session_id) {
+                s.relay_epoch = epoch;
+                match route {
+                    airhand_proto::relay_fabric::RelayRoute::SingleHop { relay_id } => {
+                        s.host_relay_id = relay_id;
+                        s.ctrl_relay_id = relay_id;
+                        s.route_kind = "single";
+                    }
+                    airhand_proto::relay_fabric::RelayRoute::BackboneTwoHop {
+                        host_relay_id,
+                        ctrl_relay_id,
+                    } => {
+                        s.host_relay_id = host_relay_id;
+                        s.ctrl_relay_id = ctrl_relay_id;
+                        s.route_kind = "two_hop";
+                    }
+                }
+            }
+        }
+        let edge_sessions = self.edge_sessions_snapshot(now);
+        let (fixed_codes, retired_codes) = {
+            let bindings = self.bindings.lock();
+            (bindings.len(), bindings.retired_len())
+        };
+        let blocked_ips_count = self.blocked_ips.lock().unwrap().len();
+        TelemetrySnapshot {
+            relay_id: self.relay_id,
+            mode: self.mode.as_str().to_string(),
+            relay_addr: relay_addr.to_string(),
+            server_name: server_name.map(str::to_string),
+            ticket_pubkey_hex: self.ticket_pubkey_hex(),
+            uptime_sec: now.saturating_duration_since(self.started_at).as_secs(),
+            hosts_online: hosts.len(),
+            sessions_active: sessions.len().max(edge_sessions.len()),
+            sessions_starting,
+            fixed_codes,
+            retired_codes,
+            total_video_bytes: self.video_bytes.load(Ordering::Relaxed),
+            total_file_bytes: self.file_bytes.load(Ordering::Relaxed),
+            total_audio_bytes: self.audio_bytes.load(Ordering::Relaxed),
+            total_ctrl_bytes: self.ctrl_bytes.load(Ordering::Relaxed),
+            total_direct_bytes: self.direct_bytes.load(Ordering::Relaxed),
+            sessions_started_total: self.sessions_started.load(Ordering::Relaxed),
+            sessions_ended_total: self.sessions_ended.load(Ordering::Relaxed),
+            file_limit_bytes: self.effective_file_limit(),
+            blocked_ips_count,
+            hosts,
+            sessions,
+            edge_sessions,
+        }
     }
 
     async fn verify_account(&self, token: String) -> Option<VerifiedAccount> {
@@ -808,6 +1113,17 @@ impl Broker {
             return;
         }
 
+        // 管理员实时 IP 黑名单拦截（2s 内全集群生效）
+        let canonical_ip = peer.ip().to_canonical();
+        if self.blocked_ips.lock().unwrap().contains(&canonical_ip) {
+            info!(%peer, "rejected connection from admin-blocked IP");
+            conn.close(
+                VarInt::from_u32(close::TOO_MANY_CONNECTIONS),
+                b"ip blocked by admin",
+            );
+            return;
+        }
+
         // 握手完成之后才算（地址已经验证过，伪造源地址占不了别人的名额）
         let Some(_slot) = self.admit(limiter_key(peer.ip())) else {
             info!(%peer, "too many connections from this network, refusing");
@@ -848,7 +1164,7 @@ impl Broker {
             mut name,
             mut os,
         } = framing::decode_known(&buf).context("the first message must be Hello")?;
-        let mut hello = ServerHello::new(self.cfg.file_limit);
+        let mut hello = ServerHello::new(self.effective_file_limit());
         hello.direct_lookup = Some(true);
         hello.direct_auth = Some(true);
         hello.account_devices = Some(true);
@@ -899,7 +1215,7 @@ impl Broker {
                 self.host_loop(&host, recv, &mut buf, &mut host_code).await
             }
             _ => {
-                self.controller_loop(conn_id, peer, name, tx, recv, &mut buf)
+                self.controller_loop(conn_id, peer, name, os, tx, recv, &mut buf)
                     .await
             }
         };

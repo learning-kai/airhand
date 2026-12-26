@@ -128,6 +128,17 @@ pub(super) struct SessionRouteMeta {
     pub(super) epoch: u32,
 }
 
+use std::sync::atomic::AtomicU64;
+
+/// 无状态边缘中转会话通道字节计数器
+#[derive(Clone, Default)]
+pub(super) struct EdgeByteCounters {
+    pub(super) video_bytes: Arc<AtomicU64>,
+    pub(super) file_bytes: Arc<AtomicU64>,
+    pub(super) audio_bytes: Arc<AtomicU64>,
+    pub(super) ctrl_bytes: Arc<AtomicU64>,
+}
+
 /// 无状态边缘中转会话槽位（按 `(session_id, relay_epoch)` 配对）
 pub(super) struct EdgeSessionSlot {
     pub(super) session_id: u64,
@@ -139,6 +150,7 @@ pub(super) struct EdgeSessionSlot {
     pub(super) max_kbps: u32,
     pub(super) created: Instant,
     pub(super) ended: watch::Sender<bool>,
+    pub(super) counters: EdgeByteCounters,
 }
 
 /// 边缘中转转发目标（单跳本地转发，或经两跳骨干隧道转发给对端边缘节点）
@@ -146,11 +158,13 @@ pub(super) enum EdgeForwardTarget {
     Local {
         peer: Connection,
         ended: watch::Receiver<bool>,
+        counters: EdgeByteCounters,
     },
     Backbone {
         peer_relay_id: u16,
         relay_epoch: u32,
         ended: watch::Receiver<bool>,
+        counters: EdgeByteCounters,
     },
 }
 
@@ -552,6 +566,7 @@ impl Broker {
                     max_kbps: p.max_kbps,
                     created: Instant::now(),
                     ended: watch::Sender::new(false),
+                    counters: EdgeByteCounters::default(),
                 });
             match p.role {
                 Role::Host => slot.host = Some((conn_id, conn.clone())),
@@ -605,6 +620,7 @@ impl Broker {
             .max_by_key(|s| s.relay_epoch)?;
 
         let ended = best.ended.subscribe();
+        let counters = best.counters.clone();
         let is_two_hop = best.peer_relay_id != 0
             && self.relay_id != 0
             && best.peer_relay_id != self.relay_id;
@@ -613,6 +629,7 @@ impl Broker {
                 peer_relay_id: best.peer_relay_id,
                 relay_epoch: best.relay_epoch,
                 ended,
+                counters,
             });
         }
         let peer = if best.host.as_ref().is_some_and(|(id, _)| *id == conn_id) {
@@ -620,7 +637,11 @@ impl Broker {
         } else {
             best.host.as_ref().map(|(_, c)| c.clone())
         }?;
-        Some(EdgeForwardTarget::Local { peer, ended })
+        Some(EdgeForwardTarget::Local {
+            peer,
+            ended,
+            counters,
+        })
     }
 
     /// 等待无状态边缘会话的对端到达（消除一端先到 20ms 开流时对端票据尚未抵达的竞态）：
@@ -831,5 +852,166 @@ impl Broker {
     /// 供遥测与健康检查读取本节点无状态边缘会话数
     pub fn edge_session_count(&self) -> usize {
         self.fabric.lock().unwrap().edge_sessions.len()
+    }
+
+    pub(super) fn remove_session_route(&self, session_id: u64) {
+        self.fabric.lock().unwrap().session_routes.remove(&session_id);
+    }
+
+    /// 查询指定会话当前的 Fabric 路由与代际（供遥测上报展示流量实际经过哪台/哪两台服务器）
+    pub(super) fn session_route_for(&self, session_id: u64) -> Option<(RelayRoute, u32)> {
+        let f = self.fabric.lock().unwrap();
+        let meta = f.session_routes.get(&session_id)?;
+        Some((meta.route, meta.epoch))
+    }
+
+    /// 导出本节点正在承载的全部无状态边缘会话实时遥测快照
+    pub(super) fn edge_sessions_snapshot(&self, now: Instant) -> Vec<super::TelemetryEdgeSession> {
+        let f = self.fabric.lock().unwrap();
+        f.edge_sessions
+            .values()
+            .map(|slot| super::TelemetryEdgeSession {
+                session_id: slot.session_id,
+                relay_epoch: slot.relay_epoch,
+                peer_relay_id: slot.peer_relay_id,
+                host_ip: slot
+                    .host
+                    .as_ref()
+                    .map(|(_, c)| c.remote_address().ip().to_canonical().to_string())
+                    .unwrap_or_default(),
+                ctrl_ip: slot
+                    .ctrl
+                    .as_ref()
+                    .map(|(_, c)| c.remote_address().ip().to_canonical().to_string())
+                    .unwrap_or_default(),
+                host_rtt_ms: slot
+                    .host
+                    .as_ref()
+                    .map(|(_, c)| c.rtt().as_millis().min(u32::MAX as u128) as u32)
+                    .unwrap_or(0),
+                ctrl_rtt_ms: slot
+                    .ctrl
+                    .as_ref()
+                    .map(|(_, c)| c.rtt().as_millis().min(u32::MAX as u128) as u32)
+                    .unwrap_or(0),
+                duration_sec: now.saturating_duration_since(slot.created).as_secs(),
+                video_bytes: slot.counters.video_bytes.load(Ordering::Relaxed),
+                file_bytes: slot.counters.file_bytes.load(Ordering::Relaxed),
+                audio_bytes: slot.counters.audio_bytes.load(Ordering::Relaxed),
+                ctrl_bytes: slot.counters.ctrl_bytes.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// 管理员远程强制迁移指定会话到目标边缘节点（支持单跳或两跳骨干手工调度）
+    pub fn admin_force_migrate_session(
+        &self,
+        session_id: u64,
+        target_host_relay_id: u16,
+        target_ctrl_relay_id: Option<u16>,
+    ) -> bool {
+        let Some(authority) = self.ticket_authority.as_ref() else {
+            return false;
+        };
+        let ctrl_id = target_ctrl_relay_id
+            .filter(|&id| id > 0)
+            .unwrap_or(target_host_relay_id);
+        let route = if ctrl_id == target_host_relay_id {
+            RelayRoute::SingleHop {
+                relay_id: target_host_relay_id,
+            }
+        } else {
+            RelayRoute::BackboneTwoHop {
+                host_relay_id: target_host_relay_id,
+                ctrl_relay_id: ctrl_id,
+            }
+        };
+
+        let (meta, host_desc, ctrl_desc, new_epoch) = {
+            let mut f = self.fabric.lock().unwrap();
+            let Some(host_desc) = f
+                .relays
+                .iter()
+                .find(|r| r.id == target_host_relay_id)
+                .cloned()
+            else {
+                return false;
+            };
+            let Some(ctrl_desc) = f.relays.iter().find(|r| r.id == ctrl_id).cloned() else {
+                return false;
+            };
+            let Some(entry) = f.session_routes.get_mut(&session_id) else {
+                return false;
+            };
+            entry.epoch = entry.epoch.saturating_add(1);
+            entry.route = route;
+            (entry.clone(), host_desc, ctrl_desc, entry.epoch)
+        };
+
+        let (host_ticket, ctrl_ticket) = authority.issue_pair(
+            session_id,
+            new_epoch,
+            route,
+            0,
+            DEFAULT_TICKET_TTL_SECS,
+        );
+        let _ = meta.host_tx.send(ServerMsg::RelaySwitch {
+            session_id,
+            relay_epoch: new_epoch,
+            ticket: host_ticket,
+            target: host_desc,
+            route,
+        });
+        let _ = meta.ctrl_tx.send(ServerMsg::RelaySwitch {
+            session_id,
+            relay_epoch: new_epoch,
+            ticket: ctrl_ticket,
+            target: ctrl_desc,
+            route,
+        });
+        info!(
+            session_id,
+            new_epoch,
+            ?route,
+            "admin forced Make-Before-Break relay migration"
+        );
+        true
+    }
+
+    /// 管理员强制向全部在线 Fabric 客户端重推当前多节点目录
+    pub fn admin_broadcast_directory(&self) -> usize {
+        let Some(dir_msg) = self.relay_directory_snapshot() else {
+            return 0;
+        };
+        let peers: Vec<SignalTx> = {
+            let f = self.fabric.lock().unwrap();
+            f.fabric_peers.values().cloned().collect()
+        };
+        let count = peers.len();
+        for tx in peers {
+            let _ = tx.send(dir_msg.clone());
+        }
+        count
+    }
+
+    /// 管理员强制终止本节点承载的无状态边缘中转会话
+    pub fn admin_kill_edge_session(&self, session_id: u64) -> bool {
+        let mut killed = false;
+        {
+            let mut f = self.fabric.lock().unwrap();
+            f.edge_sessions.retain(|&(sid, _), slot| {
+                if sid == session_id {
+                    let _ = slot.ended.send(true);
+                    killed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if killed {
+            self.refresh_probe_session_count();
+        }
+        killed
     }
 }
