@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-android"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "airhand-link",
  "airhand-mobile",
