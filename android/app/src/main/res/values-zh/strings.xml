@@ -211,7 +211,7 @@
     <string name="av_sync">音画同步</string>
     <string name="av_sync_desc">看视频时让画面与声音对齐，会增加操作延迟；播放声音时生效</string>
     <string name="show_stats">顶部显示状态信息</string>
-    <string name="show_stats_desc">在远程画面上方显示走的路、编码格式、帧率、分辨率、码率、解码器、延迟和卡顿帧</string>
+    <string name="show_stats_desc">在画面角落显示连接方式、帧率、清晰度和延迟等流畅度信息</string>
     <string name="auto_rotate">重力感应自动旋转</string>
     <string name="auto_rotate_desc">自动跟随手机横竖屏方向，仍可在菜单中手动切换</string>
     <string name="screen_pin">固定或取消固定会话</string>
@@ -373,7 +373,8 @@
     <string name="connect_mode_relay">控制码</string>
     <string name="connect_mode_direct">地址直连</string>
     <string name="connect_direct_addr">目标地址</string>
-    <string name="connect_direct_hint">输入局域网或 Tailscale 地址</string>
+    <string name="connect_direct_hint">输入局域网 IP 或直连地址</string>
+    <string name="connect_unattended_hint">同账号免码直连 · 电脑开机在线即可随时远程</string>
     <string name="connect_direct_go">发起直连</string>
     <string name="connect_scan_lan">扫描设备</string>
     <string name="connect_scanning_lan">正在扫描…</string>
@@ -488,7 +489,7 @@
     <string name="extend_unavailable_windows">对方电脑用不了：需要为所有用户安装AirHand，并在安装时装上虚拟显示器驱动</string>
     <string name="extend_unavailable_mac">对方 Mac 不支持创建虚拟显示器</string>
     <string name="extend_unavailable_linux">对方 Linux 电脑用不了：没有可用的空闲 X11 RandR 输出或 CRTC</string>
-    <string name="extend_not_allowed">对方电脑的设置不允许扩展虚拟副屏（config.toml 里的 extend_display）</string>
+    <string name="extend_not_allowed">对方电脑尚未开启“允许扩展虚拟副屏”，请先在对方电脑的 AirHand 设置中开启后再试</string>
     <string name="extend_resolution">屏幕比例与分辨率</string>
     <string name="extend_follow_screen">跟随屏幕 · %1$d×%2$d</string>
     <string name="extend_manual">手动设置</string>
@@ -502,7 +503,7 @@
     <string name="fps_value">%1$d fps</string>
     <string name="extend_match_screen">匹配本机屏幕（%1$d×%2$d）</string>
     <string name="extend_swap_orientation">旋转 90°</string>
-    <string name="extend_hidpi">HiDPI 缩放</string>
+    <string name="extend_hidpi">高清缩放（字体放大）</string>
 
     <!-- 无线副屏模式 -->
     <string name="connect_second_monitor">作为副屏</string>
@@ -683,14 +684,14 @@
 
     <!-- 被控端的提示 -->
     <string name="notice_no_displays">对方没有可采集的显示器</string>
-    <string name="notice_wayland">对方电脑是 Wayland 桌面：目前只能采集和操作 X11（XWayland）程序。请在对方电脑的登录界面改用 X11（Xorg）会话</string>
+    <string name="notice_wayland">对方 Linux 电脑当前使用 Wayland 桌面，部分窗口可能无法操作。如需完整控制，请在对方登录界面切换为 X11 桌面</string>
     <string name="notice_capture_failed">对方的屏幕采集失败，正在重试：%1$s</string>
     <string name="notice_audio_failed">对方无法采集声音：%1$s</string>
     <string name="notice_android_no_input">对方手机没有开启AirHand的“远程操作”（无障碍服务），只能看不能操作</string>
     <string name="notice_mac_no_screen_input">对方 Mac 没有允许AirHand使用“屏幕与系统录音”和“辅助功能”：看不到画面、听不到声音，也不能操作</string>
     <string name="notice_mac_no_input">对方 Mac 没有允许AirHand使用“辅助功能”，不能操作键盘和鼠标</string>
     <string name="notice_mac_awdl">对方 Mac 在用 Wi-Fi，隔空投送、隔空播放等功能会每隔一会儿借用它的无线网卡，画面可能周期性地卡顿。给它插上网线，或者在它菜单栏的AirHand菜单里打开“远程控制时暂停隔空投送”</string>
-    <string name="notice_windows_to_go">对方电脑的 Windows 被标记成了 Windows To Go，系统不让程序用显卡编码，画面只能软件编码，帧率低。它不是从 U 盘或移动硬盘启动的话（这个标记多半是装机工具、克隆系统留下的），在那台电脑上把注册表 HKLM\\SYSTEM\\CurrentControlSet\\Control 里的 PortableOperatingSystem 改成 0，然后重启</string>
+    <string name="notice_windows_to_go">对方 Windows 处于“便携系统（Windows To Go）”模式，系统限制了显卡加速，画面可能偏卡。若不是从 U 盘启动的系统，建议关闭该模式后重启电脑</string>
     <string name="notice_unlock_cooldown">远程自动解锁已暂停：短时间内连续失败，为防止触发 Windows 账户锁定，请在锁屏界面手动输入凭据，或约 %1$d 分钟后再试</string>
     <string name="notice_mac_no_screen">对方 Mac 没有允许AirHand使用“屏幕与系统录音”，看不到画面，也听不到声音</string>
 
@@ -705,7 +706,7 @@
     <string name="problem_code_not_found">控制码不存在或对方不在线</string>
     <string name="problem_rate_limited">尝试过于频繁，请稍后再试</string>
     <string name="problem_account_required">直连协商需要验证账号。请检查登录状态和账号服务，或使用已配对设备的直连地址。</string>
-    <string name="problem_direct_required">当前账号无中继权限。请从局域网或 Tailscale 扫描结果选择设备，或输入直连地址。</string>
+    <string name="problem_direct_required">当前账号暂未开通中转服务，请连接到同一 Wi-Fi 后从局域网列表选择设备，或输入局域网地址直连。</string>
     <string name="problem_host_busy">对方当前连接的设备数已满</string>
     <string name="problem_server_timeout">服务器响应超时</string>
     <string name="problem_host_offline">对方已离线</string>
@@ -745,7 +746,7 @@
     <string name="hud_raw_loss">原始丢包</string>
     <string name="hud_hdr">HDR</string>
     <string name="quality_hdr">HDR10（10-bit）</string>
-    <string name="quality_hdr_desc">Windows 被控端开启 HDR 时直传 10-bit BT.2020 PQ 画面（需 HEVC 或 AV1）</string>
+    <string name="quality_hdr_desc">对方电脑开启 HDR 时保留更亮、更鲜艳的色彩（更耗电和流量）</string>
     <string name="trackpad_section">触控板</string>
     <string name="trackpad_sensitivity">指针灵敏度</string>
     <string name="three_finger_drag">三指拖移</string>
@@ -799,13 +800,13 @@
     <string name="drop_burst_shot">连拍多张（已拍 %1$d 张）</string>
     <string name="drop_burst_finish">完成发送连拍（%1$d 张）</string>
     <string name="drop_gallery">相册选图</string>
-    <string name="drop_open_scandrop">打开电脑 ScanDrop 浮窗</string>
+    <string name="drop_open_scandrop">打开电脑快传浮窗</string>
     <string name="drop_original_quality">发送原图</string>
-    <string name="drop_original_quality_desc">关闭时默认缩放长边至 2048px JPEG</string>
+    <string name="drop_original_quality_desc">关闭时自动压缩大图以加快发送速度</string>
     <string name="drop_auto_paste">传完自动粘贴</string>
     <string name="drop_auto_paste_desc">传输落盘并写入剪贴板后自动触发 Ctrl+V / Cmd+V</string>
     <string name="drop_sent">已直传到电脑</string>
-    <string name="drop_scandrop_sent">已请求电脑弹出 ScanDrop 浮窗</string>
+    <string name="drop_scandrop_sent">已请求电脑弹出快传浮窗</string>
 
     <!-- 被控端静音、自动弹软键盘、WebDAV 云同步 -->
     <string name="mute_host_audio">静音被控端本机声音</string>
@@ -1023,7 +1024,7 @@
     <string name="transfer_filter_all">全部</string>
     <string name="transfer_filter_in">已接收</string>
     <string name="transfer_filter_out">已发送</string>
-    <string name="transfer_history_empty">通过 ScanDrop 或远程控制收发的文件、图片与文本会保存在这里，接收的文件存放在「下载/Airhand」。</string>
+    <string name="transfer_history_empty">通过跨设备快传或远程控制收发的文件、图片与文本会保存在这里，接收的文件存放在「下载/Airhand」。</string>
     <string name="transfer_banner_received">收到文件：%1$s</string>
     <string name="transfer_remote_ready">远控直连已就绪 · %1$s</string>
     <string name="transfer_more_options">传输选项</string>
@@ -1071,7 +1072,7 @@
     <string name="drop_channel_bg_transfer">免远控直传</string>
     <string name="cat_transfer_account">传文件与账号同步</string>
     <string name="qr_import_hint_private">支持扫描或粘贴设备配对码、文件快传房间链接或电脑端登录二维码</string>
-    <string name="qr_host_unified_subtitle">对方扫一次即可同时配对本机远程控制并连入 ScanDrop 文件快传</string>
+    <string name="qr_host_unified_subtitle">对方扫一次即可同时配对本机远程控制并开启跨设备文件快传</string>
     <string name="qr_host_unified_paired_subtitle">已配对 %1$d 台 · 扫一次即可配对远程控制并连入文件快传</string>
     <string name="qr_unified_paired_notice">已配对设备并同步连入文件快传房间</string>
     <string name="auth_title">登录AirHand</string>

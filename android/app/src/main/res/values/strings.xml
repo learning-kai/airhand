@@ -215,7 +215,7 @@
     <string name="av_sync">A/V sync</string>
     <string name="av_sync_desc">Align picture and sound for videos, with extra control latency. Active while sound is playing.</string>
     <string name="show_stats">Show stats overlay</string>
-    <string name="show_stats_desc">Show the path, codec, frame rate, resolution, bitrate, decoder, latency and stalled frames above the remote screen</string>
+    <string name="show_stats_desc">Show connection path, frame rate, clarity, and latency in the corner of the screen</string>
     <string name="auto_rotate">Auto-rotate screen</string>
     <string name="auto_rotate_desc">Follow your phone\'s physical orientation automatically; you can still rotate manually in the menu</string>
     <string name="screen_pin">Pin or unpin the session</string>
@@ -379,7 +379,8 @@
     <string name="connect_mode_relay">Code</string>
     <string name="connect_mode_direct">Direct</string>
     <string name="connect_direct_addr">Address</string>
-    <string name="connect_direct_hint">LAN or Tailscale address</string>
+    <string name="connect_direct_hint">Local IP or direct address</string>
+    <string name="connect_unattended_hint">Same-account one-tap access · Connect anytime while your PC is online</string>
     <string name="connect_direct_go">Direct connect</string>
     <string name="connect_scan_lan">Scan</string>
     <string name="connect_scanning_lan">Scanning…</string>
@@ -481,7 +482,7 @@
     <string name="privacy_failed">Couldn\'t turn on privacy mode (%1$s), the remote screen is back to normal. You can try again</string>
     <string name="privacy_unavailable">Not available on the remote computer: AirHand has to be installed for all users, together with the virtual display driver</string>
     <string name="privacy_unavailable_mac">Not available on the remote Mac: someone at that Mac has to allow AirHand in System Settings → Privacy &amp; Security → Accessibility first (it\'s needed to block its keyboard and mouse)</string>
-    <string name="privacy_not_allowed">The remote computer\'s settings don\'t allow privacy mode (privacy_mode in config.toml)</string>
+    <string name="privacy_not_allowed">The remote computer hasn\'t enabled privacy mode yet. Turn it on in AirHand settings on that computer.</string>
     <string name="privacy_note">Someone at the remote computer can end privacy mode by disconnecting it from the network or restarting it</string>
 
     <!-- Extended virtual display (wireless second monitor) -->
@@ -494,7 +495,7 @@
     <string name="extend_unavailable_windows">Not available on the remote computer: AirHand needs to be installed for all users with the virtual display driver</string>
     <string name="extend_unavailable_mac">Not available on the remote Mac</string>
     <string name="extend_unavailable_linux">Not available on the remote Linux computer: no free X11 RandR output/CRTC was found</string>
-    <string name="extend_not_allowed">The remote computer\'s settings don\'t allow extended virtual displays (extend_display in config.toml)</string>
+    <string name="extend_not_allowed">The remote computer hasn\'t enabled virtual display extension yet. Turn it on in AirHand settings on that computer and try again.</string>
     <string name="extend_resolution">Aspect ratio &amp; resolution</string>
     <string name="extend_follow_screen">Auto · %1$d×%2$d</string>
     <string name="extend_manual">Manual</string>
@@ -508,7 +509,7 @@
     <string name="fps_value">%1$d fps</string>
     <string name="extend_match_screen">Match this screen (%1$d×%2$d)</string>
     <string name="extend_swap_orientation">Rotate 90°</string>
-    <string name="extend_hidpi">HiDPI (Retina)</string>
+    <string name="extend_hidpi">High-DPI scaling (larger text)</string>
 
     <!-- Second monitor mode -->
     <string name="connect_second_monitor">Second monitor</string>
@@ -689,14 +690,14 @@
 
     <!-- Notices from the host -->
     <string name="notice_no_displays">The other device has no display to capture</string>
-    <string name="notice_wayland">The other computer runs a Wayland desktop: only X11 (XWayland) apps can be captured and controlled. Log in with an X11 (Xorg) session there</string>
+    <string name="notice_wayland">The remote Linux PC is using a Wayland session, so some windows may not respond. Switch to an X11 session at the login screen for full control.</string>
     <string name="notice_capture_failed">Screen capture failed on the other device, retrying: %1$s</string>
     <string name="notice_audio_failed">The other device can\'t capture sound: %1$s</string>
     <string name="notice_android_no_input">Remote control (the accessibility service) is off on the other phone: you can watch but not operate it</string>
     <string name="notice_mac_no_screen_input">The other Mac hasn\'t allowed AirHand “Screen &amp; System Audio Recording” and “Accessibility”: no picture, no sound and no control</string>
     <string name="notice_mac_no_input">The other Mac hasn\'t allowed AirHand “Accessibility”, so the keyboard and mouse can\'t be controlled</string>
     <string name="notice_mac_awdl">The other Mac is on Wi-Fi, and AirDrop, AirPlay and similar features keep borrowing its wireless card, so the picture may stutter now and then. Plug it into Ethernet, or turn on “Pause AirDrop during remote control” in AirHand\'s menu bar menu on that Mac</string>
-    <string name="notice_windows_to_go">The other computer\'s Windows is marked as Windows To Go, so Windows won\'t let apps use the graphics card to encode: the picture is software-encoded, with a low frame rate. If it doesn\'t boot from a USB drive (setup tools and cloned systems often leave this mark), set PortableOperatingSystem under HKLM\\SYSTEM\\CurrentControlSet\\Control to 0 in its registry, then restart it</string>
+    <string name="notice_windows_to_go">The remote Windows PC is flagged as Windows To Go, which disables GPU acceleration and may reduce frame rate. If it isn\'t booted from a USB drive, disable that mode and restart.</string>
     <string name="notice_unlock_cooldown">Auto-unlock is paused after consecutive failures to prevent Windows account lockout. Please enter your PIN or password manually on the lock screen, or retry in about %1$d min</string>
     <string name="notice_mac_no_screen">The other Mac hasn\'t allowed AirHand “Screen &amp; System Audio Recording”: no picture and no sound</string>
 
@@ -711,7 +712,7 @@
     <string name="problem_code_not_found">Control code not found, or the device is offline</string>
     <string name="problem_rate_limited">Too many attempts, please try again later</string>
     <string name="problem_account_required">Sign in to negotiate a direct connection. Check the account service or connect to your paired device by address.</string>
-    <string name="problem_direct_required">Relay access is restricted. Select a device from the LAN or Tailscale scan, or enter its direct address.</string>
+    <string name="problem_direct_required">Relay access isn\'t enabled for this account. Connect to the same Wi-Fi and choose a device from the local network list, or enter its local address.</string>
     <string name="problem_host_busy">The other device has too many connections</string>
     <string name="problem_server_timeout">The server didn\'t answer in time</string>
     <string name="problem_host_offline">The device is offline</string>
@@ -751,7 +752,7 @@
     <string name="hud_raw_loss">Raw loss</string>
     <string name="hud_hdr">HDR</string>
     <string name="quality_hdr">HDR10 (10-bit)</string>
-    <string name="quality_hdr_desc">Stream native 10-bit BT.2020 PQ when the Windows host has HDR enabled (requires HEVC or AV1)</string>
+    <string name="quality_hdr_desc">Preserve brighter, richer HDR colors when enabled on the remote PC (uses more battery and bandwidth)</string>
     <string name="trackpad_section">Trackpad</string>
     <string name="trackpad_sensitivity">Pointer sensitivity</string>
     <string name="three_finger_drag">Three-finger drag</string>
@@ -805,13 +806,13 @@
     <string name="drop_burst_shot">Burst shot (%1$d)</string>
     <string name="drop_burst_finish">Send burst (%1$d)</string>
     <string name="drop_gallery">Pick from gallery</string>
-    <string name="drop_open_scandrop">Open ScanDrop on PC</string>
+    <string name="drop_open_scandrop">Open Quick Drop on PC</string>
     <string name="drop_original_quality">Original quality</string>
-    <string name="drop_original_quality_desc">Off: resize longest side to 2048px JPEG</string>
+    <string name="drop_original_quality_desc">Off: automatically compress large photos for faster transfer</string>
     <string name="drop_auto_paste">Auto-paste after transfer</string>
     <string name="drop_auto_paste_desc">Automatically send Ctrl+V / Cmd+V after saving</string>
     <string name="drop_sent">Sent to computer</string>
-    <string name="drop_scandrop_sent">Requested ScanDrop window on PC</string>
+    <string name="drop_scandrop_sent">Requested Quick Drop window on PC</string>
 
     <!-- Host speaker mute, auto soft keyboard, WebDAV cloud sync -->
     <string name="mute_host_audio">Mute host speakers</string>
@@ -1029,7 +1030,7 @@
     <string name="transfer_filter_all">All</string>
     <string name="transfer_filter_in">Received</string>
     <string name="transfer_filter_out">Sent</string>
-    <string name="transfer_history_empty">Files, images, and text transferred via ScanDrop or remote control appear here. Received files are saved in Downloads/Airhand.</string>
+    <string name="transfer_history_empty">Files, images, and text sent via Quick Drop or remote control appear here. Received files are saved in Downloads/Airhand.</string>
     <string name="transfer_banner_received">Received: %1$s</string>
     <string name="transfer_remote_ready">Remote session direct transfer · %1$s</string>
     <string name="transfer_more_options">Transfer options</string>
@@ -1077,7 +1078,7 @@
     <string name="drop_channel_bg_transfer">PC quick transfer</string>
     <string name="cat_transfer_account">Transfer &amp; Account Sync</string>
     <string name="qr_import_hint_private">Scan or paste a device pair code, ScanDrop room link, or Windows login QR</string>
-    <string name="qr_host_unified_subtitle">Scan once to pair remote control and connect ScanDrop together</string>
+    <string name="qr_host_unified_subtitle">Scan once to pair remote control and enable Quick Drop file transfer</string>
     <string name="qr_host_unified_paired_subtitle">%1$d paired · Scan once to pair remote control and connect ScanDrop</string>
     <string name="qr_unified_paired_notice">Paired device and joined ScanDrop room</string>
     <string name="auth_title">Sign in to AirHand</string>

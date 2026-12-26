@@ -161,6 +161,8 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
     private let game = GameLayerView()
     private let menuButton = FloatingMenuButton()
     private var overlayHost: UIHostingController<SessionOverlay>!
+    private var gestureGuideHost: UIHostingController<SessionGestureGuide>!
+    private var gestureGuideDismissed = UserDefaults.standard.bool(forKey: "airhand.gestureGuideSeen")
     private var bannerHost: UIHostingController<SessionBanner>!
     private var navHost: UIHostingController<NavKeysBar>?
     private var accessory: UIHostingController<KeyBar>!
@@ -261,6 +263,17 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
         addChild(overlayHost)
         view.addSubview(overlayHost.view)
         overlayHost.didMove(toParent: self)
+
+        gestureGuideHost = UIHostingController(rootView: SessionGestureGuide { [weak self] in
+            UserDefaults.standard.set(true, forKey: "airhand.gestureGuideSeen")
+            self?.gestureGuideDismissed = true
+            self?.updateOverlay()
+        })
+        gestureGuideHost.view.backgroundColor = .clear
+        gestureGuideHost.view.isHidden = true
+        addChild(gestureGuideHost)
+        view.addSubview(gestureGuideHost.view)
+        gestureGuideHost.didMove(toParent: self)
 
         gestures.out = self
         session.decoder.onFirstFrame = { [weak self] in DispatchQueue.main.async { self?.ui.hasVideo = true; self?.updateOverlay() } }
@@ -388,6 +401,7 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
         let live = session.phase == .live
         let hide = live && ui.hasVideo
         overlayHost.view.isHidden = hide
+        gestureGuideHost.view.isHidden = !(hide && !gestureGuideDismissed)
         menuButton.isHidden = !live
     }
 
@@ -395,6 +409,7 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
         super.viewDidLayoutSubviews()
         let b = view.bounds
         overlayHost.view.frame = b
+        gestureGuideHost.view.frame = b
         game.frame = availableRect()
         game.setNeedsLayout()
         menuButton.layoutIn(b.inset(by: view.safeAreaInsets))

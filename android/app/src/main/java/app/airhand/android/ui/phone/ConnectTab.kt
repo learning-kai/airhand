@@ -945,8 +945,21 @@ fun ConnectTab(
                         val ready = if (direct) directAddr.isNotBlank() else Code.parse(code) != null
                         val pending = busyCode ?: waitingCode
                         Spacer(Modifier.height(14.dp))
-                        QualityDeck(activePreset, settings.codec, enabled = pending == null) { chosen ->
+                        QualityDeck(
+                            activePreset,
+                            settings.codec,
+                            enabled = pending == null,
+                            simpleMode = !settings.advancedMode,
+                        ) { chosen ->
                             app.updateSettings { it.copy(preset = chosen.id) }
+                        }
+                        if (app.account.enabled && app.account.state.collectAsState().value.loggedIn) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                stringResource(R.string.connect_unattended_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         Spacer(Modifier.height(12.dp))
                         Surface(
@@ -2933,20 +2946,27 @@ internal fun QualityDeck(
     enabled: Boolean = true,
     custom: Quality? = null,
     monitorHz: Int? = null,
+    simpleMode: Boolean = false,
     onSelect: (Preset) -> Unit,
 ) {
     val isDark = LocalAirhandDark.current
     val haptic = LocalHapticFeedback.current
     val isZh = LocalContext.current.resources.configuration.locales[0].language == "zh"
-    val presets = Preset.entries
-    val specs = remember(monitorHz) {
+    val presets = if (simpleMode) {
+        listOf(Preset.SAVER, Preset.BALANCED, Preset.HD, Preset.EXTREME)
+    } else {
+        Preset.entries
+    }
+    val specs = remember(monitorHz, simpleMode) {
         presets.map { preset ->
             if (monitorHz == null) preset.quality(Codec.H264) else preset.monitorQuality(Codec.H264, monitorHz)
         }
     }
     val count = presets.size
     val maxIdx = presets.lastIndex
-    val activeIdx = selected.ordinal
+    val activeIdx = presets.indexOf(selected).takeIf { it >= 0 }
+        ?: presets.indices.minByOrNull { abs(presets[it].ordinal - selected.ordinal) }
+        ?: 1
     val title = stringResource(R.string.menu_quality)
     val codecLabel = Codec.fromWire(codec)?.label?.substringBefore(" /") ?: if (isZh) "自动" else "Auto"
     val currentOnSelect by rememberUpdatedState(onSelect)
@@ -3041,9 +3061,19 @@ internal fun QualityDeck(
                         scaleY = s
                     },
                 ) {
+                    val badgeText = if (simpleMode && (custom == null || dragging)) {
+                        when (displayPreset) {
+                            Preset.SAVER -> if (isZh) "省流量 · 移动网络" else "Data saver"
+                            Preset.BALANCED, Preset.SMOOTH -> if (isZh) "日常推荐" else "Everyday"
+                            Preset.HD, Preset.NATIVE -> if (isZh) "高清追剧" else "Sharp HD"
+                            Preset.ULTRA, Preset.EXTREME -> if (isZh) "电竞高刷" else "High FPS"
+                        }
+                    } else {
+                        "$spec · $codecLabel"
+                    }
                     Text(
-                        "$spec · $codecLabel",
-                        fontFamily = Mono,
+                        badgeText,
+                        fontFamily = if (simpleMode && (custom == null || dragging)) null else Mono,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = accent,
@@ -3075,7 +3105,7 @@ internal fun QualityDeck(
                         progressBarRangeInfo = ProgressBarRangeInfo(activeIdx.toFloat(), 0f..maxIdx.toFloat(), maxIdx - 1)
                         if (enabled) setProgress { commit(it) } else disabled()
                     }
-                    .pointerInput(enabled, selected, custom, codec, monitorHz) {
+                    .pointerInput(enabled, selected, custom, codec, monitorHz, simpleMode) {
                         if (!enabled) return@pointerInput
                         val pad = 3.dp.toPx()
                         awaitEachGesture {

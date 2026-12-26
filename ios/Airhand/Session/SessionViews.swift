@@ -267,3 +267,66 @@ struct GestureTips: View {
         .preferredColorScheme(.dark)
     }
 }
+
+/// 首次进入远程控制时的 3 步手势速览引导
+struct SessionGestureGuide: View {
+    let dismiss: () -> Void
+    private var isZh: Bool { Locale.preferredLanguages.first?.hasPrefix("zh") == true }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.62).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                Text(isZh ? "3 步上手远程操作" : "3-Step Touch Guide")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: 10) {
+                    guideRow(
+                        icon: "hand.point.up.left",
+                        text: isZh ? "单指滑动 = 移动鼠标，轻点 = 左键点击" : "1-finger drag = move cursor, tap = left click"
+                    )
+                    guideRow(
+                        icon: "hand.draw",
+                        text: isZh ? "双指轻点 = 右键，双指上下滑 = 滚轮滚动" : "2-finger tap = right click, 2-finger drag = scroll"
+                    )
+                    guideRow(
+                        icon: "circle.grid.2x2",
+                        text: isZh ? "点边缘悬浮球 = 调画质、呼出键盘、快捷键或断开" : "Tap floating button = quality, keyboard, shortcuts & disconnect"
+                    )
+                }
+                Button(action: dismiss) {
+                    Text(isZh ? "我知道了" : "Got it")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Theme.c3, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            }
+            .padding(22)
+            .frame(maxWidth: 340)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            .padding(.horizontal, 24)
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func guideRow(icon: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.c3)
+                .frame(width: 22)
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(Color.white.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

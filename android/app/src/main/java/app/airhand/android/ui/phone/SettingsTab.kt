@@ -223,6 +223,7 @@ fun SettingsTab(
     var webdavExpanded by remember(syncScope) { mutableStateOf(false) }
     var proVideoExpanded by remember { mutableStateOf(false) }
     var proTouchExpanded by remember { mutableStateOf(false) }
+    var proTransferExpanded by remember { mutableStateOf(false) }
     var showChangePassword by remember(syncScope) { mutableStateOf(false) }
     var showLogoutConfirm by remember(syncScope) { mutableStateOf(false) }
     var loggedSessions by remember(syncScope) { mutableStateOf<List<AccountManager.LoggedInSession>>(emptyList()) }
@@ -434,19 +435,6 @@ fun SettingsTab(
                         ) { v ->
                             app.updateSettings { it.copy(floatingHandleAutoHide = v) }
                         }
-                        Item(
-                            Icons.Outlined.Tune,
-                            stringResource(R.string.floating_handle_opacity),
-                            stringResource(R.string.percent, s.floatingHandleOpacity),
-                        ) { dialog = "floatOpacity" }
-                        Item(
-                            Icons.Outlined.Smartphone,
-                            stringResource(R.string.session_menu_style),
-                            stringResource(
-                                if (s.sessionMenuStyle == SessionMenuStyle.FLOATING) R.string.session_menu_style_floating
-                                else R.string.session_menu_style_sheet,
-                            ),
-                        ) { dialog = "menuStyle" }
                         Toggle(
                             Icons.Outlined.PictureInPictureAlt,
                             stringResource(R.string.auto_pip_all),
@@ -454,16 +442,6 @@ fun SettingsTab(
                             s.tabletAutoPip,
                         ) { v ->
                             app.updateSettings { it.copy(tabletAutoPip = v) }
-                        }
-                        if (s.tabletAutoPip) {
-                            Toggle(
-                                Icons.Outlined.ScreenRotation,
-                                stringResource(R.string.pip_force_landscape),
-                                stringResource(R.string.pip_force_landscape_desc),
-                                s.pipForceLandscape,
-                            ) { v ->
-                                app.updateSettings { it.copy(pipForceLandscape = v) }
-                            }
                         }
                     }
 
@@ -474,9 +452,6 @@ fun SettingsTab(
                         }
                         Toggle(Icons.AutoMirrored.Outlined.VolumeOff, stringResource(R.string.mute_host_audio), stringResource(R.string.mute_host_audio_desc), s.muteHostAudio) { v ->
                             app.updateSettings { it.copy(muteHostAudio = v) }
-                        }
-                        Toggle(Icons.Outlined.Sync, stringResource(R.string.av_sync), stringResource(R.string.av_sync_desc), s.avSync) { v ->
-                            app.updateSettings { it.copy(avSync = v) }
                         }
                     }
 
@@ -489,10 +464,36 @@ fun SettingsTab(
                             Toggle(
                                 Icons.Outlined.Tune,
                                 "专业模式",
-                                "在首页显示地址直连、SSH 终端等极客连接入口（普通远程控制无需开启）",
+                                "解锁 7 档专业画质参数，并在首页显示地址直连、SSH 终端等极客连接入口",
                                 s.advancedMode,
                             ) { v ->
                                 app.updateSettings { it.copy(advancedMode = v) }
+                            }
+                            Toggle(Icons.Outlined.Sync, stringResource(R.string.av_sync), stringResource(R.string.av_sync_desc), s.avSync) { v ->
+                                app.updateSettings { it.copy(avSync = v) }
+                            }
+                            Item(
+                                Icons.Outlined.Tune,
+                                stringResource(R.string.floating_handle_opacity),
+                                stringResource(R.string.percent, s.floatingHandleOpacity),
+                            ) { dialog = "floatOpacity" }
+                            Item(
+                                Icons.Outlined.Smartphone,
+                                stringResource(R.string.session_menu_style),
+                                stringResource(
+                                    if (s.sessionMenuStyle == SessionMenuStyle.FLOATING) R.string.session_menu_style_floating
+                                    else R.string.session_menu_style_sheet,
+                                ),
+                            ) { dialog = "menuStyle" }
+                            if (s.tabletAutoPip) {
+                                Toggle(
+                                    Icons.Outlined.ScreenRotation,
+                                    stringResource(R.string.pip_force_landscape),
+                                    stringResource(R.string.pip_force_landscape_desc),
+                                    s.pipForceLandscape,
+                                ) { v ->
+                                    app.updateSettings { it.copy(pipForceLandscape = v) }
+                                }
                             }
                             Toggle(Icons.Outlined.HdrOn, stringResource(R.string.quality_hdr), stringResource(R.string.quality_hdr_desc), s.hdr) { v ->
                                 app.updateSettings { it.copy(hdr = v) }
@@ -513,42 +514,12 @@ fun SettingsTab(
                     SectionTitle(stringResource(R.string.cat_drop))
                     SettingsGroupCard {
                         Toggle(
-                            Icons.Outlined.PhotoCamera,
-                            stringResource(R.string.transfer_float_menu),
-                            stringResource(R.string.transfer_float_menu_desc),
-                            s.transferFloatMenu,
+                            Icons.Outlined.ContentPaste,
+                            stringResource(R.string.transfer_enable_clip_sync),
+                            stringResource(R.string.transfer_enable_clip_sync_desc),
+                            s.enableClipboardSync,
                         ) { v ->
-                            app.updateSettings { it.copy(transferFloatMenu = v) }
-                        }
-                        Toggle(
-                            Icons.Outlined.NotificationsActive,
-                            stringResource(R.string.transfer_notif_pin),
-                            stringResource(R.string.transfer_notif_pin_desc),
-                            s.transferNotificationPinned,
-                        ) { v ->
-                            app.updateSettings { it.copy(transferNotificationPinned = v) }
-                        }
-                        Toggle(
-                            Icons.AutoMirrored.Outlined.Send,
-                            stringResource(R.string.quick_transfer_bg_title),
-                            stringResource(R.string.quick_transfer_bg_desc),
-                            s.quickTransferBackground,
-                        ) { v ->
-                            app.updateSettings { it.copy(quickTransferBackground = v) }
-                        }
-                        if (s.quickTransferBackground) {
-                            val selectedDev = devices.firstOrNull { it.code == s.quickTransferTargetCode }
-                            val resolved = app.backgroundTransfer.resolveTarget(s, devices)
-                            val targetDesc = when {
-                                selectedDev != null -> "${selectedDev.title().ifBlank { Code.format(selectedDev.code) }} (${Code.format(selectedDev.code)})"
-                                resolved != null -> "${stringResource(R.string.quick_transfer_target_auto)} · ${resolved.title().ifBlank { Code.format(resolved.code) }}"
-                                else -> stringResource(R.string.quick_transfer_target_none)
-                            }
-                            Item(
-                                Icons.Outlined.Computer,
-                                stringResource(R.string.quick_transfer_target_title),
-                                targetDesc,
-                            ) { dialog = "quickTransferTarget" }
+                            app.updateSettings { it.copy(enableClipboardSync = v) }
                         }
                         Toggle(
                             Icons.Outlined.PhotoLibrary,
@@ -567,28 +538,67 @@ fun SettingsTab(
                             app.updateSettings { it.copy(dropAutoPaste = v) }
                         }
                         Toggle(
-                            Icons.Outlined.CloudDownload,
-                            stringResource(R.string.transfer_enable_clip_file_sync),
-                            stringResource(R.string.transfer_enable_clip_file_sync_desc),
-                            s.enableClipboardFileSync,
+                            Icons.Outlined.PhotoCamera,
+                            stringResource(R.string.transfer_float_menu),
+                            stringResource(R.string.transfer_float_menu_desc),
+                            s.transferFloatMenu,
                         ) { v ->
-                            app.updateSettings { it.copy(enableClipboardFileSync = v) }
+                            app.updateSettings { it.copy(transferFloatMenu = v) }
                         }
-                        Toggle(
-                            Icons.Outlined.Link,
-                            stringResource(R.string.transfer_enable_text_link_send),
-                            stringResource(R.string.transfer_enable_text_link_send_desc),
-                            s.enableTextLinkSend,
-                        ) { v ->
-                            app.updateSettings { it.copy(enableTextLinkSend = v) }
-                        }
-                        Toggle(
-                            Icons.Outlined.ContentPaste,
-                            stringResource(R.string.transfer_enable_clip_sync),
-                            stringResource(R.string.transfer_enable_clip_sync_desc),
-                            s.enableClipboardSync,
-                        ) { v ->
-                            app.updateSettings { it.copy(enableClipboardSync = v) }
+                    }
+
+                    ProSectionHeader(
+                        expanded = proTransferExpanded,
+                        onToggle = { proTransferExpanded = !proTransferExpanded },
+                    )
+                    if (proTransferExpanded) {
+                        SettingsGroupCard {
+                            Toggle(
+                                Icons.Outlined.NotificationsActive,
+                                stringResource(R.string.transfer_notif_pin),
+                                stringResource(R.string.transfer_notif_pin_desc),
+                                s.transferNotificationPinned,
+                            ) { v ->
+                                app.updateSettings { it.copy(transferNotificationPinned = v) }
+                            }
+                            Toggle(
+                                Icons.AutoMirrored.Outlined.Send,
+                                stringResource(R.string.quick_transfer_bg_title),
+                                stringResource(R.string.quick_transfer_bg_desc),
+                                s.quickTransferBackground,
+                            ) { v ->
+                                app.updateSettings { it.copy(quickTransferBackground = v) }
+                            }
+                            if (s.quickTransferBackground) {
+                                val selectedDev = devices.firstOrNull { it.code == s.quickTransferTargetCode }
+                                val resolved = app.backgroundTransfer.resolveTarget(s, devices)
+                                val targetDesc = when {
+                                    selectedDev != null -> "${selectedDev.title().ifBlank { Code.format(selectedDev.code) }} (${Code.format(selectedDev.code)})"
+                                    resolved != null -> "${stringResource(R.string.quick_transfer_target_auto)} · ${resolved.title().ifBlank { Code.format(resolved.code) }}"
+                                    else -> stringResource(R.string.quick_transfer_target_none)
+                                }
+                                Item(
+                                    Icons.Outlined.Computer,
+                                    stringResource(R.string.quick_transfer_target_title),
+                                    targetDesc,
+                                ) { dialog = "quickTransferTarget" }
+                            }
+                            Toggle(
+                                Icons.Outlined.CloudDownload,
+                                stringResource(R.string.transfer_enable_clip_file_sync),
+                                stringResource(R.string.transfer_enable_clip_file_sync_desc),
+                                s.enableClipboardFileSync,
+                            ) { v ->
+                                app.updateSettings { it.copy(enableClipboardFileSync = v) }
+                            }
+                            Toggle(
+                                Icons.Outlined.Link,
+                                stringResource(R.string.transfer_enable_text_link_send),
+                                stringResource(R.string.transfer_enable_text_link_send_desc),
+                                s.enableTextLinkSend,
+                            ) { v ->
+                                app.updateSettings { it.copy(enableTextLinkSend = v) }
+                            }
                         }
                     }
 
@@ -1809,7 +1819,7 @@ fun SettingsTab(
                 title = { Text(stringResource(R.string.default_quality)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        QualityDeck(selected, s.codec) { selected = it }
+                        QualityDeck(selected, s.codec, simpleMode = !s.advancedMode) { selected = it }
                         Text(presetDesc(selected), style = MaterialTheme.typography.bodySmall)
                     }
                 },

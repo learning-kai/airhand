@@ -167,6 +167,11 @@ struct ConnectView: View {
                     .buttonStyle(PrimaryButtonStyle(enabled: Code.parse(digits) != nil))
                     .disabled(Code.parse(digits) == nil)
                 }
+                Text(Locale.preferredLanguages.first?.hasPrefix("zh") == true
+                     ? "配对过的电脑在线即可一键直连，无需每次输入控制码"
+                     : "Paired computers connect with one tap while online")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.sub)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: app.connectError)

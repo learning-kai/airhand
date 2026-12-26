@@ -2166,6 +2166,7 @@ private fun Quality(session: RemoteSession) {
     val q by session.quality.collectAsState()
     val hello by session.hello.collectAsState()
     val encoder by session.encoder.collectAsState()
+    val appSettings by AirhandApp.instance.settings.collectAsState()
     var sliderPos by remember(session, q) { mutableStateOf<Float?>(null) }
     val previewKbps = sliderPos?.let(::sliderToKbps) ?: q.kbps
     val preview = q.copy(kbps = previewKbps)
@@ -2174,6 +2175,7 @@ private fun Quality(session: RemoteSession) {
             selected = Preset.matchClarity(preview) ?: Preset.DEFAULT,
             codec = q.codec.wire,
             custom = preview.takeIf { Preset.match(it) == null },
+            simpleMode = !appSettings.advancedMode,
         ) { preset ->
             sliderPos = null
             session.setQuality(preset.quality(q.codec, q.hdr))
