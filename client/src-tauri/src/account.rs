@@ -795,14 +795,6 @@ fn system_proxy_agent() -> ureq::Agent {
         .into()
 }
 
-fn api_base() -> Result<String> {
-    let base = crate::config::auth_url();
-    if base.is_empty() {
-        bail!("auth_not_configured");
-    }
-    Ok(base)
-}
-
 /// 解析标准 RFC 7231 HTTP `Date` 头（如 `Tue, 22 Dec 2026 04:15:30 GMT`）为 UTC 毫秒时间戳，
 /// 供账号配对租约抵消设备本地时钟偏差。
 fn parse_http_date_ms(raw: &str) -> Option<i64> {

@@ -80,14 +80,14 @@ pub const LOCK_SERVERS: bool = match option_env!("AIRHAND_LOCK_SERVERS") {
     _ => airhand_link::edition::EDITION_LOCK_SERVERS,
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PersistedCoordinator {
     server: String,
     #[serde(default)]
     fingerprint: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct EndpointFailoverState {
     #[serde(default)]
     auth_urls: Vec<String>,
@@ -97,15 +97,15 @@ struct EndpointFailoverState {
     coordinators: Vec<PersistedCoordinator>,
 }
 
-fn failover_state_path() -> PathBuf {
-    dir().join("endpoints-state.json")
+fn failover_state_path() -> Option<PathBuf> {
+    path().and_then(|p| p.parent().map(|d| d.join("endpoints-state.json")))
 }
 
 fn failover_state() -> &'static Mutex<EndpointFailoverState> {
     static STATE: OnceLock<Mutex<EndpointFailoverState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        let loaded = std::fs::read_to_string(failover_state_path())
-            .ok()
+        let loaded = failover_state_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<EndpointFailoverState>(&s).ok())
             .unwrap_or_default();
         Mutex::new(loaded)
@@ -113,7 +113,9 @@ fn failover_state() -> &'static Mutex<EndpointFailoverState> {
 }
 
 fn save_failover_state(st: &EndpointFailoverState) {
-    let path = failover_state_path();
+    let Some(path) = failover_state_path() else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
