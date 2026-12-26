@@ -15,6 +15,7 @@ fn main() {
         for key in [
             "AIRHAND_SERVER",
             "AIRHAND_SERVER_FP",
+            "AIRHAND_SERVERS",
             "AIRHAND_SCANDROP_URL",
             "AIRHAND_AUTH_URL",
             "AIRHAND_LOCK_SERVERS",
@@ -66,24 +67,33 @@ fn main() {
         );
 
         let auth_url = build_setting("AIRHAND_AUTH_URL");
-        let auth_valid = auth_url.strip_prefix("https://").is_some_and(|rest| {
-            let authority = rest.split('/').next().unwrap_or_default();
-            !authority.is_empty()
-                && !authority.contains('@')
-                && !auth_url.chars().any(|character| {
-                    character.is_whitespace()
-                        || character.is_control()
-                        || matches!(character, '?' | '#' | '\\')
+        let auth_entries: Vec<&str> = auth_url
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let auth_valid = !auth_entries.is_empty()
+            && auth_entries.iter().all(|entry| {
+                entry.strip_prefix("https://").is_some_and(|rest| {
+                    let authority = rest.split('/').next().unwrap_or_default();
+                    !authority.is_empty()
+                        && !authority.contains('@')
+                        && !entry.chars().any(|character| {
+                            character.is_whitespace()
+                                || character.is_control()
+                                || matches!(character, '?' | '#' | '\\')
+                        })
                 })
-        });
+            });
         assert!(
             auth_valid,
-            "locked builds require an HTTPS account service URL"
+            "locked builds require one or more HTTPS account service URLs"
         );
     }
     println!("cargo:rerun-if-env-changed=AIRHAND_UPDATE_REPO");
     println!("cargo:rerun-if-env-changed=AIRHAND_SERVER");
     println!("cargo:rerun-if-env-changed=AIRHAND_SERVER_FP");
+    println!("cargo:rerun-if-env-changed=AIRHAND_SERVERS");
     println!("cargo:rerun-if-env-changed=AIRHAND_SCANDROP_URL");
     println!("cargo:rerun-if-env-changed=AIRHAND_AUTH_URL");
     println!("cargo:rerun-if-env-changed=AIRHAND_LOCK_SERVERS");

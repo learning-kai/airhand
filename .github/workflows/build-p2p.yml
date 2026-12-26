@@ -83,6 +83,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       OPT_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
       OPT_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      OPT_SERVERS: ${{ secrets.AIRHAND_SERVERS || vars.AIRHAND_SERVERS }}
       OPT_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
       OPT_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
       OPT_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
@@ -97,6 +98,9 @@ jobs:
           fi
           if [ -n "$OPT_SERVER_FP" ]; then
             echo "AIRHAND_SERVER_FP=$OPT_SERVER_FP" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$OPT_SERVERS" ]; then
+            echo "AIRHAND_SERVERS=$OPT_SERVERS" >> "$GITHUB_ENV"
           fi
           if [ -n "$OPT_SCANDROP_URL" ]; then
             echo "AIRHAND_SCANDROP_URL=$OPT_SCANDROP_URL" >> "$GITHUB_ENV"
@@ -161,6 +165,7 @@ jobs:
       AIRHAND_ABIS: ${{ inputs.android_abis }}
       OPT_SERVER: ${{ secrets.AIRHAND_SERVER || vars.AIRHAND_SERVER }}
       OPT_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP || vars.AIRHAND_SERVER_FP }}
+      OPT_SERVERS: ${{ secrets.AIRHAND_SERVERS || vars.AIRHAND_SERVERS }}
       OPT_SCANDROP_URL: ${{ secrets.AIRHAND_SCANDROP_URL || vars.AIRHAND_SCANDROP_URL }}
       OPT_AUTH_URL: ${{ secrets.AIRHAND_AUTH_URL || vars.AIRHAND_AUTH_URL }}
       OPT_LOCK_SERVERS: ${{ secrets.AIRHAND_LOCK_SERVERS || vars.AIRHAND_LOCK_SERVERS }}
@@ -175,6 +180,9 @@ jobs:
           fi
           if [ -n "$OPT_SERVER_FP" ]; then
             echo "AIRHAND_SERVER_FP=$OPT_SERVER_FP" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$OPT_SERVERS" ]; then
+            echo "AIRHAND_SERVERS=$OPT_SERVERS" >> "$GITHUB_ENV"
           fi
           if [ -n "$OPT_SCANDROP_URL" ]; then
             echo "AIRHAND_SCANDROP_URL=$OPT_SCANDROP_URL" >> "$GITHUB_ENV"
