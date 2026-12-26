@@ -962,6 +962,7 @@ const en: Record<MsgKey, Msg> = {
   "auth.sending": "Sending…",
   "auth.resendAfter": "Retry in {sec}s",
   "auth.smsSent": "Verification SMS sent",
+  "auth.alsoSetPassword": "Also set an account password (recommended)",
   "auth.password": "Password",
   "auth.passwordPlaceholder": "Enter account password",
   "auth.newPassword": "New Password",

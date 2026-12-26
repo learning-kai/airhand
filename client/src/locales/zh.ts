@@ -973,6 +973,7 @@ export default {
   "auth.sending": "发送中…",
   "auth.resendAfter": "{sec}s 后重试",
   "auth.smsSent": "验证码已发送，请注意查收短信",
+  "auth.alsoSetPassword": "同时设置账号登录密码（推荐）",
   "auth.password": "登录密码",
   "auth.passwordPlaceholder": "请输入登录密码",
   "auth.newPassword": "新密码",

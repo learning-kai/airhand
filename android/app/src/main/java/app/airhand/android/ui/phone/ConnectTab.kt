@@ -887,7 +887,7 @@ fun ConnectTab(
                                         ) {
                                             DeviceArtworkPlate(
                                                 os = h.os,
-                                                name = h.name,
+                                                name = h.hostName,
                                                 live = true,
                                                 modifier = Modifier.width(50.dp).height(34.dp),
                                                 cornerRadius = 7.dp,

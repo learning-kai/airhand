@@ -253,7 +253,7 @@ export function acknowledgePreferences(
 function loadAutoKeyboard(): AutoKeyboard {
   try {
     const saved = readLocal(AUTO_KEYBOARD_KEY);
-    return saved === "off" || saved === "virtual" ? saved : "system";
+    return isAutoKeyboard(saved) ? saved : "system";
   } catch {
     return "system";
   }
@@ -574,6 +574,12 @@ export const store = {
     set({ muteHostAudio });
     notePreferenceChange("shared.muteHostAudio");
   },
+  /** 专业模式（默认关闭，开启后显示局域网直连、SSH 终端等高级入口） */
+  setAdvancedMode: (advancedMode: boolean) => {
+    if (advancedMode === state.advancedMode) return;
+    saveLocal(ADVANCED_MODE_KEY, advancedMode ? "1" : "0");
+    set({ advancedMode });
+  },
   /** 自动双向同步剪贴板：记下来并立即同步到当前已打开的所有会话 */
   setAutoClipboardSync: (autoClipboardSync: boolean) => {
     if (autoClipboardSync === state.autoClipboardSync) return;
@@ -739,7 +745,7 @@ function applyPreferences(
     if (typeof shared.autoClipboardSync === "boolean") store.setAutoClipboardSync(shared.autoClipboardSync);
     if (typeof shared.showStats === "boolean") store.setShowStats(shared.showStats);
     if (typeof shared.devicePreview === "boolean") store.setDevicePreview(shared.devicePreview);
-    if (shared.autoKeyboard === "off" || shared.autoKeyboard === "system" || shared.autoKeyboard === "virtual") {
+    if (isAutoKeyboard(shared.autoKeyboard)) {
       store.setAutoKeyboard(shared.autoKeyboard);
     }
     if (typeof shared.themeMode === "string" && THEME_MODES.includes(shared.themeMode as ThemeMode)) {
@@ -748,7 +754,7 @@ function applyPreferences(
   }
   if (desktop) {
     const keyboard = desktop.autoKeyboard;
-    if (keyboard === "off" || keyboard === "system" || keyboard === "virtual") store.setAutoKeyboard(keyboard);
+    if (isAutoKeyboard(keyboard)) store.setAutoKeyboard(keyboard);
     if (typeof desktop.enhance === "string" && ENHANCE_LEVELS.includes(desktop.enhance as EnhanceLevel)) {
       store.setEnhance(desktop.enhance as EnhanceLevel);
     }
@@ -775,10 +781,6 @@ export function useSession(s: RemoteSession | undefined): number {
       const off = s.subscribe(fn);
       return () => void off();
     },
-  setAdvancedMode(v: boolean) {
-    try { writeLocal(ADVANCED_MODE_KEY, v ? "1" : "0"); } catch {}
-    patch({ advancedMode: v });
-  },
     [s],
   );
   const get = useCallback(() => (s ? s.getVersion() : 0), [s]);

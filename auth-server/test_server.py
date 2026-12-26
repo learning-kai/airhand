@@ -42,6 +42,9 @@ class AuthServerPostRegressionTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        if getattr(cls.mod, "_DB", None) is not None:
+            cls.mod._DB.close()
+            cls.mod._DB = None
         cls._tmpdir.cleanup()
 
     def setUp(self) -> None:
@@ -158,6 +161,9 @@ class RelayFabricTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        if getattr(cls.mod, "_DB", None) is not None:
+            cls.mod._DB.close()
+            cls.mod._DB = None
         cls._tmpdir.cleanup()
         os.environ.pop("ADMIN_TOKEN", None)
         os.environ.pop("TELEMETRY_TOKEN", None)

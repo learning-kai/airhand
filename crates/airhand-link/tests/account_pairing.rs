@@ -42,7 +42,7 @@ impl Gate for Host {
     }
     fn approve_pairing(
         &self,
-        request: secure::PairingApproval,
+        _: secure::PairingApproval,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(async { true })
     }
@@ -194,6 +194,7 @@ async fn only_confirmed_same_account_known_devices_skip_the_pin() {
     );
     account_pairing::register_refresher(None);
     account_isolation_scenarios().await;
+    lan_guest_scenarios().await;
 }
 
 struct LocalStore;
@@ -371,7 +372,7 @@ impl Gate for IsolatedHost {
     }
     fn approve_pairing(
         &self,
-        _: secure::PairingApproval,
+        request: secure::PairingApproval,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         use std::sync::atomic::Ordering;
         self.approvals.fetch_add(1, Ordering::Relaxed);

@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { type MsgKey, useT } from "../lib/i18n";
+import { IOS } from "../lib/ios";
 import type { RemoteSession } from "../lib/session";
+import { store, useStore } from "../lib/store";
 import { clampFloatingPosition, keyboardRows, keyLabel, keyStroke, modifiers, mouseAxis, toggleModifier,
   VirtualPad, wheelStep, type FloatingPosition, type Modifiers } from "../lib/virtualInput";
 import { IconChevron, IconClose, IconKeyboard, IconLock, IconMouse, IconPointer, IconSliders } from "./Icons";

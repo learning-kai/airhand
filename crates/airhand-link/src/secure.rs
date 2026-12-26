@@ -28,7 +28,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf;
 use spake2::{Ed25519Group, Identity as PakeId, Password, Spake2};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, info};
 
 use crate::{Problem, account_pairing};
@@ -998,7 +998,7 @@ where
     msg.truncate(m);
     reply.noise = Some(msg);
 
-    let (n, stream) = if pattern == Pattern::Known {
+    let (n, mut stream) = if pattern == Pattern::Known {
         (n, None)
     } else {
         send_step(send, &reply).await?;
@@ -1110,18 +1110,29 @@ where
         && !same_account
         && let Some(approval_id) = p.approval_id
     {
-        let approved = p
-            .gate
-            .approve_pairing(PairingApproval {
-                id: approval_id,
-                name: intro
-                    .name
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(64)
-                    .collect(),
-            })
-            .await;
+        let approval_req = PairingApproval {
+            id: approval_id,
+            name: intro
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect(),
+        };
+        let approved = if let Some(r) = stream.as_mut() {
+            let mut byte = [0u8; 1];
+            tokio::select! {
+                approved = p.gate.approve_pairing(approval_req) => approved,
+                read = r.read(&mut byte) => {
+                    match read {
+                        Ok(0) | Err(_) => bail!("controller disconnected while waiting for pairing approval"),
+                        Ok(_) => bail!("controller sent unexpected data before pairing approval"),
+                    }
+                }
+            }
+        } else {
+            p.gate.approve_pairing(approval_req).await
+        };
         if !approved {
             refused = Some(Refusal::Rejected);
             pairing.take();
