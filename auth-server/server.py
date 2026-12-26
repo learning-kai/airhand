@@ -258,6 +258,17 @@ _TELEMETRY_NODES: dict[int, dict[str, Any]] = {}
 _TELEMETRY_EDGE_SESSIONS: dict[int, dict[int, dict[str, Any]]] = {}
 _NODE_COMMANDS: list[dict[str, Any]] = []
 _NODE_CMD_SEQ = 0
+_D1_TELEM_STATE: dict[str, Any] = {
+    "last_flush_ms": 0,
+    "last_prune_ms": 0,
+    "last_meta_ms": 0,
+    "pending": [0, 0, 0, 0, 0],
+    "peak_bps": 0,
+    "max_sessions": 0,
+    "nodes_by_id": {},
+    "blocked_ips": [],
+    "pool": None,
+}
 AIRHAND_TICKET_PUBKEY_HEX = (os.environ.get("AIRHAND_TICKET_PUBKEY_HEX") or "").strip()
 
 
@@ -922,14 +933,22 @@ def normalize_relay_addrs(raw: Any) -> list[str]:
     return out
 
 
-def list_relay_pool(db: sqlite3.Connection) -> dict[str, Any]:
+def list_relay_pool(
+    db: sqlite3.Connection,
+    preloaded_rows: list[Any] | None = None,
+    preloaded_ticket_pubkey: str | None = None,
+) -> dict[str, Any]:
     """Return merged static + live telemetry directory for all Relay Fabric nodes."""
     t_now = now_ms()
-    rows = db.execute(
-        "SELECT id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, mode, "
-        "supports_tcp443, supports_backbone, draining, updated_at "
-        "FROM relay_nodes ORDER BY id ASC"
-    ).fetchall()
+    rows = (
+        preloaded_rows
+        if preloaded_rows is not None
+        else db.execute(
+            "SELECT id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, mode, "
+            "supports_tcp443, supports_backbone, draining, updated_at "
+            "FROM relay_nodes ORDER BY id ASC"
+        ).fetchall()
+    )
 
     relays_out: list[dict[str, Any]] = []
     backbone_map: dict[tuple[int, int], dict[str, Any]] = {}
@@ -1042,7 +1061,11 @@ def list_relay_pool(db: sqlite3.Connection) -> dict[str, Any]:
                 "online": bool(_TELEMETRY_STATE.get("relay_online")),
             })
 
-    ticket_pubkey = get_setting(db, "ticket_pubkey_hex", AIRHAND_TICKET_PUBKEY_HEX).strip()
+    ticket_pubkey = (
+        preloaded_ticket_pubkey.strip()
+        if preloaded_ticket_pubkey is not None
+        else get_setting(db, "ticket_pubkey_hex", AIRHAND_TICKET_PUBKEY_HEX).strip()
+    )
     return {
         "relays": relays_out,
         "backbone": list(backbone_map.values()),
@@ -2614,6 +2637,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             added.append(ip)
         db.commit()
         if added:
+            _D1_TELEM_STATE["last_meta_ms"] = 0
             record_audit(db, adm["email"], "admin.ip_ban", ",".join(added[:5]), self.client_ip(), f"封禁 {len(added)} 个 IP ({reason or '无备注'})", "warn")
         self.send_json(200, {"ok": True, "added": added})
 
@@ -2625,6 +2649,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         if ip:
             db.execute("DELETE FROM ip_blacklist WHERE ip = ?", (ip,))
             db.commit()
+            _D1_TELEM_STATE["last_meta_ms"] = 0
             record_audit(db, adm["email"], "admin.ip_unban", ip, self.client_ip(), "解除 IP 封禁", "info")
         self.send_json(200, {"ok": True})
 
@@ -3072,10 +3097,13 @@ class AuthHandler(BaseHTTPRequestHandler):
         title: str,
         detail: str = "",
     ) -> None:
-        db.execute(
-            "INSERT INTO telemetry_events (ts, level, event_type, title, detail) VALUES (?, ?, ?, ?, ?)",
-            (ts, level, event_type, title, detail),
-        )
+        sql = "INSERT INTO telemetry_events (ts, level, event_type, title, detail) VALUES (?, ?, ?, ?, ?)"
+        params = (ts, level, event_type, title, detail)
+        buf = getattr(self, "_d1_event_buf", None)
+        if buf is not None:
+            buf.append((sql, params))
+            return
+        db.execute(sql, params)
 
     def _is_telemetry_authorized(self) -> bool:
         tok = (self.headers.get("X-Telemetry-Token") or "").strip()
@@ -3101,6 +3129,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 return 0
 
         relay_id = max(1, _nonneg_int(body.get("relay_id", 1)))
+        self._d1_event_buf = [] if is_d1_db(db) else None
         node_mode = str(body.get("mode") or "hybrid").strip().lower()
         if node_mode not in ("hybrid", "signal", "relay"):
             node_mode = "hybrid"
@@ -3372,29 +3401,31 @@ class AuthHandler(BaseHTTPRequestHandler):
         cluster_relay_mbps = round(cluster_bps / 1_000_000.0, 2)
 
         hour_bucket = (t_now // 1000 // 3600) * 3600
-        db.execute(
-            """
-            INSERT INTO telemetry_hourly (
-                hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes, direct_bytes,
-                peak_relay_bps, max_sessions, samples
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-            ON CONFLICT(hour_bucket) DO UPDATE SET
-                video_bytes = video_bytes + excluded.video_bytes,
-                file_bytes = file_bytes + excluded.file_bytes,
-                audio_bytes = audio_bytes + excluded.audio_bytes,
-                ctrl_bytes = ctrl_bytes + excluded.ctrl_bytes,
-                direct_bytes = direct_bytes + excluded.direct_bytes,
-                peak_relay_bps = MAX(peak_relay_bps, excluded.peak_relay_bps),
-                max_sessions = MAX(max_sessions, excluded.max_sessions),
-                samples = samples + 1
-            """,
-            (hour_bucket, dv, df, da, dc, dd, cluster_bps, cluster_sessions),
-        )
-        db.execute("DELETE FROM telemetry_hourly WHERE hour_bucket < ?", (hour_bucket - 30 * 86400,))
-        db.execute(
-            "DELETE FROM telemetry_events WHERE id NOT IN "
-            "(SELECT id FROM telemetry_events ORDER BY id DESC LIMIT 500)"
-        )
+        d1_mode = is_d1_db(db)
+        if not d1_mode:
+            db.execute(
+                """
+                INSERT INTO telemetry_hourly (
+                    hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes, direct_bytes,
+                    peak_relay_bps, max_sessions, samples
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(hour_bucket) DO UPDATE SET
+                    video_bytes = video_bytes + excluded.video_bytes,
+                    file_bytes = file_bytes + excluded.file_bytes,
+                    audio_bytes = audio_bytes + excluded.audio_bytes,
+                    ctrl_bytes = ctrl_bytes + excluded.ctrl_bytes,
+                    direct_bytes = direct_bytes + excluded.direct_bytes,
+                    peak_relay_bps = MAX(peak_relay_bps, excluded.peak_relay_bps),
+                    max_sessions = MAX(max_sessions, excluded.max_sessions),
+                    samples = samples + 1
+                """,
+                (hour_bucket, dv, df, da, dc, dd, cluster_bps, cluster_sessions),
+            )
+            db.execute("DELETE FROM telemetry_hourly WHERE hour_bucket < ?", (hour_bucket - 30 * 86400,))
+            db.execute(
+                "DELETE FROM telemetry_events WHERE id NOT IN "
+                "(SELECT id FROM telemetry_events ORDER BY id DESC LIMIT 500)"
+            )
 
         st["last_report_ms"] = t_now
         st["current_relay_mbps"] = cluster_relay_mbps
@@ -3422,38 +3453,161 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "sessions": raw_sessions,
             }
 
-        # Auto-register newly joined nodes (and auto-fill missing cert_fp) so Edge Relays appear instantly in Admin UI
-        existing_node = db.execute("SELECT id, draining, cert_fp FROM relay_nodes WHERE id = ?", (relay_id,)).fetchone()
-        if existing_node is None and relay_addr:
-            db.execute(
-                "INSERT INTO relay_nodes (id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, "
-                "mode, supports_tcp443, supports_backbone, draining, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    relay_id,
-                    server_name or f"Relay-{relay_id}",
-                    node_region or "default",
-                    json.dumps([relay_addr]),
-                    node_cert_fp,
-                    node_cap_mbps,
-                    node_mode,
-                    1 if body.get("supports_tcp443", True) else 0,
-                    1 if (body.get("supports_backbone") or bool(raw_backbone)) else 0,
-                    1 if body.get("draining", False) else 0,
-                    t_now,
-                ),
-            )
-            node_draining = bool(body.get("draining", False))
-        elif existing_node is not None:
-            if not (existing_node["cert_fp"] or "").strip() and node_cert_fp:
-                db.execute("UPDATE relay_nodes SET cert_fp = ?, updated_at = ? WHERE id = ?", (node_cert_fp, t_now, relay_id))
-            node_draining = bool(existing_node["draining"])
-        else:
-            node_draining = bool(body.get("draining", False))
-        db.commit()
+        if d1_mode:
+            ds = _D1_TELEM_STATE
+            ds["pending"][0] += dv
+            ds["pending"][1] += df
+            ds["pending"][2] += da
+            ds["pending"][3] += dc
+            ds["pending"][4] += dd
+            ds["peak_bps"] = max(int(ds["peak_bps"]), cluster_bps)
+            ds["max_sessions"] = max(int(ds["max_sessions"]), cluster_sessions)
 
-        # Collect active IP blacklist + pending remote NOC commands for this node
-        blocked_ips = [str(r["ip"]) for r in db.execute("SELECT ip FROM ip_blacklist").fetchall()]
+            stmts: list[tuple[str, tuple[Any, ...]]] = []
+            ev_buf = self._d1_event_buf or []
+            self._d1_event_buf = None
+            if ev_buf:
+                stmts.extend(ev_buf)
+
+            if ds["last_flush_ms"] == 0 or (t_now - int(ds["last_flush_ms"])) >= 30_000:
+                pv, pf, pa, pc, pd = ds["pending"]
+                stmts.append(
+                    (
+                        """
+                        INSERT INTO telemetry_hourly (
+                            hour_bucket, video_bytes, file_bytes, audio_bytes, ctrl_bytes, direct_bytes,
+                            peak_relay_bps, max_sessions, samples
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        ON CONFLICT(hour_bucket) DO UPDATE SET
+                            video_bytes = video_bytes + excluded.video_bytes,
+                            file_bytes = file_bytes + excluded.file_bytes,
+                            audio_bytes = audio_bytes + excluded.audio_bytes,
+                            ctrl_bytes = ctrl_bytes + excluded.ctrl_bytes,
+                            direct_bytes = direct_bytes + excluded.direct_bytes,
+                            peak_relay_bps = MAX(peak_relay_bps, excluded.peak_relay_bps),
+                            max_sessions = MAX(max_sessions, excluded.max_sessions),
+                            samples = samples + 1
+                        """,
+                        (hour_bucket, pv, pf, pa, pc, pd, int(ds["peak_bps"]), int(ds["max_sessions"])),
+                    )
+                )
+                ds["pending"] = [0, 0, 0, 0, 0]
+                ds["peak_bps"] = 0
+                ds["max_sessions"] = 0
+                ds["last_flush_ms"] = t_now
+
+            if ds["last_prune_ms"] == 0 or (t_now - int(ds["last_prune_ms"])) >= 600_000:
+                stmts.append(("DELETE FROM telemetry_hourly WHERE hour_bucket < ?", (hour_bucket - 30 * 86400,)))
+                stmts.append((
+                    "DELETE FROM telemetry_events WHERE id NOT IN "
+                    "(SELECT id FROM telemetry_events ORDER BY id DESC LIMIT 500)",
+                    (),
+                ))
+                ds["last_prune_ms"] = t_now
+
+            need_meta = (
+                ds["last_meta_ms"] == 0
+                or (t_now - int(ds["last_meta_ms"])) >= 15_000
+                or relay_id not in ds["nodes_by_id"]
+                or ds["pool"] is None
+            )
+            idx_nodes = idx_ips = idx_pubkey = -1
+            if need_meta:
+                idx_nodes = len(stmts)
+                stmts.append((
+                    "SELECT id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, mode, "
+                    "supports_tcp443, supports_backbone, draining, updated_at "
+                    "FROM relay_nodes ORDER BY id ASC",
+                    (),
+                ))
+                idx_ips = len(stmts)
+                stmts.append(("SELECT ip FROM ip_blacklist", ()))
+                idx_pubkey = len(stmts)
+                stmts.append(("SELECT value FROM settings WHERE key = 'ticket_pubkey_hex'", ()))
+
+            if stmts:
+                results = db_batch(db, stmts)
+                if need_meta:
+                    node_rows = results[idx_nodes].fetchall()
+                    ip_rows = results[idx_ips].fetchall()
+                    pk_row = results[idx_pubkey].fetchone()
+                    pk_val = str(pk_row["value"]).strip() if pk_row is not None else AIRHAND_TICKET_PUBKEY_HEX
+                    nodes_by_id = {int(r["id"]): r for r in node_rows}
+                    existing_node = nodes_by_id.get(relay_id)
+                    if existing_node is None and relay_addr:
+                        db.execute(
+                            "INSERT OR IGNORE INTO relay_nodes (id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, "
+                            "mode, supports_tcp443, supports_backbone, draining, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                relay_id,
+                                server_name or f"Relay-{relay_id}",
+                                node_region or "default",
+                                json.dumps([relay_addr]),
+                                node_cert_fp,
+                                node_cap_mbps,
+                                node_mode,
+                                1 if body.get("supports_tcp443", True) else 0,
+                                1 if (body.get("supports_backbone") or bool(raw_backbone)) else 0,
+                                1 if body.get("draining", False) else 0,
+                                t_now,
+                            ),
+                        )
+                        node_rows = db.execute(
+                            "SELECT id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, mode, "
+                            "supports_tcp443, supports_backbone, draining, updated_at "
+                            "FROM relay_nodes ORDER BY id ASC"
+                        ).fetchall()
+                        nodes_by_id = {int(r["id"]): r for r in node_rows}
+                    elif existing_node is not None and not (existing_node["cert_fp"] or "").strip() and node_cert_fp:
+                        db.execute(
+                            "UPDATE relay_nodes SET cert_fp = ?, updated_at = ? WHERE id = ?",
+                            (node_cert_fp, t_now, relay_id),
+                        )
+                    ds["nodes_by_id"] = nodes_by_id
+                    ds["blocked_ips"] = [str(r["ip"]) for r in ip_rows]
+                    ds["pool"] = list_relay_pool(db, preloaded_rows=node_rows, preloaded_ticket_pubkey=pk_val)
+                    ds["last_meta_ms"] = t_now
+
+            existing_node = ds["nodes_by_id"].get(relay_id)
+            node_draining = bool(existing_node["draining"]) if existing_node is not None else bool(body.get("draining", False))
+            blocked_ips = list(ds["blocked_ips"])
+            pool = ds["pool"]
+        else:
+            # Auto-register newly joined nodes (and auto-fill missing cert_fp) so Edge Relays appear instantly in Admin UI
+            existing_node = db.execute("SELECT id, draining, cert_fp FROM relay_nodes WHERE id = ?", (relay_id,)).fetchone()
+            if existing_node is None and relay_addr:
+                db.execute(
+                    "INSERT INTO relay_nodes (id, name, region, addrs_json, cert_fp, bandwidth_cap_mbps, "
+                    "mode, supports_tcp443, supports_backbone, draining, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        relay_id,
+                        server_name or f"Relay-{relay_id}",
+                        node_region or "default",
+                        json.dumps([relay_addr]),
+                        node_cert_fp,
+                        node_cap_mbps,
+                        node_mode,
+                        1 if body.get("supports_tcp443", True) else 0,
+                        1 if (body.get("supports_backbone") or bool(raw_backbone)) else 0,
+                        1 if body.get("draining", False) else 0,
+                        t_now,
+                    ),
+                )
+                node_draining = bool(body.get("draining", False))
+            elif existing_node is not None:
+                if not (existing_node["cert_fp"] or "").strip() and node_cert_fp:
+                    db.execute("UPDATE relay_nodes SET cert_fp = ?, updated_at = ? WHERE id = ?", (node_cert_fp, t_now, relay_id))
+                node_draining = bool(existing_node["draining"])
+            else:
+                node_draining = bool(body.get("draining", False))
+            db.commit()
+
+            # Collect active IP blacklist + pending remote NOC commands for this node
+            blocked_ips = [str(r["ip"]) for r in db.execute("SELECT ip FROM ip_blacklist").fetchall()]
+            pool = list_relay_pool(db)
+
         cutoff_cmd = t_now - 300_000
         pending_cmds = []
         for cmd in _NODE_COMMANDS:
@@ -3475,7 +3629,6 @@ class AuthHandler(BaseHTTPRequestHandler):
                     "params": cmd["params"],
                 })
 
-        pool = list_relay_pool(db)
         self.send_json(
             200,
             {
@@ -3572,6 +3725,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             ),
         )
         db.commit()
+        _D1_TELEM_STATE["last_meta_ms"] = 0
         record_audit(
             db,
             actor,
@@ -3608,6 +3762,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             f"区域 {row['region']}，操作人 {actor}",
         )
         db.commit()
+        _D1_TELEM_STATE["last_meta_ms"] = 0
         record_audit(
             db,
             actor,
@@ -3637,6 +3792,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             f"操作人 {actor}",
         )
         db.commit()
+        _D1_TELEM_STATE["last_meta_ms"] = 0
         record_audit(
             db,
             actor,
@@ -3660,6 +3816,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             rid = 0
         cur = db.execute("DELETE FROM relay_nodes WHERE id = ?", (rid,))
         db.commit()
+        _D1_TELEM_STATE["last_meta_ms"] = 0
         _TELEMETRY_NODES.pop(rid, None)
         _TELEMETRY_EDGE_SESSIONS.pop(rid, None)
         if cur.rowcount == 0:
@@ -3733,6 +3890,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason",
                 (ip_str, f"NOC kicked host #{code} by {actor}", now_ms()),
             )
+            _D1_TELEM_STATE["last_meta_ms"] = 0
         cmd = enqueue_node_command(0, "coordinator", "kick_host", {"code": code}, actor)
         t_now = now_ms()
         extra = f" 并拉黑 IP {ip_str}" if (ban_ip and ip_str) else ""
