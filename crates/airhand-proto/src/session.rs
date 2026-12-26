@@ -285,7 +285,7 @@ pub struct VirtualDisplaySpec {
     /// 像素高度（480..=3840，偶数）
     #[n(1)]
     pub height: u16,
-    /// 刷新率（30..=120 Hz，默认 60）
+    /// 刷新率（30..=240 Hz，默认 60）
     #[n(2)]
     #[serde(default = "default_virtual_display_hz")]
     pub hz: u8,
@@ -310,7 +310,7 @@ impl VirtualDisplaySpec {
     pub const MIN_SIDE: u16 = 480;
     pub const MAX_SIDE: u16 = 3840;
     pub const MIN_HZ: u8 = 30;
-    pub const MAX_HZ: u8 = 120;
+    pub const MAX_HZ: u8 = 240;
 
     /// 范围校验并对齐到偶数
     pub fn sanitized(mut self) -> Self {
@@ -1215,7 +1215,7 @@ pub const INPUT_MAX_AGE: Duration = Duration::from_secs(2);
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct QualitySettings {
-    /// 最大帧率 1..=120
+    /// 最大帧率 1..=240
     pub fps: u8,
     /// 目标码率 kbps
     pub bitrate_kbps: u32,
@@ -1338,9 +1338,11 @@ impl Default for QualitySettings {
 }
 
 impl QualitySettings {
+    pub const MAX_FPS: u8 = 240;
+
     /// 范围校验；不认识的编码格式按 H.264、传输方式按自动处理
     pub fn sanitized(mut self) -> Self {
-        self.fps = self.fps.clamp(1, 120);
+        self.fps = self.fps.clamp(1, Self::MAX_FPS);
         self.bitrate_kbps = self.bitrate_kbps.clamp(100, 200_000);
         self.codec = self.codec.or_h264();
         self
@@ -1501,6 +1503,19 @@ impl InputEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_refresh_survives_sanitizing_and_wire_encoding() {
+        for hz in [120, 144, 165, 180, 240, 255] {
+            let quality = QualitySettings { fps: hz, ..Default::default() }.sanitized();
+            let display = VirtualDisplaySpec { hz, ..Default::default() }.sanitized();
+            let encoded = minicbor::to_vec((quality, display)).unwrap();
+            let (decoded, monitor): (QualitySettings, VirtualDisplaySpec) =
+                minicbor::decode(&encoded).unwrap();
+            assert_eq!(decoded.fps, hz.min(240));
+            assert_eq!(monitor.hz, hz.min(240));
+        }
+    }
 
     #[test]
     fn coalesce_keeps_order_and_sums_deltas() {

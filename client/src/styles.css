@@ -1507,6 +1507,44 @@ select.sp-input option {
   align-items: center;
   gap: 2px;
 }
+.extend-size select, .extend-size input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--glass-2);
+  padding: 6px 9px;
+  font-size: 16px;
+}
+.extend-refresh {
+  display: grid;
+  grid-template-columns: 1fr minmax(94px, 44%);
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.extend-dimensions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+.extend-dimensions button {
+  min-height: 40px;
+  color: var(--accent);
+  padding-inline: 8px;
+}
+.extend-dimensions button:disabled {
+  opacity: .48;
+}
+/* 显示器菜单的一行：选它 + 右边放到单独窗口里 / 放回来的按钮 */
+.dd-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
 .dd-row > .dd-item {
   flex: 1;
   min-width: 0;
@@ -3257,6 +3295,15 @@ select.sp-input option {
 }
 .qp-label[for] {
   cursor: pointer;
+}
+.qp-grid .segmented.qp-fps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.qp-grid .qp-fps button {
+  min-width: 0;
+  padding-inline: 2px;
+  font-variant-numeric: tabular-nums;
 }
 .qp-grid .switch {
   justify-self: end;

@@ -2178,19 +2178,21 @@ private fun Quality(session: RemoteSession) {
             simpleMode = !appSettings.advancedMode,
         ) { preset ->
             sliderPos = null
-            session.setQuality(preset.quality(q.codec, q.hdr))
+            session.setQuality(preset.quality(q.codec, q.hdr), manualLimit = false)
         }
     }
 
     HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
 
-    // 可单独调节帧率，保留当前码率上限。
+    StreamResolutionPicker(session)
+
+    // 预设自动匹配帧率，手动设置的码率保持不变。
     Text(stringResource(R.string.quality_fps), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
     FlowRow(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(15, 24, 30, 60, 90, 120).forEach { fps ->
+        (listOf(15, 24, 30) + VirtualDisplaySpec.REFRESH_RATES).forEach { fps ->
             FilterChip(
                 selected = q.fps == fps,
-                onClick = { session.setQuality(q.copy(fps = fps)) },
+                onClick = { session.setFps(fps) },
                 label = { Text("$fps fps") },
             )
         }
@@ -2253,6 +2255,33 @@ private fun Quality(session: RemoteSession) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
         )
+    }
+}
+
+/** The streaming cap is independent of the remote desktop / virtual monitor size. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun StreamResolutionPicker(session: RemoteSession) {
+    val quality by session.quality.collectAsState()
+    val video by session.videoSize.collectAsState()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)) {
+        Text(stringResource(R.string.stream_short_edge), style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (short in listOf(720, 1080, 1440, 2160, 0)) {
+                FilterChip(
+                    selected = quality.maxShort == short,
+                    onClick = { session.setQuality(quality.copy(maxShort = short), manualLimit = true) },
+                    label = { Text(if (short == 0) stringResource(R.string.preset_native) else "${short}p") },
+                )
+            }
+        }
+        video?.let { (width, height) ->
+            Text(
+                stringResource(R.string.stream_received_size, width, height),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -2364,11 +2393,15 @@ private fun VideoCategoryPage(
             }
             FilterChip(
                 selected = settings.phoneScale == m,
-                onClick = { onUpdate { it.copy(phoneScale = m) } },
+                onClick = {
+                    if (m == ScaleMode.FIT) view.fit()
+                    onUpdate { it.copy(phoneScale = m) }
+                },
                 label = { Text(stringResource(labelRes)) },
             )
         }
     }
+    if (settings.phoneScale == ScaleMode.FIT) ScreenMarginPicker(session)
     if (view.zoomed) {
         MenuRow(stringResource(R.string.menu_fit), stringResource(R.string.menu_fit_desc)) {
             view.fit()
@@ -2785,7 +2818,8 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
     val dm = ctx.resources.displayMetrics
     val defaultHz = remember(ctx, os) { if (os == OsKind.MAC) 60 else deviceMaxRefreshHz(ctx) }
     LaunchedEffect(session, cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, defaultHz) {
-        session.seedExtendSpec(VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = defaultHz))
+        val (width, height) = session.windowPixels.value ?: (dm.widthPixels to dm.heightPixels)
+        session.seedExtendSpec(VirtualDisplaySpec.matchScreen(width, height, hz = defaultHz))
     }
     val hint = when (s) {
         ExtendState.UNAVAILABLE -> stringResource(
@@ -2809,7 +2843,7 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
         trailingContent = {
             YunshuSwitch(
                 checked = s.active,
-                onCheckedChange = { on -> session.setExtend(if (on) currentSpec else null) },
+                onCheckedChange = { on -> if (on) session.startSelectedDisplay() else session.setExtend(null) },
                 enabled = s.usable,
             )
         },
@@ -2817,7 +2851,7 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = s.usable) {
-                session.setExtend(if (s.active) null else currentSpec)
+                if (s.active) session.setExtend(null) else session.startSelectedDisplay()
             }
             .padding(horizontal = 8.dp),
     )

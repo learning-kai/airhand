@@ -301,15 +301,17 @@
     <string name="preset_balanced">均衡</string>
     <string name="preset_balanced_desc">1080p · 30 fps · 4 Mbps</string>
     <string name="preset_smooth">流畅</string>
-    <string name="preset_smooth_desc">1080p · 60 fps · 8 Mbps</string>
+    <string name="preset_smooth_desc">1080p · 60 fps · 12 Mbps</string>
     <string name="preset_hd">高清</string>
-    <string name="preset_hd_desc">1440p · 60 fps · 16 Mbps</string>
+    <string name="preset_hd_desc">1440p · 60 fps · 24 Mbps</string>
     <string name="preset_native">原画</string>
     <string name="preset_native_desc">原始分辨率 · 60 fps · 30 Mbps</string>
     <string name="preset_ultra">极清高刷</string>
     <string name="preset_ultra_desc">原始分辨率 · 90 fps · 60 Mbps，适合高刷屏与宽带直连</string>
     <string name="preset_extreme">极限流畅</string>
     <string name="preset_extreme_desc">原始分辨率 · 120 fps · 自适应码率，最高 150 Mbps</string>
+    <string name="stream_short_edge">串流分辨率上限（短边）</string>
+    <string name="stream_received_size">当前收到的画面 · %1$d × %2$d</string>
     <string name="quality_fps">目标帧率</string>
     <string name="quality_bitrate">码率上限</string>
     <string name="quality_custom">自定义</string>
@@ -490,6 +492,8 @@
     <string name="extend_unavailable_mac">对方 Mac 不支持创建虚拟显示器</string>
     <string name="extend_unavailable_linux">对方 Linux 电脑用不了：没有可用的空闲 X11 RandR 输出或 CRTC</string>
     <string name="extend_not_allowed">对方电脑尚未开启“允许扩展虚拟副屏”，请先在对方电脑的 AirHand 设置中开启后再试</string>
+    <string name="screen_margin">圆角与挖孔留边</string>
+    <string name="screen_margin_auto">自动避让</string>
     <string name="extend_resolution">屏幕比例与分辨率</string>
     <string name="extend_follow_screen">跟随屏幕 · %1$d×%2$d</string>
     <string name="extend_manual">手动设置</string>
@@ -497,6 +501,7 @@
     <string name="extend_width">宽度</string>
     <string name="extend_height">高度</string>
     <string name="extend_size_hint">宽高需为 480–3840 之间的偶数</string>
+    <string name="extend_apply_start">应用并开启</string>
     <string name="extend_apply">应用</string>
     <string name="extend_refresh_rate">刷新率</string>
     <string name="hz_value">%1$d Hz</string>

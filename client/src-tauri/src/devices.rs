@@ -411,7 +411,7 @@ fn quality_from(item: &Item) -> Option<QualitySettings> {
     Some(QualitySettings {
         fps: u8::try_from(int("fps")?)
             .ok()
-            .filter(|f| (1..=120).contains(f))?,
+            .filter(|f| (1..=QualitySettings::MAX_FPS).contains(f))?,
         bitrate_kbps: u32::try_from(int("bitrate_kbps")?).ok()?,
         max_short: u16::try_from(int("max_short")?).ok()?,
         adaptive: t.get("adaptive").and_then(Item::as_bool)?,

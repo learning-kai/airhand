@@ -47,8 +47,8 @@ data class Quality(
 enum class Preset(val id: String, val fps: Int, val kbps: Int, val maxShort: Int, val adaptive: Boolean = true) {
     SAVER("saver", 24, 1200, 720),
     BALANCED("balanced", 30, 4000, 1080),
-    SMOOTH("smooth", 60, 8000, 1080),
-    HD("hd", 60, 16000, 1440),
+    SMOOTH("smooth", 60, 12000, 1080),
+    HD("hd", 60, 24000, 1440),
     NATIVE("native", 60, 30000, 0),
     ULTRA("ultra", 90, 60000, 0),
     EXTREME("extreme", 120, 150000, 0);
@@ -58,9 +58,9 @@ enum class Preset(val id: String, val fps: Int, val kbps: Int, val maxShort: Int
 
     /** 按目标帧率生成画质设置：高于预设帧率时按比例放宽码率上限（仍受自适应码率控制） */
     fun qualityForFps(codec: Codec, targetFps: Int, hdr: Boolean = false): Quality {
-        val chosenFps = targetFps.coerceIn(1, 120)
+        val chosenFps = targetFps.coerceIn(1, VirtualDisplaySpec.MAX_HZ)
         val scaledKbps = if (chosenFps > fps) {
-            ((kbps.toLong() * (fps + chosenFps)) / (2L * fps)).toInt().coerceAtMost(60_000)
+            ((kbps.toLong() * (fps + chosenFps)) / (2L * fps)).toInt().coerceAtMost(200_000)
         } else {
             kbps
         }
@@ -76,6 +76,14 @@ enum class Preset(val id: String, val fps: Int, val kbps: Int, val maxShort: Int
         fun of(id: String?) = entries.firstOrNull { it.id == id } ?: DEFAULT
         fun match(q: Quality) = entries.firstOrNull {
             it.fps == q.fps && it.kbps == q.kbps && it.maxShort == q.maxShort && it.adaptive == q.adaptive
+        }
+
+        fun withFrameRate(q: Quality, fps: Int): Quality {
+            val rate = fps.coerceIn(1, VirtualDisplaySpec.MAX_HZ)
+            val preset = entries.firstOrNull {
+                it.qualityForFps(q.codec, q.fps, q.hdr).copy(drawCursor = q.drawCursor) == q
+            }
+            return q.copy(fps = rate, kbps = preset?.qualityForFps(q.codec, rate)?.kbps ?: q.kbps)
         }
 
         fun matchMonitor(q: Quality): Preset? = entries.firstOrNull {
@@ -416,22 +424,19 @@ data class VirtualDisplaySpec(
     }
 
     companion object {
-        val REFRESH_RATES = listOf(60, 90, 120)
+        const val MAX_HZ = 240
+        val REFRESH_RATES = listOf(60, 90, 120, 144, 165, 180, MAX_HZ)
 
-        /** 将设备上报的屏幕刷新率归档到支持的副屏刷新率档位（60 / 90 / 120 Hz） */
-        fun snapHz(rawHz: Float): Int = when {
-            rawHz >= 110f -> 120
-            rawHz >= 80f -> 90
-            else -> 60
-        }
+        /** Allow fractional panel rates without rounding up to an unsupported display mode. */
+        fun snapHz(rawHz: Float): Int = REFRESH_RATES.lastOrNull { it <= rawHz + 1f } ?: 60
 
         /** 按同一缩放因子匹配窗口，兼顾小窗、超宽屏和竖屏，输出协议支持的偶数像素。 */
         fun matchScreen(screenW: Int, screenH: Int, hz: Int = 60, hidpi: Boolean = false): VirtualDisplaySpec {
             val w = screenW.coerceAtLeast(1)
             val h = screenH.coerceAtLeast(1)
-            val scale = maxOf(1.0, 480.0 / minOf(w, h)).coerceAtMost(2560.0 / maxOf(w, h))
-            fun even(side: Int) = ((side * scale / 2).roundToInt() * 2).coerceIn(480, 2560)
-            return VirtualDisplaySpec(even(w), even(h), hz.coerceIn(30, 120), hidpi)
+            val scale = maxOf(1.0, 480.0 / minOf(w, h)).coerceAtMost(minOf(3840.0 / maxOf(w, h), 2160.0 / minOf(w, h)))
+            fun even(side: Int) = ((side * scale / 2).roundToInt() * 2).coerceIn(480, 3840)
+            return VirtualDisplaySpec(even(w), even(h), hz.coerceIn(30, MAX_HZ), hidpi)
         }
 
         fun validSide(value: Int) = value in 480..3840 && value % 2 == 0

@@ -1,4 +1,4 @@
-/* Video uses the entire viewport. Inset only controls that need to be readable or tappable. */
+/* Fit uses the safe viewport. Fill and native zoom retain edge-to-edge video. */
 .os-ios #root:has(.phone-session) { background: #05060a; padding: 0; }
 .phone-session { min-width: 0; overflow: hidden; }
 .phone-session button, .phone-resume button { touch-action: manipulation; }
@@ -6,6 +6,9 @@
   align-items: safe center;
   justify-content: safe center;
   overflow: hidden;
+}
+.phone-session .phone-canvas.safe-fit {
+  inset: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
 }
 .phone-session .phone-viewport {
   position: absolute;

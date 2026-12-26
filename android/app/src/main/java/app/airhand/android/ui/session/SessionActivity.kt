@@ -170,10 +170,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                 }
             }
         }
+        lifecycleScope.launch {
+            s.extraMarginPercent.collect { view.extraMarginPercent = it }
+        }
         // 画质/目标帧率变化时实时按整数倍刷新率策略更新屏幕模式与 Surface 帧率提示（吸收自 PR #100）
         lifecycleScope.launch {
             s.quality.collect { q ->
                 applyDisplayRefreshRate(q.fps)
+                onViewportChanged()
             }
         }
         // 对方复制了文本：已经写进本机剪贴板，提示一下
@@ -392,7 +396,9 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     /** 上报当前全屏物理像素、DPI 与屏幕刷新率，用于自适应分辨率及横竖屏热重协商（不销毁 Surface） */
     private fun reportDisplayPref() {
         val dm = resources.displayMetrics
-        val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val (w, h) = if (::view.isInitialized && view.viewportWidth > 0 && view.viewportHeight > 0) {
+            view.viewportWidth to view.viewportHeight
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.currentWindowMetrics.bounds
             bounds.width() to bounds.height()
         } else {
@@ -409,7 +415,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             val d = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
             d?.refreshRate ?: 60f
         }.getOrDefault(60f)
-        val refreshHz = VirtualDisplaySpec.snapHz(rawHz).coerceIn(30, 120)
+        val refreshHz = VirtualDisplaySpec.snapHz(rawHz)
         session?.updateDisplayPref(w, h, dm.densityDpi, refreshHz)
     }
 
@@ -545,6 +551,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         return ::view.isInitialized && isLive && !inPip.value && view.handleWindowGenericMotionEvent(ev)
     }
 
+    override fun onViewportChanged() {
+        if (inPip.value || isFinishing || isDestroyed) return
+        // The temporary IME viewport must not change the host's desktop resolution.
+        val insets = androidx.core.view.ViewCompat.getRootWindowInsets(view)
+        if (insets?.isVisible(WindowInsetsCompat.Type.ime()) == true) return
+        reportDisplayPref()
+    }
+
     override fun onSurface(surface: Surface?) {
         session?.setSurface(surface)
     }
@@ -591,11 +605,16 @@ internal fun currentDisplay(ctx: Context): Display? =
         null
     } ?: (ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay
 
-/** 检测本机屏幕支持的最高刷新率并归档为 60 / 90 / 120 Hz */
+/** 仅使用当前物理分辨率下可用的刷新率 */
 fun deviceMaxRefreshHz(ctx: Context): Int {
     val d = currentDisplay(ctx) ?: return 60
     val maxHz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        runCatching { d.supportedModes.maxOfOrNull { it.refreshRate } }.getOrNull() ?: d.refreshRate
+        runCatching {
+            val current = d.mode
+            d.supportedModes.filter {
+                it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+            }.maxOfOrNull { it.refreshRate }
+        }.getOrNull() ?: d.refreshRate
     } else {
         d.refreshRate
     }

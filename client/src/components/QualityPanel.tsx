@@ -4,14 +4,14 @@ import { useT } from "../lib/i18n";
 import { IOS } from "../lib/ios";
 import { CODEC_PRIORITY, codecUsable } from "../lib/codec";
 import { ENHANCE_LEVELS } from "../lib/enhance";
-import { CODEC_LABEL, codecHint, presetSettings } from "../lib/presets";
+import { CODEC_LABEL, codecHint, presetSettings, REFRESH_RATES, withFrameRate } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useStore } from "../lib/store";
 import { IconClose, IconInfo } from "./Icons";
 import { Popover } from "./Popover";
 import { QualityPicker } from "./QualityPicker";
 
-const FPS = [15, 24, 30, 60, 90, 120];
+const FPS = [15, 24, 30, ...REFRESH_RATES];
 /** 没有 label 的是"原始分辨率"（文字随界面语言） */
 const RES: { v: number; label?: string }[] = [
   { v: 720, label: "720p" },
@@ -117,9 +117,9 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
           </div>
 
           <Label text={t("quality.fps")} />
-          <div className="segmented">
+          <div className="segmented qp-fps">
             {FPS.map((f) => (
-              <button key={f} className={cur.fps === f ? "active" : ""} onClick={() => apply({ fps: f })}>
+              <button key={f} className={cur.fps === f ? "active" : ""} onClick={() => apply(withFrameRate(cur, f))}>
                 {f}
               </button>
             ))}

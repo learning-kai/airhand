@@ -158,7 +158,7 @@ class ProtocolTest {
             ExtendState.entries.filter { it.usable },
         )
         assertEquals(VirtualDisplaySpec(2560, 1600), VirtualDisplaySpec.matchScreen(2560, 1600))
-        assertEquals(VirtualDisplaySpec(2560, 1600), VirtualDisplaySpec.matchScreen(3200, 2000))
+        assertEquals(VirtualDisplaySpec(3200, 2000), VirtualDisplaySpec.matchScreen(3200, 2000))
         assertEquals(VirtualDisplaySpec(1200, 1920), VirtualDisplaySpec(1920, 1200).swapped())
     }
 

@@ -175,12 +175,12 @@ class VideoDecoder(
     }
 
     private fun applySurfaceFrameRate(s: Surface, fps: Int) {
-        // 严禁把 60fps 视频流用 CHANGE_FRAME_RATE_ALWAYS 强行把 120/144Hz 屏幕降频到 60Hz：
-        // 优先向 SurfaceFlinger 投票本机最高刷新率（或至少 max(fps, 120)），把 VSync 等待从 16.7ms 压到 6.9~8.3ms。
+        // Match the window's selected mode. Voting above the panel limit can
+        // cause SurfaceFlinger to ignore both requests on some devices.
         val voteHz = when {
-            displayMaxHz >= 90f -> maxOf(displayMaxHz, fps.toFloat())
-            fps > 0 -> maxOf(fps.toFloat(), 120f)
-            else -> return
+            fps <= 0 -> 0f
+            displayMaxHz > 0f -> displayMaxHz
+            else -> fps.toFloat()
         }
         val strategy = if (displayMaxHz >= 90f) {
             Surface.CHANGE_FRAME_RATE_ALWAYS
@@ -1184,7 +1184,7 @@ internal object DecoderQueueBudget {
 
     // 追帧时也要定期提交画面，避免高刷设备积压几帧就连续 100ms 不更新。
     fun skipForCatchUp(pending: Int, ageNs: Long, sinceOutputNs: Long, targetFps: Int): Boolean {
-        val frameNs = 1_000_000_000L / targetFps.coerceIn(30, 120)
+        val frameNs = 1_000_000_000L / targetFps.coerceIn(30, 240)
         return pending > 0 && (pending >= 2 || ageNs >= 2 * frameNs) &&
             sinceOutputNs < frameNs + frameNs / 2
     }

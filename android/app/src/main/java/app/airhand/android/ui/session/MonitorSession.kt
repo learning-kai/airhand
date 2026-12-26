@@ -479,7 +479,7 @@ private fun MonitorSettingsSheet(
             HorizontalDivider(Modifier.padding(vertical = 10.dp, horizontal = 16.dp))
             ExtendSizePicker(session, os)
 
-            // 1.5 刷新率（Windows / Linux 虚拟显示器支持 60 / 90 / 120 Hz；macOS 私有接口仅支持 60 Hz）
+            // macOS 虚拟显示器固定为 60 Hz
             if (os != OsKind.MAC) {
                 HorizontalDivider(Modifier.padding(vertical = 10.dp, horizontal = 16.dp))
                 Text(
@@ -512,9 +512,11 @@ private fun MonitorSettingsSheet(
                     custom = quality.takeIf { current == null },
                     monitorHz = spec.hz,
                 ) { preset ->
-                    session.setQuality(preset.monitorQuality(quality.codec, spec.hz, quality.hdr))
+                    session.setQuality(preset.monitorQuality(quality.codec, spec.hz, quality.hdr), manualLimit = false)
                 }
             }
+
+            StreamResolutionPicker(session)
 
             // 3. 编码格式
             val usableCodecs = session.usableCodecs()
@@ -585,6 +587,7 @@ private fun MonitorSettingsSheet(
                     )
                 }
             }
+            if (scaleMode == ScaleMode.FIT) ScreenMarginPicker(session)
             ListItem(
                 headlineContent = { Text(stringResource(R.string.show_stats)) },
                 trailingContent = { YunshuSwitch(checked = showStats, onCheckedChange = onShowStats) },

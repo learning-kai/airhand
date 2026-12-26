@@ -39,11 +39,31 @@ private val sizesByRatio = linkedMapOf(
     "21:9" to listOf(2520 to 1080, 3360 to 1440),
 )
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ScreenMarginPicker(session: RemoteSession) {
+    val current by session.extraMarginPercent.collectAsState()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Text(stringResource(R.string.screen_margin), style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (percent in listOf(0, 4, 8)) {
+                FilterChip(
+                    selected = current == percent,
+                    onClick = { session.extraMarginPercent.value = percent },
+                    label = { Text(if (percent == 0) stringResource(R.string.screen_margin_auto) else "+$percent%") },
+                )
+            }
+        }
+    }
+}
+
 /** 副屏模式和远控菜单共用。编辑数值期间只在点击应用时调整虚拟显示器。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ExtendSizePicker(session: RemoteSession, os: OsKind) {
     val spec by session.extendSpec.collectAsState()
+    val state by session.extendState.collectAsState()
+    val startOnApply = state?.usable == true && state?.active == false && !session.monitorMode
     val window by session.windowPixels.collectAsState()
     val follow by session.followScreen.collectAsState()
     val rotate by session.rotateExtend.collectAsState()
@@ -99,7 +119,11 @@ internal fun ExtendSizePicker(session: RemoteSession, os: OsKind) {
                 sizesByRatio.keys.forEach { key ->
                     FilterChip(
                         selected = ratio == key,
-                        onClick = { ratio = key },
+                        onClick = {
+                            ratio = key
+                            val (x, y) = sizesByRatio.getValue(key).minBy { kotlin.math.abs(it.second - short) }
+                            if (portrait) choose(y, x) else choose(x, y)
+                        },
                         label = { Text(if (portrait) key.split(':').reversed().joinToString(":") else key) },
                     )
                 }
@@ -141,8 +165,14 @@ internal fun ExtendSizePicker(session: RemoteSession, os: OsKind) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
-                Button(onClick = { choose(requestedW, requestedH) }, enabled = valid) {
-                    Text(stringResource(R.string.extend_apply))
+                Button(
+                    onClick = {
+                        choose(requestedW, requestedH)
+                        if (startOnApply) session.startSelectedDisplay()
+                    },
+                    enabled = valid,
+                ) {
+                    Text(stringResource(if (startOnApply) R.string.extend_apply_start else R.string.extend_apply))
                 }
             }
             if (!valid) {

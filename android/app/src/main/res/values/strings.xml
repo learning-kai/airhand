@@ -307,15 +307,17 @@
     <string name="preset_balanced">Balanced</string>
     <string name="preset_balanced_desc">1080p · 30 fps · 4 Mbps</string>
     <string name="preset_smooth">Smooth</string>
-    <string name="preset_smooth_desc">1080p · 60 fps · 8 Mbps</string>
+    <string name="preset_smooth_desc">1080p · 60 fps · 12 Mbps</string>
     <string name="preset_hd">HD</string>
-    <string name="preset_hd_desc">1440p · 60 fps · 16 Mbps</string>
+    <string name="preset_hd_desc">1440p · 60 fps · 24 Mbps</string>
     <string name="preset_native">Original</string>
     <string name="preset_native_desc">Native resolution · 60 fps · 30 Mbps</string>
     <string name="preset_ultra">Ultra</string>
     <string name="preset_ultra_desc">Native resolution · 90 fps · 60 Mbps, for high-refresh screens</string>
     <string name="preset_extreme">Extreme</string>
     <string name="preset_extreme_desc">Native resolution · 120 fps · Adaptive up to 150 Mbps</string>
+    <string name="stream_short_edge">Stream resolution limit (short edge)</string>
+    <string name="stream_received_size">Received video · %1$d × %2$d</string>
     <string name="quality_fps">Frame rate</string>
     <string name="quality_bitrate">Bitrate limit</string>
     <string name="quality_custom">Custom</string>
@@ -496,6 +498,8 @@
     <string name="extend_unavailable_mac">Not available on the remote Mac</string>
     <string name="extend_unavailable_linux">Not available on the remote Linux computer: no free X11 RandR output/CRTC was found</string>
     <string name="extend_not_allowed">The remote computer hasn\'t enabled virtual display extension yet. Turn it on in AirHand settings on that computer and try again.</string>
+    <string name="screen_margin">Corner and cutout margins</string>
+    <string name="screen_margin_auto">Automatic</string>
     <string name="extend_resolution">Aspect ratio &amp; resolution</string>
     <string name="extend_follow_screen">Auto · %1$d×%2$d</string>
     <string name="extend_manual">Manual</string>
@@ -503,6 +507,7 @@
     <string name="extend_width">Width</string>
     <string name="extend_height">Height</string>
     <string name="extend_size_hint">Enter even dimensions from 480 to 3840</string>
+    <string name="extend_apply_start">Apply &amp; start</string>
     <string name="extend_apply">Apply</string>
     <string name="extend_refresh_rate">Refresh rate</string>
     <string name="hz_value">%1$d Hz</string>

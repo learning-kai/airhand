@@ -19,6 +19,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PointerIcon
+import android.view.RoundedCorner
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -64,6 +65,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     interface Host {
         fun onSurface(surface: Surface?)
+        fun onViewportChanged()
 
         /** 画面放大了 / 缩回去了：整个画面现在显示多大（本机像素），用来向对方要更清楚的画面 */
         fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
@@ -85,6 +87,16 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     private var videoW = 0
     private var videoH = 0
     private val content = RectF()
+    private var margins = ScreenMargins()
+    private val windowLocation = IntArray(2)
+    internal val viewportWidth get() = width - margins.left - margins.right
+    internal val viewportHeight get() = height - margins.top - margins.bottom
+    internal var extraMarginPercent = 0
+        set(value) {
+            if (field == value) return
+            field = value
+            updateViewport(resetZoom = true)
+        }
     private val metrics = resources.displayMetrics
     private val density = metrics.density
     private val viewConfig = ViewConfiguration.get(context)
@@ -243,6 +255,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         setBackgroundColor(Color.BLACK)
         clipChildren = true
         surfaceView.setZOrderOnTop(false)
+        setOnApplyWindowInsetsListener { _, insets ->
+            post { if (isAttachedToWindow) updateViewport(resized = true) }
+            insets
+        }
         surfaceView.holder.addCallback(this)
         addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -279,16 +295,42 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         if (keep) zoomAround(cx, cy) else fit()
     }
 
-    /**
-     * 画面怎样放进视图（电视用）：完整显示 / 铺满（裁掉超出的部分）/ 拉伸。
-     * 只有完整显示时才能双指放大（手机一直是完整显示）
-     */
+    /** 仅完整显示避开圆角和挖孔，并支持双指缩放。 */
     var scaleMode = ScaleMode.FIT
         set(v) {
             if (field == v) return
             field = v
-            fit()
+            updateViewport(resetZoom = true)
         }
+
+    private fun updateViewport(resetZoom: Boolean = false, resized: Boolean = false) {
+        if (width <= 0 || height <= 0) return
+        var next = ScreenMargins()
+        if (scaleMode == ScaleMode.FIT) {
+            val insets = rootWindowInsets
+            val cutout = if (Build.VERSION.SDK_INT >= 28) insets?.displayCutout else null
+            getLocationInWindow(windowLocation)
+            val x = windowLocation[0]
+            val y = windowLocation[1]
+            val obstruction = ScreenMargins(
+                (cutout?.safeInsetLeft ?: 0) - x,
+                (cutout?.safeInsetTop ?: 0) - y,
+                (cutout?.safeInsetRight ?: 0) - (rootView.width - x - width),
+                (cutout?.safeInsetBottom ?: 0) - (rootView.height - y - height),
+            )
+            val radius = if (Build.VERSION.SDK_INT >= 31) {
+                (RoundedCorner.POSITION_TOP_LEFT..RoundedCorner.POSITION_BOTTOM_LEFT)
+                    .maxOf { insets?.getRoundedCorner(it)?.radius ?: 0 }
+            } else 0
+            // Some OEMs report zero on rounded phones. Keep a small floor on handsets only.
+            val floor = if (resources.configuration.smallestScreenWidthDp in 1..599) (32 * density).roundToInt() else 0
+            next = ScreenMargins.fit(width, height, obstruction, maxOf(radius, floor), extraMarginPercent)
+        }
+        val changed = next != margins
+        margins = next
+        if (changed || resetZoom) fit()
+        if (changed || resized) host.onViewportChanged()
+    }
 
     /** 画面恢复为没有放大时的样子（按 [scaleMode]） */
     fun fit() {
@@ -298,7 +340,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         } else {
             val sx = width.toFloat() / videoW
             val sy = height.toFloat() / videoH
-            val s = if (scaleMode == ScaleMode.FILL) max(sx, sy) else min(sx, sy)
+            val s = if (scaleMode == ScaleMode.FILL) max(sx, sy) else fitScale()
             val w = videoW * s
             val h = videoH * s
             content.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
@@ -351,10 +393,11 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     val zoomed: Boolean get() = rel > 1.01f
 
     private fun fitScale(): Float =
-        if (videoW == 0 || videoH == 0 || width == 0) 0f else min(width.toFloat() / videoW, height.toFloat() / videoH)
+        if (videoW == 0 || videoH == 0 || width == 0) 0f else min(viewportWidth.toFloat() / videoW, viewportHeight.toFloat() / videoH)
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        if (changed) updateViewport(resized = true)
         positionVideo()
         updateGameArea()
     }
@@ -385,6 +428,10 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         if (base <= 0f || scaleMode != ScaleMode.FIT) return
         val cur = content.width() / videoW
         val next = (cur * factor).coerceIn(base, base * MAX_ZOOM)
+        if (next <= base * 1.01f) {
+            fit()
+            return
+        }
         rel = next / base
         val f = next / cur
         content.set(
@@ -405,6 +452,13 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     /** 画面比可视区域小的方向居中，比可视区域大的方向不留黑边（弹键盘时以键盘上方为底边） */
     private fun clamp() {
+        if (scaleMode == ScaleMode.FIT && !zoomed && keyboardInset == 0f) {
+            content.offsetTo(
+                margins.left + (viewportWidth - content.width()) / 2f,
+                margins.top + (viewportHeight - content.height()) / 2f,
+            )
+            return
+        }
         val w = width.toFloat()
         val vh = visibleHeight()
         if (content.width() <= w) {

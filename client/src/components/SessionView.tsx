@@ -9,7 +9,7 @@ import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } fro
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
-import { CODEC_LABEL } from "../lib/presets";
+import { CODEC_LABEL, REFRESH_RATES, withFrameRate } from "../lib/presets";
 import { SCROLL_STYLES } from "../lib/scroll-style";
 import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession } from "../lib/session";
 import { store, useSession, useSessionTitle, useStore, type AutoKeyboard } from "../lib/store";
@@ -68,7 +68,7 @@ export function CanvasHost({ s, interactive, phone = false }: { s: RemoteSession
     };
   }, [s, interactive, phone]);
   const native = (interactive || phone) && s.scaleMode === "native";
-  if (phone) return <div ref={ref} className={`canvas-host phone-canvas ${native ? "native" : ""}`} />;
+  if (phone) return <div ref={ref} className={`canvas-host phone-canvas ${s.scaleMode === "fit" ? "safe-fit" : ""} ${native ? "native" : ""}`} />;
   // 自动滚动、边缘滚动时不显示滚动条（见 scroll-style.ts）
   return <div ref={ref} className={`canvas-host ${native ? "native" : ""} ${native && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""}`} />;
 }
@@ -1618,7 +1618,7 @@ const EXTEND_PRESETS = [
   ["21:9", 2520, 1080], ["21:9", 3360, 1440],
 ] as const;
 
-function ExtendSizePicker({ s }: { s: RemoteSession }) {
+function ExtendSizePicker({ s, active }: { s: RemoteSession; active: boolean }) {
   const spec = s.extendSpec;
   const screen = nativeMonitorSpec();
   const portrait = spec.height > spec.width;
@@ -1658,6 +1658,18 @@ function ExtendSizePicker({ s }: { s: RemoteSession }) {
           {t("extend.manual")}
         </button>
       </div>
+      {s.hostPlatform !== "mac" && (
+        <label className="extend-refresh">
+          {t("extend.refresh")}
+          <select value={spec.hz} onChange={event => {
+            const hz = Number(event.target.value);
+            s.setExtendSpec({ ...spec, hz });
+            if (s.extendWanted) s.updateSettings(withFrameRate(s.settings, hz));
+          }}>
+            {REFRESH_RATES.map(hz => <option key={hz} value={hz}>{hz} Hz</option>)}
+          </select>
+        </label>
+      )}
       {manual && <>
         <select aria-label={t("extend.resolution")} value={selected} onChange={(event) => {
           const preset = sizes[Number(event.target.value)];
@@ -1673,8 +1685,14 @@ function ExtendSizePicker({ s }: { s: RemoteSession }) {
           <span>×</span>
           <input type="text" aria-label={t("extend.height")} inputMode="numeric" value={height}
             onChange={(event) => setHeight(event.target.value.replace(/\D/g, "").slice(0, 4))} />
-          <button type="button" disabled={!valid} onClick={() => pick(Number(width), Number(height), manualMode)}>
-            {t("extend.apply")}
+          <button type="button" disabled={!valid} onClick={() => {
+            pick(Number(width), Number(height), manualMode);
+            if (!active) {
+              s.setExtend(s.extendSpec);
+              if (s.extendSpec.hz > 60) s.updateSettings(withFrameRate(s.settings, s.extendSpec.hz));
+            }
+          }}>
+            {t(active ? "extend.apply" : "extend.applyStart")}
           </button>
         </div>
         {!valid && <span className="small err">{t("extend.sizeHint")}</span>}
@@ -1729,15 +1747,17 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
           checked={active}
           onChange={(e) => {
             const spec = s.extendSizing === "auto" ? nativeMonitorSpec() : s.extendSpec;
-            s.setExtend(e.target.checked ? { ...spec, hidpi: s.hostPlatform === "mac" && spec.hidpi } : null);
+            const hz = s.hostPlatform === "mac" ? 60 : s.extendSpec.hz;
+            s.setExtend(e.target.checked ? { ...spec, hz, hidpi: s.hostPlatform === "mac" && spec.hidpi } : null);
+            if (e.target.checked && hz > 60) s.updateSettings(withFrameRate(s.settings, hz));
             s.focus();
           }}
         />
       </label>
-      {usable && (
+      {usable && !privacyBlocking && (
         <>
           <div className="dd-foot muted small">{t("extend.resolution")}</div>
-          <ExtendSizePicker s={s} />
+          <ExtendSizePicker s={s} active={active} />
         </>
       )}
     </>

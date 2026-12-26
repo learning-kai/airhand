@@ -16,7 +16,10 @@ internal class Pacer(fps: Int) {
     private var next: Long? = null
 
     fun setFps(fps: Int) {
-        period = periodOf(fps)
+        val updated = periodOf(fps)
+        if (period == updated) return
+        next = next?.let { it - period + updated }
+        period = updated
     }
 
     /** 现在（[now]）还要等多少纳秒才能处理下一帧 */

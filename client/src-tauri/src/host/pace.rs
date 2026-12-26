@@ -27,7 +27,14 @@ impl Pacer {
     }
 
     pub fn set_fps(&mut self, fps: u8) {
-        self.period = period(fps);
+        let updated = period(fps);
+        if self.period != updated {
+            // Rebase on the preceding frame, including when returning from the
+            // low-rate background stream. Never wait out the old idle period.
+            self.next = self.next.and_then(|next| next.checked_sub(self.period))
+                .map(|last| last + updated);
+            self.period = updated;
+        }
     }
 
     /// 现在（`now`）还要等多久才能处理下一帧
@@ -119,6 +126,18 @@ mod tests {
     }
 
     /// 静止了一阵之后：新画面马上处理，之后照常按帧率，不会为了补上而连着处理
+    #[test]
+    fn raising_fps_reschedules_the_next_frame_immediately() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(5);
+        pacer.done(now);
+        for fps in [144, 165, 180, 240] {
+            pacer.set_fps(fps);
+            let interval = period(fps);
+            assert_eq!(pacer.wait(now), interval - interval / 4);
+        }
+    }
+
     #[test]
     fn after_a_pause_the_timeline_restarts() {
         let t0 = Instant::now();

@@ -1125,7 +1125,7 @@ pub(crate) fn cvt_rb_mode_info(width: u16, height: u16, hz: u8, name_len: u16) -
 
     let w = (width.clamp(480, 3840) & !1) as u32;
     let h = (height.clamp(480, 3840) & !1) as u32;
-    let v_field_rate = hz.clamp(30, 120) as f64;
+    let v_field_rate = hz.clamp(30, 240) as f64;
 
     // 按宽高比选择标准垂直同步脉宽（CVT 1.2 表 3-3）
     let v_sync = if h * 4 == w * 3 {

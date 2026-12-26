@@ -604,7 +604,13 @@ impl FlowState {
                 .saturating_add(report.raw_shards_lost)
                 >= 20
             {
-                fec_loss = Some(self.raw_loss_rate);
+                // Keep the slow decay for FEC sizing, but stop penalizing a
+                // recovered path after a full clean sample with no queue growth.
+                fec_loss = Some(if raw <= LOSS_LOW && self.standing_queue_ms() < 4.0 {
+                    raw
+                } else {
+                    self.raw_loss_rate
+                });
             }
         }
         let mut stream_loss: Option<f64> = None;
@@ -640,8 +646,9 @@ impl FlowState {
             if loss > LOSS_HIGH
                 && let Some(w) = self.warm_start.take()
             {
-                let cut = w.current_kbps * (1.0 - loss.min(1.0) / 2.0);
-                self.rate.estimate = self.rate.estimate.min(cut).max(self.rate.floor());
+                // Collapse the warm-start ceiling to the actual sending budget.
+                // on_loss below applies the loss penalty once per reporting window.
+                self.rate.estimate = self.rate.estimate.min(w.current_kbps).max(self.rate.floor());
                 self.rate.apply();
             }
             self.rate.on_loss(loss, now);
@@ -1597,6 +1604,28 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_burst_cuts_the_warm_budget_once_and_clean_reports_release_the_hold() {
+        let mut flow = FlowState::default();
+        flow.rate = Rate::new(100_000);
+        flow.warm_start = Some(WarmStart::new(8_000, WARM_START_DIRECT));
+        let now = Instant::now();
+        flow.feedback(VideoReport {
+            raw_shards_recv: 600,
+            raw_shards_lost: 400,
+            ..Default::default()
+        }, now);
+        assert_eq!(flow.bitrate_kbps(), 6_400);
+        let clean = now + Duration::from_millis(1100);
+        flow.feedback(VideoReport {
+            raw_shards_recv: 1000,
+            ..Default::default()
+        }, clean);
+        assert_eq!(flow.bitrate_kbps(), 6_400);
+        assert!(!flow.rate.lossy(clean));
+        assert!(flow.raw_loss_rate() > LOSS_HIGH);
+    }
+
+    #[test]
     fn recovered_random_fec_loss_keeps_rate_only_when_the_queue_is_clean() {
         let report = VideoReport {
             frames: 60,
@@ -2352,6 +2381,26 @@ mod tests {
             "public direct queue reached {:.1} ms",
             sim.worst_queue()
         );
+    }
+
+    #[test]
+    fn high_refresh_direct_streams_reach_their_budget_without_building_a_queue() {
+        for fps in [144, 165, 180, 240] {
+            let mut sim = Sim::new(12_000, Link::new(300_000.0, 5.0));
+            sim.f.path_changed_to(Via::Direct, false, Some(10.0));
+            sim.run(3.0);
+            sim.fps = fps;
+            sim.f.set_target(150_000, true);
+            sim.run(3.0);
+            let before = sim.seq;
+            sim.run(1.0);
+            let frames = sim.seq - before;
+            let queue = sim.worst_queue();
+            eprintln!("fps={fps} frames={frames} kbps={} queue={queue:.1}ms", sim.f.bitrate_kbps());
+            assert_eq!(sim.f.bitrate_kbps(), 150_000);
+            assert!(frames + 1 >= u32::from(fps));
+            assert!(queue < 10.0);
+        }
     }
 
     #[test]

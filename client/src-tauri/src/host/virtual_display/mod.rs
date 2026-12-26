@@ -102,7 +102,7 @@ impl Default for Mode {
 ///
 /// * 保持原始纵横比，长边上限 3840、短边下限 360，避免编解码器不支持的极端尺寸；
 /// * 宽高强制对齐为偶数，满足 H.264/HEVC/AV1 4:2:0 编码要求；
-/// * 刷新率夹在 30..=120Hz，未指定时沿用 `fallback.hz`。
+/// * 刷新率夹在 30..=240Hz，未指定时沿用 `fallback.hz`。
 pub fn negotiate_virtual_mode(pref: ClientDisplayPref, fallback: Mode) -> Mode {
     if pref.width == 0 || pref.height == 0 {
         return fallback;
@@ -124,9 +124,9 @@ pub fn negotiate_virtual_mode(pref: ClientDisplayPref, fallback: Mode) -> Mode {
     let width = ((w.round() as u32).clamp(360, 3840)) & !1;
     let height = ((h.round() as u32).clamp(360, 3840)) & !1;
     let hz = if pref.refresh_hz == 0 {
-        fallback.hz.clamp(30, 120)
+        fallback.hz.clamp(30, VirtualDisplaySpec::MAX_HZ as u32)
     } else {
-        (pref.refresh_hz as u32).clamp(30, 120)
+        (pref.refresh_hz as u32).clamp(30, VirtualDisplaySpec::MAX_HZ as u32)
     };
     Mode { width, height, hz }
 }
@@ -603,9 +603,19 @@ impl Lease {
 
 /// 在独立后台线程执行物理屏原生模式切换/还原，避免阻塞 tokio 异步事件循环；变更后立即通知会话刷新显示器。
 fn spawn_physical_sync(target: Option<ClientDisplayPref>) {
+    // Rotation, toggles and disconnect can enqueue several workers. Only the
+    // latest effective preference may change the physical screen.
+    static APPLY: Mutex<()> = Mutex::new(());
     let _ = std::thread::Builder::new()
         .name("airhand-physical-mode".into())
         .spawn(move || {
+            let _apply = APPLY.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let w = HUB.wants.lock().unwrap();
+                if w.stopping || w.privacy(Instant::now()) || w.active_physical_adaptive() != target {
+                    return;
+                }
+            }
             if physical::sync(target) {
                 HUB.displays.send_modify(|g| *g = g.wrapping_add(1));
             }
@@ -905,7 +915,7 @@ mod tests {
         );
         assert_eq!(ultra.width, 3840);
         assert_eq!(ultra.height, 2160);
-        assert_eq!(ultra.hz, 120);
+        assert_eq!(ultra.hz, 144);
         // 未指定刷新率沿用 fallback
         let portrait = negotiate_virtual_mode(
             ClientDisplayPref {

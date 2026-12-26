@@ -12,12 +12,23 @@ export interface Preset {
 export const PRESETS: Preset[] = [
   { id: "saver", settings: { fps: 24, bitrateKbps: 1200, maxShort: 720, adaptive: true } },
   { id: "balanced", settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true } },
-  { id: "smooth", settings: { fps: 60, bitrateKbps: 8000, maxShort: 1080, adaptive: true } },
-  { id: "hd", settings: { fps: 60, bitrateKbps: 16000, maxShort: 1440, adaptive: true } },
+  { id: "smooth", settings: { fps: 60, bitrateKbps: 12000, maxShort: 1080, adaptive: true } },
+  { id: "hd", settings: { fps: 60, bitrateKbps: 24000, maxShort: 1440, adaptive: true } },
   { id: "native", settings: { fps: 60, bitrateKbps: 30000, maxShort: 0, adaptive: true } },
   { id: "ultra", settings: { fps: 90, bitrateKbps: 60000, maxShort: 0, adaptive: true } },
   { id: "extreme", settings: { fps: 120, bitrateKbps: 150000, maxShort: 0, adaptive: true } },
 ];
+
+export const REFRESH_RATES = [60, 90, 120, 144, 165, 180, 240] as const;
+
+/** Preserve manual caps and fixed-rate settings. Scale only a recognized adaptive preset. */
+export function withFrameRate(current: QualitySettings, fps: number): QualitySettings {
+  const scaled = (p: Preset["settings"], rate: number) =>
+    Math.min(200000, Math.floor(p.bitrateKbps * (p.fps + Math.max(rate, p.fps)) / (2 * p.fps)));
+  const base = current.adaptive && PRESETS.find(({ settings: p }) =>
+    p.maxShort === current.maxShort && scaled(p, current.fps) === current.bitrateKbps);
+  return { ...current, fps, bitrateKbps: base ? scaled(base.settings, fps) : current.bitrateKbps };
+}
 
 export const DEFAULT_PRESET: PresetId = "balanced";
 

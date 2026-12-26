@@ -814,7 +814,20 @@ pub(super) fn apply_mode(mode: Mode, allow_hz_fallback: bool) -> Result<bool> {
         want_hz,
         r.0
     );
-    Ok(true)
+    // Some drivers accept ChangeDisplaySettings before the new mode is active.
+    // Do not mark the request ready while Windows still reports the old size.
+    for attempt in 0..=6 {
+        if let Some((_, width, height, actual_hz)) = virtual_source()
+            && (width, height) == (mode.width, mode.height)
+            && (allow_hz_fallback || actual_hz == 0 || actual_hz.abs_diff(want_hz) <= 1)
+        {
+            return Ok(true);
+        }
+        if attempt < 6 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    anyhow::bail!("virtual display did not switch to {}x{}@{}Hz", mode.width, mode.height, want_hz)
 }
 
 #[cfg(test)]

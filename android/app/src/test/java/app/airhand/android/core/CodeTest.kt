@@ -60,7 +60,17 @@ class CodeTest {
         assertEquals(60, VirtualDisplaySpec.snapHz(60f))
         assertEquals(90, VirtualDisplaySpec.snapHz(90f))
         assertEquals(120, VirtualDisplaySpec.snapHz(119.88f))
-        assertEquals(120, VirtualDisplaySpec.snapHz(144f))
+        assertEquals(144, VirtualDisplaySpec.snapHz(143.98f))
+        assertEquals(165, VirtualDisplaySpec.snapHz(165f))
+        assertEquals(240, VirtualDisplaySpec.snapHz(240f))
+        val smooth = Preset.SMOOTH.quality(Codec.H265)
+        val fast = Preset.withFrameRate(smooth, 165)
+        assertEquals(22_500, fast.kbps)
+        assertEquals(smooth, Preset.withFrameRate(fast, 60))
+        assertEquals(31_500, Preset.withFrameRate(smooth.copy(kbps = 31_500), 144).kbps)
+        assertEquals(12_000, Preset.withFrameRate(smooth.copy(adaptive = false), 165).kbps)
+        assertEquals(200_000, Preset.EXTREME.qualityForFps(Codec.H265, 240).kbps)
+        assertTrue(Preset.EXTREME.qualityForFps(Codec.H265, 165).kbps > 150_000)
     }
 
     @Test
@@ -75,7 +85,7 @@ class CodeTest {
         assertEquals(pinned, pinned.adaptedTo(1152, 2560, false, true, true))
         assertEquals(pinned, pinned.adaptedTo(0, 0, true, true, false))
         assertEquals(VirtualDisplaySpec(480, 960), VirtualDisplaySpec.matchScreen(360, 720))
-        assertEquals(VirtualDisplaySpec(1706, 2560), VirtualDisplaySpec.matchScreen(2064, 3096))
+        assertEquals(VirtualDisplaySpec(2064, 3096), VirtualDisplaySpec.matchScreen(2064, 3096))
         assertTrue(VirtualDisplaySpec.validSide(3840))
         assertFalse(VirtualDisplaySpec.validSide(3839))
         assertFalse(VirtualDisplaySpec.validSide(420))

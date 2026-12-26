@@ -233,6 +233,7 @@ class RemoteSession(
 
     /** 本会话选择的扩展副屏规格 */
     val extendSpec = MutableStateFlow(initialExtend ?: VirtualDisplaySpec(1920, 1200))
+    val extraMarginPercent = MutableStateFlow(0)
     val followScreen = MutableStateFlow(true)
     val rotateExtend = MutableStateFlow(true)
     private var oppositeOrientation = false
@@ -340,6 +341,9 @@ class RemoteSession(
     /** 双指放大着：整个画面显示多大（本机像素），按它向对方要更清楚的画面（见 [setZoom]）；没放大时为 null */
     @Volatile
     private var zoomShown: Pair<Float, Float>? = null
+
+    @Volatile
+    private var manualResolution = false
 
     /** 最近一次 [setZoom] 要的（等手指停下来才生效），只在主线程上用 */
     private var zoomWanted: Pair<Float, Float>? = null
@@ -664,6 +668,11 @@ class RemoteSession(
             }
         }
         _phase.value = Phase.Live
+        // Layout or rotation can arrive after the handshake but before Hello.
+        scope.launch {
+            if (adaptiveResolution.value && !viewOnly) sendDisplayPreference()
+            scheduleExtendResize()
+        }
         // The initial lockState follows Hello, or may already have arrived.
         if (lockStateReceived) maybeAutoUnlock()
         if (firstFrameDecoded) scheduleAudio()
@@ -1461,7 +1470,9 @@ class RemoteSession(
     private fun decodableMaxShort(q: Quality): Int {
         var s = q.maxShort
         displays.value.firstOrNull { it.index == currentDisplay.value }?.let { d ->
-            zoomShown?.let { (w, h) -> s = VideoFit.looser(s, VideoFit.zoomMaxShort(d.width, d.height, w, h)) }
+            if (!manualResolution) {
+                zoomShown?.let { (w, h) -> s = VideoFit.looser(s, VideoFit.zoomMaxShort(d.width, d.height, w, h)) }
+            }
             s = VideoDecoder.fitMaxShort(q.codec, d.width, d.height, s)
         }
         frameLimit?.let { (c, limit) -> if (c == q.codec) s = VideoFit.stricter(s, limit) }
@@ -1512,7 +1523,7 @@ class RemoteSession(
             @Suppress("DEPRECATION")
             wm?.defaultDisplay?.refreshRate ?: quality.value.fps.toFloat()
         }.getOrDefault(quality.value.fps.toFloat())
-        val hz = VirtualDisplaySpec.snapHz(rawHz).coerceIn(30, 120)
+        val hz = VirtualDisplaySpec.snapHz(rawHz)
         lastDisplayPref = intArrayOf(w, h, dm.densityDpi, hz)
         return Commands.displaySpec(w, h, dm.densityDpi, hz, matchClient)
     }
@@ -1524,7 +1535,7 @@ class RemoteSession(
             windowPixels.value = width to height
             scheduleExtendResize()
         }
-        val hz = refreshHz.coerceIn(30, 120)
+        val hz = refreshHz.coerceIn(30, VirtualDisplaySpec.MAX_HZ)
         val prev = lastDisplayPref
         if (prev != null && prev[0] == width && prev[1] == height && prev[2] == dpi && prev[3] == hz) return
         lastDisplayPref = intArrayOf(width, height, dpi, hz)
@@ -1533,7 +1544,7 @@ class RemoteSession(
         displayPrefJob?.cancel()
         displayPrefJob = scope.launch {
             delay(250)
-            command { Commands.displayPref(it, width, height, dpi, hz, !viewOnly && adaptiveResolution.value) }
+            sendDisplayPreference()
         }
     }
 
@@ -1542,17 +1553,19 @@ class RemoteSession(
         if (viewOnly) return
         adaptiveResolution.value = on
         app.updateSettings { it.copy(adaptiveResolution = on) }
-        if (_phase.value != Phase.Live || sid < 0 || closed) return
         displayPrefJob?.cancel()
+        sendDisplayPreference()
+    }
+
+    private fun sendDisplayPreference() {
+        if (viewOnly || monitorMode || _phase.value != Phase.Live || sid < 0 || closed) return
         val pref = lastDisplayPref
         val dm = app.resources.displayMetrics
         val w = pref?.get(0)?.takeIf { it > 0 } ?: dm.widthPixels
         val h = pref?.get(1)?.takeIf { it > 0 } ?: dm.heightPixels
         val dpi = pref?.get(2)?.takeIf { it > 0 } ?: dm.densityDpi
-        val hz = pref?.get(3)?.takeIf { it > 0 } ?: quality.value.fps.coerceIn(30, 120)
-        scope.launch(Dispatchers.IO) {
-            command { Commands.displayPref(it, w, h, dpi, hz, on) }
-        }
+        val hz = pref?.get(3)?.takeIf { it > 0 } ?: quality.value.fps.coerceIn(30, VirtualDisplaySpec.MAX_HZ)
+        command { Commands.displayPref(it, w, h, dpi, hz, adaptiveResolution.value) }
     }
 
     /** 实际要发的设置变了（对方屏幕变了、解码器放不下）就发给对方 */
@@ -1635,27 +1648,28 @@ class RemoteSession(
         }
     }
 
-    fun setQuality(q: Quality) {
+    fun setQuality(q: Quality, manualLimit: Boolean? = null) {
+        if (manualLimit != null) manualResolution = manualLimit
         quality.value = q
         decoder.setTargetFps(if (background) 0 else q.fps)
         sendSettings()
     }
 
-    /** 单独调整串流帧率（30 / 60 / 90 / 120 fps），保持当前清晰度并按比例调整码率上限 */
+    /** 单独调整串流帧率（最高 240 fps），保持当前清晰度并按比例调整码率上限 */
     fun setFps(fps: Int) {
         val cur = quality.value
-        val clamped = fps.coerceIn(1, 120)
+        val clamped = fps.coerceIn(1, VirtualDisplaySpec.MAX_HZ)
         val next = if (monitorMode) {
             Preset.matchMonitor(cur)?.monitorQuality(cur.codec, clamped, cur.hdr)
         } else {
-            Preset.matchClarity(cur)?.qualityForFps(cur.codec, clamped, cur.hdr)
+            Preset.withFrameRate(cur, clamped)
         } ?: cur.copy(fps = clamped)
         setQuality(next)
     }
 
-    /** 无线副屏切换刷新率（60 / 90 / 120 Hz）：开启状态下同步更新虚拟显示器刷新率与串流帧率，未开启时仅记录规格 */
+    /** 无线副屏切换刷新率（最高 240 Hz）：开启状态下同步更新虚拟显示器刷新率与串流帧率，未开启时仅记录规格 */
     fun setMonitorRefreshRate(hz: Int) {
-        val targetHz = hz.coerceIn(30, 120)
+        val targetHz = hz.coerceIn(30, VirtualDisplaySpec.MAX_HZ)
         val nextSpec = extendSpec.value.copy(hz = targetHz)
         if (monitorMode || extendState.value?.active == true) {
             setExtend(nextSpec)
@@ -1760,7 +1774,15 @@ class RemoteSession(
     private fun scheduleExtendResize() {
         resizeExtendJob?.cancel()
         val (w, h) = windowPixels.value ?: return
-        if (extendWanted == null || extendState.value != ExtendState.ON) return
+        if (extendWanted == null) {
+            if (extendSpecSeeded) {
+                extendSpec.value = extendSpec.value.adaptedTo(
+                    w, h, followScreen.value, rotateExtend.value, oppositeOrientation,
+                )
+            }
+            return
+        }
+        if (extendState.value != ExtendState.ON) return
         resizeExtendJob = scope.launch {
             delay(350)
             if (closed || _phase.value != Phase.Live ||
@@ -1778,11 +1800,20 @@ class RemoteSession(
         windowPixels.value?.let { (w, h) ->
             oppositeOrientation = (w > h) != (spec.width > spec.height)
         }
-        if (monitorMode && (extendState.value == ExtendState.FAILED || extendState.value == ExtendState.OFF)) {
+        val state = extendState.value
+        if (state?.active == true || (monitorMode && state?.usable == true)) {
+            // Reapplying the same size also retries a rejected or interrupted switch.
             setExtend(spec)
         } else if (spec != extendSpec.value) {
             setExtendSpec(spec)
         }
+    }
+
+    fun startSelectedDisplay() {
+        if (viewOnly || extendState.value?.usable != true) return
+        val spec = extendSpec.value
+        setExtend(spec)
+        if (spec.hz > 60 && quality.value.fps < spec.hz) setFps(spec.hz)
     }
 
     /** 更新本会话选中的扩展副屏规格（开启中则立即切换，未开启时仅记住选择） */

@@ -52,6 +52,17 @@ class PacerTest {
     }
 
     @Test
+    fun switchingOutOfBackgroundUsesTheNewPeriodImmediately() {
+        val p = Pacer(5)
+        p.done(second)
+        for (fps in listOf(144, 165, 180, 240)) {
+            p.setFps(fps)
+            val period = second / fps
+            assertEquals(period - period / 4, p.waitNanos(second))
+        }
+    }
+
+    @Test
     fun afterAPauseTheTimelineRestarts() {
         val period = second / 30
         val p = Pacer(30)

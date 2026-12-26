@@ -21,7 +21,7 @@ const MAX_SHORT = 2160;
 /** 副屏自动档共用一个缩放因子，保留控制端方向和宽高比。 */
 export function monitorSize(w: number, h: number) {
   if (!(w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h))) return { width: 1920, height: 1080 };
-  const scale = Math.min(2560 / Math.max(w, h), Math.max(1, 480 / Math.min(w, h)));
+  const scale = Math.min(MAX_LONG / Math.max(w, h), MAX_SHORT / Math.min(w, h), Math.max(1, 480 / Math.min(w, h)));
   const even = (v: number) => Math.max(480, Math.round(v * scale / 2) * 2);
   return { width: even(w), height: even(h) };
 }

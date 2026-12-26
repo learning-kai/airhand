@@ -13,7 +13,7 @@ use super::Mode;
 /// * 绝不把高清屏降级到低清模式（例如 720×480）：要求短边 ≥ `min(cur_short, client_short, 900)`、
 ///   长边 ≥ `min(cur_long, client_long, 1280)`；
 /// * 保持与当前物理主屏相同的横竖方向，不擅自旋转本地物理屏；
-/// * 若当前分辨率已与控制端比例相差 ≤ 2%，或没有任何候选能把比例误差改善超过 3%，返回 `None`（保持原状）。
+/// * 若当前分辨率已与控制端比例相差 ≤ 2%，或没有任何候选能把比例误差改善超过 3%，仅考虑同分辨率下受支持的更高刷新率。
 pub(crate) fn pick_native_mode(
     available: &[Mode],
     current: Mode,
@@ -31,9 +31,20 @@ pub(crate) fn pick_native_mode(
     let target_ratio = pref.width as f64 / pref.height as f64;
     let cur_ratio = current.width as f64 / current.height as f64;
     let cur_err = (cur_ratio / target_ratio).ln().abs();
-    // 物理主屏与控制端宽高比已基本一致：无需切屏闪烁
+    // Preserve the native resolution if it already fits. A faster supported
+    // refresh rate can still be useful for a high-refresh controller.
+    let faster_native = available
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.width == current.width
+                && m.height == current.height
+                && m.hz > current.hz.saturating_add(1)
+                && m.hz <= u32::from(pref.refresh_hz).min(240)
+        })
+        .max_by_key(|m| m.hz);
     if cur_err <= 0.02 {
-        return None;
+        return faster_native;
     }
 
     let cur_landscape = current.width >= current.height;
@@ -53,8 +64,8 @@ pub(crate) fn pick_native_mode(
         .filter(|m| {
             m.width > 0
                 && m.height > 0
-                && m.width <= 3840
-                && m.height <= 2160
+                && m.width.max(m.height) <= 3840
+                && m.width.min(m.height) <= 2160
                 && (m.width >= m.height) == cur_landscape
                 && m.width.min(m.height) >= min_short
                 && m.width.max(m.height) >= min_long
@@ -68,7 +79,7 @@ pub(crate) fn pick_native_mode(
 
     // 若没有任何高清原生模式能明显缩小黑边（改善幅度 <= 3%），保持当前原生分辨率
     if !best_err.is_finite() || best_err + 0.03 >= cur_err {
-        return None;
+        return faster_native;
     }
 
     // 在最佳宽高比档位（误差在 best_err + 0.02 内）中，优先最高像素数，再选最接近当前/期望的最高刷新率
@@ -221,6 +232,7 @@ mod imp {
             && saved.applied_mode == chosen
             && cur_mode.width == chosen.width
             && cur_mode.height == chosen.height
+            && cur_mode.hz.abs_diff(chosen.hz) <= 1
         {
             return false;
         }
@@ -343,6 +355,23 @@ mod tests {
             pick_native_mode(&available, current, pref),
             Some(m(1920, 1200, 180))
         );
+    }
+
+    #[test]
+    fn high_refresh_can_change_without_changing_resolution() {
+        let current = m(1920, 1080, 60);
+        let modes = [current, m(1920, 1080, 144), m(1920, 1080, 180)];
+        let pref = ClientDisplayPref {
+            width: 2560,
+            height: 1440,
+            dpi: 300,
+            refresh_hz: 165,
+            match_client: true,
+        };
+        assert_eq!(pick_native_mode(&modes, current, pref), Some(modes[1]));
+        assert_eq!(pick_native_mode(&modes, modes[2], pref), None);
+        let disabled = ClientDisplayPref { match_client: false, ..pref };
+        assert_eq!(pick_native_mode(&modes, current, disabled), None);
     }
 
     #[test]

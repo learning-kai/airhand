@@ -221,7 +221,7 @@ class ScreenCapture(
             Native.hostTick(h)?.let { t ->
                 val o = JSONObject(t)
                 val next = Tick(
-                    fps = o.optInt("fps", 30).coerceIn(1, 120),
+                    fps = o.optInt("fps", 30).coerceIn(1, 240),
                     maxShort = o.optInt("maxShort", 1080),
                     codec = Codec.fromWire(o.optString("codec")) ?: Codec.H264,
                     kbps = o.optInt("kbps", 4000),

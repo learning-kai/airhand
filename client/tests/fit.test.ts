@@ -4,9 +4,11 @@ import { MIN_VIEW_SHORT, aspectWindowSize, fitSize, monitorSize, stricter, targe
 
 test("副屏适配保留长屏方向和比例，手动像素尺寸遵守虚拟显示器协议", () => {
   assert.deepEqual(monitorSize(1152, 2560), { width: 1152, height: 2560 });
-  assert.deepEqual(monitorSize(3096, 2064), { width: 2560, height: 1706 });
+  assert.deepEqual(monitorSize(3096, 2064), { width: 3096, height: 2064 });
   assert.deepEqual(monitorSize(360, 720), { width: 480, height: 960 });
-  assert.deepEqual(monitorSize(3200, 2000), { width: 2560, height: 1600 });
+  assert.deepEqual(monitorSize(3200, 2000), { width: 3200, height: 2000 });
+  assert.deepEqual(monitorSize(2880, 5120), { width: 2160, height: 3840 });
+  assert.deepEqual(monitorSize(2436, 1120), { width: 2436, height: 1120 });
   assert.ok(validMonitorSide(480) && validMonitorSide(3840));
   assert.ok(!validMonitorSide(477) && !validMonitorSide(1201) && !validMonitorSide(3842));
 });
