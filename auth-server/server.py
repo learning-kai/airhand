@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import base64
 import hmac
 import http.client
 import json
@@ -1425,7 +1424,10 @@ class AuthHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "ok": True,
+                        "id": user["id"],
                         "user_id": user["id"],
+                        "disabled": bool(user["disabled"]),
+                        "relay_allowed": True,
                         "email": user["email"],
                         "phone": user["email"],
                         "password_set": bool(user["password_hash"]),
