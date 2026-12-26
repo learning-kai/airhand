@@ -1888,7 +1888,7 @@ async fn run(inner: Arc<Inner>, report: Report) {
 }
 
 async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
-    let sig = net::connect_signal(&inner.cfg, Role::Controller, None).await?;
+    let sig = net::connect_signal_pooled(&inner.cfg, Role::Controller, None).await?;
     direct::spawn_prefetch(
         sig.punch.clone(),
         sig.endpoint.clone(),
@@ -2158,6 +2158,8 @@ mod tests {
             name: "Controller".into(),
             os: "windows".into(),
             relay_token: None,
+            fallback_coordinators: Vec::new(),
+            preferred_coordinator: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(windows)]
             network_interface: None,
         });

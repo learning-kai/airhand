@@ -17,7 +17,7 @@
 //! [`Signal`] 带着它的 [`Endpoint`] 和 [`Punch`]。被控端在它上面接受控制端连过来的直连（[`crate::direct::DirectHub`]）。
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,41 @@ use crate::problem::Problem;
 use crate::udp::{InterfaceRoute, PhysicalRoutes};
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
+/// 备用协调器节点（地址 + 可选固定 SHA-256 证书指纹）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorEndpoint {
+    pub server: String,
+    pub fingerprint: Option<[u8; 32]>,
+}
+
+/// 解析逗号分隔的多协调器列表：`host1:4433#fp1,host2:4433#fp2`（`#fp` 可选）。
+pub fn parse_servers_spec(raw: &str) -> Vec<CoordinatorEndpoint> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (addr, fp_str) = match entry.split_once('#') {
+            Some((a, f)) => (a.trim(), f.trim()),
+            None => (entry, ""),
+        };
+        if addr.is_empty() {
+            continue;
+        }
+        let fingerprint = if fp_str.is_empty() {
+            None
+        } else {
+            parse_fingerprint(fp_str).ok().flatten()
+        };
+        out.push(CoordinatorEndpoint {
+            server: addr.to_string(),
+            fingerprint,
+        });
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct LinkConfig {
     /// 中转服务器地址 `host:port`（UDP）
@@ -57,6 +92,10 @@ pub struct LinkConfig {
     pub os: String,
     /// Reads current account credentials at admission time, only for a trusted first-party relay.
     pub relay_token: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// 备用协调器列表（主节点失联时按 300ms Happy Eyeballs 并发自动故障转移）
+    pub fallback_coordinators: Vec<CoordinatorEndpoint>,
+    /// 跨重连共享的优先协调器下标（命中健康节点后下次直连，免去等待超时）
+    pub preferred_coordinator: Arc<AtomicUsize>,
     /// Windows 上用户为 Airhand 指定的网卡名称。
     #[cfg(windows)]
     pub network_interface: Option<String>,
@@ -133,9 +172,61 @@ impl LinkConfig {
             name: name.into(),
             os: os.into(),
             relay_token: None,
+            fallback_coordinators: Vec::new(),
+            preferred_coordinator: Arc::new(AtomicUsize::new(0)),
             #[cfg(windows)]
             network_interface: None,
         })
+    }
+
+    /// 附加备用协调器列表（用于双机无主多活故障转移）
+    pub fn with_fallbacks(mut self, fallbacks: Vec<CoordinatorEndpoint>) -> Self {
+        self.fallback_coordinators = fallbacks;
+        self
+    }
+
+    /// 设置初始优先协调器下标（例如从磁盘恢复上次健康的节点）
+    pub fn with_preferred_coordinator(self, idx: usize) -> Self {
+        self.preferred_coordinator.store(idx, Ordering::Relaxed);
+        self
+    }
+
+    /// 读取当前胜出的健康协调器下标（0 表示主节点，>=1 表示备用节点）
+    pub fn preferred_coordinator_index(&self) -> usize {
+        self.preferred_coordinator.load(Ordering::Relaxed)
+    }
+
+    /// 构造包含主节点与全部备用节点的 [`crate::relay_pool::CoordinatorPool`]
+    pub fn coordinator_pool(&self) -> crate::relay_pool::CoordinatorPool {
+        let mut nodes = Vec::with_capacity(1 + self.fallback_coordinators.len());
+        let mut primary = self.clone();
+        primary.fallback_coordinators.clear();
+        nodes.push(primary);
+        for fb in &self.fallback_coordinators {
+            if fb.server.trim().is_empty() || fb.server == self.server {
+                continue;
+            }
+            let trust = match fb.fingerprint {
+                Some(fp) => Trust::Pinned(fp),
+                None => match &self.trust {
+                    Trust::FirstUse(store) => Trust::FirstUse(store.clone()),
+                    Trust::Pinned(_) => Trust::FirstUse(Arc::new(MemoryTrust::default())),
+                },
+            };
+            nodes.push(LinkConfig {
+                server: fb.server.clone(),
+                trust,
+                name: self.name.clone(),
+                os: self.os.clone(),
+                relay_token: self.relay_token.clone(),
+                fallback_coordinators: Vec::new(),
+                preferred_coordinator: self.preferred_coordinator.clone(),
+                #[cfg(windows)]
+                network_interface: self.network_interface.clone(),
+            });
+        }
+        crate::relay_pool::CoordinatorPool::new(nodes)
+            .with_shared_preferred(self.preferred_coordinator.clone())
     }
 
     /// 没有配置指纹时，第一次连上时记下的指纹存进 `store`（配置了指纹时不用它）
@@ -779,6 +870,23 @@ pub async fn connect_signal(
         })
 }
 
+/// 当配置了备用协调器时自动走 [`crate::relay_pool::CoordinatorPool`] Happy Eyeballs 并发故障转移；
+/// 否则直接走单节点 [`connect_signal`]（零额外开销）。
+pub async fn connect_signal_pooled(
+    cfg: &LinkConfig,
+    role: Role,
+    first: Option<&ClientMsg>,
+) -> std::result::Result<Signal, Problem> {
+    if cfg.fallback_coordinators.is_empty() {
+        return connect_signal(cfg, role, first).await;
+    }
+    let (_idx, sig) = cfg
+        .coordinator_pool()
+        .connect_any(role, first.cloned())
+        .await?;
+    Ok(sig)
+}
+
 /// Obtain this login's transfer room independently of control/host mode. An old
 /// broker may ignore the extension. Time out without creating a control session.
 pub async fn account_room(cfg: &LinkConfig) -> Option<airhand_proto::signal::AccountRoom> {
@@ -787,7 +895,7 @@ pub async fn account_room(cfg: &LinkConfig) -> Option<airhand_proto::signal::Acc
         token: cfg.account_token()?,
     };
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut signal = connect_signal(cfg, Role::Controller, Some(&request))
+        let mut signal = connect_signal_pooled(cfg, Role::Controller, Some(&request))
             .await
             .ok()?;
         let mut buf = Vec::new();
@@ -1284,4 +1392,20 @@ mod tests {
         assert!(pinned.pinned());
         assert_eq!(pinned.expected(), Some([0xab; 32]));
     }
+
+    #[test]
+    fn parse_servers_spec_parses_multiple_endpoints_with_optional_fingerprints() {
+        let fp1 = "11".repeat(32);
+        let fp2 = "22".repeat(32);
+        let raw = format!("a.example.com:4433#{fp1}, b.example.com:4433 , c.example.com:4433#{fp2}");
+        let parsed = parse_servers_spec(&raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].server, "a.example.com:4433");
+        assert_eq!(parsed[0].fingerprint, Some([0x11; 32]));
+        assert_eq!(parsed[1].server, "b.example.com:4433");
+        assert_eq!(parsed[1].fingerprint, None);
+        assert_eq!(parsed[2].server, "c.example.com:4433");
+        assert_eq!(parsed[2].fingerprint, Some([0x22; 32]));
+    }
+
 }

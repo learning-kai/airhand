@@ -191,7 +191,7 @@ where
         keep,
         rekey: id.rekey && id.reclaim.is_some(),
     };
-    let mut sig = net::connect_signal(link, Role::Host, Some(&register)).await?;
+    let mut sig = net::connect_signal_pooled(link, Role::Host, Some(&register)).await?;
     let reclaim = &mut id.reclaim;
 
     // 独立的读任务，保证 select 中的接收是取消安全的

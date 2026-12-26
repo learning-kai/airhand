@@ -246,6 +246,8 @@ impl Default for Settings {
             server_fp: default_fp,
             servers: default_servers,
             active_server: default_addr,
+            fallback_coordinators: Vec::new(),
+            preferred_coordinator: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(windows)]
             network_interface: None,
             autostart: true,
@@ -600,6 +602,8 @@ fn server_runtime() -> &'static RwLock<ServerRuntime> {
                         None
                     } else {
                         Some(Arc::new(LinkConfig {
+                            fallback_coordinators: Vec::new(),
+                            preferred_coordinator: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                             #[cfg(windows)]
                             network_interface: s.network_interface.clone(),
                             server: s.server.clone(),
@@ -855,6 +859,8 @@ pub fn try_link() -> Option<Arc<LinkConfig>> {
 pub fn direct_only_link() -> Arc<LinkConfig> {
     let (name, os) = crate::sysinfo::host_identity();
     Arc::new(LinkConfig {
+        fallback_coordinators: Vec::new(),
+        preferred_coordinator: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         #[cfg(windows)]
         network_interface: settings().network_interface.clone(),
         server: String::new(),

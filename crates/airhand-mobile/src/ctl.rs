@@ -49,6 +49,18 @@ pub struct LinkSettings {
     /// One-time JNI transfer only. This field is never written to Settings or identity files.
     #[serde(default)]
     relay_token: Option<String>,
+    /// Optional fallback coordinator servers for active-active failover (backwards compatible with iOS).
+    #[serde(default)]
+    pub fallback_servers: Vec<FallbackServer>,
+}
+
+/// 移动端传入的备用协调器条目
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackServer {
+    pub server: String,
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 impl std::fmt::Debug for LinkSettings {
@@ -131,17 +143,44 @@ impl LinkSettings {
                 name: self.name.clone(),
                 os: self.os.clone(),
                 relay_token: None,
+                fallback_coordinators: Vec::new(),
+                preferred_coordinator: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(windows)]
                 network_interface: None,
             });
         }
+        let mut parsed = airhand_link::net::parse_servers_spec(&self.server);
+        let (primary_server, primary_fp) = if parsed.len() > 1 {
+            let first = parsed.remove(0);
+            let fp_str = first
+                .fingerprint
+                .map(|f| format_fingerprint(&f))
+                .unwrap_or_else(|| self.fingerprint.clone());
+            (first.server, fp_str)
+        } else {
+            parsed.clear();
+            (self.server.trim().to_string(), self.fingerprint.clone())
+        };
+        let mut fallbacks = parsed;
+        for fb in &self.fallback_servers {
+            let s = fb.server.trim();
+            if s.is_empty() || s == primary_server {
+                continue;
+            }
+            let fp = parse_fingerprint(&fb.fingerprint).ok().flatten();
+            fallbacks.push(airhand_link::net::CoordinatorEndpoint {
+                server: s.to_string(),
+                fingerprint: fp,
+            });
+        }
         Ok(LinkConfig::new(
-            self.server.trim(),
-            &self.fingerprint,
+            primary_server,
+            &primary_fp,
             self.name.clone(),
             self.os.clone(),
         )?
-        .with_store(Arc::new(EventTrust { mem, events })))
+        .with_store(Arc::new(EventTrust { mem, events }))
+        .with_fallbacks(fallbacks))
     }
 }
 

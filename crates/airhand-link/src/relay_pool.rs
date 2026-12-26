@@ -276,6 +276,11 @@ impl CoordinatorPool {
         self
     }
 
+    pub fn with_shared_preferred(mut self, preferred: Arc<AtomicUsize>) -> Self {
+        self.preferred = preferred;
+        self
+    }
+
     pub fn len(&self) -> usize {
         self.coordinators.len()
     }
