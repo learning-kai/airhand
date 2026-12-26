@@ -1078,10 +1078,35 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else { continue };
-                if n == 0 { continue; }
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        let headers_str = String::from_utf8_lossy(&raw[..header_end]);
+                        let content_len: usize = headers_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while raw.len() < header_end + content_len {
+                            let Ok(m) = stream.read(&mut chunk) else { break };
+                            if m == 0 { break; }
+                            raw.extend_from_slice(&chunk[..m]);
+                        }
+                        break;
+                    }
+                }
+                if raw.is_empty() { continue; }
+                let req = String::from_utf8_lossy(&raw);
                 let first_line = req.lines().next().unwrap_or("");
                 let resp_body = if first_line.starts_with("GET /v1/internal/codes/snapshot") {
                     let guard = state_srv.lock().unwrap();

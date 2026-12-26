@@ -525,6 +525,7 @@ mod tests {
             os: String::new(),
             identity: None,
             relay_token: None,
+            fallback_servers: Vec::new(),
         };
         assert!(cfg.link(Arc::new(Queue::new(4))).is_err());
     }
@@ -640,6 +641,7 @@ mod tests {
             os: "test".into(),
             identity: Some("11".repeat(32)),
             relay_token: None,
+            fallback_servers: Vec::new(),
         })
         .unwrap();
         let r: serde_json::Value = serde_json::from_str(&ctl.call(
@@ -670,6 +672,7 @@ mod tests {
             os: "Android".into(),
             identity: Some("22".repeat(32)),
             relay_token: None,
+            fallback_servers: Vec::new(),
         };
         let events = Arc::new(Queue::new(4));
         let link = cfg.link(events).unwrap();

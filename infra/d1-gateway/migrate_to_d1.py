@@ -27,17 +27,17 @@ from typing import Any
 AUTH_TABLES = [
     "users",
     "sessions",
-    "otp_codes",
+    "email_otps",
     "qr_logins",
     "allowlist",
     "ip_blacklist",
+    "settings",
     "admins",
     "admin_sessions",
-    "settings",
-    "audit_log",
-    "relay_nodes",
+    "audit_logs",
+    "telemetry_hourly",
     "telemetry_events",
-    "noc_commands",
+    "relay_nodes",
 ]
 
 
